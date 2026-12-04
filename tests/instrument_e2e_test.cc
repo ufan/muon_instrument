@@ -1,0 +1,623 @@
+#include "muon/instrument/campaign_config.hh"
+#include "muon/instrument/domain_clients.hh"
+#include "muon/instrument/instrument_coordinator.hh"
+#include "muon/instrument/instrument_server.hh"
+
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <asio/io_context.hpp>
+
+#define EXPECT_TRUE(cond)                                                              \
+  do {                                                                                 \
+    if (!(cond)) {                                                                     \
+      std::cerr << "FAIL [" << __FILE__ << ":" << __LINE__ << "]: " #cond << "\n";     \
+      std::exit(1);                                                                    \
+    }                                                                                  \
+  } while (0)
+
+namespace {
+
+using namespace muon::instrument;
+
+struct FakeEnvState {
+  std::mutex mu;
+  std::string daq_state{"disconnected"};
+  bool lease_active{false};
+  std::string lease_owner{};
+  std::string lease_id{};
+  std::uint64_t valid_frames{1000};
+  std::uint64_t run_seq{0};
+  std::string last_run_id{};
+  std::string last_run_type{};
+  std::string last_threshold_file{};
+  std::string last_threshold_sha{};
+  std::uint32_t last_fired_strips{0};
+  std::uint32_t last_trigger_layers{0};
+
+  AcousticRegime dqm_regime{AcousticRegime::kQuiet};
+  double dqm_rate_1s_hz{65.0};
+  std::vector<DqmHotStripDto> dqm_hot_strips{};
+
+  std::uint64_t calib_seq{0};
+  double next_median_mean{10000.0};
+  double next_median_sigma{600.0};
+};
+
+class FakeDaqClient final : public IDaqServiceClient {
+ public:
+  explicit FakeDaqClient(std::shared_ptr<FakeEnvState> st) : st_(std::move(st)) {}
+
+  DaqStatusDto GetStatus() override {
+    std::lock_guard<std::mutex> lk(st_->mu);
+    if (st_->daq_state == "running") st_->valid_frames += 50;
+    DaqStatusDto d{};
+    d.ok = true;
+    d.state = st_->daq_state;
+    d.health = (st_->daq_state == "fault") ? "fault" : "ok";
+    d.link_state = (st_->daq_state == "disconnected") ? "offline" : "online";
+    d.valid_frames = st_->valid_frames;
+    return d;
+  }
+
+  DaqRunManifestDto GetCurrentRun() override {
+    std::lock_guard<std::mutex> lk(st_->mu);
+    DaqRunManifestDto m{};
+    m.ok = !st_->last_run_id.empty();
+    m.run_id = st_->last_run_id;
+    m.run_dir = "/tmp/fake_daq/" + st_->last_run_id;
+    m.run_type = st_->last_run_type;
+    return m;
+  }
+
+  DaqLeaseDto AcquireLease(const std::string& owner,
+                           double ttl_seconds,
+                           const std::string& existing) override {
+    std::lock_guard<std::mutex> lk(st_->mu);
+    DaqLeaseDto l{};
+    if (st_->lease_active && existing != st_->lease_id) {
+      l.locked_by_other = true;
+      l.error = "locked";
+      return l;
+    }
+    st_->lease_active = true;
+    st_->lease_owner = owner;
+    if (st_->lease_id.empty()) st_->lease_id = "fake-lease-1";
+    l.ok = true;
+    l.active = true;
+    l.owner = owner;
+    l.lease_id = st_->lease_id;
+    l.remaining_seconds = ttl_seconds;
+    return l;
+  }
+
+  DaqLeaseDto RenewLease(const std::string& lease_id, double ttl_seconds) override {
+    std::lock_guard<std::mutex> lk(st_->mu);
+    DaqLeaseDto l{};
+    if (!st_->lease_active || lease_id != st_->lease_id) {
+      l.error = "not held";
+      return l;
+    }
+    l.ok = true;
+    l.active = true;
+    l.owner = st_->lease_owner;
+    l.lease_id = st_->lease_id;
+    l.remaining_seconds = ttl_seconds;
+    return l;
+  }
+
+  DaqLeaseDto ReleaseLease(const std::string& lease_id) override {
+    std::lock_guard<std::mutex> lk(st_->mu);
+    DaqLeaseDto l{};
+    if (st_->lease_active && lease_id == st_->lease_id) {
+      st_->lease_active = false;
+      st_->lease_owner.clear();
+      st_->lease_id.clear();
+    }
+    l.ok = true;
+    l.active = false;
+    return l;
+  }
+
+  DaqCommandResultDto Connect(const std::string& lease_id) override {
+    std::lock_guard<std::mutex> lk(st_->mu);
+    if (st_->lease_active && lease_id != st_->lease_id) return {false, true, 423, "", "", "locked"};
+    st_->daq_state = "connected";
+    return {true, false, 200, "disconnected", "connected", ""};
+  }
+
+  DaqCommandResultDto Configure(const DaqConfigureParams& params,
+                                const std::string& lease_id) override {
+    std::lock_guard<std::mutex> lk(st_->mu);
+    if (st_->lease_active && lease_id != st_->lease_id) return {false, true, 423, "", "", "locked"};
+    st_->last_run_type = params.run_type;
+    st_->last_threshold_file = params.threshold_file;
+    st_->last_threshold_sha = params.trigger_threshold_config_sha256;
+    st_->last_fired_strips = params.fired_strips;
+    st_->last_trigger_layers = params.trigger_layers;
+    st_->daq_state = "configured";
+    return {true, false, 200, "connected", "configured", ""};
+  }
+
+  DaqCommandResultDto Start(const std::string& lease_id) override {
+    std::lock_guard<std::mutex> lk(st_->mu);
+    if (st_->lease_active && lease_id != st_->lease_id) return {false, true, 423, "", "", "locked"};
+    st_->last_run_id = "fake-run-" + std::to_string(++st_->run_seq);
+    st_->daq_state = "running";
+    return {true, false, 200, "configured", "running", ""};
+  }
+
+  DaqCommandResultDto Stop(const std::string& lease_id) override {
+    std::lock_guard<std::mutex> lk(st_->mu);
+    if (st_->lease_active && lease_id != st_->lease_id) return {false, true, 423, "", "", "locked"};
+    st_->daq_state = "configured";
+    return {true, false, 200, "running", "configured", ""};
+  }
+
+  DaqCommandResultDto Abort(const std::string&) override {
+    std::lock_guard<std::mutex> lk(st_->mu);
+    st_->daq_state = "fault";
+    return {true, false, 200, "running", "fault", ""};
+  }
+
+  DaqCommandResultDto Reset(const std::string&) override {
+    std::lock_guard<std::mutex> lk(st_->mu);
+    st_->daq_state = "disconnected";
+    return {true, false, 200, "fault", "disconnected", ""};
+  }
+
+ private:
+  std::shared_ptr<FakeEnvState> st_;
+};
+
+class FakeDqmClient final : public IDqmServiceClient {
+ public:
+  explicit FakeDqmClient(std::shared_ptr<FakeEnvState> st) : st_(std::move(st)) {}
+
+  DqmStatusDto GetStatus() override {
+    std::lock_guard<std::mutex> lk(st_->mu);
+    DqmStatusDto d{};
+    d.ok = true;
+    d.health = "ok";
+    d.regime = st_->dqm_regime;
+    d.frames = st_->valid_frames;
+    d.valid_frames = st_->valid_frames;
+    d.trigger_rate_1s_hz = st_->dqm_rate_1s_hz;
+    d.trigger_rate_10s_hz = st_->dqm_rate_1s_hz;
+    d.hot_strips = st_->dqm_hot_strips;
+    return d;
+  }
+
+ private:
+  std::shared_ptr<FakeEnvState> st_;
+};
+
+class FakeCalibRunner final : public ICalibrationRunner {
+ public:
+  explicit FakeCalibRunner(std::shared_ptr<FakeEnvState> st) : st_(std::move(st)) {}
+
+  BaselineExtractResult ExtractBaseline(const BaselineExtractRequest& req) override {
+    std::lock_guard<std::mutex> lk(st_->mu);
+    const std::uint64_t seq = ++st_->calib_seq;
+    BaselineExtractResult r{};
+    r.ok = true;
+    r.out_csv = req.out_csv;
+    r.out_meta = req.out_meta;
+    r.sha256 = "ped-sha-" + std::to_string(seq);
+    r.frames_processed = 1000;
+    r.channels_fitted = 2304;
+    r.median_mean_adc = st_->next_median_mean;
+    r.median_sigma_adc = st_->next_median_sigma;
+    return r;
+  }
+
+  BuildThresholdsResult BuildThresholds(const BuildThresholdsRequest& req) override {
+    std::lock_guard<std::mutex> lk(st_->mu);
+    const std::uint64_t seq = st_->calib_seq;
+    BuildThresholdsResult r{};
+    r.ok = true;
+    r.plane_budget_ok = true;
+    r.out_csv = req.out_csv;
+    r.out_meta = req.out_meta;
+    r.daq_th_csv = req.daq_th_csv;
+    r.sha256 = "th-sha-" + std::to_string(seq);
+    r.masked_total = 798U + static_cast<std::uint32_t>(req.hot_mask_overlay.size());
+    r.masked_unconnected = 768U;
+    r.masked_emi = 30U;
+    r.masked_manual = static_cast<std::uint32_t>(req.hot_mask_overlay.size());
+    return r;
+  }
+
+ private:
+  std::shared_ptr<FakeEnvState> st_;
+};
+
+class RecordingServer final : public IInstrumentServer {
+ public:
+  bool Start(std::string&) override { return true; }
+  void Stop() override {}
+  std::uint16_t bound_port() const noexcept override { return 0; }
+  void PublishEvent(const InstrumentCloudEvent& ev) override {
+    std::lock_guard<std::mutex> lk(mu);
+    events.push_back(ev);
+  }
+  bool HasEventType(const std::string& type) {
+    std::lock_guard<std::mutex> lk(mu);
+    for (const auto& e : events) {
+      if (e.type == type) return true;
+    }
+    return false;
+  }
+
+  std::mutex mu;
+  std::vector<InstrumentCloudEvent> events;
+};
+
+template <typename Pred>
+bool WaitUntil(Pred&& pred, int timeout_ms) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (pred()) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  return pred();
+}
+
+void RunDeterministicScenarios() {
+  // Covers instrument:FR-002, FR-003, FR-004, FR-005 on Standalone Asio + HFSM2 with
+  // zero HTTP/libhv dependency in InstrumentCoordinator!
+  auto env = std::make_shared<FakeEnvState>();
+
+  CampaignConfig cfg = MakeDefaultLab3SigmaConfig();
+  cfg.baseline_schedule.duration_seconds = 1U;
+  cfg.baseline_schedule.interval_seconds = 2U;
+  cfg.baseline_schedule.max_deferral_seconds = 30U;
+  cfg.rate_bands.canary_duration_seconds = 1U;
+  cfg.rate_bands.abs_min_hz = 5.0;
+  cfg.rate_bands.abs_max_hz = 200.0;
+  cfg.thresholds.drift_deadband_mean_adc = 20.0;
+  cfg.control_lease.lease_ttl_seconds = 30U;
+  cfg.control_lease.manual_auto_revert_enabled = true;
+  cfg.control_lease.manual_auto_revert_seconds = 1U;
+
+  CoordinatorOptions opts{};
+  opts.campaign_id = "camp-det-test";
+  opts.work_dir = "/tmp/muon_inst_det_test";
+  opts.poll_interval_ms = 50U;
+  opts.baseline_poll_step_ms = 50U;
+  opts.canary_poll_step_ms = 50U;
+
+  asio::io_context io_ctx;
+  auto guard = asio::make_work_guard(io_ctx);
+  RecordingServer rec_server;
+
+  InstrumentCoordinator coord(io_ctx,
+                              opts,
+                              cfg,
+                              std::make_unique<FakeDaqClient>(env),
+                              std::make_unique<FakeDqmClient>(env),
+                              std::make_unique<FakeCalibRunner>(env),
+                              &rec_server);
+
+  std::thread io_thread([&io_ctx]() { io_ctx.run(); });
+
+  // Scenario 1: Startup 0x0F -> extraction -> 0x0B canary PASS -> RunningPhysics (LKG promoted).
+  EXPECT_TRUE(coord.RequestStartCampaign().ok);
+  EXPECT_TRUE(WaitUntil(
+      [&]() { return coord.SnapshotStatus().lifecycle == CampaignLifecycleState::kRunningPhysics; },
+      6000));
+  auto st = coord.SnapshotStatus();
+  EXPECT_TRUE(st.lease_held);
+  EXPECT_TRUE(st.baselines_completed >= 1U);
+  EXPECT_TRUE(st.canaries_passed == 1U);
+  EXPECT_TRUE(st.lkg_threshold_sha256 == "th-sha-1");
+  EXPECT_TRUE(st.active_threshold_sha256 == "th-sha-1");
+
+  // Scenario 2: TBM microphonics (EXCAVATING) defers scheduled 0x0F baseline & never masks strips!
+  {
+    std::lock_guard<std::mutex> lk(env->mu);
+    env->dqm_regime = AcousticRegime::kExcavating;
+    env->dqm_hot_strips.push_back(DqmHotStripDto{0, 1, 5, 0, 'X', 12, 0.95, 25.0});
+  }
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        const auto s = coord.SnapshotStatus();
+        return s.regime == AcousticRegime::kExcavating && s.baselines_deferred_excavating >= 1U;
+      },
+      5000));
+  st = coord.SnapshotStatus();
+  EXPECT_TRUE(st.lifecycle == CampaignLifecycleState::kRunningPhysics);
+  EXPECT_TRUE(st.hot_strips_masked_runtime == 0U);  // Zero single-strip masking during EXCAVATING!
+
+  // Scenario 3: Return to QUIET with drift > deadband AND bad canary rate -> automatic rollback to LKG!
+  {
+    std::lock_guard<std::mutex> lk(env->mu);
+    env->dqm_hot_strips.clear();
+    env->dqm_regime = AcousticRegime::kQuiet;
+    env->next_median_mean = 10200.0;  // Exceeds 20 ADC deadband -> triggers new threshold + canary.
+    env->dqm_rate_1s_hz = 999.0;      // Violates abs_max_hz=200 -> forces canary FAIL!
+  }
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        const auto s = coord.SnapshotStatus();
+        return s.rollbacks_executed >= 1U &&
+               s.lifecycle == CampaignLifecycleState::kRunningPhysics;
+      },
+      8000));
+  st = coord.SnapshotStatus();
+  EXPECT_TRUE(st.canaries_failed >= 1U);
+  EXPECT_TRUE(st.active_threshold_sha256 == "th-sha-1");  // Rolled back to LKG!
+  EXPECT_TRUE(rec_server.HasEventType("muon.instrument.canary_failed_rollback"));
+  {
+    std::lock_guard<std::mutex> lk(env->mu);
+    env->dqm_rate_1s_hz = 65.0;  // Restore healthy rate.
+  }
+
+  // Scenario 4: Explicit autonomous -> manual lease release + monotonic steady_timer auto-revert!
+  ModeChangeRequest mreq{};
+  mreq.mode = "manual";
+  mreq.reason = "operator_desktop_check";
+  mreq.has_auto_revert_override = true;
+  mreq.auto_revert_seconds = 1U;
+  auto mres = coord.RequestSetMode(mreq);
+  EXPECT_TRUE(mres.ok);
+  EXPECT_TRUE(mres.snapshot.lifecycle == CampaignLifecycleState::kManualHold);
+  EXPECT_TRUE(!mres.snapshot.lease_held);
+  {
+    std::lock_guard<std::mutex> lk(env->mu);
+    EXPECT_TRUE(!env->lease_active);
+    EXPECT_TRUE(env->daq_state != "running");
+  }
+
+  // Wait for 1s monotonic auto-revert back to autonomous!
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        const auto s = coord.SnapshotStatus();
+        return s.mode == "autonomous" && s.lease_held;
+      },
+      5000));
+
+  // Verify OpenMetrics exposition includes # EOF and key metrics.
+  const std::string om = coord.RenderOpenMetrics();
+  EXPECT_TRUE(om.find("muon_instrument_rollbacks_total 1") != std::string::npos);
+  EXPECT_TRUE(om.find("# EOF\n") != std::string::npos);
+
+  coord.Shutdown();
+  guard.reset();
+  io_ctx.stop();
+  io_thread.join();
+  std::cout << "  [PASS] deterministic coordinator scenarios (FR-002..FR-005)\n";
+}
+
+bool FileExecutable(const std::string& path) {
+  struct stat st {};
+  return ::stat(path.c_str(), &st) == 0 && (st.st_mode & S_IXUSR) != 0;
+}
+
+pid_t SpawnProcess(const std::vector<std::string>& args) {
+  const pid_t pid = ::fork();
+  if (pid == 0) {
+    // Redirect child stdout/stderr to /dev/null to keep test output tidy.
+    FILE* devnull = std::fopen("/dev/null", "w");
+    if (devnull) {
+      ::dup2(fileno(devnull), STDOUT_FILENO);
+      ::dup2(fileno(devnull), STDERR_FILENO);
+      std::fclose(devnull);
+    }
+    std::vector<char*> argv;
+    for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+    ::execv(argv[0], argv.data());
+    _exit(127);
+  }
+  return pid;
+}
+
+void KillProcess(pid_t pid) {
+  if (pid <= 0) return;
+  ::kill(pid, SIGTERM);
+  for (int i = 0; i < 50; ++i) {
+    int status = 0;
+    if (::waitpid(pid, &status, WNOHANG) == pid) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  ::kill(pid, SIGKILL);
+  int status = 0;
+  ::waitpid(pid, &status, 0);
+}
+
+void RunLiveWorkspaceProcessE2E() {
+  const std::string ws = MUON_WORKSPACE_ROOT;
+  const std::string daqd_bin = ws + "/core/build/dev/daq/muon_daqd";
+  const std::string dqm_bin = ws + "/core/build/dev/monitoring/muon_dqm";
+  const std::string calib_bin = ws + "/core/build/dev/calibration/muon_calib";
+  const std::string contracts_dir = ws + "/core/contracts";
+  const std::string channel_map_dir = ws + "/legacy/config/shentie";
+
+  if (!FileExecutable(daqd_bin) || !FileExecutable(dqm_bin) || !FileExecutable(calib_bin)) {
+    std::cout << "  [SKIP] live sibling core binaries not built (standalone instrument CI mode)\n";
+    return;
+  }
+
+  const std::string base = "/tmp/muon_instrument_live_e2e_" + std::to_string(::getpid());
+  const std::string daq_out = base + "/daq_runs";
+  const std::string cond_db = base + "/conditions_db";
+  const std::string work_dir = base + "/work";
+  const std::string zmq_ep = "ipc://" + base + "/raw_tap.ipc";
+  ::mkdir(base.c_str(), 0755);
+  ::mkdir(daq_out.c_str(), 0755);
+  ::mkdir(cond_db.c_str(), 0755);
+  ::mkdir(work_dir.c_str(), 0755);
+
+  const int daq_port = 18880 + (::getpid() % 200);
+  const int dqm_port = daq_port + 1;
+  const int inst_port = daq_port + 2;
+
+  const std::string mock_file = ws + "/core/daq/tests/fixtures/f1_baseline_t0.dat";
+  const pid_t daqd_pid = SpawnProcess({
+      daqd_bin,
+      "--mode=mock",
+      "--mock-file=" + mock_file,
+      "--mock-loop",
+      "--mock-chunk-interval-ms=20",
+      "--http-port=" + std::to_string(daq_port),
+      "--output-dir=" + daq_out,
+      "--zmq-endpoint=" + zmq_ep,
+  });
+
+  const pid_t dqm_pid = SpawnProcess({
+      dqm_bin,
+      "--mode",
+      "live",
+      "--endpoint",
+      zmq_ep,
+      "--channel-map",
+      channel_map_dir,
+      "--conditions-db",
+      cond_db,
+      "--http-port",
+      std::to_string(dqm_port),
+  });
+
+  auto cleanup = [&]() {
+    KillProcess(dqm_pid);
+    KillProcess(daqd_pid);
+  };
+
+  auto daq_client_probe = MakeHttpDaqServiceClient("http://127.0.0.1:" + std::to_string(daq_port));
+  auto dqm_client_probe = MakeHttpDqmServiceClient("http://127.0.0.1:" + std::to_string(dqm_port));
+  if (!WaitUntil([&]() { return daq_client_probe->GetStatus().ok && dqm_client_probe->GetStatus().ok; },
+                 8000)) {
+    cleanup();
+    std::cerr << "FAIL: live muon_daqd/muon_dqm did not become ready\n";
+    std::exit(1);
+  }
+
+  CampaignConfig cfg = MakeDefaultLab3SigmaConfig();
+  cfg.baseline_schedule.duration_seconds = 3U;
+  cfg.baseline_schedule.interval_seconds = 3600U;
+  cfg.rate_bands.canary_duration_seconds = 5U;
+  cfg.rate_bands.abs_min_hz = 0.0;
+  cfg.rate_bands.abs_max_hz = 50000.0;
+  cfg.rate_bands.runaway_hz = 100000.0;
+  cfg.health_budgets.plane_max_masked_frac = 1.0;
+
+  CoordinatorOptions opts{};
+  opts.campaign_id = "camp-live-mock-e2e";
+  opts.work_dir = work_dir;
+  opts.daq_output_dir = daq_out;
+  opts.channel_map_path = channel_map_dir;
+  opts.conditions_db_dir = cond_db;
+  opts.contracts_dir = contracts_dir;
+  opts.poll_interval_ms = 200U;
+  opts.baseline_poll_step_ms = 200U;
+  opts.canary_poll_step_ms = 200U;
+
+  asio::io_context io_ctx;
+  auto guard = asio::make_work_guard(io_ctx);
+  InstrumentCoordinator coord(
+      io_ctx,
+      opts,
+      cfg,
+      MakeHttpDaqServiceClient("http://127.0.0.1:" + std::to_string(daq_port)),
+      MakeHttpDqmServiceClient("http://127.0.0.1:" + std::to_string(dqm_port)),
+      MakeSubprocessCalibrationRunner(calib_bin));
+
+  InstrumentServerConfig srv_cfg{};
+  srv_cfg.bind_port = static_cast<std::uint16_t>(inst_port);
+  InstrumentServerCallbacks cb{};
+  cb.get_status = [&]() { return coord.SnapshotStatus(); };
+  cb.start_campaign = [&]() { return coord.RequestStartCampaign(); };
+  cb.stop_campaign = [&]() { return coord.RequestStopCampaign(); };
+  cb.set_mode = [&](const ModeChangeRequest& r) { return coord.RequestSetMode(r); };
+  cb.get_openmetrics = [&]() { return coord.RenderOpenMetrics(); };
+
+  auto server = MakeLibhvInstrumentServer(srv_cfg, std::move(cb));
+  coord.AttachServer(server.get());
+  std::string srv_err;
+  EXPECT_TRUE(server->Start(srv_err));
+
+  std::thread io_thread([&io_ctx]() { io_ctx.run(); });
+
+  EXPECT_TRUE(coord.RequestStartCampaign().ok);
+  const bool reached_physics = WaitUntil(
+      [&]() {
+        const auto s = coord.SnapshotStatus();
+        return s.lifecycle == CampaignLifecycleState::kRunningPhysics ||
+               s.lifecycle == CampaignLifecycleState::kSafeFault;
+      },
+      25000);
+  const auto st = coord.SnapshotStatus();
+  if (!reached_physics || st.lifecycle != CampaignLifecycleState::kRunningPhysics) {
+    std::cerr << "FAIL: live E2E did not reach RunningPhysics (lifecycle="
+              << CampaignStateMachine::ToString(st.lifecycle) << ", last_error=" << st.last_error
+              << ")\n";
+    coord.Shutdown();
+    server->Stop();
+    guard.reset();
+    io_ctx.stop();
+    io_thread.join();
+    cleanup();
+    std::exit(1);
+  }
+  EXPECT_TRUE(st.lease_held);
+  EXPECT_TRUE(!st.lkg_threshold_sha256.empty());
+  EXPECT_TRUE(st.baselines_completed >= 1U);
+  EXPECT_TRUE(st.canaries_passed >= 1U);
+
+  // Verify external un-leased command against muon_daqd is rejected with 423 Locked!
+  const auto locked_probe = daq_client_probe->Stop("");
+  EXPECT_TRUE(locked_probe.lease_locked);
+
+  // Switch to manual mode -> lease MUST be released so un-leased muon_daqd command succeeds!
+  ModeChangeRequest mreq{};
+  mreq.mode = "manual";
+  mreq.reason = "live_e2e_handoff";
+  mreq.has_auto_revert_override = true;
+  mreq.auto_revert_seconds = 2U;
+  const auto mres = coord.RequestSetMode(mreq);
+  EXPECT_TRUE(mres.ok);
+  EXPECT_TRUE(!mres.snapshot.lease_held);
+
+  // Now an external operator (no lease header) can control muon_daqd!
+  const auto ext_daq = daq_client_probe->GetStatus();
+  EXPECT_TRUE(ext_daq.ok);
+  EXPECT_TRUE(ext_daq.state != "running");
+
+  // Wait for 2s auto-revert to reclaim lease and re-enter autonomous!
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        const auto s = coord.SnapshotStatus();
+        return s.mode == "autonomous" && s.lease_held;
+      },
+      6000));
+
+  coord.Shutdown();
+  server->Stop();
+  guard.reset();
+  io_ctx.stop();
+  io_thread.join();
+  cleanup();
+  std::cout << "  [PASS] live workspace E2E (muon_daqd + muon_dqm + muon_calib + muon_instrumentd)\n";
+}
+
+}  // namespace
+
+int main() {
+  RunDeterministicScenarios();
+  RunLiveWorkspaceProcessE2E();
+  std::cout << "instrument.e2e_test PASS\n";
+  return 0;
+}

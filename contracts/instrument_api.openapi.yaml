@@ -1,0 +1,87 @@
+openapi: 3.1.0
+info:
+  title: Muon Instrument Coordinator Service API
+  version: 0.1.0
+  summary: 7x24 and lab campaign coordinator (muon_instrumentd, ADR-015 & ADR-017).
+  description: >
+    Orchestrates autonomous calibration, canary verification, TBM microphonics regime policy,
+    and explicit autonomous/manual DAQ control-lease handoff across domain services.
+paths:
+  /api/v1/instrument/status:
+    get:
+      operationId: getInstrumentStatus
+      summary: Current campaign statechart state, regime, active lease, LKG threshold provenance, and alarms
+      responses:
+        '200':
+          description: Current instrument status snapshot
+          content:
+            application/json:
+              schema:
+                type: object
+  /api/v1/instrument/campaign/start:
+    post:
+      operationId: startCampaign
+      summary: Start or resume autonomous campaign execution
+      responses:
+        '200':
+          description: Campaign start accepted
+          content:
+            application/json:
+              schema:
+                type: object
+        '409':
+          description: Invalid state transition (RFC 9457 ProblemDetails)
+          content:
+            application/problem+json:
+              schema:
+                type: object
+  /api/v1/instrument/campaign/stop:
+    post:
+      operationId: stopCampaign
+      summary: Stop campaign, cleanly halt active DAQ run, and release control lease
+      responses:
+        '200':
+          description: Campaign stop accepted
+          content:
+            application/json:
+              schema:
+                type: object
+  /api/v1/instrument/mode:
+    post:
+      operationId: setInstrumentMode
+      summary: Switch between autonomous and manual mode (explicit DAQ control-lease handoff + optional auto-revert)
+      responses:
+        '200':
+          description: Mode switched
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: Invalid request (RFC 9457 ProblemDetails)
+          content:
+            application/problem+json:
+              schema:
+                type: object
+  /api/v1/instrument/events:
+    get:
+      operationId: streamInstrumentEvents
+      summary: Server-Sent Events stream of CNCF CloudEvents 1.0 campaign transitions, canary outcomes, and alarms
+      responses:
+        '200':
+          description: SSE stream of CloudEvents 1.0
+          content:
+            text/event-stream:
+              schema:
+                type: object
+  /metrics:
+    get:
+      operationId: getInstrumentMetrics
+      summary: OpenMetrics 1.0 exposition of campaign state, regime, calibration/canary counters, and lease status
+      responses:
+        '200':
+          description: OpenMetrics 1.0 text exposition
+          content:
+            application/openmetrics-text; version=1.0.0; charset=utf-8:
+              schema:
+                type: string

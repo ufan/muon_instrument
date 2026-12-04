@@ -1,0 +1,172 @@
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include <asio/io_context.hpp>
+#include <asio/steady_timer.hpp>
+#include <asio/strand.hpp>
+
+#include "muon/instrument/campaign_config.hh"
+#include "muon/instrument/campaign_state_machine.hh"
+#include "muon/instrument/domain_clients.hh"
+#include "muon/instrument/instrument_server.hh"
+
+namespace muon::instrument {
+
+struct CoordinatorOptions {
+  std::string instance_id{"muon-instrument-01"};
+  std::string campaign_id{"camp-001"};
+  std::string work_dir{"/tmp/muon_instrument_work"};
+  std::string daq_output_dir{};
+  std::string channel_map_path{};
+  std::string conditions_db_dir{};
+  std::string contracts_dir{};
+  std::string campaign_config_path{};
+  std::uint32_t poll_interval_ms{500};
+  std::uint32_t baseline_poll_step_ms{250};
+  std::uint32_t canary_poll_step_ms{250};
+};
+
+// Core 7x24 and lab instrument coordinator running strictly on Standalone Asio v1.39.0
+// (asio::io_context + asio::strand + asio::steady_timer ONLY; ZERO libhv dependency!).
+class InstrumentCoordinator {
+ public:
+  InstrumentCoordinator(asio::io_context& io_ctx,
+                        CoordinatorOptions options,
+                        CampaignConfig config,
+                        std::unique_ptr<IDaqServiceClient> daq_client,
+                        std::unique_ptr<IDqmServiceClient> dqm_client,
+                        std::unique_ptr<ICalibrationRunner> calib_runner,
+                        IInstrumentServer* server = nullptr);
+  ~InstrumentCoordinator();
+
+  InstrumentCoordinator(const InstrumentCoordinator&) = delete;
+  InstrumentCoordinator& operator=(const InstrumentCoordinator&) = delete;
+
+  void AttachServer(IInstrumentServer* server) noexcept;
+
+  // Thread-safe operations (may be called from HTTP/gRPC adapter threads or main).
+  InstrumentStatusSnapshot SnapshotStatus() const;
+  std::string RenderOpenMetrics() const;
+  ControlActionResult RequestStartCampaign();
+  ControlActionResult RequestStopCampaign();
+  ControlActionResult RequestSetMode(const ModeChangeRequest& req);
+
+  // Cleanly stops timers, halts active DAQ run if owned, and releases DAQ lease.
+  void Shutdown();
+
+ private:
+  void ScheduleTick(std::chrono::milliseconds delay);
+  void OnTick();
+
+  void ScheduleLeaseRenew();
+  void OnLeaseRenew();
+
+  void ArmManualAutoRevert(std::uint32_t seconds);
+  void CancelManualAutoRevert();
+
+  void StepBootstrap();
+  void StepCalibrating();
+  void StepCanaryVerify();
+  void StepRunningPhysics();
+  void StepPausedExcavating();
+  void StepEmiBackoff();
+  void StepRollbackPending();
+
+  void HandleTeardownFromTransition(const StateTransitionRecord& rec);
+  void StopDaqIfRunning();
+  void ReleaseLeaseIfHeld();
+  bool EnsureDaqReadyForConfigure();
+  bool StartPhysicsWithThreshold(const std::string& threshold_file,
+                                 const std::string& threshold_sha256,
+                                 const std::string& run_type,
+                                 std::string& error_out);
+  void PollDqmAndUpdateRegime(DqmStatusDto& dqm_out);
+  void EmitEvent(const std::string& type,
+                 const std::string& severity,
+                 const std::string& message,
+                 const std::string& data_json = "{}");
+  void RefreshSnapshotLocked();
+  void RefreshSnapshot();
+
+  asio::io_context& io_ctx_;
+  asio::strand<asio::io_context::executor_type> strand_;
+  asio::steady_timer tick_timer_;
+  asio::steady_timer lease_timer_;
+  asio::steady_timer manual_revert_timer_;
+
+  CoordinatorOptions options_;
+  CampaignConfig config_;
+  std::unique_ptr<IDaqServiceClient> daq_client_;
+  std::unique_ptr<IDqmServiceClient> dqm_client_;
+  std::unique_ptr<ICalibrationRunner> calib_runner_;
+  IInstrumentServer* server_{nullptr};
+
+  CampaignStateMachine fsm_;
+
+  // Strand-owned orchestration state (never touched outside strand_ except copied into snapshot_).
+  bool shutting_down_{false};
+  bool lease_held_{false};
+  std::string lease_id_{};
+
+  // Calibration & canary workflow sub-progress.
+  bool calib_capture_running_{false};
+  std::chrono::steady_clock::time_point calib_capture_started_{};
+  std::chrono::steady_clock::time_point last_baseline_completed_{};
+  bool has_completed_baseline_{false};
+  bool baseline_deferral_active_{false};
+  std::chrono::steady_clock::time_point baseline_first_due_{};
+
+  double prev_baseline_median_mean_{0.0};
+  double prev_baseline_median_sigma_{0.0};
+  bool has_prev_baseline_stats_{false};
+
+  std::string candidate_threshold_file_{};
+  std::string candidate_threshold_sha256_{};
+  bool canary_running_{false};
+  std::chrono::steady_clock::time_point canary_started_{};
+  std::uint32_t canary_samples_{0};
+  std::uint32_t canary_violations_{0};
+  std::uint64_t canary_start_frames_{0};
+
+  std::string active_threshold_file_{};
+  std::string active_threshold_sha256_{};
+  std::string lkg_threshold_file_{};
+  std::string lkg_threshold_sha256_{};
+  std::string last_baseline_run_id_{};
+  std::string last_baseline_sha256_{};
+  std::string last_error_{};
+
+  bool dual_profile_excavating_active_{false};
+  std::string nominal_threshold_file_{};
+  std::string nominal_threshold_sha256_{};
+
+  bool runaway_timer_active_{false};
+  std::chrono::steady_clock::time_point runaway_started_{};
+  std::chrono::steady_clock::time_point emi_backoff_until_{};
+
+  bool manual_auto_revert_armed_{false};
+  std::chrono::steady_clock::time_point manual_revert_deadline_{};
+
+  std::vector<ChannelAddress> runtime_hot_mask_{};
+  std::uint64_t cycle_seq_{0};
+  std::uint64_t event_seq_{0};
+  std::uint64_t baselines_completed_{0};
+  std::uint64_t baselines_deferred_excavating_{0};
+  std::uint64_t canaries_passed_{0};
+  std::uint64_t canaries_failed_{0};
+  std::uint64_t rollbacks_executed_{0};
+  double latest_rate_1s_hz_{0.0};
+  double latest_rate_10s_hz_{0.0};
+
+  mutable std::mutex snapshot_mu_;
+  InstrumentStatusSnapshot snapshot_{};
+};
+
+}  // namespace muon::instrument

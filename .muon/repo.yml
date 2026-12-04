@@ -1,0 +1,5 @@
+# muon metadata (platform governance/engineering_process.md §6)
+maturity: incubating
+role: "instrument coordinator (muon_instrumentd): 7x24 campaign orchestration, autonomous/manual control lease, calibration & microphonics policy"
+spec: instrument/SPEC.md
+verify: cmake --preset dev && cmake --build --preset dev -j && ctest --preset dev --output-on-failure
