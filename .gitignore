@@ -15,3 +15,6 @@
 /.claude/commands/opsx/
 /.gemini/
 /.opencode/
+
+/opencode.json
+/.muon/opencode.generated
