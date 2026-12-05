@@ -1,15 +1,17 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "muon/instrument/campaign_config.hh"
 #include "muon/instrument/campaign_state_machine.hh"
+#include "muon/instrument/conditions_bridge.hh"
 
 namespace muon::instrument {
 
-// Pure C++17 transport-agnostic DTO interfaces for domain services (ADR-015, ADR-017).
+// Pure C++17 transport-agnostic DTO interfaces for domain services (ADR-015, ADR-017, ADR-018).
 // Zero HTTP, libhv, or gRPC types appear in this header.
 
 struct DaqStatusDto {
@@ -100,6 +102,7 @@ struct DqmStatusDto {
   std::string error{};
   std::string health{"unknown"};
   AcousticRegime regime{AcousticRegime::kQuiet};
+  std::string muon_intrinsic_noise_level{"quiet"};
   std::string regime_source{"self"};
   std::uint64_t frames{0};
   std::uint64_t valid_frames{0};
@@ -117,6 +120,198 @@ class IDqmServiceClient {
   virtual ~IDqmServiceClient() = default;
   virtual DqmStatusDto GetStatus() = 0;
 };
+
+// ---------------- Operational Context (`muon_regimed` or DQM fallback) ----------------
+
+struct ContextStateDto {
+  bool ok{false};
+  std::string error{};
+  std::int64_t observed_utc_ns{0};
+  ContextNoiseLevel noise_level{ContextNoiseLevel::kQuiet};
+  ContextMotionState motion_state{ContextMotionState::kStationary};
+  std::string regime_label{"quiet"};
+  double confidence{1.0};
+  std::string origin_tier{"muon_intrinsic"};
+  bool disagreement_active{false};
+  bool has_ring_no{false};
+  std::int64_t ring_no{0};
+  bool has_chainage_m{false};
+  double chainage_m{0.0};
+};
+
+struct ContextBackfillBatchDto {
+  bool ok{false};
+  std::string error{};
+  std::uint64_t next_cursor{0};
+  std::vector<ContextIntervalBridgeRecord> context_intervals{};
+  std::vector<RingPositionInput> ring_intervals{};
+};
+
+class IContextServiceClient {
+ public:
+  virtual ~IContextServiceClient() = default;
+  virtual ContextStateDto GetContextState() = 0;
+  virtual ContextBackfillBatchDto PollBackfill(std::uint64_t since_cursor) = 0;
+};
+
+// ---------------- Optional Station Domain Clients (ADR-018 §3.1) ----------------
+
+struct DomainSafetyActionDto {
+  bool ok{false};
+  int status_code{0};
+  std::string error{};
+};
+
+struct LvRailDto {
+  std::string rail_id{};
+  bool protected_on{false};
+  bool enabled{false};
+  double voltage_v{0.0};
+  double current_a{0.0};
+};
+
+struct LvStatusDto {
+  bool ok{false};
+  std::string error{};
+  std::string health{"unknown"};
+  std::int64_t observed_utc_ns{0};
+  std::vector<LvRailDto> rails{};
+};
+
+class ILvDomainClient {
+ public:
+  virtual ~ILvDomainClient() = default;
+  virtual LvStatusDto GetStatus() = 0;
+  virtual DomainSafetyActionDto SafeStandby(const std::string& reason) = 0;
+  virtual DomainSafetyActionDto Abort(const std::string& reason) = 0;
+  virtual DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
+                                                     const std::string& reason) = 0;
+};
+
+struct HvChannelDto {
+  std::string channel_id{};
+  std::string role{"mesh"};
+  std::string state{"off"};
+  double setpoint_v{0.0};
+  double voltage_v{0.0};
+  double current_na{0.0};
+  bool tripped{false};
+};
+
+struct HvStatusDto {
+  bool ok{false};
+  std::string error{};
+  std::string health{"unknown"};
+  std::int64_t observed_utc_ns{0};
+  std::vector<HvChannelDto> channels{};
+};
+
+class IHvDomainClient {
+ public:
+  virtual ~IHvDomainClient() = default;
+  virtual HvStatusDto GetStatus() = 0;
+  virtual DomainSafetyActionDto SafeStandby(const std::string& reason) = 0;
+  virtual DomainSafetyActionDto Abort(const std::string& reason) = 0;
+  virtual DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
+                                                     const std::string& reason) = 0;
+};
+
+struct GasStatusDto {
+  bool ok{false};
+  std::string error{};
+  std::string health{"unknown"};
+  std::int64_t observed_utc_ns{0};
+  std::string mode{"closed"};
+  double flow_in_sccm{0.0};
+  double flow_set_sccm{0.0};
+  double flow_out_sccm{0.0};
+  double box_pressure_kpa{0.0};
+  bool mfc_open{false};
+  bool outlet_valve_open{false};
+  std::string pressure_protection_state{"normal"};
+};
+
+class IGasDomainClient {
+ public:
+  virtual ~IGasDomainClient() = default;
+  virtual GasStatusDto GetStatus() = 0;
+  virtual DomainSafetyActionDto SafeStandby(const std::string& reason) = 0;
+  virtual DomainSafetyActionDto Abort(const std::string& reason) = 0;
+  virtual DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
+                                                     const std::string& reason) = 0;
+};
+
+struct EnvStatusDto {
+  bool ok{false};
+  std::string error{};
+  std::string health{"unknown"};
+  std::int64_t observed_utc_ns{0};
+  std::string zone{"internal"};
+  double temperature_c{25.0};
+  double humidity_rh{40.0};
+  double dewpoint_c{10.0};
+  bool has_pressure_kpa{false};
+  double pressure_kpa{101.325};
+};
+
+class IEnvDomainClient {
+ public:
+  virtual ~IEnvDomainClient() = default;
+  virtual EnvStatusDto GetStatus() = 0;
+};
+
+struct VibrationStatusDto {
+  bool ok{false};
+  std::string error{};
+  std::string health{"unknown"};
+  std::int64_t observed_utc_ns{0};
+  std::string zone{"internal"};
+  double vel_norm_mm_s{0.0};
+  double peak_g{0.0};
+  double dom_freq_z_hz{0.0};
+  bool shock_detected{false};
+};
+
+class IVibrationDomainClient {
+ public:
+  virtual ~IVibrationDomainClient() = default;
+  virtual VibrationStatusDto GetStatus() = 0;
+  virtual DomainSafetyActionDto AckShock(const std::string& reason) = 0;
+};
+
+struct PoseStatusDto {
+  bool ok{false};
+  std::string error{};
+  std::string health{"unknown"};
+  std::int64_t observed_utc_ns{0};
+  double roll_deg{0.0};
+  double pitch_deg{0.0};
+  double yaw_deg{0.0};
+  bool tare_locked{true};
+  bool tilt_shifted{false};
+};
+
+class IPoseDomainClient {
+ public:
+  virtual ~IPoseDomainClient() = default;
+  virtual PoseStatusDto GetStatus() = 0;
+  virtual DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
+                                                     const std::string& reason) = 0;
+};
+
+struct StationDomainClients {
+  std::unique_ptr<IContextServiceClient> context{};
+  std::unique_ptr<ILvDomainClient> lv{};
+  std::unique_ptr<IHvDomainClient> hv{};
+  std::unique_ptr<IGasDomainClient> gas{};
+  std::unique_ptr<IEnvDomainClient> env_internal{};
+  std::unique_ptr<IEnvDomainClient> env_external{};
+  std::unique_ptr<IVibrationDomainClient> vibration_internal{};
+  std::unique_ptr<IVibrationDomainClient> vibration_external{};
+  std::unique_ptr<IPoseDomainClient> pose{};
+};
+
+// ---------------- Calibration Runner ----------------
 
 struct BaselineExtractRequest {
   std::string input_path{};
@@ -184,6 +379,27 @@ std::unique_ptr<IDaqServiceClient> MakeHttpDaqServiceClient(std::string base_url
 std::unique_ptr<IDqmServiceClient> MakeHttpDqmServiceClient(std::string base_url,
                                                             int connect_timeout_ms = 3000,
                                                             int read_timeout_ms = 5000);
+std::unique_ptr<IContextServiceClient> MakeHttpContextServiceClient(std::string base_url,
+                                                                    int connect_timeout_ms = 2000,
+                                                                    int read_timeout_ms = 4000);
+std::unique_ptr<ILvDomainClient> MakeHttpLvDomainClient(std::string base_url,
+                                                        int connect_timeout_ms = 2000,
+                                                        int read_timeout_ms = 4000);
+std::unique_ptr<IHvDomainClient> MakeHttpHvDomainClient(std::string base_url,
+                                                        int connect_timeout_ms = 2000,
+                                                        int read_timeout_ms = 4000);
+std::unique_ptr<IGasDomainClient> MakeHttpGasDomainClient(std::string base_url,
+                                                          int connect_timeout_ms = 2000,
+                                                          int read_timeout_ms = 4000);
+std::unique_ptr<IEnvDomainClient> MakeHttpEnvDomainClient(std::string base_url,
+                                                          int connect_timeout_ms = 2000,
+                                                          int read_timeout_ms = 4000);
+std::unique_ptr<IVibrationDomainClient> MakeHttpVibrationDomainClient(std::string base_url,
+                                                                      int connect_timeout_ms = 2000,
+                                                                      int read_timeout_ms = 4000);
+std::unique_ptr<IPoseDomainClient> MakeHttpPoseDomainClient(std::string base_url,
+                                                            int connect_timeout_ms = 2000,
+                                                            int read_timeout_ms = 4000);
 std::unique_ptr<ICalibrationRunner> MakeSubprocessCalibrationRunner(std::string calib_binary_path);
 
 }  // namespace muon::instrument

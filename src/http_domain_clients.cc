@@ -13,6 +13,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -522,6 +523,10 @@ class HttpDqmServiceClient final : public IDqmServiceClient {
       out.health = j.value("health", std::string{"ok"});
       const std::string reg = j.value("regime", std::string{"QUIET"});
       out.regime = (reg == "EXCAVATING") ? AcousticRegime::kExcavating : AcousticRegime::kQuiet;
+      out.muon_intrinsic_noise_level =
+          j.value("muon_intrinsic_noise_level",
+                  out.regime == AcousticRegime::kExcavating ? std::string{"elevated_coherent"}
+                                                            : std::string{"quiet"});
       out.regime_source = j.value("regime_source", std::string{"self"});
       if (j.contains("daq") && j["daq"].is_object()) {
         const auto& d = j["daq"];
@@ -809,6 +814,444 @@ class SubprocessCalibrationRunner final : public ICalibrationRunner {
   std::string calib_bin_;
 };
 
+std::int64_t ReadObservedUtcNs(const Json& j) {
+  if (j.contains("observed_at") && j["observed_at"].is_object()) {
+    return j["observed_at"].value("utc_ns", std::int64_t{0});
+  }
+  return j.value("observed_utc_ns", std::int64_t{0});
+}
+
+DomainSafetyActionDto PostDomainSimple(const std::string& base_url,
+                                       const std::string& path,
+                                       const Json& payload,
+                                       int connect_ms,
+                                       int read_ms) {
+  DomainSafetyActionDto out{};
+  const auto r = DoHttpRequest(base_url, "POST", path, payload.dump(), {}, connect_ms, read_ms);
+  out.status_code = r.status_code;
+  if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
+    out.error = !r.error.empty() ? r.error
+                                 : ("HTTP " + std::to_string(r.status_code) + ": " + r.body);
+    return out;
+  }
+  out.ok = true;
+  return out;
+}
+
+ContextNoiseLevel ParseNoiseLevel(const std::string& s) {
+  if (s == "extreme") return ContextNoiseLevel::kExtreme;
+  if (s == "elevated_coherent") return ContextNoiseLevel::kElevatedCoherent;
+  return ContextNoiseLevel::kQuiet;
+}
+
+ContextMotionState ParseMotionState(const std::string& s) {
+  if (s == "moving") return ContextMotionState::kMoving;
+  return ContextMotionState::kStationary;
+}
+
+class HttpContextServiceClient final : public IContextServiceClient {
+ public:
+  HttpContextServiceClient(std::string base_url, int connect_ms, int read_ms)
+      : base_url_(std::move(base_url)), connect_ms_(connect_ms), read_ms_(read_ms) {}
+
+  ContextStateDto GetContextState() override {
+    ContextStateDto out{};
+    const auto r =
+        DoHttpRequest(base_url_, "GET", "/api/v1/regime/status", "", {}, connect_ms_, read_ms_);
+    if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
+      out.error = !r.error.empty() ? r.error
+                                   : ("HTTP " + std::to_string(r.status_code) + ": " + r.body);
+      return out;
+    }
+    try {
+      const Json root = Json::parse(r.body);
+      const Json& s = (root.contains("state") && root["state"].is_object()) ? root["state"] : root;
+      out.ok = true;
+      out.observed_utc_ns = ReadObservedUtcNs(s);
+      out.noise_level = ParseNoiseLevel(s.value("noise_level", std::string{"quiet"}));
+      out.motion_state = ParseMotionState(s.value("motion_state", std::string{"stationary"}));
+      out.regime_label = s.value("regime_label", std::string{"quiet"});
+      out.confidence = s.value("confidence", 1.0);
+      out.origin_tier = s.value("origin_tier", std::string{"muon_intrinsic"});
+      out.disagreement_active = s.value("disagreement_active", false);
+      if (s.contains("ring_no") && s["ring_no"].is_number_integer()) {
+        out.has_ring_no = true;
+        out.ring_no = s["ring_no"].get<std::int64_t>();
+      }
+      if (s.contains("chainage_m") && s["chainage_m"].is_number()) {
+        out.has_chainage_m = true;
+        out.chainage_m = s["chainage_m"].get<double>();
+      }
+    } catch (const std::exception& e) {
+      out.ok = false;
+      out.error = e.what();
+    }
+    return out;
+  }
+
+  ContextBackfillBatchDto PollBackfill(std::uint64_t since_cursor) override {
+    ContextBackfillBatchDto out{};
+    const std::string path = "/api/v1/regime/backfill?since_id=" + std::to_string(since_cursor);
+    const auto r = DoHttpRequest(base_url_, "GET", path, "", {}, connect_ms_, read_ms_);
+    if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
+      out.error = !r.error.empty() ? r.error
+                                   : ("HTTP " + std::to_string(r.status_code) + ": " + r.body);
+      return out;
+    }
+    try {
+      const Json j = Json::parse(r.body);
+      out.ok = true;
+      out.next_cursor = j.value("next_id", since_cursor);
+      if (j.contains("context_intervals") && j["context_intervals"].is_array()) {
+        for (const auto& item : j["context_intervals"]) {
+          ContextIntervalBridgeRecord rec{};
+          rec.campaign_id = item.value("campaign_id", std::string{"default"});
+          rec.revision = item.value("revision", 2);
+          rec.noise_level = item.value("noise_level", std::string{"quiet"});
+          rec.motion_state = item.value("motion_state", std::string{"stationary"});
+          rec.regime_label = item.value("regime_label", std::string{"quiet"});
+          rec.confidence = item.value("confidence", 1.0);
+          rec.origin_tier = item.value("origin_tier", std::string{"official_log"});
+          rec.start_utc_ns = item.value("start_utc_ns", std::int64_t{0});
+          rec.end_utc_ns = item.value("end_utc_ns", std::int64_t{0});
+          out.context_intervals.push_back(std::move(rec));
+        }
+      }
+      if (j.contains("tbm_ring_intervals") && j["tbm_ring_intervals"].is_array()) {
+        for (const auto& item : j["tbm_ring_intervals"]) {
+          RingPositionInput rp{};
+          rp.valid = true;
+          rp.ring_no = item.value("ring_no", std::int64_t{0});
+          if (item.contains("chainage_m") && item["chainage_m"].is_number()) {
+            rp.has_chainage_m = true;
+            rp.chainage_m = item["chainage_m"].get<double>();
+          }
+          rp.position_source = "tbm_ring_log";
+          rp.revision = item.value("revision", 2);
+          rp.valid_from_utc_ns = item.value("start_utc_ns", std::int64_t{0});
+          rp.valid_to_utc_ns = item.value("end_utc_ns", std::int64_t{0});
+          out.ring_intervals.push_back(std::move(rp));
+        }
+      }
+    } catch (const std::exception& e) {
+      out.ok = false;
+      out.error = e.what();
+    }
+    return out;
+  }
+
+ private:
+  std::string base_url_;
+  int connect_ms_;
+  int read_ms_;
+};
+
+class HttpLvDomainClient final : public ILvDomainClient {
+ public:
+  HttpLvDomainClient(std::string base_url, int connect_ms, int read_ms)
+      : base_url_(std::move(base_url)), connect_ms_(connect_ms), read_ms_(read_ms) {}
+
+  LvStatusDto GetStatus() override {
+    LvStatusDto out{};
+    const auto r =
+        DoHttpRequest(base_url_, "GET", "/api/v1/domain/status", "", {}, connect_ms_, read_ms_);
+    if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
+      out.error = !r.error.empty() ? r.error : ("HTTP " + std::to_string(r.status_code));
+      return out;
+    }
+    try {
+      const Json j = Json::parse(r.body);
+      out.ok = true;
+      out.health = j.value("health", std::string{"ok"});
+      out.observed_utc_ns = ReadObservedUtcNs(j);
+      if (j.contains("rails") && j["rails"].is_array()) {
+        for (const auto& rl : j["rails"]) {
+          LvRailDto d{};
+          d.rail_id = rl.value("rail_id", std::string{});
+          d.protected_on = rl.value("protected_on", false);
+          d.enabled = rl.value("enabled", false);
+          d.voltage_v = rl.value("voltage_v", 0.0);
+          d.current_a = rl.value("current_a", 0.0);
+          out.rails.push_back(std::move(d));
+        }
+      }
+    } catch (const std::exception& e) {
+      out.ok = false;
+      out.error = e.what();
+    }
+    return out;
+  }
+
+  DomainSafetyActionDto SafeStandby(const std::string& reason) override {
+    return PostDomainSimple(base_url_, "/api/v1/domain/safe_standby", Json{{"reason", reason}},
+                            connect_ms_, read_ms_);
+  }
+  DomainSafetyActionDto Abort(const std::string& reason) override {
+    return PostDomainSimple(base_url_, "/api/v1/domain/abort", Json{{"reason", reason}},
+                            connect_ms_, read_ms_);
+  }
+  DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
+                                             const std::string& reason) override {
+    return PostDomainSimple(base_url_, "/api/v1/domain/bypass",
+                            Json{{"ttl_seconds", ttl_seconds}, {"reason", reason}}, connect_ms_,
+                            read_ms_);
+  }
+
+ private:
+  std::string base_url_;
+  int connect_ms_;
+  int read_ms_;
+};
+
+class HttpHvDomainClient final : public IHvDomainClient {
+ public:
+  HttpHvDomainClient(std::string base_url, int connect_ms, int read_ms)
+      : base_url_(std::move(base_url)), connect_ms_(connect_ms), read_ms_(read_ms) {}
+
+  HvStatusDto GetStatus() override {
+    HvStatusDto out{};
+    const auto r =
+        DoHttpRequest(base_url_, "GET", "/api/v1/domain/status", "", {}, connect_ms_, read_ms_);
+    if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
+      out.error = !r.error.empty() ? r.error : ("HTTP " + std::to_string(r.status_code));
+      return out;
+    }
+    try {
+      const Json j = Json::parse(r.body);
+      out.ok = true;
+      out.health = j.value("health", std::string{"ok"});
+      out.observed_utc_ns = ReadObservedUtcNs(j);
+      if (j.contains("channels") && j["channels"].is_array()) {
+        for (const auto& ch : j["channels"]) {
+          HvChannelDto d{};
+          d.channel_id = ch.value("channel_id", std::string{});
+          d.role = ch.value("role", std::string{"mesh"});
+          d.state = ch.value("state", std::string{"off"});
+          d.setpoint_v = ch.value("setpoint_v", 0.0);
+          d.voltage_v = ch.value("voltage_v", 0.0);
+          d.current_na = ch.value("current_na", 0.0);
+          d.tripped = ch.value("tripped", false);
+          out.channels.push_back(std::move(d));
+        }
+      }
+    } catch (const std::exception& e) {
+      out.ok = false;
+      out.error = e.what();
+    }
+    return out;
+  }
+
+  DomainSafetyActionDto SafeStandby(const std::string& reason) override {
+    return PostDomainSimple(base_url_, "/api/v1/domain/safe_standby", Json{{"reason", reason}},
+                            connect_ms_, read_ms_);
+  }
+  DomainSafetyActionDto Abort(const std::string& reason) override {
+    return PostDomainSimple(base_url_, "/api/v1/domain/abort", Json{{"reason", reason}},
+                            connect_ms_, read_ms_);
+  }
+  DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
+                                             const std::string& reason) override {
+    return PostDomainSimple(base_url_, "/api/v1/domain/bypass",
+                            Json{{"ttl_seconds", ttl_seconds}, {"reason", reason}}, connect_ms_,
+                            read_ms_);
+  }
+
+ private:
+  std::string base_url_;
+  int connect_ms_;
+  int read_ms_;
+};
+
+class HttpGasDomainClient final : public IGasDomainClient {
+ public:
+  HttpGasDomainClient(std::string base_url, int connect_ms, int read_ms)
+      : base_url_(std::move(base_url)), connect_ms_(connect_ms), read_ms_(read_ms) {}
+
+  GasStatusDto GetStatus() override {
+    GasStatusDto out{};
+    const auto r =
+        DoHttpRequest(base_url_, "GET", "/api/v1/domain/status", "", {}, connect_ms_, read_ms_);
+    if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
+      out.error = !r.error.empty() ? r.error : ("HTTP " + std::to_string(r.status_code));
+      return out;
+    }
+    try {
+      const Json j = Json::parse(r.body);
+      out.ok = true;
+      out.health = j.value("health", std::string{"ok"});
+      out.observed_utc_ns = ReadObservedUtcNs(j);
+      out.mode = j.value("mode", std::string{"closed"});
+      out.flow_in_sccm = j.value("flow_in_sccm", 0.0);
+      out.flow_set_sccm = j.value("flow_set_sccm", 0.0);
+      out.flow_out_sccm = j.value("flow_out_sccm", 0.0);
+      out.box_pressure_kpa = j.value("box_pressure_kpa", 0.0);
+      out.mfc_open = j.value("mfc_open", false);
+      out.outlet_valve_open = j.value("outlet_valve_open", false);
+      out.pressure_protection_state =
+          j.value("pressure_protection_state", std::string{"normal"});
+    } catch (const std::exception& e) {
+      out.ok = false;
+      out.error = e.what();
+    }
+    return out;
+  }
+
+  DomainSafetyActionDto SafeStandby(const std::string& reason) override {
+    return PostDomainSimple(base_url_, "/api/v1/domain/safe_standby", Json{{"reason", reason}},
+                            connect_ms_, read_ms_);
+  }
+  DomainSafetyActionDto Abort(const std::string& reason) override {
+    return PostDomainSimple(base_url_, "/api/v1/domain/abort", Json{{"reason", reason}},
+                            connect_ms_, read_ms_);
+  }
+  DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
+                                             const std::string& reason) override {
+    return PostDomainSimple(base_url_, "/api/v1/domain/bypass",
+                            Json{{"ttl_seconds", ttl_seconds}, {"reason", reason}}, connect_ms_,
+                            read_ms_);
+  }
+
+ private:
+  std::string base_url_;
+  int connect_ms_;
+  int read_ms_;
+};
+
+class HttpEnvDomainClient final : public IEnvDomainClient {
+ public:
+  HttpEnvDomainClient(std::string base_url, int connect_ms, int read_ms)
+      : base_url_(std::move(base_url)), connect_ms_(connect_ms), read_ms_(read_ms) {}
+
+  EnvStatusDto GetStatus() override {
+    EnvStatusDto out{};
+    const auto r =
+        DoHttpRequest(base_url_, "GET", "/api/v1/domain/status", "", {}, connect_ms_, read_ms_);
+    if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
+      out.error = !r.error.empty() ? r.error : ("HTTP " + std::to_string(r.status_code));
+      return out;
+    }
+    try {
+      const Json j = Json::parse(r.body);
+      out.ok = true;
+      out.health = j.value("health", std::string{"ok"});
+      out.observed_utc_ns = ReadObservedUtcNs(j);
+      out.zone = j.value("zone", std::string{"internal"});
+      out.temperature_c = j.value("temperature_c", 25.0);
+      out.humidity_rh = j.value("humidity_rh", 40.0);
+      out.dewpoint_c = j.value("dewpoint_c", 10.0);
+      if (j.contains("pressure_kpa") && j["pressure_kpa"].is_number()) {
+        out.has_pressure_kpa = true;
+        out.pressure_kpa = j["pressure_kpa"].get<double>();
+      }
+    } catch (const std::exception& e) {
+      out.ok = false;
+      out.error = e.what();
+    }
+    return out;
+  }
+
+ private:
+  std::string base_url_;
+  int connect_ms_;
+  int read_ms_;
+};
+
+class HttpVibrationDomainClient final : public IVibrationDomainClient {
+ public:
+  HttpVibrationDomainClient(std::string base_url, int connect_ms, int read_ms)
+      : base_url_(std::move(base_url)), connect_ms_(connect_ms), read_ms_(read_ms) {}
+
+  VibrationStatusDto GetStatus() override {
+    VibrationStatusDto out{};
+    const auto r =
+        DoHttpRequest(base_url_, "GET", "/api/v1/domain/status", "", {}, connect_ms_, read_ms_);
+    if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
+      out.error = !r.error.empty() ? r.error : ("HTTP " + std::to_string(r.status_code));
+      return out;
+    }
+    try {
+      const Json j = Json::parse(r.body);
+      out.ok = true;
+      out.health = j.value("health", std::string{"ok"});
+      const Json& s = (j.contains("sample") && j["sample"].is_object()) ? j["sample"] : j;
+      out.observed_utc_ns = ReadObservedUtcNs(s);
+      out.zone = s.value("zone", std::string{"internal"});
+      out.shock_detected = s.value("shock_detected", false);
+      out.peak_g = s.value("peak_g", 0.0);
+      if (s.contains("vel_norm_mm_s") && s["vel_norm_mm_s"].is_number()) {
+        out.vel_norm_mm_s = s["vel_norm_mm_s"].get<double>();
+      } else if (s.contains("vel_mm_s") && s["vel_mm_s"].is_object()) {
+        const double vx = s["vel_mm_s"].value("x", 0.0);
+        const double vy = s["vel_mm_s"].value("y", 0.0);
+        const double vz = s["vel_mm_s"].value("z", 0.0);
+        out.vel_norm_mm_s = std::sqrt(vx * vx + vy * vy + vz * vz);
+      }
+      if (s.contains("dom_freq_hz") && s["dom_freq_hz"].is_object()) {
+        out.dom_freq_z_hz = s["dom_freq_hz"].value("z", 0.0);
+      }
+    } catch (const std::exception& e) {
+      out.ok = false;
+      out.error = e.what();
+    }
+    return out;
+  }
+
+  DomainSafetyActionDto AckShock(const std::string& reason) override {
+    return PostDomainSimple(base_url_, "/api/v1/domain/command",
+                            Json{{"action", "ack_shock"}, {"reason", reason}}, connect_ms_,
+                            read_ms_);
+  }
+
+ private:
+  std::string base_url_;
+  int connect_ms_;
+  int read_ms_;
+};
+
+class HttpPoseDomainClient final : public IPoseDomainClient {
+ public:
+  HttpPoseDomainClient(std::string base_url, int connect_ms, int read_ms)
+      : base_url_(std::move(base_url)), connect_ms_(connect_ms), read_ms_(read_ms) {}
+
+  PoseStatusDto GetStatus() override {
+    PoseStatusDto out{};
+    const auto r =
+        DoHttpRequest(base_url_, "GET", "/api/v1/domain/status", "", {}, connect_ms_, read_ms_);
+    if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
+      out.error = !r.error.empty() ? r.error : ("HTTP " + std::to_string(r.status_code));
+      return out;
+    }
+    try {
+      const Json j = Json::parse(r.body);
+      out.ok = true;
+      out.health = j.value("health", std::string{"ok"});
+      const Json& a = (j.contains("attitude") && j["attitude"].is_object()) ? j["attitude"] : j;
+      out.observed_utc_ns = ReadObservedUtcNs(a);
+      out.roll_deg = a.value("roll_deg", 0.0);
+      out.pitch_deg = a.value("pitch_deg", 0.0);
+      out.yaw_deg = a.value("yaw_deg", 0.0);
+      out.tare_locked = a.value("tare_locked", true);
+      out.tilt_shifted = a.value("tilt_shifted", false);
+    } catch (const std::exception& e) {
+      out.ok = false;
+      out.error = e.what();
+    }
+    return out;
+  }
+
+  DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
+                                             const std::string& reason) override {
+    return PostDomainSimple(base_url_, "/api/v1/domain/bypass",
+                            Json{{"ttl_seconds", ttl_seconds}, {"reason", reason}}, connect_ms_,
+                            read_ms_);
+  }
+
+ private:
+  std::string base_url_;
+  int connect_ms_;
+  int read_ms_;
+};
+
 }  // namespace
 
 std::unique_ptr<IDaqServiceClient> MakeHttpDaqServiceClient(std::string base_url,
@@ -822,6 +1265,55 @@ std::unique_ptr<IDqmServiceClient> MakeHttpDqmServiceClient(std::string base_url
                                                             int connect_timeout_ms,
                                                             int read_timeout_ms) {
   return std::make_unique<HttpDqmServiceClient>(
+      std::move(base_url), connect_timeout_ms, read_timeout_ms);
+}
+
+std::unique_ptr<IContextServiceClient> MakeHttpContextServiceClient(std::string base_url,
+                                                                    int connect_timeout_ms,
+                                                                    int read_timeout_ms) {
+  return std::make_unique<HttpContextServiceClient>(
+      std::move(base_url), connect_timeout_ms, read_timeout_ms);
+}
+
+std::unique_ptr<ILvDomainClient> MakeHttpLvDomainClient(std::string base_url,
+                                                        int connect_timeout_ms,
+                                                        int read_timeout_ms) {
+  return std::make_unique<HttpLvDomainClient>(
+      std::move(base_url), connect_timeout_ms, read_timeout_ms);
+}
+
+std::unique_ptr<IHvDomainClient> MakeHttpHvDomainClient(std::string base_url,
+                                                        int connect_timeout_ms,
+                                                        int read_timeout_ms) {
+  return std::make_unique<HttpHvDomainClient>(
+      std::move(base_url), connect_timeout_ms, read_timeout_ms);
+}
+
+std::unique_ptr<IGasDomainClient> MakeHttpGasDomainClient(std::string base_url,
+                                                          int connect_timeout_ms,
+                                                          int read_timeout_ms) {
+  return std::make_unique<HttpGasDomainClient>(
+      std::move(base_url), connect_timeout_ms, read_timeout_ms);
+}
+
+std::unique_ptr<IEnvDomainClient> MakeHttpEnvDomainClient(std::string base_url,
+                                                          int connect_timeout_ms,
+                                                          int read_timeout_ms) {
+  return std::make_unique<HttpEnvDomainClient>(
+      std::move(base_url), connect_timeout_ms, read_timeout_ms);
+}
+
+std::unique_ptr<IVibrationDomainClient> MakeHttpVibrationDomainClient(std::string base_url,
+                                                                      int connect_timeout_ms,
+                                                                      int read_timeout_ms) {
+  return std::make_unique<HttpVibrationDomainClient>(
+      std::move(base_url), connect_timeout_ms, read_timeout_ms);
+}
+
+std::unique_ptr<IPoseDomainClient> MakeHttpPoseDomainClient(std::string base_url,
+                                                            int connect_timeout_ms,
+                                                            int read_timeout_ms) {
+  return std::make_unique<HttpPoseDomainClient>(
       std::move(base_url), connect_timeout_ms, read_timeout_ms);
 }
 

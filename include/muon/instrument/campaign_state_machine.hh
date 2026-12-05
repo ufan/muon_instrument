@@ -8,6 +8,13 @@
 
 namespace muon::instrument {
 
+enum class SafetySupervisorState {
+  kNormal,
+  kDegraded,
+  kInterlocked,
+  kSafeShutdown,
+};
+
 enum class CampaignLifecycleState {
   kIdle,
   kManualHold,
@@ -17,6 +24,7 @@ enum class CampaignLifecycleState {
   kCanaryVerify,
   kRunningPhysics,
   kPausedExcavating,
+  kPausedMoving,
   kEmiBackoff,
   kRollbackPending,
 };
@@ -24,6 +32,17 @@ enum class CampaignLifecycleState {
 enum class AcousticRegime {
   kQuiet,
   kExcavating,
+};
+
+enum class ContextNoiseLevel {
+  kQuiet,
+  kElevatedCoherent,
+  kExtreme,
+};
+
+enum class ContextMotionState {
+  kStationary,
+  kMoving,
 };
 
 enum class CampaignEvent {
@@ -39,19 +58,39 @@ enum class CampaignEvent {
   kCalibrationDue,
   kEnterExcavatingBackoff,
   kExitExcavatingBackoff,
+  kEnterMovingBackoff,
+  kExitMovingBackoff,
   kEmiRunawayDetected,
   kEmiBackoffElapsed,
   kFatalFault,
   kResetFromFault,
+  // Orthogonal OperationalContext events:
   kRegimeExcavating,
   kRegimeQuiet,
+  kNoiseQuiet,
+  kNoiseElevatedCoherent,
+  kNoiseExtreme,
+  kMotionStationary,
+  kMotionMoving,
+  // Orthogonal SafetySupervisor events (active 24/7 even in Idle and ManualHold):
+  kSafetyNormal,
+  kSafetyDegrade,
+  kSafetyInterlock,
+  kSafetyShutdown,
+  kSafetyAckReset,
 };
 
 struct StateTransitionRecord {
+  SafetySupervisorState previous_safety{SafetySupervisorState::kNormal};
+  SafetySupervisorState next_safety{SafetySupervisorState::kNormal};
   CampaignLifecycleState previous_lifecycle{CampaignLifecycleState::kIdle};
   CampaignLifecycleState next_lifecycle{CampaignLifecycleState::kIdle};
   AcousticRegime previous_regime{AcousticRegime::kQuiet};
   AcousticRegime next_regime{AcousticRegime::kQuiet};
+  ContextNoiseLevel previous_noise{ContextNoiseLevel::kQuiet};
+  ContextNoiseLevel next_noise{ContextNoiseLevel::kQuiet};
+  ContextMotionState previous_motion{ContextMotionState::kStationary};
+  ContextMotionState next_motion{ContextMotionState::kStationary};
   CampaignEvent event{CampaignEvent::kStopCampaign};
   bool accepted{false};
   std::uint64_t active_exits_triggered{0};
@@ -59,11 +98,14 @@ struct StateTransitionRecord {
   std::string summary{};
 };
 
-// 2-region orthogonal HFSM2 v2.12.1 statechart (instrument:FR-001, ADR-017):
-//   Region 1 (Lifecycle): Idle | ManualHold | SafeFault |
+// 3-region orthogonal HFSM2 v2.12.1 statechart (instrument:FR-001, ADR-017, ADR-018):
+//   Region 1 (SafetySupervisor): Normal | Degraded | Interlocked | SafeShutdown
+//                                (runs 24/7 even when Lifecycle is Idle or ManualHold!)
+//   Region 2 (Lifecycle):        Idle | ManualHold | SafeFault |
 //     C<Autonomous, Bootstrap, C<Active, Calibrating, CanaryVerify,
-//       RunningPhysics, PausedExcavating, EmiBackoff, RollbackPending>>
-//   Region 2 (Regime):    Quiet <-> Excavating (strictly orthogonal to Region 1).
+//       RunningPhysics, PausedExcavating, PausedMoving, EmiBackoff, RollbackPending>>
+//   Region 3 (OperationalContext): Orthogonal<NoiseRegion(Quiet | ElevatedCoherent | Extreme),
+//                                             MotionRegion(Stationary | Moving)>
 //
 // Enforces all three Stage-2 HFSM2 guardrails:
 //   1. hfsm2::Config::ContextT<CampaignContext&> (explicit reference, zero copy)
@@ -77,10 +119,14 @@ class CampaignStateMachine {
   CampaignStateMachine(const CampaignStateMachine&) = delete;
   CampaignStateMachine& operator=(const CampaignStateMachine&) = delete;
 
+  [[nodiscard]] SafetySupervisorState safety() const noexcept;
   [[nodiscard]] CampaignLifecycleState lifecycle() const noexcept;
   [[nodiscard]] AcousticRegime regime() const noexcept;
+  [[nodiscard]] ContextNoiseLevel noise_level() const noexcept;
+  [[nodiscard]] ContextMotionState motion_state() const noexcept;
   [[nodiscard]] bool is_autonomous() const noexcept;
   [[nodiscard]] bool is_active() const noexcept;
+  [[nodiscard]] bool is_safety_tripped() const noexcept;
 
   [[nodiscard]] std::uint64_t active_exit_count() const noexcept;
   [[nodiscard]] std::uint64_t autonomous_exit_count() const noexcept;
@@ -88,8 +134,11 @@ class CampaignStateMachine {
 
   StateTransitionRecord Handle(CampaignEvent ev);
 
+  [[nodiscard]] static std::string_view ToString(SafetySupervisorState s) noexcept;
   [[nodiscard]] static std::string_view ToString(CampaignLifecycleState s) noexcept;
   [[nodiscard]] static std::string_view ToString(AcousticRegime r) noexcept;
+  [[nodiscard]] static std::string_view ToString(ContextNoiseLevel n) noexcept;
+  [[nodiscard]] static std::string_view ToString(ContextMotionState m) noexcept;
   [[nodiscard]] static std::string_view ToString(CampaignEvent e) noexcept;
 
  private:

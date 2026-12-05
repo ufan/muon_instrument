@@ -1,0 +1,98 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "muon/instrument/extrinsics_synthesizer.hh"
+
+namespace muon::instrument {
+
+struct GasGainBridgeSample {
+  std::int64_t observed_utc_ns{0};
+  double box_temperature_c{25.0};
+  double box_humidity_rh{40.0};
+  double box_pressure_gauge_kpa{0.0};
+  double ambient_baro_kpa{101.325};
+  std::vector<double> mesh_voltages_v{};
+  double drift_voltage_v{980.0};
+};
+
+struct ContextIntervalBridgeRecord {
+  std::string campaign_id{};
+  std::int32_t revision{1};
+  std::string noise_level{"quiet"};
+  std::string motion_state{"stationary"};
+  std::string regime_label{"quiet"};
+  double confidence{1.0};
+  std::string origin_tier{"muon_intrinsic"};
+  std::int64_t start_utc_ns{0};
+  std::int64_t end_utc_ns{0};
+};
+
+struct ConditionsBridgeDeadbands {
+  double temperature_c{0.25};
+  double pressure_kpa{0.05};
+  double mesh_voltage_v{1.0};
+  double attitude_deg{0.02};
+  double position_m{0.05};
+};
+
+// Single-writer Slow-Control & Operational-Context -> conditions.db bridge (ADR-018 §D3, §D8).
+// Writes content-addressed blobs (`blobs/<kind>/<sha256>`) and revisioned IOV rows into
+// `conditions.db` using the exact SQLite WAL schema consumed read-only by `HitCalibrator` and recon.
+class ConditionsBridge {
+ public:
+  explicit ConditionsBridge(ConditionsBridgeDeadbands deadbands = {});
+  ~ConditionsBridge();
+
+  ConditionsBridge(const ConditionsBridge&) = delete;
+  ConditionsBridge& operator=(const ConditionsBridge&) = delete;
+
+  [[nodiscard]] bool Open(const std::string& store_dir, std::string& error_out);
+  void Close();
+  [[nodiscard]] bool IsOpen() const noexcept;
+
+  [[nodiscard]] bool MaybeRecordGasGainEnv(const GasGainBridgeSample& sample,
+                                           const std::string& campaign_id,
+                                           const std::string& run_id,
+                                           bool& emitted_out,
+                                           std::string& sha256_out,
+                                           std::string& error_out);
+
+  [[nodiscard]] bool MaybeRecordDetectorAttitude(const AttitudeInput& attitude,
+                                                 const std::string& campaign_id,
+                                                 const std::string& run_id,
+                                                 bool& emitted_out,
+                                                 std::string& sha256_out,
+                                                 std::string& error_out);
+
+  [[nodiscard]] bool MaybeRecordStationExtrinsics(const SynthesizedExtrinsics& ext,
+                                                  const std::string& campaign_id,
+                                                  const std::string& run_id,
+                                                  bool force_write,
+                                                  bool& emitted_out,
+                                                  std::string& sha256_out,
+                                                  std::string& error_out);
+
+  [[nodiscard]] bool RecordContextInterval(const ContextIntervalBridgeRecord& rec,
+                                           const std::string& run_id,
+                                           std::string& sha256_out,
+                                           std::string& error_out);
+
+  [[nodiscard]] std::uint64_t gas_gain_iovs_written() const noexcept;
+  [[nodiscard]] std::uint64_t attitude_iovs_written() const noexcept;
+  [[nodiscard]] std::uint64_t extrinsics_iovs_written() const noexcept;
+  [[nodiscard]] std::uint64_t context_iovs_written() const noexcept;
+
+  [[nodiscard]] static std::string ComputeSha256Hex(std::string_view data);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace muon::instrument

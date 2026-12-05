@@ -1,0 +1,61 @@
+# Per-machine station domain service topology for shentie-device-3 (ADR-018).
+# All 8 slow-control/sensor domains + regimed are configured as "optional".
+
+schema_version = 1
+machine_id = "shentie-device-3"
+site_origin_id = "shentie-line-1"
+
+[site]
+site_origin_id = "shentie-line-1"
+geometry_epoch_id = 1
+origin_lat_deg = 22.543096
+origin_lon_deg = 114.057865
+origin_height_m = -18.5
+ring_pitch_m = 1.50
+lever_arm_x_m = 0.0
+lever_arm_y_m = 0.0
+lever_arm_z_m = 0.45
+
+[domains.daq]
+presence = "required"
+url = "http://127.0.0.1:8080"
+
+[domains.dqm]
+presence = "optional"
+url = "http://127.0.0.1:8081"
+
+[domains.regimed]
+presence = "optional"
+url = "http://127.0.0.1:8083"
+
+[domains.lv]
+presence = "optional"
+url = "http://127.0.0.1:18090"
+
+[domains.hv]
+presence = "optional"
+url = "http://127.0.0.1:18091"
+
+[domains.gas]
+presence = "optional"
+url = "http://127.0.0.1:18092"
+
+[domains."env/internal"]
+presence = "optional"
+url = "http://127.0.0.1:18093"
+
+[domains."env/external"]
+presence = "optional"
+url = "http://127.0.0.1:18094"
+
+[domains."vibration/internal"]
+presence = "optional"
+url = "http://127.0.0.1:18095"
+
+[domains."vibration/external"]
+presence = "optional"
+url = "http://127.0.0.1:18096"
+
+[domains.pose]
+presence = "optional"
+url = "http://127.0.0.1:18097"

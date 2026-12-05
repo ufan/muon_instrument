@@ -1,0 +1,672 @@
+#include "muon/instrument/conditions_bridge.hh"
+
+#include <fcntl.h>
+#include <sqlite3.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <iomanip>
+#include <mutex>
+#include <sstream>
+#include <string>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#pragma GCC diagnostic ignored "-Wshadow"
+#endif
+#include <json.hpp>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+namespace muon::instrument {
+
+namespace {
+
+using Json = nlohmann::json;
+
+std::atomic<std::uint64_t> g_tmp_seq{0};
+
+std::int64_t NowUtcNs() noexcept {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+// Compact FIPS 180-4 SHA-256 implementation so ConditionsBridge hashes blobs identically to core.
+constexpr std::array<std::uint32_t, 64> kSha256K = {
+    0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U,
+    0xab1c5ed5U, 0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU,
+    0x9bdc06a7U, 0xc19bf174U, 0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU,
+    0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU, 0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U,
+    0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U, 0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU,
+    0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U, 0xa2bfe8a1U, 0xa81a664bU,
+    0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U, 0x19a4c116U,
+    0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+    0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U,
+    0xc67178f2U};
+
+constexpr std::uint32_t Rotr32(std::uint32_t x, unsigned n) noexcept {
+  return (x >> n) | (x << (32U - n));
+}
+
+void Sha256Block(std::array<std::uint32_t, 8>& h, const std::uint8_t block[64]) noexcept {
+  std::uint32_t w[64];
+  for (int i = 0; i < 16; ++i) {
+    w[i] = (static_cast<std::uint32_t>(block[i * 4]) << 24U) |
+           (static_cast<std::uint32_t>(block[i * 4 + 1]) << 16U) |
+           (static_cast<std::uint32_t>(block[i * 4 + 2]) << 8U) |
+           static_cast<std::uint32_t>(block[i * 4 + 3]);
+  }
+  for (int i = 16; i < 64; ++i) {
+    const std::uint32_t s0 = Rotr32(w[i - 15], 7U) ^ Rotr32(w[i - 15], 18U) ^ (w[i - 15] >> 3U);
+    const std::uint32_t s1 = Rotr32(w[i - 2], 17U) ^ Rotr32(w[i - 2], 19U) ^ (w[i - 2] >> 10U);
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+  }
+  std::uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
+  std::uint32_t e = h[4], f = h[5], g = h[6], hh = h[7];
+  for (int i = 0; i < 64; ++i) {
+    const std::uint32_t s1 = Rotr32(e, 6U) ^ Rotr32(e, 11U) ^ Rotr32(e, 25U);
+    const std::uint32_t ch = (e & f) ^ ((~e) & g);
+    const std::uint32_t t1 = hh + s1 + ch + kSha256K[static_cast<std::size_t>(i)] + w[i];
+    const std::uint32_t s0 = Rotr32(a, 2U) ^ Rotr32(a, 13U) ^ Rotr32(a, 22U);
+    const std::uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+    const std::uint32_t t2 = s0 + maj;
+    hh = g;
+    g = f;
+    f = e;
+    e = d + t1;
+    d = c;
+    c = b;
+    b = a;
+    a = t1 + t2;
+  }
+  h[0] += a;
+  h[1] += b;
+  h[2] += c;
+  h[3] += d;
+  h[4] += e;
+  h[5] += f;
+  h[6] += g;
+  h[7] += hh;
+}
+
+bool EnsureDirRecursive(const std::string& dir, std::string& err) {
+  if (dir.empty()) {
+    err = "empty directory path";
+    return false;
+  }
+  struct stat st {};
+  if (::stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+    return true;
+  }
+  std::string cur;
+  for (std::size_t i = 0; i < dir.size(); ++i) {
+    cur.push_back(dir[i]);
+    if ((dir[i] == '/' && i > 0U) || i + 1U == dir.size()) {
+      if (::mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) {
+        if (::stat(cur.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+          err = "mkdir(" + cur + ") failed: " + std::strerror(errno);
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+bool AtomicWriteBlob(const std::string& kind_dir,
+                     const std::string& sha256,
+                     std::string_view bytes,
+                     std::string& err) {
+  if (!EnsureDirRecursive(kind_dir, err)) {
+    return false;
+  }
+  const std::string final_path = kind_dir + "/" + sha256;
+  struct stat st {};
+  if (::stat(final_path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+    return true;
+  }
+  const std::uint64_t seq = g_tmp_seq.fetch_add(1U, std::memory_order_relaxed);
+  const std::string tmp_path =
+      final_path + ".tmp." + std::to_string(static_cast<long>(::getpid())) + "." +
+      std::to_string(seq);
+  const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+  if (fd < 0) {
+    err = "open(" + tmp_path + ") failed: " + std::strerror(errno);
+    return false;
+  }
+  std::size_t rem = bytes.size();
+  const char* ptr = bytes.data();
+  while (rem > 0U) {
+    const ssize_t n = ::write(fd, ptr, rem);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      err = "write(" + tmp_path + ") failed: " + std::strerror(errno);
+      ::close(fd);
+      ::unlink(tmp_path.c_str());
+      return false;
+    }
+    ptr += n;
+    rem -= static_cast<std::size_t>(n);
+  }
+  (void)::fdatasync(fd);
+  ::close(fd);
+  if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+    err = "rename(" + tmp_path + " -> " + final_path + ") failed: " + std::strerror(errno);
+    ::unlink(tmp_path.c_str());
+    return false;
+  }
+  return true;
+}
+
+bool ExecSql(sqlite3* db, const char* sql, std::string& err) {
+  char* errmsg = nullptr;
+  const int rc = ::sqlite3_exec(db, sql, nullptr, nullptr, &errmsg);
+  if (rc != SQLITE_OK) {
+    err = errmsg ? std::string(errmsg) : std::string(::sqlite3_errmsg(db));
+    if (errmsg) ::sqlite3_free(errmsg);
+    return false;
+  }
+  return true;
+}
+
+double ComputeTownsendGain(double box_temp_c,
+                           double box_p_gauge_kpa,
+                           double ambient_baro_kpa,
+                           double mean_mesh_v) noexcept {
+  constexpr double kAlphaVoltagePerV = 0.022;
+  constexpr double kAlphaDensity = 6.5;
+  const double t_k = std::max(200.0, box_temp_c + 273.15);
+  const double t_ref_k = 298.15;
+  const double p_abs = std::max(50.0, ambient_baro_kpa + box_p_gauge_kpa);
+  const double rho_ratio = (p_abs / 101.325) * (t_ref_k / t_k);
+  const double ln_g = kAlphaVoltagePerV * (mean_mesh_v - 880.0) - kAlphaDensity * (rho_ratio - 1.0);
+  return std::clamp(std::exp(std::clamp(ln_g, -3.0, 3.0)), 0.05, 20.0);
+}
+
+}  // namespace
+
+std::string ConditionsBridge::ComputeSha256Hex(std::string_view data) {
+  std::array<std::uint32_t, 8> h = {
+      0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+      0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U};
+
+  const auto* bytes = reinterpret_cast<const std::uint8_t*>(data.data());
+  const std::size_t len = data.size();
+  std::size_t offset = 0;
+  while (offset + 64U <= len) {
+    Sha256Block(h, bytes + offset);
+    offset += 64U;
+  }
+
+  std::uint8_t tail[128]{};
+  const std::size_t rem = len - offset;
+  if (rem > 0U) {
+    std::memcpy(tail, bytes + offset, rem);
+  }
+  tail[rem] = 0x80U;
+  const std::size_t total_blocks = (rem >= 56U) ? 2U : 1U;
+  const std::uint64_t bit_len = static_cast<std::uint64_t>(len) * 8ULL;
+  for (int i = 0; i < 8; ++i) {
+    tail[total_blocks * 64U - 1U - static_cast<std::size_t>(i)] =
+        static_cast<std::uint8_t>((bit_len >> (i * 8)) & 0xFFU);
+  }
+  Sha256Block(h, tail);
+  if (total_blocks == 2U) {
+    Sha256Block(h, tail + 64U);
+  }
+
+  std::ostringstream oss;
+  oss << std::hex << std::setfill('0');
+  for (std::uint32_t word : h) {
+    oss << std::setw(8) << word;
+  }
+  return oss.str();
+}
+
+struct ConditionsBridge::Impl {
+  mutable std::mutex mu;
+  ConditionsBridgeDeadbands deadbands;
+  std::string store_dir{};
+  std::string blobs_dir{};
+  sqlite3* db{nullptr};
+
+  bool has_last_gas_gain{false};
+  GasGainBridgeSample last_gas_gain{};
+  double last_mean_mesh_v{0.0};
+
+  bool has_last_attitude{false};
+  AttitudeInput last_attitude{};
+
+  bool has_last_extrinsics{false};
+  SynthesizedExtrinsics last_extrinsics{};
+
+  std::uint64_t gas_gain_written{0};
+  std::uint64_t attitude_written{0};
+  std::uint64_t extrinsics_written{0};
+  std::uint64_t context_written{0};
+
+  explicit Impl(ConditionsBridgeDeadbands db_cfg) : deadbands(db_cfg) {}
+
+  bool PutBlobAndIovLocked(const std::string& kind,
+                           const std::string& payload_format,
+                           const std::string& bytes,
+                           const std::string& meta_json,
+                           const std::string& subsystem,
+                           const std::string& tag,
+                           std::int64_t valid_from_ns,
+                           std::optional<std::int64_t> valid_to_ns,
+                           const std::string& run_id,
+                           const std::string& campaign_id,
+                           std::int32_t revision,
+                           const std::string& origin_tier,
+                           std::string& sha256_out,
+                           std::string& err) {
+    if (db == nullptr) {
+      err = "ConditionsBridge is not open";
+      return false;
+    }
+    sha256_out = ComputeSha256Hex(bytes);
+    if (!AtomicWriteBlob(blobs_dir + "/" + kind, sha256_out, bytes, err)) {
+      return false;
+    }
+    const std::int64_t now_ns = NowUtcNs();
+    const std::int64_t vfrom = (valid_from_ns > 0) ? valid_from_ns : now_ns;
+
+    if (!ExecSql(db, "BEGIN IMMEDIATE TRANSACTION;", err)) {
+      return false;
+    }
+
+    sqlite3_stmt* bstmt = nullptr;
+    const char* bsql =
+        "INSERT OR IGNORE INTO conditions_blobs "
+        "(sha256, kind, payload_format, byte_size, meta_json, created_utc_ns) "
+        "VALUES (?, ?, ?, ?, ?, ?);";
+    if (::sqlite3_prepare_v2(db, bsql, -1, &bstmt, nullptr) != SQLITE_OK) {
+      err = ::sqlite3_errmsg(db);
+      std::string dummy;
+      (void)ExecSql(db, "ROLLBACK;", dummy);
+      return false;
+    }
+    ::sqlite3_bind_text(bstmt, 1, sha256_out.c_str(), -1, SQLITE_TRANSIENT);
+    ::sqlite3_bind_text(bstmt, 2, kind.c_str(), -1, SQLITE_TRANSIENT);
+    ::sqlite3_bind_text(bstmt, 3, payload_format.c_str(), -1, SQLITE_TRANSIENT);
+    ::sqlite3_bind_int64(bstmt, 4, static_cast<sqlite3_int64>(bytes.size()));
+    ::sqlite3_bind_text(bstmt, 5, meta_json.c_str(), -1, SQLITE_TRANSIENT);
+    ::sqlite3_bind_int64(bstmt, 6, static_cast<sqlite3_int64>(now_ns));
+    const int brc = ::sqlite3_step(bstmt);
+    ::sqlite3_finalize(bstmt);
+    if (brc != SQLITE_DONE) {
+      err = ::sqlite3_errmsg(db);
+      std::string dummy;
+      (void)ExecSql(db, "ROLLBACK;", dummy);
+      return false;
+    }
+
+    // Close open previous IOV of identical (subsystem, tag, revision) if new open-ended causal IOV.
+    if (!valid_to_ns.has_value()) {
+      sqlite3_stmt* cstmt = nullptr;
+      const char* csql =
+          "UPDATE conditions_iov SET valid_to_ns = ? "
+          "WHERE subsystem = ? AND tag = ? AND revision = ? AND valid_to_ns IS NULL "
+          "AND valid_from_ns < ?;";
+      if (::sqlite3_prepare_v2(db, csql, -1, &cstmt, nullptr) == SQLITE_OK) {
+        ::sqlite3_bind_int64(cstmt, 1, static_cast<sqlite3_int64>(vfrom));
+        ::sqlite3_bind_text(cstmt, 2, subsystem.c_str(), -1, SQLITE_TRANSIENT);
+        ::sqlite3_bind_text(cstmt, 3, tag.c_str(), -1, SQLITE_TRANSIENT);
+        ::sqlite3_bind_int(cstmt, 4, revision);
+        ::sqlite3_bind_int64(cstmt, 5, static_cast<sqlite3_int64>(vfrom));
+        (void)::sqlite3_step(cstmt);
+        ::sqlite3_finalize(cstmt);
+      }
+    }
+
+    sqlite3_stmt* istmt = nullptr;
+    const char* isql =
+        "INSERT INTO conditions_iov "
+        "(subsystem, tag, valid_from_ns, valid_to_ns, blob_sha256, run_id, campaign_id, "
+        " revision, origin_tier) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);";
+    if (::sqlite3_prepare_v2(db, isql, -1, &istmt, nullptr) != SQLITE_OK) {
+      err = ::sqlite3_errmsg(db);
+      std::string dummy;
+      (void)ExecSql(db, "ROLLBACK;", dummy);
+      return false;
+    }
+    ::sqlite3_bind_text(istmt, 1, subsystem.c_str(), -1, SQLITE_TRANSIENT);
+    ::sqlite3_bind_text(istmt, 2, tag.c_str(), -1, SQLITE_TRANSIENT);
+    ::sqlite3_bind_int64(istmt, 3, static_cast<sqlite3_int64>(vfrom));
+    if (valid_to_ns.has_value() && *valid_to_ns > 0) {
+      ::sqlite3_bind_int64(istmt, 4, static_cast<sqlite3_int64>(*valid_to_ns));
+    } else {
+      ::sqlite3_bind_null(istmt, 4);
+    }
+    ::sqlite3_bind_text(istmt, 5, sha256_out.c_str(), -1, SQLITE_TRANSIENT);
+    ::sqlite3_bind_text(istmt, 6, run_id.c_str(), -1, SQLITE_TRANSIENT);
+    ::sqlite3_bind_text(istmt, 7, campaign_id.c_str(), -1, SQLITE_TRANSIENT);
+    ::sqlite3_bind_int(istmt, 8, revision);
+    ::sqlite3_bind_text(istmt, 9, origin_tier.c_str(), -1, SQLITE_TRANSIENT);
+    const int irc = ::sqlite3_step(istmt);
+    ::sqlite3_finalize(istmt);
+    if (irc != SQLITE_DONE) {
+      err = ::sqlite3_errmsg(db);
+      std::string dummy;
+      (void)ExecSql(db, "ROLLBACK;", dummy);
+      return false;
+    }
+
+    return ExecSql(db, "COMMIT;", err);
+  }
+};
+
+ConditionsBridge::ConditionsBridge(ConditionsBridgeDeadbands deadbands)
+    : impl_(std::make_unique<Impl>(deadbands)) {}
+
+ConditionsBridge::~ConditionsBridge() { Close(); }
+
+bool ConditionsBridge::Open(const std::string& store_dir, std::string& error_out) {
+  error_out.clear();
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  if (impl_->db != nullptr) {
+    ::sqlite3_close(impl_->db);
+    impl_->db = nullptr;
+  }
+  const std::string blobs = store_dir + "/blobs";
+  if (!EnsureDirRecursive(blobs, error_out)) {
+    return false;
+  }
+  const std::string db_path = store_dir + "/conditions.db";
+  sqlite3* raw = nullptr;
+  if (::sqlite3_open_v2(db_path.c_str(), &raw, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                        nullptr) != SQLITE_OK) {
+    error_out = raw ? std::string(::sqlite3_errmsg(raw)) : "sqlite3_open_v2 failed";
+    if (raw) ::sqlite3_close(raw);
+    return false;
+  }
+  ::sqlite3_busy_timeout(raw, 5000);
+  if (!ExecSql(raw,
+               "PRAGMA journal_mode=WAL;"
+               "PRAGMA synchronous=FULL;"
+               "PRAGMA foreign_keys=ON;"
+               "PRAGMA wal_autocheckpoint=1000;",
+               error_out)) {
+    ::sqlite3_close(raw);
+    return false;
+  }
+  const char* ddl = R"sql(
+    CREATE TABLE IF NOT EXISTS conditions_blobs (
+      sha256 TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      payload_format TEXT NOT NULL,
+      byte_size INTEGER NOT NULL,
+      meta_json TEXT NOT NULL,
+      created_utc_ns INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS conditions_iov (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      subsystem TEXT NOT NULL,
+      tag TEXT NOT NULL,
+      valid_from_ns INTEGER NOT NULL,
+      valid_to_ns INTEGER,
+      blob_sha256 TEXT NOT NULL REFERENCES conditions_blobs(sha256),
+      run_id TEXT NOT NULL DEFAULT '',
+      campaign_id TEXT NOT NULL DEFAULT '',
+      revision INTEGER NOT NULL DEFAULT 1,
+      origin_tier TEXT NOT NULL DEFAULT 'online_causal'
+    );
+    CREATE INDEX IF NOT EXISTS idx_conditions_iov_lookup_v2
+      ON conditions_iov(subsystem, tag, revision DESC, valid_from_ns DESC, id DESC);
+  )sql";
+  if (!ExecSql(raw, ddl, error_out)) {
+    ::sqlite3_close(raw);
+    return false;
+  }
+  impl_->store_dir = store_dir;
+  impl_->blobs_dir = blobs;
+  impl_->db = raw;
+  return true;
+}
+
+void ConditionsBridge::Close() {
+  if (!impl_) return;
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  if (impl_->db != nullptr) {
+    ::sqlite3_close(impl_->db);
+    impl_->db = nullptr;
+  }
+}
+
+bool ConditionsBridge::IsOpen() const noexcept {
+  if (!impl_) return false;
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  return impl_->db != nullptr;
+}
+
+bool ConditionsBridge::MaybeRecordGasGainEnv(const GasGainBridgeSample& sample,
+                                             const std::string& campaign_id,
+                                             const std::string& run_id,
+                                             bool& emitted_out,
+                                             std::string& sha256_out,
+                                             std::string& error_out) {
+  emitted_out = false;
+  sha256_out.clear();
+  error_out.clear();
+
+  double mean_mesh_v = 880.0;
+  if (!sample.mesh_voltages_v.empty()) {
+    double s = 0.0;
+    for (double v : sample.mesh_voltages_v) s += v;
+    mean_mesh_v = s / static_cast<double>(sample.mesh_voltages_v.size());
+  }
+
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  if (impl_->has_last_gas_gain) {
+    const double dt = std::fabs(sample.box_temperature_c - impl_->last_gas_gain.box_temperature_c);
+    const double dp =
+        std::fabs(sample.box_pressure_gauge_kpa - impl_->last_gas_gain.box_pressure_gauge_kpa);
+    const double dv = std::fabs(mean_mesh_v - impl_->last_mean_mesh_v);
+    if (dt < impl_->deadbands.temperature_c && dp < impl_->deadbands.pressure_kpa &&
+        dv < impl_->deadbands.mesh_voltage_v) {
+      return true;
+    }
+  }
+
+  const double gain_scale = ComputeTownsendGain(
+      sample.box_temperature_c, sample.box_pressure_gauge_kpa, sample.ambient_baro_kpa, mean_mesh_v);
+  Json mesh_arr = Json::array();
+  if (sample.mesh_voltages_v.empty()) {
+    mesh_arr.push_back(mean_mesh_v);
+  } else {
+    for (double v : sample.mesh_voltages_v) mesh_arr.push_back(v);
+  }
+  const Json payload = {
+      {"schema_version", 1},
+      {"observed_utc_ns", sample.observed_utc_ns},
+      {"box_temperature_c", sample.box_temperature_c},
+      {"box_humidity_rh", sample.box_humidity_rh},
+      {"box_pressure_gauge_kpa", sample.box_pressure_gauge_kpa},
+      {"ambient_baro_kpa", sample.ambient_baro_kpa},
+      {"mesh_voltages_v", std::move(mesh_arr)},
+      {"drift_voltage_v", sample.drift_voltage_v},
+      {"gain_scale_factor", gain_scale},
+  };
+  const std::string bytes = payload.dump();
+  const std::string meta = Json{{"schema", "gas_gain_env.v1"}, {"campaign_id", campaign_id}}.dump();
+
+  if (!impl_->PutBlobAndIovLocked("gas_gain_env", "json.v1", bytes, meta, "gas_gain_env", "default",
+                                  sample.observed_utc_ns, std::nullopt, run_id, campaign_id, 1,
+                                  "online_causal", sha256_out, error_out)) {
+    return false;
+  }
+  impl_->has_last_gas_gain = true;
+  impl_->last_gas_gain = sample;
+  impl_->last_mean_mesh_v = mean_mesh_v;
+  ++impl_->gas_gain_written;
+  emitted_out = true;
+  return true;
+}
+
+bool ConditionsBridge::MaybeRecordDetectorAttitude(const AttitudeInput& attitude,
+                                                   const std::string& campaign_id,
+                                                   const std::string& run_id,
+                                                   bool& emitted_out,
+                                                   std::string& sha256_out,
+                                                   std::string& error_out) {
+  emitted_out = false;
+  sha256_out.clear();
+  error_out.clear();
+
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  if (impl_->has_last_attitude) {
+    const double dr = std::fabs(attitude.roll_deg - impl_->last_attitude.roll_deg);
+    const double dp = std::fabs(attitude.pitch_deg - impl_->last_attitude.pitch_deg);
+    const double dy = std::fabs(attitude.yaw_deg - impl_->last_attitude.yaw_deg);
+    if (dr < impl_->deadbands.attitude_deg && dp < impl_->deadbands.attitude_deg &&
+        dy < impl_->deadbands.attitude_deg &&
+        attitude.tilt_shifted == impl_->last_attitude.tilt_shifted) {
+      return true;
+    }
+  }
+
+  const Json payload = {
+      {"observed_utc_ns", attitude.observed_utc_ns},
+      {"roll_deg", attitude.roll_deg},
+      {"pitch_deg", attitude.pitch_deg},
+      {"yaw_deg", attitude.yaw_deg},
+      {"tare_locked", attitude.tare_locked},
+      {"tilt_shifted", attitude.tilt_shifted},
+  };
+  const std::string bytes = payload.dump();
+  const std::string meta =
+      Json{{"schema", "detector_attitude.v1"}, {"campaign_id", campaign_id}}.dump();
+
+  if (!impl_->PutBlobAndIovLocked("detector_attitude", "json.v1", bytes, meta, "detector_attitude",
+                                  "default", attitude.observed_utc_ns, std::nullopt, run_id,
+                                  campaign_id, 1, "online_causal", sha256_out, error_out)) {
+    return false;
+  }
+  impl_->has_last_attitude = true;
+  impl_->last_attitude = attitude;
+  ++impl_->attitude_written;
+  emitted_out = true;
+  return true;
+}
+
+bool ConditionsBridge::MaybeRecordStationExtrinsics(const SynthesizedExtrinsics& ext,
+                                                    const std::string& campaign_id,
+                                                    const std::string& run_id,
+                                                    bool force_write,
+                                                    bool& emitted_out,
+                                                    std::string& sha256_out,
+                                                    std::string& error_out) {
+  emitted_out = false;
+  sha256_out.clear();
+  error_out.clear();
+
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  if (!force_write && ext.revision == 1 && impl_->has_last_extrinsics) {
+    const double dx = ext.x_m - impl_->last_extrinsics.x_m;
+    const double dy = ext.y_m - impl_->last_extrinsics.y_m;
+    const double dz = ext.z_m - impl_->last_extrinsics.z_m;
+    const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    const double droll = std::fabs(ext.roll_deg - impl_->last_extrinsics.roll_deg);
+    const double dpitch = std::fabs(ext.pitch_deg - impl_->last_extrinsics.pitch_deg);
+    const double dyaw = std::fabs(ext.yaw_deg - impl_->last_extrinsics.yaw_deg);
+    const bool same_ring =
+        (ext.has_ring_no == impl_->last_extrinsics.has_ring_no) &&
+        (!ext.has_ring_no || ext.ring_no == impl_->last_extrinsics.ring_no);
+    if (same_ring && dist < impl_->deadbands.position_m && droll < impl_->deadbands.attitude_deg &&
+        dpitch < impl_->deadbands.attitude_deg && dyaw < impl_->deadbands.attitude_deg) {
+      return true;
+    }
+  }
+
+  const std::string bytes = ExtrinsicsSynthesizer::ToJson(ext);
+  const std::string meta = Json{{"schema", "station_extrinsics.v1"},
+                                {"revision", ext.revision},
+                                {"position_source", ext.position_source}}
+                               .dump();
+  std::optional<std::int64_t> vto;
+  if (ext.valid_to_utc_ns > 0) {
+    vto = ext.valid_to_utc_ns;
+  }
+  const std::string tier = (ext.revision > 1) ? "official_log" : "online_causal";
+  if (!impl_->PutBlobAndIovLocked("station_extrinsics", "json.v1", bytes, meta,
+                                  "station_extrinsics", "default", ext.valid_from_utc_ns, vto,
+                                  run_id, campaign_id, ext.revision, tier, sha256_out, error_out)) {
+    return false;
+  }
+  if (ext.revision == 1) {
+    impl_->has_last_extrinsics = true;
+    impl_->last_extrinsics = ext;
+  }
+  ++impl_->extrinsics_written;
+  emitted_out = true;
+  return true;
+}
+
+bool ConditionsBridge::RecordContextInterval(const ContextIntervalBridgeRecord& rec,
+                                             const std::string& run_id,
+                                             std::string& sha256_out,
+                                             std::string& error_out) {
+  sha256_out.clear();
+  error_out.clear();
+
+  Json payload = {
+      {"campaign_id", rec.campaign_id},
+      {"revision", rec.revision},
+      {"noise_level", rec.noise_level},
+      {"motion_state", rec.motion_state},
+      {"regime_label", rec.regime_label},
+      {"confidence", rec.confidence},
+      {"origin_tier", rec.origin_tier},
+      {"start_utc_ns", rec.start_utc_ns},
+  };
+  std::optional<std::int64_t> vto;
+  if (rec.end_utc_ns > 0) {
+    payload["end_utc_ns"] = rec.end_utc_ns;
+    vto = rec.end_utc_ns;
+  }
+  const std::string bytes = payload.dump();
+  const std::string meta =
+      Json{{"schema", "context_interval.v1"}, {"revision", rec.revision}}.dump();
+
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  if (!impl_->PutBlobAndIovLocked("context_interval", "json.v1", bytes, meta, "context_interval",
+                                  "default", rec.start_utc_ns, vto, run_id, rec.campaign_id,
+                                  rec.revision, rec.origin_tier, sha256_out, error_out)) {
+    return false;
+  }
+  ++impl_->context_written;
+  return true;
+}
+
+std::uint64_t ConditionsBridge::gas_gain_iovs_written() const noexcept {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  return impl_->gas_gain_written;
+}
+
+std::uint64_t ConditionsBridge::attitude_iovs_written() const noexcept {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  return impl_->attitude_written;
+}
+
+std::uint64_t ConditionsBridge::extrinsics_iovs_written() const noexcept {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  return impl_->extrinsics_written;
+}
+
+std::uint64_t ConditionsBridge::context_iovs_written() const noexcept {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  return impl_->context_written;
+}
+
+}  // namespace muon::instrument

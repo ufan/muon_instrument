@@ -13,14 +13,17 @@
 #include "muon/instrument/domain_clients.hh"
 #include "muon/instrument/instrument_coordinator.hh"
 #include "muon/instrument/instrument_server.hh"
+#include "muon/instrument/station_topology.hh"
 
 namespace {
 
 void PrintUsage() {
   std::cerr << "Usage: muon_instrumentd [options]\n"
             << "  --config <campaign.toml|json>   CampaignConfig profile (default: lab_3sigma)\n"
+            << "  --topology <station.toml>       StationTopology file (all domains optional)\n"
             << "  --daq-url <url>                 muon_daqd HTTP URL (default: http://127.0.0.1:8080)\n"
             << "  --dqm-url <url>                 muon_dqm HTTP URL (default: http://127.0.0.1:8081)\n"
+            << "  --regime-url <url>              muon_regimed HTTP URL (optional)\n"
             << "  --calib-bin <path>              Path to muon_calib binary (default: muon_calib)\n"
             << "  --daq-output-dir <dir>          DAQ recording root dir (resolves <dir>/<run_id>)\n"
             << "  --channel-map <path>            ChannelMap dir or CSV\n"
@@ -39,8 +42,10 @@ void PrintUsage() {
 
 int main(int argc, char** argv) {
   std::string config_path;
-  std::string daq_url = "http://127.0.0.1:8080";
-  std::string dqm_url = "http://127.0.0.1:8081";
+  std::string topology_path;
+  std::string daq_url_override;
+  std::string dqm_url_override;
+  std::string regime_url_override;
   std::string calib_bin = "muon_calib";
   muon::instrument::CoordinatorOptions opts{};
   muon::instrument::InstrumentServerConfig srv_cfg{};
@@ -58,10 +63,14 @@ int main(int argc, char** argv) {
     };
     if (arg == "--config") {
       if (!next(config_path)) return 2;
+    } else if (arg == "--topology") {
+      if (!next(topology_path)) return 2;
     } else if (arg == "--daq-url") {
-      if (!next(daq_url)) return 2;
+      if (!next(daq_url_override)) return 2;
     } else if (arg == "--dqm-url") {
-      if (!next(dqm_url)) return 2;
+      if (!next(dqm_url_override)) return 2;
+    } else if (arg == "--regime-url") {
+      if (!next(regime_url_override)) return 2;
     } else if (arg == "--calib-bin") {
       if (!next(calib_bin)) return 2;
     } else if (arg == "--daq-output-dir") {
@@ -97,6 +106,26 @@ int main(int argc, char** argv) {
     }
   }
 
+  if (!topology_path.empty()) {
+    std::string topo_err;
+    if (!muon::instrument::LoadStationTopologyFromTomlFile(topology_path, opts.topology,
+                                                           topo_err)) {
+      std::cerr << "failed to load station topology: " << topo_err << "\n";
+      return 1;
+    }
+  }
+  if (!daq_url_override.empty()) {
+    opts.topology.daq.url = daq_url_override;
+  }
+  if (!dqm_url_override.empty()) {
+    opts.topology.dqm.presence = muon::instrument::DomainPresence::kOptional;
+    opts.topology.dqm.url = dqm_url_override;
+  }
+  if (!regime_url_override.empty()) {
+    opts.topology.regimed.presence = muon::instrument::DomainPresence::kOptional;
+    opts.topology.regimed.url = regime_url_override;
+  }
+
   muon::instrument::CampaignConfig camp_cfg = muon::instrument::MakeDefaultLab3SigmaConfig();
   if (!config_path.empty()) {
     std::string err;
@@ -107,16 +136,64 @@ int main(int argc, char** argv) {
     opts.campaign_config_path = config_path;
   }
 
+  auto is_enabled = [](const muon::instrument::DomainEndpointSlot& s) {
+    return s.presence != muon::instrument::DomainPresence::kDisabled && !s.url.empty();
+  };
+
+  muon::instrument::StationDomainClients dom_clients{};
+  if (is_enabled(opts.topology.regimed)) {
+    dom_clients.context = muon::instrument::MakeHttpContextServiceClient(opts.topology.regimed.url);
+  }
+  if (is_enabled(opts.topology.lv)) {
+    dom_clients.lv = muon::instrument::MakeHttpLvDomainClient(opts.topology.lv.url);
+  }
+  if (is_enabled(opts.topology.hv)) {
+    dom_clients.hv = muon::instrument::MakeHttpHvDomainClient(opts.topology.hv.url);
+  }
+  if (is_enabled(opts.topology.gas)) {
+    dom_clients.gas = muon::instrument::MakeHttpGasDomainClient(opts.topology.gas.url);
+  }
+  if (is_enabled(opts.topology.env_internal)) {
+    dom_clients.env_internal =
+        muon::instrument::MakeHttpEnvDomainClient(opts.topology.env_internal.url);
+  }
+  if (is_enabled(opts.topology.env_external)) {
+    dom_clients.env_external =
+        muon::instrument::MakeHttpEnvDomainClient(opts.topology.env_external.url);
+  }
+  if (is_enabled(opts.topology.vibration_internal)) {
+    dom_clients.vibration_internal =
+        muon::instrument::MakeHttpVibrationDomainClient(opts.topology.vibration_internal.url);
+  }
+  if (is_enabled(opts.topology.vibration_external)) {
+    dom_clients.vibration_external =
+        muon::instrument::MakeHttpVibrationDomainClient(opts.topology.vibration_external.url);
+  }
+  if (is_enabled(opts.topology.pose)) {
+    dom_clients.pose = muon::instrument::MakeHttpPoseDomainClient(opts.topology.pose.url);
+  }
+
   asio::io_context io_ctx;
   auto work_guard = asio::make_work_guard(io_ctx);
+
+  std::unique_ptr<muon::instrument::IDaqServiceClient> daq_client;
+  if (is_enabled(opts.topology.daq)) {
+    daq_client = muon::instrument::MakeHttpDaqServiceClient(opts.topology.daq.url);
+  }
+  std::unique_ptr<muon::instrument::IDqmServiceClient> dqm_client;
+  if (is_enabled(opts.topology.dqm)) {
+    dqm_client = muon::instrument::MakeHttpDqmServiceClient(opts.topology.dqm.url);
+  }
 
   muon::instrument::InstrumentCoordinator coordinator(
       io_ctx,
       opts,
       camp_cfg,
-      muon::instrument::MakeHttpDaqServiceClient(daq_url),
-      muon::instrument::MakeHttpDqmServiceClient(dqm_url),
-      muon::instrument::MakeSubprocessCalibrationRunner(calib_bin));
+      std::move(daq_client),
+      std::move(dqm_client),
+      muon::instrument::MakeSubprocessCalibrationRunner(calib_bin),
+      nullptr,
+      std::move(dom_clients));
 
   muon::instrument::InstrumentServerCallbacks cb{};
   cb.get_status = [&coordinator]() { return coordinator.SnapshotStatus(); };
@@ -124,6 +201,12 @@ int main(int argc, char** argv) {
   cb.stop_campaign = [&coordinator]() { return coordinator.RequestStopCampaign(); };
   cb.set_mode = [&coordinator](const muon::instrument::ModeChangeRequest& req) {
     return coordinator.RequestSetMode(req);
+  };
+  cb.safety_ack = [&coordinator](const muon::instrument::SafetyAckRequest& req) {
+    return coordinator.RequestSafetyAck(req);
+  };
+  cb.safety_bypass = [&coordinator](const muon::instrument::SafetyBypassRequest& req) {
+    return coordinator.RequestSafetyBypass(req);
   };
   cb.get_openmetrics = [&coordinator]() { return coordinator.RenderOpenMetrics(); };
 
@@ -137,11 +220,10 @@ int main(int argc, char** argv) {
   }
 
   std::cout << "muon_instrumentd listening on http://" << srv_cfg.bind_host << ":"
-            << server->bound_port() << " (daq=" << daq_url << ", dqm=" << dqm_url
+            << server->bound_port() << " (machine=" << opts.topology.machine_id
+            << ", daq=" << opts.topology.daq.url << ", dqm=" << opts.topology.dqm.url
             << ", campaign=" << opts.campaign_id << ")" << std::endl;
 
-  // Run Standalone Asio event loop on dedicated thread so synchronous RequestStartCampaign /
-  // Shutdown from main or signal handler never deadlock.
   asio::signal_set signals(io_ctx, SIGINT, SIGTERM);
   signals.async_wait([&](const asio::error_code&, int) {
     work_guard.reset();
@@ -159,7 +241,6 @@ int main(int argc, char** argv) {
 
   io_thread.join();
 
-  // Re-run io_ctx briefly to execute Shutdown() teardown cleanly and release DAQ lease.
   io_ctx.restart();
   auto shutdown_guard = asio::make_work_guard(io_ctx);
   std::thread shutdown_io([&io_ctx]() { io_ctx.run(); });

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -14,8 +15,12 @@
 
 #include "muon/instrument/campaign_config.hh"
 #include "muon/instrument/campaign_state_machine.hh"
+#include "muon/instrument/conditions_bridge.hh"
 #include "muon/instrument/domain_clients.hh"
+#include "muon/instrument/extrinsics_synthesizer.hh"
+#include "muon/instrument/feedback_controller.hh"
 #include "muon/instrument/instrument_server.hh"
+#include "muon/instrument/station_topology.hh"
 
 namespace muon::instrument {
 
@@ -28,12 +33,14 @@ struct CoordinatorOptions {
   std::string conditions_db_dir{};
   std::string contracts_dir{};
   std::string campaign_config_path{};
+  StationTopology topology{};
   std::uint32_t poll_interval_ms{500};
+  std::uint32_t safety_poll_interval_ms{500};
   std::uint32_t baseline_poll_step_ms{250};
   std::uint32_t canary_poll_step_ms{250};
 };
 
-// Core 7x24 and lab instrument coordinator running strictly on Standalone Asio v1.39.0
+// Core 7x24 field and interactive lab instrument coordinator running strictly on Standalone Asio
 // (asio::io_context + asio::strand + asio::steady_timer ONLY; ZERO libhv dependency!).
 class InstrumentCoordinator {
  public:
@@ -43,7 +50,8 @@ class InstrumentCoordinator {
                         std::unique_ptr<IDaqServiceClient> daq_client,
                         std::unique_ptr<IDqmServiceClient> dqm_client,
                         std::unique_ptr<ICalibrationRunner> calib_runner,
-                        IInstrumentServer* server = nullptr);
+                        IInstrumentServer* server = nullptr,
+                        StationDomainClients domain_clients = {});
   ~InstrumentCoordinator();
 
   InstrumentCoordinator(const InstrumentCoordinator&) = delete;
@@ -57,6 +65,8 @@ class InstrumentCoordinator {
   ControlActionResult RequestStartCampaign();
   ControlActionResult RequestStopCampaign();
   ControlActionResult RequestSetMode(const ModeChangeRequest& req);
+  ControlActionResult RequestSafetyAck(const SafetyAckRequest& req);
+  ControlActionResult RequestSafetyBypass(const SafetyBypassRequest& req);
 
   // Cleanly stops timers, halts active DAQ run if owned, and releases DAQ lease.
   void Shutdown();
@@ -65,17 +75,26 @@ class InstrumentCoordinator {
   void ScheduleTick(std::chrono::milliseconds delay);
   void OnTick();
 
+  void ScheduleSafetyPoll(std::chrono::milliseconds delay);
+  void OnSafetyPoll();
+  bool EvaluateStationSafetyAndBridge(std::string& active_hazard_out);
+  void TriggerSafetyPreemption(const std::string& reason, bool hard_shutdown);
+
   void ScheduleLeaseRenew();
   void OnLeaseRenew();
 
   void ArmManualAutoRevert(std::uint32_t seconds);
   void CancelManualAutoRevert();
 
+  void ArmMaintenanceBypass(std::uint32_t ttl_seconds, const std::string& reason);
+  void CancelMaintenanceBypass();
+
   void StepBootstrap();
   void StepCalibrating();
   void StepCanaryVerify();
   void StepRunningPhysics();
   void StepPausedExcavating();
+  void StepPausedMoving();
   void StepEmiBackoff();
   void StepRollbackPending();
 
@@ -87,7 +106,7 @@ class InstrumentCoordinator {
                                  const std::string& threshold_sha256,
                                  const std::string& run_type,
                                  std::string& error_out);
-  void PollDqmAndUpdateRegime(DqmStatusDto& dqm_out);
+  void PollDqmAndContext(DqmStatusDto& dqm_out);
   void EmitEvent(const std::string& type,
                  const std::string& severity,
                  const std::string& message,
@@ -98,22 +117,47 @@ class InstrumentCoordinator {
   asio::io_context& io_ctx_;
   asio::strand<asio::io_context::executor_type> strand_;
   asio::steady_timer tick_timer_;
+  asio::steady_timer safety_timer_;
   asio::steady_timer lease_timer_;
   asio::steady_timer manual_revert_timer_;
+  asio::steady_timer bypass_timer_;
 
   CoordinatorOptions options_;
   CampaignConfig config_;
   std::unique_ptr<IDaqServiceClient> daq_client_;
   std::unique_ptr<IDqmServiceClient> dqm_client_;
   std::unique_ptr<ICalibrationRunner> calib_runner_;
+  StationDomainClients domains_;
   IInstrumentServer* server_{nullptr};
 
   CampaignStateMachine fsm_;
+  FeedbackController feedback_;
+  ExtrinsicsSynthesizer extrinsics_synth_;
+  ConditionsBridge conditions_bridge_;
 
   // Strand-owned orchestration state (never touched outside strand_ except copied into snapshot_).
   bool shutting_down_{false};
   bool lease_held_{false};
   std::string lease_id_{};
+  std::string current_run_id_{};
+
+  // Safety & TTL maintenance bypass state.
+  bool maintenance_bypass_active_{false};
+  std::chrono::steady_clock::time_point bypass_deadline_{};
+  std::string maintenance_bypass_reason_{};
+  std::string safety_reason_{};
+  std::uint64_t safety_preemptions_executed_{0};
+
+  // World-state blackboard + context/backfill tracking.
+  DomainSummarySnapshot world_domains_{};
+  AttitudeInput latest_attitude_{};
+  std::optional<RingPositionInput> latest_ring_pos_{};
+  std::string regime_label_{"quiet"};
+  std::string context_origin_tier_{"muon_intrinsic"};
+  bool context_disagreement_{false};
+  std::uint64_t backfill_cursor_{0};
+  std::int64_t active_context_start_utc_ns_{0};
+  FeedbackDecision latest_feedback_{};
 
   // Calibration & canary workflow sub-progress.
   bool calib_capture_running_{false};
@@ -127,6 +171,7 @@ class InstrumentCoordinator {
   double prev_baseline_median_sigma_{0.0};
   bool has_prev_baseline_stats_{false};
 
+  std::uint64_t threshold_epoch_id_{0};
   std::string candidate_threshold_file_{};
   std::string candidate_threshold_sha256_{};
   bool canary_running_{false};
@@ -147,8 +192,6 @@ class InstrumentCoordinator {
   std::string nominal_threshold_file_{};
   std::string nominal_threshold_sha256_{};
 
-  bool runaway_timer_active_{false};
-  std::chrono::steady_clock::time_point runaway_started_{};
   std::chrono::steady_clock::time_point emi_backoff_until_{};
 
   bool manual_auto_revert_armed_{false};

@@ -1,16 +1,17 @@
 openapi: 3.1.0
 info:
   title: Muon Instrument Coordinator Service API
-  version: 0.1.0
-  summary: 7x24 and lab campaign coordinator (muon_instrumentd, ADR-015 & ADR-017).
+  version: 0.2.0
+  summary: Sole 7x24 field and interactive lab system coordinator (muon_instrumentd, ADR-015, ADR-017, ADR-018).
   description: >
-    Orchestrates autonomous calibration, canary verification, TBM microphonics regime policy,
-    and explicit autonomous/manual DAQ control-lease handoff across domain services.
+    Orchestrates 3-region HFSM2 supervision (SafetySupervisor x CampaignLifecycle x OperationalContext),
+    optional multi-domain slow-control safety preemption, ConditionsBridge + ExtrinsicsSynthesizer single-writer
+    persistence to conditions.db, 2-horizon epoch-blanked EWMA/CUSUM feedback, and autonomous/manual lease handoff.
 paths:
   /api/v1/instrument/status:
     get:
       operationId: getInstrumentStatus
-      summary: Current campaign statechart state, regime, active lease, LKG threshold provenance, and alarms
+      summary: Current 3-region statechart state, safety status, context, optional domain world-state, and provenance
       responses:
         '200':
           description: Current instrument status snapshot
@@ -30,7 +31,7 @@ paths:
               schema:
                 type: object
         '409':
-          description: Invalid state transition (RFC 9457 ProblemDetails)
+          description: Invalid state transition or active safety interlock (RFC 9457 ProblemDetails)
           content:
             application/problem+json:
               schema:
@@ -63,10 +64,44 @@ paths:
             application/problem+json:
               schema:
                 type: object
+  /api/v1/instrument/safety/ack:
+    post:
+      operationId: acknowledgeSafetyInterlock
+      summary: Acknowledge and reset a latched SafetySupervisor interlock once the underlying hazard has cleared
+      responses:
+        '200':
+          description: Safety interlock cleared
+          content:
+            application/json:
+              schema:
+                type: object
+        '409':
+          description: Hazard still active (RFC 9457 ProblemDetails)
+          content:
+            application/problem+json:
+              schema:
+                type: object
+  /api/v1/instrument/safety/bypass:
+    post:
+      operationId: setSafetyMaintenanceBypass
+      summary: Arm or cancel a monotonic TTL-bounded maintenance bypass for authorized lab/field servicing
+      responses:
+        '200':
+          description: Maintenance bypass updated
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: Invalid TTL or malformed request (RFC 9457 ProblemDetails)
+          content:
+            application/problem+json:
+              schema:
+                type: object
   /api/v1/instrument/events:
     get:
       operationId: streamInstrumentEvents
-      summary: Server-Sent Events stream of CNCF CloudEvents 1.0 campaign transitions, canary outcomes, and alarms
+      summary: Server-Sent Events stream of CNCF CloudEvents 1.0 campaign transitions, safety preemptions, and alarms
       responses:
         '200':
           description: SSE stream of CloudEvents 1.0
@@ -77,7 +112,7 @@ paths:
   /metrics:
     get:
       operationId: getInstrumentMetrics
-      summary: OpenMetrics 1.0 exposition of campaign state, regime, calibration/canary counters, and lease status
+      summary: OpenMetrics 1.0 exposition of 3-region state, safety preemptions, ConditionsBridge IOVs, and lease status
       responses:
         '200':
           description: OpenMetrics 1.0 text exposition

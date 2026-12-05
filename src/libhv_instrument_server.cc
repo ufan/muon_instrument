@@ -76,12 +76,29 @@ Json StatusToJson(const InstrumentStatusSnapshot& st) {
        {
            {"domain", "instrument"},
            {"instance_id", st.instance_id},
-           {"contract_version", 1},
+           {"machine_id", st.machine_id},
+           {"contract_version", 2},
        }},
       {"campaign_id", st.campaign_id},
       {"mode", st.mode},
+      {"safety",
+       {
+           {"state", std::string(CampaignStateMachine::ToString(st.safety))},
+           {"reason", st.safety_reason},
+           {"maintenance_bypass_active", st.maintenance_bypass_active},
+           {"maintenance_bypass_remaining_s", st.maintenance_bypass_remaining_s},
+           {"maintenance_bypass_reason", st.maintenance_bypass_reason},
+       }},
       {"lifecycle", std::string(CampaignStateMachine::ToString(st.lifecycle))},
       {"regime", std::string(CampaignStateMachine::ToString(st.regime))},
+      {"context",
+       {
+           {"noise_level", std::string(CampaignStateMachine::ToString(st.noise_level))},
+           {"motion_state", std::string(CampaignStateMachine::ToString(st.motion_state))},
+           {"regime_label", st.regime_label},
+           {"origin_tier", st.context_origin_tier},
+           {"disagreement_active", st.context_disagreement},
+       }},
       {"health", st.health},
       {"lease",
        {
@@ -95,10 +112,54 @@ Json StatusToJson(const InstrumentStatusSnapshot& st) {
        }},
       {"thresholds",
        {
+           {"hardware_policy", ToString(st.hardware_threshold_policy)},
+           {"threshold_epoch_id", st.threshold_epoch_id},
            {"active_sha256", st.active_threshold_sha256},
            {"active_file", st.active_threshold_file},
            {"lkg_sha256", st.lkg_threshold_sha256},
            {"lkg_file", st.lkg_threshold_file},
+       }},
+      {"feedback",
+       {
+           {"blanked", st.feedback_blanked},
+           {"ewma_rate_hz", st.feedback_ewma_rate_hz},
+           {"cusum_pos", st.feedback_cusum_pos},
+           {"cusum_neg", st.feedback_cusum_neg},
+           {"slow_drift_flagged", st.feedback_slow_drift_flagged},
+           {"blank_epochs_total", st.feedback_blank_epochs},
+       }},
+      {"conditions_bridge",
+       {
+           {"gas_gain_iovs_written", st.gas_gain_iovs_written},
+           {"attitude_iovs_written", st.attitude_iovs_written},
+           {"extrinsics_iovs_written", st.extrinsics_iovs_written},
+           {"context_iovs_written", st.context_iovs_written},
+       }},
+      {"domains",
+       {
+           {"lv_online", st.domains.lv_online},
+           {"hv_online", st.domains.hv_online},
+           {"gas_online", st.domains.gas_online},
+           {"env_internal_online", st.domains.env_internal_online},
+           {"env_external_online", st.domains.env_external_online},
+           {"vibration_internal_online", st.domains.vibration_internal_online},
+           {"vibration_external_online", st.domains.vibration_external_online},
+           {"pose_online", st.domains.pose_online},
+           {"regimed_online", st.domains.regimed_online},
+           {"box_temp_c", st.domains.box_temp_c},
+           {"box_humidity_rh", st.domains.box_humidity_rh},
+           {"ambient_temp_c", st.domains.ambient_temp_c},
+           {"box_pressure_kpa", st.domains.box_pressure_kpa},
+           {"gas_flow_in_sccm", st.domains.gas_flow_in_sccm},
+           {"mean_mesh_voltage_v", st.domains.mean_mesh_voltage_v},
+           {"vib_internal_vel_mm_s", st.domains.vib_internal_vel_mm_s},
+           {"vib_external_vel_mm_s", st.domains.vib_external_vel_mm_s},
+           {"vib_transmissibility", st.domains.vib_transmissibility},
+           {"vib_shock_detected", st.domains.vib_shock_detected},
+           {"pose_roll_deg", st.domains.pose_roll_deg},
+           {"pose_pitch_deg", st.domains.pose_pitch_deg},
+           {"pose_yaw_deg", st.domains.pose_yaw_deg},
+           {"ring_no", st.domains.has_ring_no ? Json(st.domains.ring_no) : Json(nullptr)},
        }},
       {"last_baseline",
        {
@@ -112,6 +173,7 @@ Json StatusToJson(const InstrumentStatusSnapshot& st) {
            {"canaries_passed", st.canaries_passed},
            {"canaries_failed", st.canaries_failed},
            {"rollbacks_executed", st.rollbacks_executed},
+           {"safety_preemptions_executed", st.safety_preemptions_executed},
            {"hot_strips_masked_runtime", st.hot_strips_masked_runtime},
            {"transitions_total", st.transitions_total},
        }},
@@ -183,6 +245,60 @@ class LibhvInstrumentServer final : public IInstrumentServer {
         return SetProblemResponse(resp, r.status_code, "https://muon.local/problems/mode-error",
                                   "Mode change rejected", r.detail, "/api/v1/instrument/mode",
                                   r.error_code);
+      }
+      return SetJsonResponse(resp, 200, kMediaJson,
+                             Json{{"accepted", true}, {"status", StatusToJson(r.snapshot)}});
+    });
+
+    router_.POST("/api/v1/instrument/safety/ack", [this](HttpRequest* req, HttpResponse* resp) {
+      if (!cb_.safety_ack) {
+        return SetProblemResponse(resp, 503, "https://muon.local/problems/unavailable",
+                                  "Unavailable", "Safety ack callback not bound",
+                                  "/api/v1/instrument/safety/ack", "UNAVAILABLE");
+      }
+      SafetyAckRequest areq{};
+      if (!req->body.empty()) {
+        try {
+          const Json body = Json::parse(req->body);
+          areq.reason = body.value("reason", std::string{});
+        } catch (const std::exception& e) {
+          return SetProblemResponse(resp, 400, "https://muon.local/problems/bad-request",
+                                    "Malformed JSON", e.what(), "/api/v1/instrument/safety/ack",
+                                    "MALFORMED_JSON");
+        }
+      }
+      const auto r = cb_.safety_ack(areq);
+      if (!r.ok) {
+        return SetProblemResponse(resp, r.status_code, "https://muon.local/problems/safety-error",
+                                  "Safety acknowledgment rejected", r.detail,
+                                  "/api/v1/instrument/safety/ack", r.error_code);
+      }
+      return SetJsonResponse(resp, 200, kMediaJson,
+                             Json{{"accepted", true}, {"status", StatusToJson(r.snapshot)}});
+    });
+
+    router_.POST("/api/v1/instrument/safety/bypass", [this](HttpRequest* req, HttpResponse* resp) {
+      if (!cb_.safety_bypass) {
+        return SetProblemResponse(resp, 503, "https://muon.local/problems/unavailable",
+                                  "Unavailable", "Safety bypass callback not bound",
+                                  "/api/v1/instrument/safety/bypass", "UNAVAILABLE");
+      }
+      SafetyBypassRequest breq{};
+      try {
+        const Json body = Json::parse(req->body);
+        const int ttl = body.value("ttl_seconds", 0);
+        breq.ttl_seconds = (ttl > 0) ? static_cast<std::uint32_t>(ttl) : 0U;
+        breq.reason = body.value("reason", std::string{});
+      } catch (const std::exception& e) {
+        return SetProblemResponse(resp, 400, "https://muon.local/problems/bad-request",
+                                  "Malformed JSON", e.what(),
+                                  "/api/v1/instrument/safety/bypass", "MALFORMED_JSON");
+      }
+      const auto r = cb_.safety_bypass(breq);
+      if (!r.ok) {
+        return SetProblemResponse(resp, r.status_code, "https://muon.local/problems/safety-error",
+                                  "Safety bypass rejected", r.detail,
+                                  "/api/v1/instrument/safety/bypass", r.error_code);
       }
       return SetJsonResponse(resp, 200, kMediaJson,
                              Json{{"accepted", true}, {"status", StatusToJson(r.snapshot)}});

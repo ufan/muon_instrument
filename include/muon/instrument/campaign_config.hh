@@ -19,6 +19,12 @@ enum class FirmwareConvention {
   kLabAbsolute,
 };
 
+enum class HardwareThresholdPolicy {
+  kFrozen,
+  kMonitorOnly,
+  kAdaptiveBounded,
+};
+
 enum class RethresholdPolicy {
   kDriftDeadband,
   kMonitorOnly,
@@ -27,6 +33,11 @@ enum class RethresholdPolicy {
 enum class HotStripPolicy {
   kAlertOnly,
   kBoundedMaskOverlay,
+};
+
+enum class MotionPolicy {
+  kRecordWithPoseIov,
+  kPauseRunsWhileMoving,
 };
 
 enum class ThresholdPreset {
@@ -100,6 +111,15 @@ struct MicrophonicsPolicy {
   double backoff_max_mb_per_s{2.0};
 };
 
+struct FeedbackControlPolicy {
+  std::uint32_t fast_window_seconds{10};
+  double slow_ewma_alpha{0.10};
+  double cusum_slack_k{0.50};
+  double cusum_threshold_h{4.00};
+  double hysteresis_clear_ratio{0.50};
+  std::uint32_t settling_blank_seconds{120};
+};
+
 struct ControlLeasePolicy {
   bool manual_auto_revert_enabled{false};
   std::uint32_t manual_auto_revert_seconds{0};
@@ -111,21 +131,26 @@ struct CampaignConfig {
   std::string campaign_name{"default-lab-3sigma"};
   DeploymentProfile deployment_profile{DeploymentProfile::kLabBench};
   FirmwareConvention firmware_convention{FirmwareConvention::kLabAbsolute};
+  HardwareThresholdPolicy hardware_threshold_policy{HardwareThresholdPolicy::kFrozen};
   RethresholdPolicy rethreshold_policy{RethresholdPolicy::kDriftDeadband};
   HotStripPolicy hot_strip_policy{HotStripPolicy::kBoundedMaskOverlay};
+  MotionPolicy motion_policy{MotionPolicy::kRecordWithPoseIov};
   TriggerPolicy trigger{};
   ThresholdPolicy thresholds{};
   BaselineSchedulePolicy baseline_schedule{};
   HealthBudgetPolicy health_budgets{};
   RateBandPolicy rate_bands{};
   MicrophonicsPolicy microphonics{};
+  FeedbackControlPolicy feedback_control{};
   ControlLeasePolicy control_lease{};
 };
 
 [[nodiscard]] const char* ToString(DeploymentProfile v) noexcept;
 [[nodiscard]] const char* ToString(FirmwareConvention v) noexcept;
+[[nodiscard]] const char* ToString(HardwareThresholdPolicy v) noexcept;
 [[nodiscard]] const char* ToString(RethresholdPolicy v) noexcept;
 [[nodiscard]] const char* ToString(HotStripPolicy v) noexcept;
+[[nodiscard]] const char* ToString(MotionPolicy v) noexcept;
 [[nodiscard]] const char* ToString(ThresholdPreset v) noexcept;
 [[nodiscard]] const char* ToString(MicrophonicsMode v) noexcept;
 

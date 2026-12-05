@@ -6,11 +6,12 @@
 #include <string>
 #include <vector>
 
+#include "muon/instrument/campaign_config.hh"
 #include "muon/instrument/campaign_state_machine.hh"
 
 namespace muon::instrument {
 
-// Pure C++17 transport-agnostic outer server interface (ADR-016, ADR-017).
+// Pure C++17 transport-agnostic outer server interface (ADR-016, ADR-017, ADR-018).
 // LibhvInstrumentServer implements this for Buildroot edge; a future GrpcInstrumentServer
 // binds the exact same callbacks on rich Linux servers.
 
@@ -24,19 +25,64 @@ struct InstrumentCloudEvent {
   std::string data_json{"{}"};
 };
 
+struct DomainSummarySnapshot {
+  bool lv_online{false};
+  bool hv_online{false};
+  bool gas_online{false};
+  bool env_internal_online{false};
+  bool env_external_online{false};
+  bool vibration_internal_online{false};
+  bool vibration_external_online{false};
+  bool pose_online{false};
+  bool regimed_online{false};
+
+  double box_temp_c{0.0};
+  double box_humidity_rh{0.0};
+  double ambient_temp_c{0.0};
+  double box_pressure_kpa{0.0};
+  double gas_flow_in_sccm{0.0};
+  double mean_mesh_voltage_v{0.0};
+  bool hv_ramping{false};
+  bool hv_tripped{false};
+  double vib_internal_vel_mm_s{0.0};
+  double vib_external_vel_mm_s{0.0};
+  double vib_transmissibility{0.0};
+  bool vib_shock_detected{false};
+  double pose_roll_deg{0.0};
+  double pose_pitch_deg{0.0};
+  double pose_yaw_deg{0.0};
+  bool pose_tilt_shifted{false};
+  bool has_ring_no{false};
+  std::int64_t ring_no{0};
+};
+
 struct InstrumentStatusSnapshot {
   std::string instance_id{"muon-instrument-01"};
+  std::string machine_id{"default-bench"};
   std::string campaign_id{};
   std::string mode{"autonomous"};  // "autonomous" | "manual" | "idle" | "fault"
+  SafetySupervisorState safety{SafetySupervisorState::kNormal};
   CampaignLifecycleState lifecycle{CampaignLifecycleState::kIdle};
   AcousticRegime regime{AcousticRegime::kQuiet};
+  ContextNoiseLevel noise_level{ContextNoiseLevel::kQuiet};
+  ContextMotionState motion_state{ContextMotionState::kStationary};
+  std::string regime_label{"quiet"};
+  std::string context_origin_tier{"muon_intrinsic"};
+  bool context_disagreement{false};
   std::string health{"ok"};
   bool lease_held{false};
   std::string lease_id{};
   bool manual_auto_revert_armed{false};
   double manual_auto_revert_remaining_s{0.0};
 
-  // Provenance of active & last-known-good thresholds.
+  bool maintenance_bypass_active{false};
+  double maintenance_bypass_remaining_s{0.0};
+  std::string maintenance_bypass_reason{};
+  std::string safety_reason{};
+
+  // Provenance of active & last-known-good thresholds + epoch tracking.
+  HardwareThresholdPolicy hardware_threshold_policy{HardwareThresholdPolicy::kFrozen};
+  std::uint64_t threshold_epoch_id{0};
   std::string active_threshold_sha256{};
   std::string active_threshold_file{};
   std::string lkg_threshold_sha256{};
@@ -45,16 +91,31 @@ struct InstrumentStatusSnapshot {
   std::string last_baseline_sha256{};
   std::string last_error{};
 
+  // Feedback controller & ConditionsBridge telemetry.
+  bool feedback_blanked{false};
+  double feedback_ewma_rate_hz{0.0};
+  double feedback_cusum_pos{0.0};
+  double feedback_cusum_neg{0.0};
+  bool feedback_slow_drift_flagged{false};
+  std::uint64_t feedback_blank_epochs{0};
+  std::uint64_t gas_gain_iovs_written{0};
+  std::uint64_t attitude_iovs_written{0};
+  std::uint64_t extrinsics_iovs_written{0};
+  std::uint64_t context_iovs_written{0};
+
   // Counters & live observability.
   std::uint64_t baselines_completed{0};
   std::uint64_t baselines_deferred_excavating{0};
   std::uint64_t canaries_passed{0};
   std::uint64_t canaries_failed{0};
   std::uint64_t rollbacks_executed{0};
+  std::uint64_t safety_preemptions_executed{0};
   std::uint64_t hot_strips_masked_runtime{0};
   std::uint64_t transitions_total{0};
   double latest_trigger_rate_1s_hz{0.0};
   double latest_trigger_rate_10s_hz{0.0};
+
+  DomainSummarySnapshot domains{};
 };
 
 struct ModeChangeRequest {
@@ -62,6 +123,15 @@ struct ModeChangeRequest {
   std::string reason{};
   bool has_auto_revert_override{false};
   std::uint32_t auto_revert_seconds{0};
+};
+
+struct SafetyBypassRequest {
+  std::uint32_t ttl_seconds{0};
+  std::string reason{};
+};
+
+struct SafetyAckRequest {
+  std::string reason{};
 };
 
 struct ControlActionResult {
@@ -77,6 +147,8 @@ struct InstrumentServerCallbacks {
   std::function<ControlActionResult()> start_campaign;
   std::function<ControlActionResult()> stop_campaign;
   std::function<ControlActionResult(const ModeChangeRequest&)> set_mode;
+  std::function<ControlActionResult(const SafetyAckRequest&)> safety_ack;
+  std::function<ControlActionResult(const SafetyBypassRequest&)> safety_bypass;
   std::function<std::string()> get_openmetrics;
 };
 

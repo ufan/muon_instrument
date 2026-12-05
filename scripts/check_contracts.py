@@ -24,6 +24,8 @@ def main() -> int:
         "/api/v1/instrument/campaign/start",
         "/api/v1/instrument/campaign/stop",
         "/api/v1/instrument/mode",
+        "/api/v1/instrument/safety/ack",
+        "/api/v1/instrument/safety/bypass",
         "/api/v1/instrument/events",
         "/metrics",
     }

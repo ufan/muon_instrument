@@ -14,10 +14,13 @@
 int main() {
   using namespace muon::instrument;
 
-  // instrument:FR-001: Orthogonal HFSM2 v2.12.1 statechart & guaranteed LCA exit chains.
+  // instrument:FR-001: 3-region orthogonal HFSM2 v2.12.1 statechart & guaranteed LCA exit chains.
   CampaignStateMachine fsm;
+  EXPECT_TRUE(fsm.safety() == SafetySupervisorState::kNormal);
   EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kIdle);
   EXPECT_TRUE(fsm.regime() == AcousticRegime::kQuiet);
+  EXPECT_TRUE(fsm.noise_level() == ContextNoiseLevel::kQuiet);
+  EXPECT_TRUE(fsm.motion_state() == ContextMotionState::kStationary);
   EXPECT_TRUE(!fsm.is_autonomous());
   EXPECT_TRUE(!fsm.is_active());
 
@@ -33,13 +36,19 @@ int main() {
   EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kCalibrating);
   EXPECT_TRUE(fsm.is_active());
 
-  // Region 2 (Regime) transitions MUST stay strictly orthogonal to Region 1 (Lifecycle).
+  // Region 3 (OperationalContext: Noise x Motion) transitions stay strictly orthogonal to Lifecycle!
   r = fsm.Handle(CampaignEvent::kRegimeExcavating);
   EXPECT_TRUE(r.accepted);
   EXPECT_TRUE(fsm.regime() == AcousticRegime::kExcavating);
+  EXPECT_TRUE(fsm.noise_level() == ContextNoiseLevel::kElevatedCoherent);
   EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kCalibrating);
   EXPECT_TRUE(r.active_exits_triggered == 0U);
   EXPECT_TRUE(r.autonomous_exits_triggered == 0U);
+
+  r = fsm.Handle(CampaignEvent::kMotionMoving);
+  EXPECT_TRUE(r.accepted);
+  EXPECT_TRUE(fsm.motion_state() == ContextMotionState::kMoving);
+  EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kCalibrating);
 
   r = fsm.Handle(CampaignEvent::kBaselineComplete);
   EXPECT_TRUE(r.accepted);
@@ -54,7 +63,7 @@ int main() {
   EXPECT_TRUE(r.accepted);
   EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kRunningPhysics);
 
-  // Exiting from deep Autonomous::Active::RunningPhysics to ManualHold MUST trigger BOTH
+  // Exiting from deep Autonomous::Active::RunningPhysics to ManualHold triggers BOTH
   // Active::exit() AND Autonomous::exit() via HFSM2 LCA teardown!
   r = fsm.Handle(CampaignEvent::kEnterManualHold);
   EXPECT_TRUE(r.accepted);
@@ -63,31 +72,49 @@ int main() {
   EXPECT_TRUE(!fsm.is_active());
   EXPECT_TRUE(r.active_exits_triggered == 1U);
   EXPECT_TRUE(r.autonomous_exits_triggered == 1U);
-  // Orthogonal regime remains EXCAVATING across lifecycle change!
   EXPECT_TRUE(fsm.regime() == AcousticRegime::kExcavating);
+  EXPECT_TRUE(fsm.motion_state() == ContextMotionState::kMoving);
 
-  // Return to Quiet while in ManualHold.
-  r = fsm.Handle(CampaignEvent::kRegimeQuiet);
+  // Region 1 (SafetySupervisor) preempts even in ManualHold & blocks Autonomous until acked!
+  r = fsm.Handle(CampaignEvent::kSafetyInterlock);
   EXPECT_TRUE(r.accepted);
-  EXPECT_TRUE(fsm.regime() == AcousticRegime::kQuiet);
+  EXPECT_TRUE(fsm.safety() == SafetySupervisorState::kInterlocked);
+  EXPECT_TRUE(fsm.is_safety_tripped());
+  EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kManualHold);
+  // Attempting ResumeAutonomous while interlocked MUST be rejected!
+  EXPECT_TRUE(!fsm.Handle(CampaignEvent::kResumeAutonomous).accepted);
   EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kManualHold);
 
-  // Resume Autonomous -> Bootstrap -> Active -> FatalFault triggers both exits too!
+  // Operator safety ack clears Interlocked -> Normal so Autonomous can resume!
+  r = fsm.Handle(CampaignEvent::kSafetyAckReset);
+  EXPECT_TRUE(r.accepted);
+  EXPECT_TRUE(fsm.safety() == SafetySupervisorState::kNormal);
+  EXPECT_TRUE(!fsm.is_safety_tripped());
+
+  // Return to Quiet & Stationary while in ManualHold.
+  EXPECT_TRUE(fsm.Handle(CampaignEvent::kRegimeQuiet).accepted);
+  EXPECT_TRUE(fsm.Handle(CampaignEvent::kMotionStationary).accepted);
+  EXPECT_TRUE(fsm.regime() == AcousticRegime::kQuiet);
+  EXPECT_TRUE(fsm.motion_state() == ContextMotionState::kStationary);
+
+  // Resume Autonomous -> Bootstrap -> Active -> SafetyShutdown preempts Autonomous -> SafeFault!
   EXPECT_TRUE(fsm.Handle(CampaignEvent::kResumeAutonomous).accepted);
   EXPECT_TRUE(fsm.Handle(CampaignEvent::kBootstrapReady).accepted);
   EXPECT_TRUE(fsm.Handle(CampaignEvent::kBaselineComplete).accepted);
   EXPECT_TRUE(fsm.Handle(CampaignEvent::kCanaryPassed).accepted);
   EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kRunningPhysics);
 
-  r = fsm.Handle(CampaignEvent::kFatalFault);
+  r = fsm.Handle(CampaignEvent::kSafetyShutdown);
   EXPECT_TRUE(r.accepted);
+  EXPECT_TRUE(fsm.safety() == SafetySupervisorState::kSafeShutdown);
   EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kSafeFault);
   EXPECT_TRUE(r.active_exits_triggered == 1U);
   EXPECT_TRUE(r.autonomous_exits_triggered == 1U);
   EXPECT_TRUE(fsm.active_exit_count() == 2U);
   EXPECT_TRUE(fsm.autonomous_exit_count() == 2U);
 
-  EXPECT_TRUE(fsm.Handle(CampaignEvent::kResetFromFault).accepted);
+  EXPECT_TRUE(fsm.Handle(CampaignEvent::kSafetyAckReset).accepted);
+  EXPECT_TRUE(fsm.safety() == SafetySupervisorState::kNormal);
   EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kIdle);
 
   std::cout << "instrument.hfsm2_statechart_test PASS (transitions=" << fsm.transition_count()

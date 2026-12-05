@@ -72,7 +72,6 @@ bool ParseCampaignJson(const Json& j, CampaignConfig& out, std::string& error_ou
     return false;
   }
 
-  // Start from lab_3sigma defaults, then apply profile/preset overrides, then explicit fields.
   CampaignConfig cfg = MakeDefaultLab3SigmaConfig();
 
   if (j.contains("deployment_profile") && j["deployment_profile"].is_string()) {
@@ -109,6 +108,19 @@ bool ParseCampaignJson(const Json& j, CampaignConfig& out, std::string& error_ou
       return false;
     }
   }
+  if (j.contains("hardware_threshold_policy") && j["hardware_threshold_policy"].is_string()) {
+    const std::string v = j["hardware_threshold_policy"].get<std::string>();
+    if (v == "frozen") {
+      cfg.hardware_threshold_policy = HardwareThresholdPolicy::kFrozen;
+    } else if (v == "monitor_only" || v == "safety_guard_only") {
+      cfg.hardware_threshold_policy = HardwareThresholdPolicy::kMonitorOnly;
+    } else if (v == "adaptive_bounded" || v == "drift_trend" || v == "rate_stabilized") {
+      cfg.hardware_threshold_policy = HardwareThresholdPolicy::kAdaptiveBounded;
+    } else {
+      error_out = "unknown hardware_threshold_policy: " + v;
+      return false;
+    }
+  }
   if (j.contains("rethreshold_policy") && j["rethreshold_policy"].is_string()) {
     const std::string v = j["rethreshold_policy"].get<std::string>();
     if (v == "drift_deadband") {
@@ -128,6 +140,17 @@ bool ParseCampaignJson(const Json& j, CampaignConfig& out, std::string& error_ou
       cfg.hot_strip_policy = HotStripPolicy::kBoundedMaskOverlay;
     } else {
       error_out = "unknown hot_strip_policy: " + v;
+      return false;
+    }
+  }
+  if (j.contains("motion_policy") && j["motion_policy"].is_string()) {
+    const std::string v = j["motion_policy"].get<std::string>();
+    if (v == "record_with_pose_iov" || v == "track_continuous_iov") {
+      cfg.motion_policy = MotionPolicy::kRecordWithPoseIov;
+    } else if (v == "pause_runs_while_moving" || v == "split_run_on_move") {
+      cfg.motion_policy = MotionPolicy::kPauseRunsWhileMoving;
+    } else {
+      error_out = "unknown motion_policy: " + v;
       return false;
     }
   }
@@ -241,6 +264,35 @@ bool ParseCampaignJson(const Json& j, CampaignConfig& out, std::string& error_ou
     if (m.contains("backoff_max_mb_per_s")) cfg.microphonics.backoff_max_mb_per_s = m["backoff_max_mb_per_s"].get<double>();
   }
 
+  if (j.contains("feedback_control") && j["feedback_control"].is_object()) {
+    const auto& f = j["feedback_control"];
+    if (f.contains("fast_window_seconds")) {
+      cfg.feedback_control.fast_window_seconds = f["fast_window_seconds"].get<std::uint32_t>();
+    }
+    if (f.contains("slow_ewma_alpha")) {
+      cfg.feedback_control.slow_ewma_alpha = f["slow_ewma_alpha"].get<double>();
+    } else if (f.contains("ewma_alpha")) {
+      cfg.feedback_control.slow_ewma_alpha = f["ewma_alpha"].get<double>();
+    }
+    if (f.contains("cusum_slack_k")) {
+      cfg.feedback_control.cusum_slack_k = f["cusum_slack_k"].get<double>();
+    } else if (f.contains("cusum_slack_sigma")) {
+      cfg.feedback_control.cusum_slack_k = f["cusum_slack_sigma"].get<double>();
+    }
+    if (f.contains("cusum_threshold_h")) {
+      cfg.feedback_control.cusum_threshold_h = f["cusum_threshold_h"].get<double>();
+    } else if (f.contains("cusum_threshold_sigma")) {
+      cfg.feedback_control.cusum_threshold_h = f["cusum_threshold_sigma"].get<double>();
+    }
+    if (f.contains("hysteresis_clear_ratio")) {
+      cfg.feedback_control.hysteresis_clear_ratio = f["hysteresis_clear_ratio"].get<double>();
+    }
+    if (f.contains("settling_blank_seconds")) {
+      cfg.feedback_control.settling_blank_seconds =
+          f["settling_blank_seconds"].get<std::uint32_t>();
+    }
+  }
+
   if (j.contains("control_lease") && j["control_lease"].is_object()) {
     const auto& l = j["control_lease"];
     if (l.contains("manual_auto_revert_enabled")) cfg.control_lease.manual_auto_revert_enabled = l["manual_auto_revert_enabled"].get<bool>();
@@ -281,6 +333,15 @@ const char* ToString(FirmwareConvention v) noexcept {
   return "lab_absolute";
 }
 
+const char* ToString(HardwareThresholdPolicy v) noexcept {
+  switch (v) {
+    case HardwareThresholdPolicy::kFrozen: return "frozen";
+    case HardwareThresholdPolicy::kMonitorOnly: return "safety_guard_only";
+    case HardwareThresholdPolicy::kAdaptiveBounded: return "drift_trend";
+  }
+  return "frozen";
+}
+
 const char* ToString(RethresholdPolicy v) noexcept {
   switch (v) {
     case RethresholdPolicy::kDriftDeadband: return "drift_deadband";
@@ -295,6 +356,14 @@ const char* ToString(HotStripPolicy v) noexcept {
     case HotStripPolicy::kBoundedMaskOverlay: return "bounded_mask_overlay";
   }
   return "bounded_mask_overlay";
+}
+
+const char* ToString(MotionPolicy v) noexcept {
+  switch (v) {
+    case MotionPolicy::kRecordWithPoseIov: return "track_continuous_iov";
+    case MotionPolicy::kPauseRunsWhileMoving: return "split_run_on_move";
+  }
+  return "track_continuous_iov";
 }
 
 const char* ToString(ThresholdPreset v) noexcept {
@@ -321,8 +390,10 @@ CampaignConfig MakeDefaultLab3SigmaConfig() {
   cfg.campaign_name = "lab-3sigma-default";
   cfg.deployment_profile = DeploymentProfile::kLabBench;
   cfg.firmware_convention = FirmwareConvention::kLabAbsolute;
+  cfg.hardware_threshold_policy = HardwareThresholdPolicy::kFrozen;
   cfg.rethreshold_policy = RethresholdPolicy::kDriftDeadband;
   cfg.hot_strip_policy = HotStripPolicy::kBoundedMaskOverlay;
+  cfg.motion_policy = MotionPolicy::kRecordWithPoseIov;
   cfg.trigger = TriggerPolicy{2U, 2U};
   cfg.thresholds.preset = ThresholdPreset::kLab3Sigma;
   cfg.thresholds.k_sigma = 3.0;
@@ -343,6 +414,8 @@ CampaignConfig MakeDefaultFieldTbm4SigmaConfig() {
   cfg.campaign_name = "field-tbm-4sigma-default";
   cfg.deployment_profile = DeploymentProfile::kFieldTbm;
   cfg.firmware_convention = FirmwareConvention::kFieldRelative;
+  cfg.hardware_threshold_policy = HardwareThresholdPolicy::kFrozen;
+  cfg.motion_policy = MotionPolicy::kRecordWithPoseIov;
   cfg.trigger = TriggerPolicy{2U, 3U};
   cfg.thresholds.preset = ThresholdPreset::kFieldTbm4Sigma;
   cfg.thresholds.k_sigma = 4.0;
@@ -366,8 +439,10 @@ std::string SerializeCampaignConfigToJson(const CampaignConfig& cfg) {
       {"campaign_name", cfg.campaign_name},
       {"deployment_profile", ToString(cfg.deployment_profile)},
       {"firmware_convention", ToString(cfg.firmware_convention)},
+      {"hardware_threshold_policy", ToString(cfg.hardware_threshold_policy)},
       {"rethreshold_policy", ToString(cfg.rethreshold_policy)},
       {"hot_strip_policy", ToString(cfg.hot_strip_policy)},
+      {"motion_policy", ToString(cfg.motion_policy)},
       {"trigger",
        {
            {"fired_strips", cfg.trigger.fired_strips},
@@ -420,6 +495,13 @@ std::string SerializeCampaignConfigToJson(const CampaignConfig& cfg) {
            {"quiet_exit_seconds", cfg.microphonics.quiet_exit_seconds},
            {"excavating_k_sigma", cfg.microphonics.excavating_k_sigma},
            {"backoff_max_mb_per_s", cfg.microphonics.backoff_max_mb_per_s},
+       }},
+      {"feedback_control",
+       {
+           {"ewma_alpha", cfg.feedback_control.slow_ewma_alpha},
+           {"cusum_slack_sigma", cfg.feedback_control.cusum_slack_k},
+           {"cusum_threshold_sigma", cfg.feedback_control.cusum_threshold_h},
+           {"settling_blank_seconds", cfg.feedback_control.settling_blank_seconds},
        }},
       {"control_lease",
        {

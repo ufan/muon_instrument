@@ -1,0 +1,200 @@
+#include "muon/instrument/station_topology.hh"
+
+#include <string>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#pragma GCC diagnostic ignored "-Wshadow"
+#endif
+#include <toml.hpp>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+namespace muon::instrument {
+
+namespace {
+
+bool ParseSlotNode(const toml::node* node,
+                   const std::string& name,
+                   DomainEndpointSlot& slot,
+                   std::string& error_out) {
+  if (node == nullptr) {
+    return true;
+  }
+  if (const auto* s = node->as_string()) {
+    DomainPresence p = DomainPresence::kDisabled;
+    if (!ParseDomainPresence(s->get(), p)) {
+      error_out = "invalid presence string for domain '" + name + "': " + s->get();
+      return false;
+    }
+    slot.presence = p;
+    return true;
+  }
+  const auto* tbl = node->as_table();
+  if (tbl == nullptr) {
+    error_out = "domain entry '" + name + "' must be a table or presence string";
+    return false;
+  }
+  if (const auto* ps = (*tbl)["presence"].as_string()) {
+    DomainPresence p = DomainPresence::kDisabled;
+    if (!ParseDomainPresence(ps->get(), p)) {
+      error_out = "invalid presence for domain '" + name + "': " + ps->get();
+      return false;
+    }
+    slot.presence = p;
+  } else if (const auto* en = (*tbl)["enabled"].as_boolean()) {
+    slot.presence = en->get() ? DomainPresence::kOptional : DomainPresence::kDisabled;
+  }
+  if (const auto* u = (*tbl)["url"].as_string()) {
+    slot.url = u->get();
+  }
+  return true;
+}
+
+double ReadDoubleOr(const toml::table& tbl, std::string_view key, double fallback) {
+  if (const auto* f = tbl[key].as_floating_point()) {
+    return f->get();
+  }
+  if (const auto* i = tbl[key].as_integer()) {
+    return static_cast<double>(i->get());
+  }
+  return fallback;
+}
+
+}  // namespace
+
+const char* ToString(DomainPresence p) noexcept {
+  switch (p) {
+    case DomainPresence::kDisabled: return "disabled";
+    case DomainPresence::kOptional: return "optional";
+    case DomainPresence::kRequired: return "required";
+  }
+  return "disabled";
+}
+
+bool ParseDomainPresence(std::string_view s, DomainPresence& out) noexcept {
+  if (s == "disabled" || s == "off" || s == "none") {
+    out = DomainPresence::kDisabled;
+    return true;
+  }
+  if (s == "optional") {
+    out = DomainPresence::kOptional;
+    return true;
+  }
+  if (s == "required") {
+    out = DomainPresence::kRequired;
+    return true;
+  }
+  return false;
+}
+
+bool LoadStationTopologyFromTomlFile(const std::string& path,
+                                     StationTopology& out,
+                                     std::string& error_out) {
+  try {
+    const toml::table root = toml::parse_file(path);
+    StationTopology topo{};
+
+    if (const auto* sv = root["schema_version"].as_integer()) {
+      topo.schema_version = static_cast<int>(sv->get());
+    }
+    if (const auto* mid = root["machine_id"].as_string()) {
+      topo.machine_id = mid->get();
+    }
+    if (const auto* sid = root["site_origin_id"].as_string()) {
+      topo.site.site_origin_id = sid->get();
+    }
+
+    if (const auto* site_tbl = root["site"].as_table()) {
+      if (const auto* sid = (*site_tbl)["site_origin_id"].as_string()) {
+        topo.site.site_origin_id = sid->get();
+      }
+      if (const auto* ge = (*site_tbl)["geometry_epoch_id"].as_integer()) {
+        topo.site.geometry_epoch_id = static_cast<std::uint32_t>(ge->get());
+      }
+      topo.site.origin_lat_deg = ReadDoubleOr(*site_tbl, "origin_lat_deg", topo.site.origin_lat_deg);
+      topo.site.origin_lon_deg = ReadDoubleOr(*site_tbl, "origin_lon_deg", topo.site.origin_lon_deg);
+      topo.site.origin_height_m =
+          ReadDoubleOr(*site_tbl, "origin_height_m", topo.site.origin_height_m);
+      topo.site.ring_pitch_m = ReadDoubleOr(*site_tbl, "ring_pitch_m", topo.site.ring_pitch_m);
+      topo.site.lever_arm_x_m = ReadDoubleOr(*site_tbl, "lever_arm_x_m", 0.0);
+      topo.site.lever_arm_y_m = ReadDoubleOr(*site_tbl, "lever_arm_y_m", 0.0);
+      topo.site.lever_arm_z_m = ReadDoubleOr(*site_tbl, "lever_arm_z_m", 0.0);
+      topo.site.static_x_m = ReadDoubleOr(*site_tbl, "static_x_m", 0.0);
+      topo.site.static_y_m = ReadDoubleOr(*site_tbl, "static_y_m", 0.0);
+      topo.site.static_z_m = ReadDoubleOr(*site_tbl, "static_z_m", 0.0);
+      topo.site.static_yaw_deg = ReadDoubleOr(*site_tbl, "static_yaw_deg", 0.0);
+
+      if (const auto* wps = (*site_tbl)["tunnel_waypoints"].as_array()) {
+        for (const auto& elem : *wps) {
+          if (const auto* wt = elem.as_table()) {
+            TunnelAlignmentWaypoint wp{};
+            wp.chainage_m = ReadDoubleOr(*wt, "chainage_m", 0.0);
+            if (const auto* rn = (*wt)["ring_no"].as_integer()) {
+              wp.ring_no = rn->get();
+            }
+            wp.x_m = ReadDoubleOr(*wt, "x_m", 0.0);
+            wp.y_m = ReadDoubleOr(*wt, "y_m", 0.0);
+            wp.z_m = ReadDoubleOr(*wt, "z_m", 0.0);
+            wp.azimuth_deg = ReadDoubleOr(*wt, "azimuth_deg", 0.0);
+            wp.grade_deg = ReadDoubleOr(*wt, "grade_deg", 0.0);
+            topo.site.tunnel_waypoints.push_back(wp);
+          }
+        }
+      }
+    }
+
+    const toml::table* doms = root["domains"].as_table();
+    const toml::table& lookup = (doms != nullptr) ? *doms : root;
+
+    auto parse_key = [&](const char* key, DomainEndpointSlot& dst) -> bool {
+      return ParseSlotNode(lookup.get(key), key, dst, error_out);
+    };
+
+    if (!parse_key("daq", topo.daq)) return false;
+    if (!parse_key("dqm", topo.dqm)) return false;
+    if (!parse_key("regimed", topo.regimed)) return false;
+    if (!parse_key("lv", topo.lv)) return false;
+    if (!parse_key("hv", topo.hv)) return false;
+    if (!parse_key("gas", topo.gas)) return false;
+    if (!parse_key("env_internal", topo.env_internal)) return false;
+    if (!parse_key("env/internal", topo.env_internal)) return false;
+    if (!parse_key("env_external", topo.env_external)) return false;
+    if (!parse_key("env/external", topo.env_external)) return false;
+    if (!parse_key("vibration_internal", topo.vibration_internal)) return false;
+    if (!parse_key("vibration/internal", topo.vibration_internal)) return false;
+    if (!parse_key("vibration_external", topo.vibration_external)) return false;
+    if (!parse_key("vibration/external", topo.vibration_external)) return false;
+    if (!parse_key("pose", topo.pose)) return false;
+
+    // Support nested tables [domains.env.internal] / [domains.vibration.internal] as well.
+    if (const auto* env_tbl = lookup["env"].as_table()) {
+      if (!ParseSlotNode(env_tbl->get("internal"), "env.internal", topo.env_internal, error_out)) {
+        return false;
+      }
+      if (!ParseSlotNode(env_tbl->get("external"), "env.external", topo.env_external, error_out)) {
+        return false;
+      }
+    }
+    if (const auto* vib_tbl = lookup["vibration"].as_table()) {
+      if (!ParseSlotNode(vib_tbl->get("internal"), "vibration.internal", topo.vibration_internal,
+                         error_out)) {
+        return false;
+      }
+      if (!ParseSlotNode(vib_tbl->get("external"), "vibration.external", topo.vibration_external,
+                         error_out)) {
+        return false;
+      }
+    }
+
+    out = std::move(topo);
+    return true;
+  } catch (const std::exception& e) {
+    error_out = std::string("failed to parse station_topology.toml: ") + e.what();
+    return false;
+  }
+}
+
+}  // namespace muon::instrument

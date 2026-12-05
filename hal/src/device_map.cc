@@ -1,0 +1,319 @@
+#include "muon/hal/device_map.hh"
+
+#include <set>
+#include <string>
+#include <utility>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#pragma GCC diagnostic ignored "-Wshadow"
+#endif
+#include <json.hpp>
+#include <toml.hpp>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+namespace muon::hal {
+
+namespace {
+
+using Json = nlohmann::json;
+
+bool HasValidBusScheme(std::string_view uri) {
+  constexpr std::string_view kSchemes[] = {
+      "rtu://",
+      "rtu-tcp://",
+      "tcp://",
+      "sim://",
+      "replay://",
+  };
+  for (const auto scheme : kSchemes) {
+    if (uri.size() > scheme.size() && uri.substr(0, scheme.size()) == scheme) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool HasTcpScheme(std::string_view uri) {
+  constexpr std::string_view kTcp = "tcp://";
+  return uri.size() > kTcp.size() && uri.substr(0, kTcp.size()) == kTcp;
+}
+
+Json TomlNodeToJson(const toml::node& node);
+
+Json TomlTableToJson(const toml::table& tbl) {
+  Json obj = Json::object();
+  for (const auto& [k, v] : tbl) {
+    obj[std::string(k.str())] = TomlNodeToJson(v);
+  }
+  return obj;
+}
+
+Json TomlArrayToJson(const toml::array& arr) {
+  Json out = Json::array();
+  for (const auto& elem : arr) {
+    out.push_back(TomlNodeToJson(elem));
+  }
+  return out;
+}
+
+Json TomlNodeToJson(const toml::node& node) {
+  if (const auto* tbl = node.as_table()) {
+    return TomlTableToJson(*tbl);
+  }
+  if (const auto* arr = node.as_array()) {
+    return TomlArrayToJson(*arr);
+  }
+  if (const auto* s = node.as_string()) {
+    return Json(s->get());
+  }
+  if (const auto* i = node.as_integer()) {
+    return Json(static_cast<std::int64_t>(i->get()));
+  }
+  if (const auto* f = node.as_floating_point()) {
+    return Json(f->get());
+  }
+  if (const auto* b = node.as_boolean()) {
+    return Json(b->get());
+  }
+  return Json(nullptr);
+}
+
+bool ParseDeviceMapJson(const Json& j, DeviceMap& out, std::string& error_out) {
+  if (!j.is_object()) {
+    error_out = "device_map root must be an object";
+    return false;
+  }
+
+  DeviceMap parsed{};
+  if (!j.contains("schema_version") || !j["schema_version"].is_number_integer()) {
+    error_out = "device_map missing integer schema_version";
+    return false;
+  }
+  parsed.schema_version = j["schema_version"].get<int>();
+  if (parsed.schema_version != 1) {
+    error_out = "unsupported device_map schema_version: " + std::to_string(parsed.schema_version);
+    return false;
+  }
+
+  if (!j.contains("machine_id") || !j["machine_id"].is_string()) {
+    error_out = "device_map missing string machine_id";
+    return false;
+  }
+  parsed.machine_id = j["machine_id"].get<std::string>();
+  if (parsed.machine_id.empty()) {
+    error_out = "device_map machine_id must be non-empty";
+    return false;
+  }
+
+  if (!j.contains("buses") || !j["buses"].is_object() || j["buses"].empty()) {
+    error_out = "device_map must contain at least one bus in buses";
+    return false;
+  }
+  for (auto it = j["buses"].begin(); it != j["buses"].end(); ++it) {
+    const std::string& bus_id = it.key();
+    const Json& bj = it.value();
+    if (bus_id.empty() || !bj.is_object()) {
+      error_out = "invalid bus definition for '" + bus_id + "'";
+      return false;
+    }
+    BusConfig bc{};
+    bc.bus_id = bus_id;
+    if (!bj.contains("uri") || !bj["uri"].is_string()) {
+      error_out = "bus '" + bus_id + "' missing string uri";
+      return false;
+    }
+    bc.uri = bj["uri"].get<std::string>();
+    if (!HasValidBusScheme(bc.uri)) {
+      error_out = "bus '" + bus_id + "' has unsupported uri scheme: " + bc.uri;
+      return false;
+    }
+    if (bj.contains("shared")) {
+      if (!bj["shared"].is_boolean()) {
+        error_out = "bus '" + bus_id + "' shared must be boolean";
+        return false;
+      }
+      bc.shared = bj["shared"].get<bool>();
+    }
+    if (bj.contains("mux_listen_uri")) {
+      if (!bj["mux_listen_uri"].is_string()) {
+        error_out = "bus '" + bus_id + "' mux_listen_uri must be string";
+        return false;
+      }
+      bc.mux_listen_uri = bj["mux_listen_uri"].get<std::string>();
+      if (!bc.mux_listen_uri.empty() && !HasTcpScheme(bc.mux_listen_uri)) {
+        error_out = "bus '" + bus_id + "' mux_listen_uri must use tcp:// scheme";
+        return false;
+      }
+    }
+    if (bj.contains("command_delay_ms")) {
+      if (!bj["command_delay_ms"].is_number_integer()) {
+        error_out = "bus '" + bus_id + "' command_delay_ms must be integer";
+        return false;
+      }
+      bc.command_delay_ms = bj["command_delay_ms"].get<int>();
+      if (bc.command_delay_ms < 0 || bc.command_delay_ms > 5000) {
+        error_out = "bus '" + bus_id + "' command_delay_ms out of [0, 5000]";
+        return false;
+      }
+    }
+    if (bj.contains("timeout_ms")) {
+      if (!bj["timeout_ms"].is_number_integer()) {
+        error_out = "bus '" + bus_id + "' timeout_ms must be integer";
+        return false;
+      }
+      bc.timeout_ms = bj["timeout_ms"].get<int>();
+      if (bc.timeout_ms < 20 || bc.timeout_ms > 10000) {
+        error_out = "bus '" + bus_id + "' timeout_ms out of [20, 10000]";
+        return false;
+      }
+    }
+    parsed.buses.emplace(bus_id, std::move(bc));
+  }
+
+  if (!j.contains("devices") || !j["devices"].is_array()) {
+    error_out = "device_map missing devices array";
+    return false;
+  }
+
+  std::set<std::string> seen_components;
+  std::set<std::pair<std::string, std::uint8_t>> seen_bus_units;
+  for (const auto& dj : j["devices"]) {
+    if (!dj.is_object()) {
+      error_out = "device entry must be an object";
+      return false;
+    }
+    for (const char* req_key :
+         {"component_id", "domain_instance", "bus_id", "unit_id", "driver_model"}) {
+      if (!dj.contains(req_key)) {
+        error_out = std::string("device entry missing required field: ") + req_key;
+        return false;
+      }
+    }
+    DeviceBinding db{};
+    db.component_id = dj["component_id"].get<std::string>();
+    db.domain_instance = dj["domain_instance"].get<std::string>();
+    db.bus_id = dj["bus_id"].get<std::string>();
+    const int uid = dj["unit_id"].get<int>();
+    db.driver_model = dj["driver_model"].get<std::string>();
+
+    if (db.component_id.empty() || db.domain_instance.empty() || db.bus_id.empty() ||
+        db.driver_model.empty()) {
+      error_out = "device entry string fields must be non-empty";
+      return false;
+    }
+    if (uid < 1 || uid > 247) {
+      error_out = "device '" + db.component_id + "' unit_id out of [1, 247]";
+      return false;
+    }
+    db.unit_id = static_cast<std::uint8_t>(uid);
+
+    if (parsed.buses.find(db.bus_id) == parsed.buses.end()) {
+      error_out = "device '" + db.component_id + "' references unknown bus_id '" + db.bus_id + "'";
+      return false;
+    }
+    if (!seen_components.insert(db.component_id).second) {
+      error_out = "duplicate component_id '" + db.component_id + "'";
+      return false;
+    }
+    if (!seen_bus_units.insert({db.bus_id, db.unit_id}).second) {
+      error_out = "duplicate unit_id " + std::to_string(uid) + " on bus '" + db.bus_id + "'";
+      return false;
+    }
+    parsed.devices.push_back(std::move(db));
+  }
+
+  out = std::move(parsed);
+  return true;
+}
+
+}  // namespace
+
+const BusConfig* DeviceMap::FindBus(std::string_view bus_id) const noexcept {
+  const auto it = buses.find(std::string(bus_id));
+  if (it == buses.end()) {
+    return nullptr;
+  }
+  return &it->second;
+}
+
+std::vector<DeviceBinding> DeviceMap::DevicesForDomain(std::string_view domain_instance) const {
+  std::vector<DeviceBinding> result;
+  for (const auto& dev : devices) {
+    if (dev.domain_instance == domain_instance) {
+      result.push_back(dev);
+    }
+  }
+  return result;
+}
+
+const DeviceBinding* DeviceMap::FindComponent(std::string_view component_id) const noexcept {
+  for (const auto& dev : devices) {
+    if (dev.component_id == component_id) {
+      return &dev;
+    }
+  }
+  return nullptr;
+}
+
+bool LoadDeviceMapFromTomlFile(const std::string& path, DeviceMap& out, std::string& error_out) {
+  try {
+    const toml::table tbl = toml::parse_file(path);
+    return ParseDeviceMapJson(TomlTableToJson(tbl), out, error_out);
+  } catch (const std::exception& e) {
+    error_out = std::string("failed to parse TOML device_map: ") + e.what();
+    return false;
+  }
+}
+
+bool LoadDeviceMapFromJsonString(std::string_view json_text,
+                                 DeviceMap& out,
+                                 std::string& error_out) {
+  try {
+    const Json j = Json::parse(json_text.begin(), json_text.end());
+    return ParseDeviceMapJson(j, out, error_out);
+  } catch (const std::exception& e) {
+    error_out = std::string("failed to parse JSON device_map: ") + e.what();
+    return false;
+  }
+}
+
+std::string SerializeDeviceMapToJson(const DeviceMap& map) {
+  Json buses_obj = Json::object();
+  for (const auto& [id, b] : map.buses) {
+    Json bj = {
+        {"uri", b.uri},
+        {"shared", b.shared},
+        {"command_delay_ms", b.command_delay_ms},
+        {"timeout_ms", b.timeout_ms},
+    };
+    if (!b.mux_listen_uri.empty()) {
+      bj["mux_listen_uri"] = b.mux_listen_uri;
+    }
+    buses_obj[id] = std::move(bj);
+  }
+
+  Json devs_arr = Json::array();
+  for (const auto& d : map.devices) {
+    devs_arr.push_back(Json{
+        {"component_id", d.component_id},
+        {"domain_instance", d.domain_instance},
+        {"bus_id", d.bus_id},
+        {"unit_id", d.unit_id},
+        {"driver_model", d.driver_model},
+    });
+  }
+
+  const Json root = {
+      {"schema_version", map.schema_version},
+      {"machine_id", map.machine_id},
+      {"buses", std::move(buses_obj)},
+      {"devices", std::move(devs_arr)},
+  };
+  return root.dump(2);
+}
+
+}  // namespace muon::hal

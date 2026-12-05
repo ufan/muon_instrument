@@ -281,6 +281,7 @@ void RunDeterministicScenarios() {
   auto env = std::make_shared<FakeEnvState>();
 
   CampaignConfig cfg = MakeDefaultLab3SigmaConfig();
+  cfg.hardware_threshold_policy = HardwareThresholdPolicy::kAdaptiveBounded;
   cfg.baseline_schedule.duration_seconds = 1U;
   cfg.baseline_schedule.interval_seconds = 2U;
   cfg.baseline_schedule.max_deferral_seconds = 30U;
@@ -399,6 +400,269 @@ void RunDeterministicScenarios() {
   io_ctx.stop();
   io_thread.join();
   std::cout << "  [PASS] deterministic coordinator scenarios (FR-002..FR-005)\n";
+}
+
+class FakeHvClient final : public IHvDomainClient {
+ public:
+  explicit FakeHvClient(std::shared_ptr<FakeEnvState> st) : st_(std::move(st)) {}
+  HvStatusDto GetStatus() override {
+    std::lock_guard<std::mutex> lk(mu_);
+    HvStatusDto d{};
+    d.ok = true;
+    d.health = tripped_ ? "fault" : "ok";
+    d.observed_utc_ns = 1781409600000000000LL;
+    d.channels.push_back(HvChannelDto{"mesh_top", "mesh", ramping_ ? "ramping_down" : "on", 880.0,
+                                      mesh_v_, 12.0, tripped_});
+    d.channels.push_back(HvChannelDto{"drift", "drift", "on", 980.0, 980.0, 5.0, false});
+    return d;
+  }
+  DomainSafetyActionDto SafeStandby(const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++safe_standby_calls;
+    ramping_ = true;
+    return {true, 200, ""};
+  }
+  DomainSafetyActionDto Abort(const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++abort_calls;
+    mesh_v_ = 0.0;
+    return {true, 200, ""};
+  }
+  DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl, const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    last_bypass_ttl = ttl;
+    return {true, 200, ""};
+  }
+
+  std::mutex mu_;
+  std::shared_ptr<FakeEnvState> st_;
+  double mesh_v_{880.0};
+  bool ramping_{false};
+  bool tripped_{false};
+  int safe_standby_calls{0};
+  int abort_calls{0};
+  std::uint32_t last_bypass_ttl{0};
+};
+
+class FakeEnvInternalClient final : public IEnvDomainClient {
+ public:
+  EnvStatusDto GetStatus() override {
+    std::lock_guard<std::mutex> lk(mu);
+    EnvStatusDto d{};
+    d.ok = true;
+    d.health = "ok";
+    d.observed_utc_ns = observed_ns;
+    d.zone = "internal";
+    d.temperature_c = temp_c;
+    d.humidity_rh = rh;
+    d.dewpoint_c = dewpoint_c;
+    return d;
+  }
+  std::mutex mu;
+  std::int64_t observed_ns{1781409600000000000LL};
+  double temp_c{26.0};
+  double rh{42.0};
+  double dewpoint_c{12.0};
+};
+
+class FakePoseClient final : public IPoseDomainClient {
+ public:
+  PoseStatusDto GetStatus() override {
+    std::lock_guard<std::mutex> lk(mu);
+    PoseStatusDto d{};
+    d.ok = true;
+    d.health = "ok";
+    d.observed_utc_ns = 1781409600000000000LL;
+    d.roll_deg = roll_deg;
+    d.pitch_deg = pitch_deg;
+    d.yaw_deg = yaw_deg;
+    return d;
+  }
+  DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t, const std::string&) override {
+    return {true, 200, ""};
+  }
+  std::mutex mu;
+  double roll_deg{0.4};
+  double pitch_deg{-1.2};
+  double yaw_deg{15.0};
+};
+
+class FakeContextClient final : public IContextServiceClient {
+ public:
+  ContextStateDto GetContextState() override {
+    std::lock_guard<std::mutex> lk(mu);
+    return state;
+  }
+  ContextBackfillBatchDto PollBackfill(std::uint64_t since) override {
+    std::lock_guard<std::mutex> lk(mu);
+    ContextBackfillBatchDto out{};
+    out.ok = true;
+    if (since < backfill_cursor) {
+      out.next_cursor = backfill_cursor;
+      out.context_intervals = backfill_ctx;
+      out.ring_intervals = backfill_rings;
+    } else {
+      out.next_cursor = since;
+    }
+    return out;
+  }
+  std::mutex mu;
+  ContextStateDto state{true, "", 1781409600000000000LL, ContextNoiseLevel::kQuiet,
+                        ContextMotionState::kStationary, "tbm_stopped", 0.95, "official_log",
+                        false, true, 1368, true, 2052.0};
+  std::uint64_t backfill_cursor{0};
+  std::vector<ContextIntervalBridgeRecord> backfill_ctx{};
+  std::vector<RingPositionInput> backfill_rings{};
+};
+
+void RunV2SafetyBridgeAndFrozenPolicyScenarios() {
+  // Covers ADR-018:
+  //   1. Default `frozen` FPGA threshold policy (0x0F updates PedestalCalibration while keeping
+  //      threshold_epoch_id == 1 & active_threshold_sha256 frozen!)
+  //   2. 24/7 SafetySupervisor preemption in ManualHold + TTL maintenance_bypass + SafetyAck
+  //   3. Single-writer ConditionsBridge + ExtrinsicsSynthesizer (GasGainEnv, Attitude,
+  //      StationExtrinsics rev 1 + delayed TBM ring rev 2 backfill into conditions.db!)
+  auto env = std::make_shared<FakeEnvState>();
+  auto* hv_raw = new FakeHvClient(env);
+  auto* envi_raw = new FakeEnvInternalClient();
+  auto* pose_raw = new FakePoseClient();
+  auto* ctx_raw = new FakeContextClient();
+
+  StationDomainClients doms{};
+  doms.hv.reset(hv_raw);
+  doms.env_internal.reset(envi_raw);
+  doms.pose.reset(pose_raw);
+  doms.context.reset(ctx_raw);
+
+  CampaignConfig cfg = MakeDefaultLab3SigmaConfig();  // Default hardware_threshold_policy == kFrozen!
+  EXPECT_TRUE(cfg.hardware_threshold_policy == HardwareThresholdPolicy::kFrozen);
+  cfg.baseline_schedule.duration_seconds = 1U;
+  cfg.baseline_schedule.interval_seconds = 1U;
+  cfg.rate_bands.canary_duration_seconds = 1U;
+  cfg.feedback_control.settling_blank_seconds = 2U;
+
+  const std::string cond_dir = "/tmp/muon_inst_v2_cond_" + std::to_string(::getpid());
+  CoordinatorOptions opts{};
+  opts.campaign_id = "camp-v2-test";
+  opts.work_dir = "/tmp/muon_inst_v2_work_" + std::to_string(::getpid());
+  opts.conditions_db_dir = cond_dir;
+  opts.poll_interval_ms = 50U;
+  opts.safety_poll_interval_ms = 50U;
+  opts.baseline_poll_step_ms = 50U;
+  opts.canary_poll_step_ms = 50U;
+  opts.topology.machine_id = "shentie-device-3";
+  opts.topology.site.site_origin_id = "shentie-line-1";
+  opts.topology.site.lever_arm_z_m = 1.25;
+
+  asio::io_context io_ctx;
+  auto guard = asio::make_work_guard(io_ctx);
+  RecordingServer rec_server;
+
+  InstrumentCoordinator coord(io_ctx, opts, cfg, std::make_unique<FakeDaqClient>(env),
+                              std::make_unique<FakeDqmClient>(env),
+                              std::make_unique<FakeCalibRunner>(env), &rec_server,
+                              std::move(doms));
+
+  std::thread io_thread([&io_ctx]() { io_ctx.run(); });
+
+  // 1. Start campaign -> reaches RunningPhysics with threshold_epoch_id == 1; then a 2nd 0x0F
+  //    baseline runs with huge drift, yet `frozen` policy keeps threshold_epoch_id == 1 & th-sha-1!
+  EXPECT_TRUE(coord.RequestStartCampaign().ok);
+  EXPECT_TRUE(WaitUntil(
+      [&]() { return coord.SnapshotStatus().lifecycle == CampaignLifecycleState::kRunningPhysics; },
+      6000));
+  {
+    std::lock_guard<std::mutex> lk(env->mu);
+    env->next_median_mean = 11500.0;  // Large pedestal shift!
+  }
+  EXPECT_TRUE(WaitUntil([&]() { return coord.SnapshotStatus().baselines_completed >= 2U; }, 6000));
+  auto st = coord.SnapshotStatus();
+  EXPECT_TRUE(st.threshold_epoch_id == 1U);
+  EXPECT_TRUE(st.active_threshold_sha256 == "th-sha-1");
+  EXPECT_TRUE(st.gas_gain_iovs_written >= 1U);
+  EXPECT_TRUE(st.attitude_iovs_written >= 1U);
+  EXPECT_TRUE(st.extrinsics_iovs_written >= 1U);
+
+  // 2. Inject 24h delayed TBM Ring 1369 backfill -> ConditionsBridge writes rev 2 extrinsics & context!
+  {
+    std::lock_guard<std::mutex> lk(ctx_raw->mu);
+    ContextIntervalBridgeRecord ci{};
+    ci.campaign_id = "camp-v2-test";
+    ci.revision = 2;
+    ci.noise_level = "elevated_coherent";
+    ci.motion_state = "moving";
+    ci.regime_label = "tbm_excavating";
+    ci.origin_tier = "official_log";
+    ci.start_utc_ns = 1781323200000000000LL;
+    ci.end_utc_ns = 1781325000000000000LL;
+    ctx_raw->backfill_ctx.push_back(ci);
+
+    RingPositionInput rp{};
+    rp.valid = true;
+    rp.ring_no = 1369;
+    rp.has_chainage_m = true;
+    rp.chainage_m = 2053.5;
+    rp.revision = 2;
+    rp.valid_from_utc_ns = 1781323200000000000LL;
+    rp.valid_to_utc_ns = 1781325000000000000LL;
+    ctx_raw->backfill_rings.push_back(rp);
+    ctx_raw->backfill_cursor = 1U;
+  }
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        const auto s = coord.SnapshotStatus();
+        return s.context_iovs_written >= 1U && s.extrinsics_iovs_written >= 2U;
+      },
+      3000));
+
+  // 3. Switch to ManualHold -> trigger condensation risk in env/internal -> SafetySupervisor
+  //    MUST still fire lease-exempt hv.SafeStandby() even in ManualHold!
+  ModeChangeRequest mreq{};
+  mreq.mode = "manual";
+  mreq.reason = "bench_test";
+  EXPECT_TRUE(coord.RequestSetMode(mreq).ok);
+  {
+    std::lock_guard<std::mutex> lk(envi_raw->mu);
+    envi_raw->rh = 92.0;
+    envi_raw->dewpoint_c = 25.2;  // T - T_dew = 0.8 C < 2.0 C -> condensation interlock!
+  }
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        const auto s = coord.SnapshotStatus();
+        return s.safety == SafetySupervisorState::kInterlocked &&
+               s.safety_preemptions_executed >= 1U;
+      },
+      3000));
+  {
+    std::lock_guard<std::mutex> lk(hv_raw->mu_);
+    EXPECT_TRUE(hv_raw->safe_standby_calls >= 1);
+  }
+  // SafetyAck MUST fail with 409 while hazard is still active and un-bypassed!
+  EXPECT_TRUE(!coord.RequestSafetyAck({"premature_ack"}).ok);
+
+  // Arm a 1-second TTL maintenance_bypass -> allows SafetyAck, then when TTL expires while hazard
+  // is still present, SafetySupervisor automatically re-interlocks!
+  EXPECT_TRUE(coord.RequestSafetyBypass({1U, "sensor_drying_test"}).ok);
+  EXPECT_TRUE(coord.RequestSafetyAck({"bypassed_ack"}).ok);
+  EXPECT_TRUE(coord.SnapshotStatus().safety == SafetySupervisorState::kNormal);
+  EXPECT_TRUE(WaitUntil(
+      [&]() { return coord.SnapshotStatus().safety == SafetySupervisorState::kInterlocked; },
+      3000));
+
+  // Clear condensation hazard -> SafetyAck succeeds cleanly!
+  {
+    std::lock_guard<std::mutex> lk(envi_raw->mu);
+    envi_raw->rh = 40.0;
+    envi_raw->dewpoint_c = 10.0;
+  }
+  EXPECT_TRUE(coord.RequestSafetyAck({"hazard_cleared"}).ok);
+  EXPECT_TRUE(coord.SnapshotStatus().safety == SafetySupervisorState::kNormal);
+
+  coord.Shutdown();
+  guard.reset();
+  io_ctx.stop();
+  io_thread.join();
+  std::cout << "  [PASS] v2 frozen-threshold, 24/7 safety preemption, TTL bypass & ConditionsBridge\n";
 }
 
 bool FileExecutable(const std::string& path) {
@@ -617,6 +881,7 @@ void RunLiveWorkspaceProcessE2E() {
 
 int main() {
   RunDeterministicScenarios();
+  RunV2SafetyBridgeAndFrozenPolicyScenarios();
   RunLiveWorkspaceProcessE2E();
   std::cout << "instrument.e2e_test PASS\n";
   return 0;
