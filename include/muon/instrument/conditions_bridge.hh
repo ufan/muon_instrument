@@ -33,6 +33,22 @@ struct ContextIntervalBridgeRecord {
   std::int64_t end_utc_ns{0};
 };
 
+struct ThresholdEpochRecord {
+  std::string campaign_id{};
+  std::uint64_t threshold_epoch_id{0};
+  std::string hardware_threshold_policy{"frozen"};
+  std::string active_threshold_file{};
+  std::string active_threshold_sha256{};
+  std::string lkg_threshold_file{};
+  std::string lkg_threshold_sha256{};
+  std::string last_baseline_run_id{};
+  std::string last_baseline_sha256{};
+  bool has_baseline_stats{false};
+  double median_mean_adc{0.0};
+  double median_sigma_adc{0.0};
+  std::int64_t observed_utc_ns{0};
+};
+
 struct ConditionsBridgeDeadbands {
   double temperature_c{0.25};
   double pressure_kpa{0.05};
@@ -82,6 +98,15 @@ class ConditionsBridge {
                                            const std::string& run_id,
                                            std::string& sha256_out,
                                            std::string& error_out);
+
+  [[nodiscard]] bool RecordThresholdEpoch(const ThresholdEpochRecord& rec,
+                                          const std::string& run_id,
+                                          std::string& sha256_out,
+                                          std::string& error_out);
+
+  [[nodiscard]] bool LoadLatestThresholdEpoch(const std::string& campaign_id,
+                                              std::optional<ThresholdEpochRecord>& out,
+                                              std::string& error_out) const;
 
   [[nodiscard]] std::uint64_t gas_gain_iovs_written() const noexcept;
   [[nodiscard]] std::uint64_t attitude_iovs_written() const noexcept;

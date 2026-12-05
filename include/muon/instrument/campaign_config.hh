@@ -21,11 +21,16 @@ enum class FirmwareConvention {
 
 enum class HardwareThresholdPolicy {
   kFrozen,
-  kMonitorOnly,
-  kAdaptiveBounded,
+  kSafetyGuardOnly,
+  kDriftTrend,
+  kRateStabilized,
+  // Backward-compatible aliases matching canonical schema enum values.
+  kMonitorOnly = kSafetyGuardOnly,
+  kAdaptiveBounded = kDriftTrend,
 };
 
 enum class RethresholdPolicy {
+  kFrozen,
   kDriftDeadband,
   kMonitorOnly,
 };
@@ -132,7 +137,7 @@ struct CampaignConfig {
   DeploymentProfile deployment_profile{DeploymentProfile::kLabBench};
   FirmwareConvention firmware_convention{FirmwareConvention::kLabAbsolute};
   HardwareThresholdPolicy hardware_threshold_policy{HardwareThresholdPolicy::kFrozen};
-  RethresholdPolicy rethreshold_policy{RethresholdPolicy::kDriftDeadband};
+  RethresholdPolicy rethreshold_policy{RethresholdPolicy::kFrozen};
   HotStripPolicy hot_strip_policy{HotStripPolicy::kBoundedMaskOverlay};
   MotionPolicy motion_policy{MotionPolicy::kRecordWithPoseIov};
   TriggerPolicy trigger{};
@@ -157,7 +162,13 @@ struct CampaignConfig {
 [[nodiscard]] CampaignConfig MakeDefaultLab3SigmaConfig();
 [[nodiscard]] CampaignConfig MakeDefaultFieldTbm4SigmaConfig();
 
+[[nodiscard]] bool ValidateCampaignConfig(const CampaignConfig& config, std::string& error_out);
+
 [[nodiscard]] std::string SerializeCampaignConfigToJson(const CampaignConfig& config);
+
+[[nodiscard]] bool LoadCampaignConfigFromJsonString(std::string_view json_text,
+                                                    CampaignConfig& out,
+                                                    std::string& error_out);
 
 [[nodiscard]] bool LoadCampaignConfigFromTomlFile(const std::string& path,
                                                   CampaignConfig& out,

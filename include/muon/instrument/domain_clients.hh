@@ -33,6 +33,7 @@ struct DaqRunManifestDto {
   std::string run_dir{};
   std::string campaign_id{};
   std::string run_type{};
+  std::uint64_t threshold_epoch_id{0};
   std::string raw_json{};
 };
 
@@ -63,6 +64,7 @@ struct DaqConfigureParams {
   std::string campaign_id{};
   std::string run_type{"cosmic"};   // "cosmic" | "baseline_calib" | "canary"
   std::string trigger_threshold_config_sha256{};
+  std::uint64_t threshold_epoch_id{0};
 };
 
 class IDaqServiceClient {

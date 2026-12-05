@@ -342,6 +342,7 @@ class HttpDaqServiceClient final : public IDaqServiceClient {
       if (j.contains("provenance") && j["provenance"].is_object()) {
         out.campaign_id = j["provenance"].value("campaign_id", std::string{});
         out.run_type = j["provenance"].value("run_type", std::string{});
+        out.threshold_epoch_id = j["provenance"].value("threshold_epoch_id", std::uint64_t{0});
       }
       out.raw_json = r.body;
     } catch (const std::exception& e) {
@@ -404,6 +405,9 @@ class HttpDaqServiceClient final : public IDaqServiceClient {
     }
     if (!params.trigger_threshold_config_sha256.empty()) {
       p["trigger_threshold_config_sha256"] = params.trigger_threshold_config_sha256;
+    }
+    if (params.threshold_epoch_id > 0U) {
+      p["threshold_epoch_id"] = params.threshold_epoch_id;
     }
     return PostCommand("/api/v1/daq/commands/configure", p, lease_id);
   }

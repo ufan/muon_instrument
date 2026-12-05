@@ -121,6 +121,7 @@ class InstrumentCoordinator {
   void StepRollbackPending();
 
   void HandleTeardownFromTransition(const StateTransitionRecord& rec);
+  void PersistThresholdEpochState();
   void StopDaqIfRunning();
   void ReleaseLeaseIfHeld();
   bool EnsureDaqReadyForConfigure();

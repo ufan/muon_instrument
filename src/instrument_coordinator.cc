@@ -140,7 +140,33 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
   EnsureDir(options_.work_dir);
   if (!options_.conditions_db_dir.empty()) {
     std::string cb_err;
-    (void)conditions_bridge_.Open(options_.conditions_db_dir, cb_err);
+    if (conditions_bridge_.Open(options_.conditions_db_dir, cb_err)) {
+      // ADR-018 P1-9: restore persisted threshold_epoch_id & LKG across coordinator restarts.
+      std::optional<ThresholdEpochRecord> restored;
+      std::string load_err;
+      if (conditions_bridge_.LoadLatestThresholdEpoch(options_.campaign_id, restored, load_err) &&
+          restored.has_value() && restored->threshold_epoch_id > 0U &&
+          !restored->lkg_threshold_file.empty()) {
+        threshold_epoch_id_ = restored->threshold_epoch_id;
+        lkg_threshold_file_ = restored->lkg_threshold_file;
+        lkg_threshold_sha256_ = restored->lkg_threshold_sha256;
+        active_threshold_file_ = restored->active_threshold_file.empty()
+                                     ? restored->lkg_threshold_file
+                                     : restored->active_threshold_file;
+        active_threshold_sha256_ = restored->active_threshold_sha256.empty()
+                                       ? restored->lkg_threshold_sha256
+                                       : restored->active_threshold_sha256;
+        nominal_threshold_file_ = lkg_threshold_file_;
+        nominal_threshold_sha256_ = lkg_threshold_sha256_;
+        last_baseline_run_id_ = restored->last_baseline_run_id;
+        last_baseline_sha256_ = restored->last_baseline_sha256;
+        if (restored->has_baseline_stats) {
+          prev_baseline_median_mean_ = restored->median_mean_adc;
+          prev_baseline_median_sigma_ = restored->median_sigma_adc;
+          has_prev_baseline_stats_ = true;
+        }
+      }
+    }
   }
   RefreshSnapshot();
   // ADR-018 P0-2: every domain/DQM/context endpoint is polled on its own thread; the strand only
@@ -1212,6 +1238,8 @@ bool InstrumentCoordinator::StartPhysicsWithThreshold(const std::string& thresho
   params.campaign_id = options_.campaign_id;
   params.run_type = run_type;
   params.trigger_threshold_config_sha256 = threshold_sha256;
+  params.threshold_epoch_id =
+      (run_type == "canary") ? (threshold_epoch_id_ + 1U) : threshold_epoch_id_;
 
   const auto cfg_res = daq_client_->Configure(params, lease_id_);
   if (!cfg_res.ok) {
@@ -1481,7 +1509,8 @@ void InstrumentCoordinator::StepCalibrating() {
   // PedestalCalibration IOVs update downstream `HitCalibrator` continuously!
   if (!lkg_threshold_file_.empty()) {
     if (config_.hardware_threshold_policy == HardwareThresholdPolicy::kFrozen ||
-        config_.hardware_threshold_policy == HardwareThresholdPolicy::kMonitorOnly ||
+        config_.hardware_threshold_policy == HardwareThresholdPolicy::kSafetyGuardOnly ||
+        config_.rethreshold_policy == RethresholdPolicy::kFrozen ||
         config_.rethreshold_policy == RethresholdPolicy::kMonitorOnly) {
       prev_baseline_median_mean_ = ext_res.median_mean_adc;
       prev_baseline_median_sigma_ = ext_res.median_sigma_adc;
@@ -1490,6 +1519,7 @@ void InstrumentCoordinator::StepCalibrating() {
       if (StartPhysicsWithThreshold(lkg_threshold_file_, lkg_threshold_sha256_, "cosmic", err)) {
         active_threshold_file_ = lkg_threshold_file_;
         active_threshold_sha256_ = lkg_threshold_sha256_;
+        PersistThresholdEpochState();
         EmitEvent("muon.instrument.baseline_frozen_epoch",
                   "info",
                   "Recorded new PedestalCalibration IOV; keeping frozen FPGA threshold epoch",
@@ -1664,6 +1694,7 @@ void InstrumentCoordinator::StepCanaryVerify() {
     nominal_threshold_file_ = lkg_threshold_file_;
     nominal_threshold_sha256_ = lkg_threshold_sha256_;
   }
+  PersistThresholdEpochState();
 
   std::string err;
   if (!StartPhysicsWithThreshold(active_threshold_file_, active_threshold_sha256_, "cosmic", err)) {
@@ -1855,12 +1886,35 @@ void InstrumentCoordinator::StepRollbackPending() {
   ++rollbacks_executed_;
   active_threshold_file_ = lkg_threshold_file_;
   active_threshold_sha256_ = lkg_threshold_sha256_;
+  PersistThresholdEpochState();
   EmitEvent("muon.instrument.canary_failed_rollback",
             "critical",
             "Rolled back to last-known-good TriggerThresholdConfig and resumed physics",
             Json{{"lkg_threshold_sha256", lkg_threshold_sha256_}, {"reason", last_error_}}.dump());
   (void)fsm_.Handle(CampaignEvent::kRollbackComplete);
   ScheduleTick(std::chrono::milliseconds(options_.poll_interval_ms));
+}
+
+void InstrumentCoordinator::PersistThresholdEpochState() {
+  if (!conditions_bridge_.IsOpen() || threshold_epoch_id_ == 0U || lkg_threshold_file_.empty()) {
+    return;
+  }
+  ThresholdEpochRecord rec{};
+  rec.campaign_id = options_.campaign_id;
+  rec.threshold_epoch_id = threshold_epoch_id_;
+  rec.hardware_threshold_policy = ToString(config_.hardware_threshold_policy);
+  rec.active_threshold_file = active_threshold_file_;
+  rec.active_threshold_sha256 = active_threshold_sha256_;
+  rec.lkg_threshold_file = lkg_threshold_file_;
+  rec.lkg_threshold_sha256 = lkg_threshold_sha256_;
+  rec.last_baseline_run_id = last_baseline_run_id_;
+  rec.last_baseline_sha256 = last_baseline_sha256_;
+  rec.has_baseline_stats = has_prev_baseline_stats_;
+  rec.median_mean_adc = prev_baseline_median_mean_;
+  rec.median_sigma_adc = prev_baseline_median_sigma_;
+  rec.observed_utc_ns = NowUtcNs();
+  std::string sha, err;
+  (void)conditions_bridge_.RecordThresholdEpoch(rec, current_run_id_, sha, err);
 }
 
 void InstrumentCoordinator::EmitEvent(const std::string& type,

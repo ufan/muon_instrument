@@ -112,10 +112,12 @@ bool ParseCampaignJson(const Json& j, CampaignConfig& out, std::string& error_ou
     const std::string v = j["hardware_threshold_policy"].get<std::string>();
     if (v == "frozen") {
       cfg.hardware_threshold_policy = HardwareThresholdPolicy::kFrozen;
-    } else if (v == "monitor_only" || v == "safety_guard_only") {
-      cfg.hardware_threshold_policy = HardwareThresholdPolicy::kMonitorOnly;
-    } else if (v == "adaptive_bounded" || v == "drift_trend" || v == "rate_stabilized") {
-      cfg.hardware_threshold_policy = HardwareThresholdPolicy::kAdaptiveBounded;
+    } else if (v == "safety_guard_only" || v == "monitor_only") {
+      cfg.hardware_threshold_policy = HardwareThresholdPolicy::kSafetyGuardOnly;
+    } else if (v == "drift_trend" || v == "adaptive_bounded") {
+      cfg.hardware_threshold_policy = HardwareThresholdPolicy::kDriftTrend;
+    } else if (v == "rate_stabilized") {
+      cfg.hardware_threshold_policy = HardwareThresholdPolicy::kRateStabilized;
     } else {
       error_out = "unknown hardware_threshold_policy: " + v;
       return false;
@@ -123,7 +125,9 @@ bool ParseCampaignJson(const Json& j, CampaignConfig& out, std::string& error_ou
   }
   if (j.contains("rethreshold_policy") && j["rethreshold_policy"].is_string()) {
     const std::string v = j["rethreshold_policy"].get<std::string>();
-    if (v == "drift_deadband") {
+    if (v == "frozen") {
+      cfg.rethreshold_policy = RethresholdPolicy::kFrozen;
+    } else if (v == "drift_deadband") {
       cfg.rethreshold_policy = RethresholdPolicy::kDriftDeadband;
     } else if (v == "monitor_only") {
       cfg.rethreshold_policy = RethresholdPolicy::kMonitorOnly;
@@ -300,12 +304,7 @@ bool ParseCampaignJson(const Json& j, CampaignConfig& out, std::string& error_ou
     if (l.contains("lease_ttl_seconds")) cfg.control_lease.lease_ttl_seconds = l["lease_ttl_seconds"].get<std::uint32_t>();
   }
 
-  if (cfg.trigger.fired_strips < 1U || cfg.trigger.trigger_layers < 1U) {
-    error_out = "trigger.fired_strips and trigger.trigger_layers must be >= 1";
-    return false;
-  }
-  if (!std::isfinite(cfg.thresholds.k_sigma) || cfg.thresholds.k_sigma <= 0.0) {
-    error_out = "thresholds.k_sigma must be > 0";
+  if (!ValidateCampaignConfig(cfg, error_out)) {
     return false;
   }
 
@@ -314,6 +313,195 @@ bool ParseCampaignJson(const Json& j, CampaignConfig& out, std::string& error_ou
 }
 
 }  // namespace
+
+bool ValidateCampaignConfig(const CampaignConfig& cfg, std::string& error_out) {
+  error_out.clear();
+  if (cfg.schema_version != 1) {
+    error_out = "schema_version must be 1";
+    return false;
+  }
+  if (cfg.campaign_name.empty() || cfg.campaign_name.size() > 128U) {
+    error_out = "campaign_name must be 1..128 characters";
+    return false;
+  }
+  if (cfg.trigger.fired_strips < 1U || cfg.trigger.fired_strips > 128U) {
+    error_out = "trigger.fired_strips must be in [1, 128]";
+    return false;
+  }
+  if (cfg.trigger.trigger_layers < 1U || cfg.trigger.trigger_layers > 8U) {
+    error_out = "trigger.trigger_layers must be in [1, 8]";
+    return false;
+  }
+  if (!std::isfinite(cfg.thresholds.k_sigma) || cfg.thresholds.k_sigma < 1.0 ||
+      cfg.thresholds.k_sigma > 12.0) {
+    error_out = "thresholds.k_sigma must be in [1.0, 12.0]";
+    return false;
+  }
+  if (cfg.thresholds.min_delta_adc > 16384U) {
+    error_out = "thresholds.min_delta_adc must be in [0, 16384]";
+    return false;
+  }
+  if (cfg.thresholds.max_delta_adc < 256U || cfg.thresholds.max_delta_adc > 65535U) {
+    error_out = "thresholds.max_delta_adc must be in [256, 65535]";
+    return false;
+  }
+  if (cfg.thresholds.min_delta_adc > cfg.thresholds.max_delta_adc) {
+    error_out = "thresholds.min_delta_adc must be <= thresholds.max_delta_adc";
+    return false;
+  }
+  if (!std::isfinite(cfg.thresholds.drift_deadband_mean_adc) ||
+      cfg.thresholds.drift_deadband_mean_adc < 1.0) {
+    error_out = "thresholds.drift_deadband_mean_adc must be >= 1.0";
+    return false;
+  }
+  if (!std::isfinite(cfg.thresholds.drift_deadband_sigma_ratio) ||
+      cfg.thresholds.drift_deadband_sigma_ratio < 0.01 ||
+      cfg.thresholds.drift_deadband_sigma_ratio > 2.0) {
+    error_out = "thresholds.drift_deadband_sigma_ratio must be in [0.01, 2.0]";
+    return false;
+  }
+  for (const auto& m : cfg.thresholds.manual_mask_channels) {
+    if (m.adm > 7U || m.chip > 23U || m.ch > 127U) {
+      error_out = "thresholds.manual_mask_channels entry out of bounds (adm<=7, chip<=23, ch<=127)";
+      return false;
+    }
+  }
+  if (cfg.baseline_schedule.interval_seconds < 60U ||
+      cfg.baseline_schedule.interval_seconds > 604800U) {
+    error_out = "baseline_schedule.interval_seconds must be in [60, 604800]";
+    return false;
+  }
+  if (cfg.baseline_schedule.duration_seconds < 3U ||
+      cfg.baseline_schedule.duration_seconds > 120U) {
+    error_out = "baseline_schedule.duration_seconds must be in [3, 120]";
+    return false;
+  }
+  if (cfg.baseline_schedule.min_frames_per_adm < 50U ||
+      cfg.baseline_schedule.min_frames_per_adm > 100000U) {
+    error_out = "baseline_schedule.min_frames_per_adm must be in [50, 100000]";
+    return false;
+  }
+  if (cfg.baseline_schedule.cooldown_seconds < 30U ||
+      cfg.baseline_schedule.cooldown_seconds > 86400U) {
+    error_out = "baseline_schedule.cooldown_seconds must be in [30, 86400]";
+    return false;
+  }
+  if (cfg.baseline_schedule.max_deferral_seconds < 60U ||
+      cfg.baseline_schedule.max_deferral_seconds > 86400U) {
+    error_out = "baseline_schedule.max_deferral_seconds must be in [60, 86400]";
+    return false;
+  }
+  if (!std::isfinite(cfg.baseline_schedule.max_deadtime_fraction) ||
+      cfg.baseline_schedule.max_deadtime_fraction < 0.001 ||
+      cfg.baseline_schedule.max_deadtime_fraction > 0.2) {
+    error_out = "baseline_schedule.max_deadtime_fraction must be in [0.001, 0.2]";
+    return false;
+  }
+  if (!std::isfinite(cfg.health_budgets.plane_warn_masked_frac) ||
+      cfg.health_budgets.plane_warn_masked_frac < 0.0 ||
+      cfg.health_budgets.plane_warn_masked_frac > 1.0 ||
+      !std::isfinite(cfg.health_budgets.plane_max_masked_frac) ||
+      cfg.health_budgets.plane_max_masked_frac < 0.0 ||
+      cfg.health_budgets.plane_max_masked_frac > 1.0 ||
+      cfg.health_budgets.plane_warn_masked_frac > cfg.health_budgets.plane_max_masked_frac) {
+    error_out = "health_budgets masked fractions must satisfy 0 <= warn <= max <= 1";
+    return false;
+  }
+  if (!std::isfinite(cfg.health_budgets.chi2_ndf_max) || cfg.health_budgets.chi2_ndf_max < 1.5 ||
+      cfg.health_budgets.chi2_ndf_max > 100.0) {
+    error_out = "health_budgets.chi2_ndf_max must be in [1.5, 100.0]";
+    return false;
+  }
+  if (!std::isfinite(cfg.health_budgets.sigma_inflation_max_ratio) ||
+      cfg.health_budgets.sigma_inflation_max_ratio < 1.05 ||
+      cfg.health_budgets.sigma_inflation_max_ratio > 10.0) {
+    error_out = "health_budgets.sigma_inflation_max_ratio must be in [1.05, 10.0]";
+    return false;
+  }
+  if (!std::isfinite(cfg.rate_bands.abs_min_hz) || cfg.rate_bands.abs_min_hz < 0.0 ||
+      !std::isfinite(cfg.rate_bands.abs_max_hz) || cfg.rate_bands.abs_max_hz < 0.1 ||
+      cfg.rate_bands.abs_min_hz >= cfg.rate_bands.abs_max_hz) {
+    error_out = "rate_bands must satisfy 0 <= abs_min_hz < abs_max_hz (abs_max_hz >= 0.1)";
+    return false;
+  }
+  if (cfg.rate_bands.canary_duration_seconds < 5U ||
+      cfg.rate_bands.canary_duration_seconds > 300U) {
+    error_out = "rate_bands.canary_duration_seconds must be in [5, 300]";
+    return false;
+  }
+  if (!std::isfinite(cfg.rate_bands.relative_warn_ratio) ||
+      cfg.rate_bands.relative_warn_ratio < 1.1 || cfg.rate_bands.relative_warn_ratio > 20.0) {
+    error_out = "rate_bands.relative_warn_ratio must be in [1.1, 20.0]";
+    return false;
+  }
+  if (!std::isfinite(cfg.rate_bands.runaway_hz) || cfg.rate_bands.runaway_hz < 10.0) {
+    error_out = "rate_bands.runaway_hz must be >= 10.0";
+    return false;
+  }
+  if (cfg.rate_bands.runaway_hold_seconds < 5U || cfg.rate_bands.runaway_hold_seconds > 600U) {
+    error_out = "rate_bands.runaway_hold_seconds must be in [5, 600]";
+    return false;
+  }
+  if (cfg.microphonics.coherent_strip_threshold < 10U ||
+      cfg.microphonics.coherent_strip_threshold > 256U) {
+    error_out = "microphonics.coherent_strip_threshold must be in [10, 256]";
+    return false;
+  }
+  if (!std::isfinite(cfg.microphonics.excavating_burst_rate_hz) ||
+      cfg.microphonics.excavating_burst_rate_hz < 1.0) {
+    error_out = "microphonics.excavating_burst_rate_hz must be >= 1.0";
+    return false;
+  }
+  if (cfg.microphonics.excavating_enter_seconds < 1U ||
+      cfg.microphonics.excavating_enter_seconds > 600U) {
+    error_out = "microphonics.excavating_enter_seconds must be in [1, 600]";
+    return false;
+  }
+  if (cfg.microphonics.quiet_exit_seconds < 5U || cfg.microphonics.quiet_exit_seconds > 1800U) {
+    error_out = "microphonics.quiet_exit_seconds must be in [5, 1800]";
+    return false;
+  }
+  if (!std::isfinite(cfg.microphonics.excavating_k_sigma) ||
+      cfg.microphonics.excavating_k_sigma < 2.0 || cfg.microphonics.excavating_k_sigma > 12.0) {
+    error_out = "microphonics.excavating_k_sigma must be in [2.0, 12.0]";
+    return false;
+  }
+  if (!std::isfinite(cfg.microphonics.backoff_max_mb_per_s) ||
+      cfg.microphonics.backoff_max_mb_per_s < 0.1) {
+    error_out = "microphonics.backoff_max_mb_per_s must be >= 0.1";
+    return false;
+  }
+  if (!std::isfinite(cfg.feedback_control.slow_ewma_alpha) ||
+      cfg.feedback_control.slow_ewma_alpha < 0.001 ||
+      cfg.feedback_control.slow_ewma_alpha > 1.0) {
+    error_out = "feedback_control.ewma_alpha must be in [0.001, 1.0]";
+    return false;
+  }
+  if (!std::isfinite(cfg.feedback_control.cusum_slack_k) ||
+      cfg.feedback_control.cusum_slack_k < 0.1 || cfg.feedback_control.cusum_slack_k > 5.0) {
+    error_out = "feedback_control.cusum_slack_sigma must be in [0.1, 5.0]";
+    return false;
+  }
+  if (!std::isfinite(cfg.feedback_control.cusum_threshold_h) ||
+      cfg.feedback_control.cusum_threshold_h < 1.0 ||
+      cfg.feedback_control.cusum_threshold_h > 50.0) {
+    error_out = "feedback_control.cusum_threshold_sigma must be in [1.0, 50.0]";
+    return false;
+  }
+  if (cfg.feedback_control.settling_blank_seconds > 3600U) {
+    error_out = "feedback_control.settling_blank_seconds must be in [0, 3600]";
+    return false;
+  }
+  if (cfg.control_lease.manual_auto_revert_seconds > 86400U) {
+    error_out = "control_lease.manual_auto_revert_seconds must be in [0, 86400]";
+    return false;
+  }
+  if (cfg.control_lease.lease_ttl_seconds < 5U || cfg.control_lease.lease_ttl_seconds > 3600U) {
+    error_out = "control_lease.lease_ttl_seconds must be in [5, 3600]";
+    return false;
+  }
+  return true;
+}
 
 const char* ToString(DeploymentProfile v) noexcept {
   switch (v) {
@@ -336,18 +524,20 @@ const char* ToString(FirmwareConvention v) noexcept {
 const char* ToString(HardwareThresholdPolicy v) noexcept {
   switch (v) {
     case HardwareThresholdPolicy::kFrozen: return "frozen";
-    case HardwareThresholdPolicy::kMonitorOnly: return "safety_guard_only";
-    case HardwareThresholdPolicy::kAdaptiveBounded: return "drift_trend";
+    case HardwareThresholdPolicy::kSafetyGuardOnly: return "safety_guard_only";
+    case HardwareThresholdPolicy::kDriftTrend: return "drift_trend";
+    case HardwareThresholdPolicy::kRateStabilized: return "rate_stabilized";
   }
   return "frozen";
 }
 
 const char* ToString(RethresholdPolicy v) noexcept {
   switch (v) {
+    case RethresholdPolicy::kFrozen: return "frozen";
     case RethresholdPolicy::kDriftDeadband: return "drift_deadband";
     case RethresholdPolicy::kMonitorOnly: return "monitor_only";
   }
-  return "drift_deadband";
+  return "frozen";
 }
 
 const char* ToString(HotStripPolicy v) noexcept {
@@ -391,7 +581,7 @@ CampaignConfig MakeDefaultLab3SigmaConfig() {
   cfg.deployment_profile = DeploymentProfile::kLabBench;
   cfg.firmware_convention = FirmwareConvention::kLabAbsolute;
   cfg.hardware_threshold_policy = HardwareThresholdPolicy::kFrozen;
-  cfg.rethreshold_policy = RethresholdPolicy::kDriftDeadband;
+  cfg.rethreshold_policy = RethresholdPolicy::kFrozen;
   cfg.hot_strip_policy = HotStripPolicy::kBoundedMaskOverlay;
   cfg.motion_policy = MotionPolicy::kRecordWithPoseIov;
   cfg.trigger = TriggerPolicy{2U, 2U};
@@ -521,6 +711,18 @@ bool LoadCampaignConfigFromTomlFile(const std::string& path,
     return ParseCampaignJson(TomlTableToJson(tbl), out, error_out);
   } catch (const std::exception& e) {
     error_out = std::string("failed to parse TOML campaign config: ") + e.what();
+    return false;
+  }
+}
+
+bool LoadCampaignConfigFromJsonString(std::string_view json_text,
+                                      CampaignConfig& out,
+                                      std::string& error_out) {
+  try {
+    const Json j = Json::parse(json_text.begin(), json_text.end());
+    return ParseCampaignJson(j, out, error_out);
+  } catch (const std::exception& e) {
+    error_out = std::string("failed to parse JSON campaign config: ") + e.what();
     return false;
   }
 }

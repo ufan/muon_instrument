@@ -134,6 +134,12 @@ int main(int argc, char** argv) {
       return 1;
     }
     opts.campaign_config_path = config_path;
+  } else {
+    std::string err;
+    if (!muon::instrument::ValidateCampaignConfig(camp_cfg, err)) {
+      std::cerr << "invalid default campaign config: " << err << "\n";
+      return 1;
+    }
   }
 
   auto is_enabled = [](const muon::instrument::DomainEndpointSlot& s) {

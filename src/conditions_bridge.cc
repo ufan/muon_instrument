@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <iomanip>
 #include <mutex>
 #include <sstream>
@@ -668,6 +669,116 @@ bool ConditionsBridge::RecordContextInterval(const ContextIntervalBridgeRecord& 
   }
   ++impl_->context_written;
   return true;
+}
+
+bool ConditionsBridge::RecordThresholdEpoch(const ThresholdEpochRecord& rec,
+                                            const std::string& run_id,
+                                            std::string& sha256_out,
+                                            std::string& error_out) {
+  sha256_out.clear();
+  error_out.clear();
+
+  const std::int64_t ts_ns = (rec.observed_utc_ns > 0) ? rec.observed_utc_ns : NowUtcNs();
+  const std::string tag = rec.campaign_id.empty() ? std::string("default") : rec.campaign_id;
+  const Json payload = {
+      {"schema_version", 1},
+      {"campaign_id", rec.campaign_id},
+      {"threshold_epoch_id", rec.threshold_epoch_id},
+      {"hardware_threshold_policy", rec.hardware_threshold_policy},
+      {"active_threshold_file", rec.active_threshold_file},
+      {"active_threshold_sha256", rec.active_threshold_sha256},
+      {"lkg_threshold_file", rec.lkg_threshold_file},
+      {"lkg_threshold_sha256", rec.lkg_threshold_sha256},
+      {"last_baseline_run_id", rec.last_baseline_run_id},
+      {"last_baseline_sha256", rec.last_baseline_sha256},
+      {"has_baseline_stats", rec.has_baseline_stats},
+      {"median_mean_adc", rec.median_mean_adc},
+      {"median_sigma_adc", rec.median_sigma_adc},
+      {"observed_utc_ns", ts_ns},
+  };
+  const std::string bytes = payload.dump();
+  const std::string meta = Json{{"schema", "trigger_threshold_epoch.v1"},
+                                {"campaign_id", rec.campaign_id},
+                                {"threshold_epoch_id", rec.threshold_epoch_id}}
+                               .dump();
+
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  return impl_->PutBlobAndIovLocked("trigger_threshold_epoch", "json.v1", bytes, meta,
+                                    "trigger_threshold_epoch", tag, ts_ns, std::nullopt, run_id,
+                                    rec.campaign_id, 1, "online_causal", sha256_out, error_out);
+}
+
+bool ConditionsBridge::LoadLatestThresholdEpoch(const std::string& campaign_id,
+                                                std::optional<ThresholdEpochRecord>& out,
+                                                std::string& error_out) const {
+  out.reset();
+  error_out.clear();
+
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  if (impl_->db == nullptr) {
+    error_out = "ConditionsBridge is not open";
+    return false;
+  }
+
+  const std::string tag = campaign_id.empty() ? std::string("default") : campaign_id;
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "SELECT blob_sha256 FROM conditions_iov "
+      "WHERE subsystem = 'trigger_threshold_epoch' AND tag = ? "
+      "ORDER BY revision DESC, valid_from_ns DESC, id DESC LIMIT 1;";
+  if (::sqlite3_prepare_v2(impl_->db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    error_out = ::sqlite3_errmsg(impl_->db);
+    return false;
+  }
+  ::sqlite3_bind_text(stmt, 1, tag.c_str(), -1, SQLITE_TRANSIENT);
+  std::string sha256;
+  if (::sqlite3_step(stmt) == SQLITE_ROW) {
+    const unsigned char* txt = ::sqlite3_column_text(stmt, 0);
+    if (txt != nullptr) {
+      sha256 = reinterpret_cast<const char*>(txt);
+    }
+  }
+  ::sqlite3_finalize(stmt);
+  if (sha256.empty()) {
+    return true;
+  }
+
+  const std::string blob_path = impl_->blobs_dir + "/trigger_threshold_epoch/" + sha256;
+  std::ifstream ifs(blob_path, std::ios::binary);
+  if (!ifs.is_open()) {
+    error_out = "failed to open trigger_threshold_epoch blob: " + blob_path;
+    return false;
+  }
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  const std::string bytes = oss.str();
+  if (ComputeSha256Hex(bytes) != sha256) {
+    error_out = "corrupt trigger_threshold_epoch blob SHA-256: " + sha256;
+    return false;
+  }
+
+  try {
+    const Json j = Json::parse(bytes);
+    ThresholdEpochRecord rec{};
+    rec.campaign_id = j.value("campaign_id", std::string{});
+    rec.threshold_epoch_id = j.value("threshold_epoch_id", std::uint64_t{0});
+    rec.hardware_threshold_policy = j.value("hardware_threshold_policy", std::string{"frozen"});
+    rec.active_threshold_file = j.value("active_threshold_file", std::string{});
+    rec.active_threshold_sha256 = j.value("active_threshold_sha256", std::string{});
+    rec.lkg_threshold_file = j.value("lkg_threshold_file", std::string{});
+    rec.lkg_threshold_sha256 = j.value("lkg_threshold_sha256", std::string{});
+    rec.last_baseline_run_id = j.value("last_baseline_run_id", std::string{});
+    rec.last_baseline_sha256 = j.value("last_baseline_sha256", std::string{});
+    rec.has_baseline_stats = j.value("has_baseline_stats", false);
+    rec.median_mean_adc = j.value("median_mean_adc", 0.0);
+    rec.median_sigma_adc = j.value("median_sigma_adc", 0.0);
+    rec.observed_utc_ns = j.value("observed_utc_ns", std::int64_t{0});
+    out = std::move(rec);
+    return true;
+  } catch (const std::exception& e) {
+    error_out = std::string("failed to parse trigger_threshold_epoch blob: ") + e.what();
+    return false;
+  }
 }
 
 std::uint64_t ConditionsBridge::gas_gain_iovs_written() const noexcept {

@@ -58,6 +58,7 @@ struct FakeEnvState {
   std::vector<DqmHotStripDto> dqm_hot_strips{};
 
   std::uint64_t calib_seq{0};
+  std::uint64_t last_threshold_epoch_id{0};
   double next_median_mean{10000.0};
   double next_median_sigma{600.0};
 };
@@ -151,6 +152,7 @@ class FakeDaqClient final : public IDaqServiceClient {
     st_->last_run_type = params.run_type;
     st_->last_threshold_file = params.threshold_file;
     st_->last_threshold_sha = params.trigger_threshold_config_sha256;
+    st_->last_threshold_epoch_id = params.threshold_epoch_id;
     st_->last_fired_strips = params.fired_strips;
     st_->last_trigger_layers = params.trigger_layers;
     st_->daq_state = "configured";
@@ -288,6 +290,7 @@ void RunDeterministicScenarios() {
 
   CampaignConfig cfg = MakeDefaultLab3SigmaConfig();
   cfg.hardware_threshold_policy = HardwareThresholdPolicy::kAdaptiveBounded;
+  cfg.rethreshold_policy = RethresholdPolicy::kDriftDeadband;
   cfg.baseline_schedule.duration_seconds = 1U;
   cfg.baseline_schedule.interval_seconds = 2U;
   cfg.baseline_schedule.max_deferral_seconds = 30U;
@@ -1156,9 +1159,145 @@ void RunLiveWorkspaceProcessE2E() {
 
 }  // namespace
 
+void RunCampaignConfigSchemaParityAndValidationTest() {
+  // ADR-018 P1-7 & P2-2: lossless schema enum round-trip + startup bounds validation.
+  std::string err;
+  CampaignConfig def = MakeDefaultLab3SigmaConfig();
+  EXPECT_TRUE(def.hardware_threshold_policy == HardwareThresholdPolicy::kFrozen);
+  EXPECT_TRUE(def.rethreshold_policy == RethresholdPolicy::kFrozen);
+  EXPECT_TRUE(ValidateCampaignConfig(def, err));
+
+  // Schema-valid `rethreshold_policy = "frozen"` and `hardware_threshold_policy = "rate_stabilized"`
+  // must parse cleanly and serialize back without collapsing into `drift_trend`!
+  const std::string json_in = SerializeCampaignConfigToJson(def);
+  CampaignConfig parsed{};
+  EXPECT_TRUE(LoadCampaignConfigFromJsonString(json_in, parsed, err));
+  EXPECT_TRUE(parsed.rethreshold_policy == RethresholdPolicy::kFrozen);
+
+  std::string rs_json = json_in;
+  const std::size_t pos = rs_json.find("\"frozen\"");
+  EXPECT_TRUE(pos != std::string::npos);
+  rs_json.replace(pos, 8U, "\"rate_stabilized\"");
+  CampaignConfig rs_cfg{};
+  EXPECT_TRUE(LoadCampaignConfigFromJsonString(rs_json, rs_cfg, err));
+  EXPECT_TRUE(rs_cfg.hardware_threshold_policy == HardwareThresholdPolicy::kRateStabilized);
+  EXPECT_TRUE(std::string(ToString(rs_cfg.hardware_threshold_policy)) == "rate_stabilized");
+  EXPECT_TRUE(SerializeCampaignConfigToJson(rs_cfg).find("\"rate_stabilized\"") != std::string::npos);
+
+  // Startup validation rejects schema-invalid bounds!
+  CampaignConfig bad_interval = def;
+  bad_interval.baseline_schedule.interval_seconds = 10U;  // schema min is 60
+  EXPECT_TRUE(!ValidateCampaignConfig(bad_interval, err));
+
+  CampaignConfig bad_delta = def;
+  bad_delta.thresholds.min_delta_adc = 4096U;
+  bad_delta.thresholds.max_delta_adc = 512U;
+  EXPECT_TRUE(!ValidateCampaignConfig(bad_delta, err));
+
+  std::cout << "  [PASS] CampaignConfig schema enum parity & startup validation\n";
+}
+
+void RunThresholdEpochPersistenceAcrossRestartTest() {
+  // ADR-018 P1-9: threshold_epoch_id and LKG survive muon_instrumentd restart via
+  // ConditionsBridge (`trigger_threshold_epoch` IOV) and are passed into DAQ Configure.
+  const std::string cond_dir = "/tmp/muon_inst_epoch_persist_" + std::to_string(::getpid());
+  const std::string work_dir = "/tmp/muon_inst_epoch_work_" + std::to_string(::getpid());
+
+  auto env = std::make_shared<FakeEnvState>();
+  CampaignConfig cfg = MakeDefaultLab3SigmaConfig();
+  cfg.hardware_threshold_policy = HardwareThresholdPolicy::kFrozen;
+  cfg.rethreshold_policy = RethresholdPolicy::kFrozen;
+  cfg.baseline_schedule.startup_baseline = true;
+  cfg.baseline_schedule.duration_seconds = 1U;
+  cfg.baseline_schedule.interval_seconds = 3600U;
+  cfg.rate_bands.canary_duration_seconds = 1U;
+
+  CoordinatorOptions opts{};
+  opts.campaign_id = "camp-epoch-restart";
+  opts.work_dir = work_dir;
+  opts.conditions_db_dir = cond_dir;
+  opts.poll_interval_ms = 50U;
+  opts.baseline_poll_step_ms = 50U;
+  opts.canary_poll_step_ms = 50U;
+  opts.topology.safety.poll_interval_ms = 50U;
+
+  // Instance #1: runs startup baseline -> canary -> promotes threshold_epoch_id == 1.
+  {
+    asio::io_context io_ctx;
+    auto guard = asio::make_work_guard(io_ctx);
+    InstrumentCoordinator coord1(io_ctx, opts, cfg, std::make_unique<FakeDaqClient>(env),
+                                 std::make_unique<FakeDqmClient>(env),
+                                 std::make_unique<FakeCalibRunner>(env));
+    std::thread io_thread([&io_ctx]() { io_ctx.run(); });
+
+    EXPECT_TRUE(coord1.RequestStartCampaign().ok);
+    EXPECT_TRUE(WaitUntil(
+        [&]() {
+          return coord1.SnapshotStatus().lifecycle == CampaignLifecycleState::kRunningPhysics;
+        },
+        6000));
+    const auto s1 = coord1.SnapshotStatus();
+    EXPECT_TRUE(s1.threshold_epoch_id == 1U);
+    EXPECT_TRUE(s1.lkg_threshold_sha256 == "th-sha-1");
+    {
+      std::lock_guard<std::mutex> lk(env->mu);
+      EXPECT_TRUE(env->last_threshold_epoch_id == 1U);
+    }
+
+    coord1.Shutdown();
+    guard.reset();
+    io_ctx.stop();
+    io_thread.join();
+  }
+
+  // Instance #2 (simulated restart with startup_baseline=false): MUST immediately restore
+  // threshold_epoch_id == 1 and LKG without re-calibrating or incrementing the epoch!
+  {
+    CampaignConfig cfg2 = cfg;
+    cfg2.baseline_schedule.startup_baseline = false;
+    {
+      std::lock_guard<std::mutex> lk(env->mu);
+      env->last_threshold_epoch_id = 0U;
+    }
+    asio::io_context io_ctx;
+    auto guard = asio::make_work_guard(io_ctx);
+    InstrumentCoordinator coord2(io_ctx, opts, cfg2, std::make_unique<FakeDaqClient>(env),
+                                 std::make_unique<FakeDqmClient>(env),
+                                 std::make_unique<FakeCalibRunner>(env));
+    // Restored immediately on construction before campaign even starts!
+    const auto pre = coord2.SnapshotStatus();
+    EXPECT_TRUE(pre.threshold_epoch_id == 1U);
+    EXPECT_TRUE(pre.lkg_threshold_sha256 == "th-sha-1");
+
+    std::thread io_thread([&io_ctx]() { io_ctx.run(); });
+    EXPECT_TRUE(coord2.RequestStartCampaign().ok);
+    EXPECT_TRUE(WaitUntil(
+        [&]() {
+          return coord2.SnapshotStatus().lifecycle == CampaignLifecycleState::kRunningPhysics;
+        },
+        4000));
+    const auto s2 = coord2.SnapshotStatus();
+    EXPECT_TRUE(s2.threshold_epoch_id == 1U);
+    EXPECT_TRUE(s2.baselines_completed == 0U);
+    EXPECT_TRUE(s2.active_threshold_sha256 == "th-sha-1");
+    {
+      std::lock_guard<std::mutex> lk(env->mu);
+      EXPECT_TRUE(env->last_threshold_epoch_id == 1U);
+    }
+
+    coord2.Shutdown();
+    guard.reset();
+    io_ctx.stop();
+    io_thread.join();
+  }
+  std::cout << "  [PASS] Threshold epoch & LKG persistence across restart + DAQ Configure forwarding\n";
+}
+
 int main() {
+  RunCampaignConfigSchemaParityAndValidationTest();
   RunDeterministicScenarios();
   RunConditionsBridgeAppendOnlyAndMonotonicTest();
+  RunThresholdEpochPersistenceAcrossRestartTest();
   RunV2SafetyBridgeAndFrozenPolicyScenarios();
   RunPollerRobustnessAndStalenessScenarios();
   RunLiveWorkspaceProcessE2E();
