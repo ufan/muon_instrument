@@ -107,22 +107,29 @@ class Gen1EnvModbusAdapter {
 
 class Gen1VibrationModbusAdapter {
  public:
-  Gen1VibrationModbusAdapter(std::shared_ptr<hal::IModbusClient> client, std::uint8_t unit_id);
+  Gen1VibrationModbusAdapter(std::shared_ptr<hal::IModbusClient> client,
+                             std::uint8_t unit_id,
+                             double velocity_scale = 0.01);
 
   bool PollInputs(VibrationPlantInputs& out, std::string& err);
 
   static void SeedSimRegisters(hal::SimModbusBus& bus,
                                std::uint8_t unit_id,
-                               const hal::VibrationSnapshot& snap);
+                               const hal::VibrationSnapshot& snap,
+                               double velocity_scale = 0.01);
 
  private:
   std::shared_ptr<hal::IModbusClient> client_;
   std::uint8_t unit_id_;
+  double velocity_scale_{0.01};
 };
 
 class Gen1PoseModbusAdapter {
  public:
-  Gen1PoseModbusAdapter(std::shared_ptr<hal::IModbusClient> client, std::uint8_t unit_id);
+  Gen1PoseModbusAdapter(std::shared_ptr<hal::IModbusClient> client,
+                        std::uint8_t unit_id,
+                        std::array<int, 3> axis_map = {0, 1, 2},
+                        std::array<double, 3> axis_sign = {1.0, 1.0, 1.0});
 
   bool PollInputs(PosePlantInputs& out, std::string& err);
   bool ApplyOutputs(const PosePlantOutputs& outputs, std::string& err);
@@ -137,6 +144,8 @@ class Gen1PoseModbusAdapter {
  private:
   std::shared_ptr<hal::IModbusClient> client_;
   std::uint8_t unit_id_;
+  std::array<int, 3> axis_map_{0, 1, 2};
+  std::array<double, 3> axis_sign_{1.0, 1.0, 1.0};
 };
 
 // Resolves a client from DeviceMap using BusConfig::EffectiveClientUri() (mux_listen_uri if shared).

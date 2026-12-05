@@ -209,6 +209,7 @@ HvController::HvController(std::string instance_id, std::string target_id) {
       "4ch_mesh_drift_bias",
       "controlled_dv_dt_ramp",
       "nanoamp_overcurrent_trip",
+      "local_env_condensation_overtemp_interlock",
       "safe_standby",
       "abort",
   };
@@ -238,6 +239,12 @@ bool HvController::SetChannel(std::string_view channel_id,
         if (*update.setpoint_v < 0.0 || !std::isfinite(*update.setpoint_v)) {
           error_code = "INVALID_SETPOINT";
           error_msg = "setpoint_v must be >= 0";
+          return false;
+        }
+        if (local_env_interlocked_ && *update.setpoint_v > 0.0) {
+          error_code = "HV_LOCAL_ENV_INTERLOCKED";
+          error_msg = "HV local environmental interlock active (" + local_env_interlock_reason_ +
+                      "); clear_trip required after environment returns to safe range";
           return false;
         }
         ch.setpoint_v = *update.setpoint_v;
@@ -298,6 +305,17 @@ bool HvController::ClearTrip(std::string_view channel_id_or_all,
     error_msg = "unknown HV channel_id '" + std::string(channel_id_or_all) + "'";
     return false;
   }
+  if (local_env_interlocked_) {
+    if (local_env_fault_active_) {
+      error_code = "HV_LOCAL_ENV_HAZARD_ACTIVE";
+      error_msg = "cannot clear HV local environmental interlock while hazard (" +
+                  local_env_interlock_reason_ + ") is still active";
+      return false;
+    }
+    local_env_interlocked_ = false;
+    local_env_interlock_reason_.clear();
+    emergency_cut_latched_ = false;
+  }
   alarms_.clear();
   health_ = DomainHealth::kOk;
   for (const auto& ch : channels_) {
@@ -306,6 +324,16 @@ bool HvController::ClearTrip(std::string_view channel_id_or_all,
     }
   }
   return true;
+}
+
+void HvController::SetLocalEnvLimits(double overtemp_c,
+                                     double extreme_overtemp_c,
+                                     double max_rh,
+                                     double min_dewpoint_margin_c) noexcept {
+  local_overtemp_c_ = overtemp_c;
+  local_extreme_overtemp_c_ = extreme_overtemp_c;
+  local_max_rh_ = max_rh;
+  local_min_dewpoint_margin_c_ = min_dewpoint_margin_c;
 }
 
 void HvController::SafeStandby() {
@@ -349,9 +377,74 @@ void HvController::RecomputeHealthAndState(std::size_t idx) {
   }
 }
 
+HvPlantOutputs HvController::CurrentPlantOutputs() const noexcept {
+  HvPlantOutputs out{};
+  out.emergency_zero_cut = emergency_cut_latched_;
+  for (std::size_t i = 0; i < channels_.size(); ++i) {
+    const auto& ch = channels_[i];
+    out.power_enable[i] =
+        (!ch.tripped && !emergency_cut_latched_ && (ch.setpoint_v > 0.0 || ch.voltage_v > 0.05));
+    out.setpoint_v[i] = ch.setpoint_v;
+    out.ramp_up_v_per_s[i] = ch.ramp_up_v_per_s;
+    out.ramp_down_v_per_s[i] = ch.ramp_down_v_per_s;
+    out.current_limit_na[i] = ch.current_limit_na;
+    out.current_limit_enabled[i] = ch.current_limit_enabled;
+  }
+  return out;
+}
+
 HvPlantOutputs HvController::Step(double dt_s, const HvPlantInputs* plant_in) {
   const double step_s = std::max(0.0, dt_s);
   observed_at_ = MakeCurrentHostTimestamp(plant_in ? plant_in->observed_utc_ns : 0U);
+
+  // Domain-local autonomous condensation/overtemperature interlock (P0-4 / future MCU firmware).
+  if (plant_in != nullptr && plant_in->has_local_env) {
+    const double t_c = plant_in->local_temp_c;
+    const double rh = std::clamp(plant_in->local_humidity_rh, 0.0, 100.0);
+    const double dew_c = EnvController::ComputeMagnusDewpointC(t_c, rh);
+    const double margin_c = t_c - dew_c;
+
+    std::string env_reason;
+    bool extreme_cut = false;
+    if (t_c >= local_extreme_overtemp_c_) {
+      env_reason = "local_extreme_overtemp";
+      extreme_cut = true;
+    } else if (t_c >= local_overtemp_c_) {
+      env_reason = "local_overtemp";
+    } else if (rh >= local_max_rh_ || margin_c < local_min_dewpoint_margin_c_) {
+      env_reason = "local_condensation_risk";
+    }
+
+    local_env_fault_active_ = !env_reason.empty();
+    if (local_env_fault_active_) {
+      const bool newly_latched =
+          !local_env_interlocked_ || (extreme_cut && !emergency_cut_latched_);
+      local_env_interlocked_ = true;
+      local_env_interlock_reason_ = env_reason;
+      if (extreme_cut) {
+        emergency_cut_latched_ = true;
+      }
+      for (auto& ch : channels_) {
+        ch.setpoint_v = 0.0;
+        if (extreme_cut) {
+          ch.voltage_v = 0.0;
+          ch.current_na = 0.0;
+        }
+      }
+      if (newly_latched) {
+        alarms_.push_back(AlarmRecord{
+            "hv-local-env-interlock",
+            DomainHealth::kFault,
+            extreme_cut ? "HV_LOCAL_EXTREME_OVERTEMP" : "HV_LOCAL_ENV_INTERLOCK",
+            "HV autonomous local cutoff triggered (" + env_reason + ", T=" + std::to_string(t_c) +
+                " C, RH=" + std::to_string(rh) + "%, margin=" + std::to_string(margin_c) + " C)",
+            observed_at_,
+            true,
+            false,
+        });
+      }
+    }
+  }
 
   HvPlantOutputs out{};
   out.emergency_zero_cut = emergency_cut_latched_;
@@ -414,7 +507,7 @@ HvPlantOutputs HvController::Step(double dt_s, const HvPlantInputs* plant_in) {
     out.current_limit_enabled[i] = ch.current_limit_enabled;
   }
 
-  health_ = DomainHealth::kOk;
+  health_ = local_env_interlocked_ ? DomainHealth::kFault : DomainHealth::kOk;
   for (const auto& ch : channels_) {
     if (ch.tripped) {
       health_ = DomainHealth::kFault;
@@ -470,6 +563,8 @@ std::string HvController::ToContractJsonString() const {
       {"identity", IdentityToJson(identity_)},
       {"health", ToString(health_)},
       {"observed_at", TimestampToJson(observed_at_)},
+      {"local_env_interlocked", local_env_interlocked_},
+      {"local_env_interlock_reason", local_env_interlock_reason_},
       {"channels", std::move(ch_arr)},
   };
   return doc.dump();
@@ -892,13 +987,17 @@ void VibrationController::SetThresholds(double shock_threshold_g, double shock_v
   shock_vel_mm_s_ = shock_vel_mm_s;
 }
 
+void VibrationController::SetDcTauSeconds(double dc_tau_s) noexcept {
+  dc_tau_s_ = (std::isfinite(dc_tau_s) && dc_tau_s > 0.0) ? dc_tau_s : 30.0;
+}
+
 void VibrationController::AckShock() {
   shock_detected_ = false;
   alarms_.clear();
   health_ = DomainHealth::kOk;
 }
 
-void VibrationController::Step(double /*dt_s*/, const VibrationPlantInputs* plant_in) {
+void VibrationController::Step(double dt_s, const VibrationPlantInputs* plant_in) {
   observed_at_ = MakeCurrentHostTimestamp(plant_in ? plant_in->observed_utc_ns : 0U);
   if (plant_in != nullptr) {
     accel_g_ = plant_in->accel_g;
@@ -907,15 +1006,44 @@ void VibrationController::Step(double /*dt_s*/, const VibrationPlantInputs* plan
     dom_freq_hz_ = plant_in->dom_freq_hz;
     sensor_temp_c_ = plant_in->sensor_temp_c;
     band_powers_ = plant_in->band_powers;
+
+    // P1-4: track static (DC) gravity vector per axis and compute peak/RMS on the dynamic residual.
+    if (!has_dc_baseline_) {
+      const double raw_mag =
+          std::sqrt(accel_g_.x * accel_g_.x + accel_g_.y * accel_g_.y + accel_g_.z * accel_g_.z);
+      // Only latch first sample as static gravity when |a| <= 1.25 g so an initial shock is never
+      // absorbed into the DC baseline.
+      if (raw_mag <= 1.25) {
+        gravity_dc_g_ = accel_g_;
+      } else {
+        gravity_dc_g_ = hal::Axis3d{0.0, 0.0, 0.0};
+      }
+      has_dc_baseline_ = true;
+    }
   }
 
-  const double ax2 = accel_g_.x * accel_g_.x;
-  const double ay2 = accel_g_.y * accel_g_.y;
-  const double az2 = accel_g_.z * accel_g_.z;
-  peak_g_ = std::sqrt(ax2 + ay2 + az2);
-  dynamic_rms_g_ = std::sqrt((ax2 + ay2 + az2) / 3.0);
+  dynamic_accel_g_.x = accel_g_.x - gravity_dc_g_.x;
+  dynamic_accel_g_.y = accel_g_.y - gravity_dc_g_.y;
+  dynamic_accel_g_.z = accel_g_.z - gravity_dc_g_.z;
+
+  const double dax2 = dynamic_accel_g_.x * dynamic_accel_g_.x;
+  const double day2 = dynamic_accel_g_.y * dynamic_accel_g_.y;
+  const double daz2 = dynamic_accel_g_.z * dynamic_accel_g_.z;
+  peak_g_ = std::sqrt(dax2 + day2 + daz2);
+  dynamic_rms_g_ = std::sqrt((dax2 + day2 + daz2) / 3.0);
   vel_norm_mm_s_ = std::sqrt(vel_mm_s_.x * vel_mm_s_.x + vel_mm_s_.y * vel_mm_s_.y +
                              vel_mm_s_.z * vel_mm_s_.z);
+
+  // Slowly adapt the DC gravity estimate only during quiet/non-shock motion.
+  if (plant_in != nullptr && has_dc_baseline_ && peak_g_ < 0.5 * shock_threshold_g_) {
+    const double step_s = std::max(0.0, dt_s);
+    const double alpha =
+        (step_s > 0.0 && dc_tau_s_ > 0.0) ? std::clamp(step_s / (dc_tau_s_ + step_s), 0.0, 0.05)
+                                          : 0.02;
+    gravity_dc_g_.x += alpha * (accel_g_.x - gravity_dc_g_.x);
+    gravity_dc_g_.y += alpha * (accel_g_.y - gravity_dc_g_.y);
+    gravity_dc_g_.z += alpha * (accel_g_.z - gravity_dc_g_.z);
+  }
 
   if (!shock_detected_ &&
       (peak_g_ > shock_threshold_g_ || vel_norm_mm_s_ > shock_vel_mm_s_)) {
@@ -945,6 +1073,9 @@ std::string VibrationController::ToContractJsonString() const {
       {"zone", zone_},
       {"observed_at", TimestampToJson(observed_at_)},
       {"accel_g", {{"x", accel_g_.x}, {"y", accel_g_.y}, {"z", accel_g_.z}}},
+      {"dynamic_accel_g",
+       {{"x", dynamic_accel_g_.x}, {"y", dynamic_accel_g_.y}, {"z", dynamic_accel_g_.z}}},
+      {"gravity_dc_g", {{"x", gravity_dc_g_.x}, {"y", gravity_dc_g_.y}, {"z", gravity_dc_g_.z}}},
       {"dynamic_rms_g", dynamic_rms_g_},
       {"peak_g", peak_g_},
       {"vel_mm_s", {{"x", vel_mm_s_.x}, {"y", vel_mm_s_.y}, {"z", vel_mm_s_.z}}},
@@ -985,8 +1116,21 @@ PoseController::PoseController(std::string instance_id,
 }
 
 void PoseController::SetReferenceAngles(double ref_roll_deg, double ref_pitch_deg) noexcept {
-  ref_roll_deg_ = ref_roll_deg;
-  ref_pitch_deg_ = ref_pitch_deg;
+  ref_roll_deg_ = WrapAngleDeg180(ref_roll_deg);
+  ref_pitch_deg_ = WrapAngleDeg180(ref_pitch_deg);
+  has_reference_ = true;
+  ref_samples_.clear();
+}
+
+void PoseController::RefreshBypassState(bool maintenance_bypass_active) noexcept {
+  tare_locked_ = !maintenance_bypass_active;
+}
+
+PosePlantOutputs PoseController::ConsumePendingOutputs() noexcept {
+  PosePlantOutputs out{};
+  out.trigger_hw_tare = pending_hw_tare_;
+  pending_hw_tare_ = false;
+  return out;
 }
 
 bool PoseController::Tare(bool maintenance_bypass_active,
@@ -1002,6 +1146,8 @@ bool PoseController::Tare(bool maintenance_bypass_active,
   tare_yaw_deg_ = raw_yaw_deg_;
   ref_roll_deg_ = 0.0;
   ref_pitch_deg_ = 0.0;
+  has_reference_ = true;
+  ref_samples_.clear();
   pending_hw_tare_ = true;
   RecomputeAttitude(maintenance_bypass_active);
   return true;
@@ -1021,8 +1167,13 @@ void PoseController::RecomputeAttitude(bool maintenance_bypass_active) {
   pitch_deg_ = WrapAngleDeg180(raw_pitch_deg_ - tare_pitch_deg_);
   yaw_deg_ = WrapAngleDeg180(raw_yaw_deg_ - tare_yaw_deg_);
 
-  tilt_shifted_ = (std::abs(roll_deg_ - ref_roll_deg_) > tilt_warn_deg_) ||
-                  (std::abs(pitch_deg_ - ref_pitch_deg_) > tilt_warn_deg_);
+  if (has_reference_) {
+    tilt_shifted_ =
+        (std::abs(WrapAngleDeg180(roll_deg_ - ref_roll_deg_)) > tilt_warn_deg_) ||
+        (std::abs(WrapAngleDeg180(pitch_deg_ - ref_pitch_deg_)) > tilt_warn_deg_);
+  } else {
+    tilt_shifted_ = false;
+  }
 
   alarms_.clear();
   if (tilt_shifted_) {
@@ -1050,13 +1201,43 @@ PosePlantOutputs PoseController::Step(double /*dt_s*/,
     raw_pitch_deg_ = plant_in->raw_pitch_deg;
     raw_yaw_deg_ = plant_in->raw_yaw_deg;
     sensor_temp_c_ = plant_in->sensor_temp_c;
+
+    // P1-6: if no nominal reference was configured, auto-latch from the first stable window.
+    if (!has_reference_) {
+      const double cur_r = WrapAngleDeg180(raw_roll_deg_ - tare_roll_deg_);
+      const double cur_p = WrapAngleDeg180(raw_pitch_deg_ - tare_pitch_deg_);
+      ref_samples_.emplace_back(cur_r, cur_p);
+      if (ref_samples_.size() > ref_latch_window_) {
+        ref_samples_.erase(ref_samples_.begin());
+      }
+      if (ref_samples_.size() >= ref_latch_window_) {
+        double max_dr = 0.0;
+        double max_dp = 0.0;
+        double sum_dr = 0.0;
+        double sum_dp = 0.0;
+        const double r0 = ref_samples_.front().first;
+        const double p0 = ref_samples_.front().second;
+        for (const auto& s : ref_samples_) {
+          const double dr = WrapAngleDeg180(s.first - r0);
+          const double dp = WrapAngleDeg180(s.second - p0);
+          max_dr = std::max(max_dr, std::abs(dr));
+          max_dp = std::max(max_dp, std::abs(dp));
+          sum_dr += dr;
+          sum_dp += dp;
+        }
+        if (max_dr <= tilt_warn_deg_ && max_dp <= tilt_warn_deg_) {
+          const auto n = static_cast<double>(ref_samples_.size());
+          ref_roll_deg_ = WrapAngleDeg180(r0 + sum_dr / n);
+          ref_pitch_deg_ = WrapAngleDeg180(p0 + sum_dp / n);
+          has_reference_ = true;
+          ref_samples_.clear();
+        }
+      }
+    }
   }
   RecomputeAttitude(maintenance_bypass_active);
 
-  PosePlantOutputs out{};
-  out.trigger_hw_tare = pending_hw_tare_;
-  pending_hw_tare_ = false;
-  return out;
+  return ConsumePendingOutputs();
 }
 
 std::string PoseController::ToContractJsonString() const {
@@ -1065,6 +1246,9 @@ std::string PoseController::ToContractJsonString() const {
       {"roll_deg", roll_deg_},
       {"pitch_deg", pitch_deg_},
       {"yaw_deg", yaw_deg_},
+      {"ref_roll_deg", ref_roll_deg_},
+      {"ref_pitch_deg", ref_pitch_deg_},
+      {"reference_latched", has_reference_},
       {"sensor_temp_c", sensor_temp_c_},
       {"tare_locked", tare_locked_},
       {"tilt_shifted", tilt_shifted_},
@@ -1140,6 +1324,9 @@ HvPlantInputs MakeHvInputsFromTrace(const hal::HistoricalStationFrame& frame) {
   in.use_measured_current = true;
   in.voltage_v = frame.hv_v;
   in.current_na = frame.hv_i_na;
+  in.has_local_env = true;
+  in.local_temp_c = frame.env_internal_temp_c;
+  in.local_humidity_rh = frame.env_internal_rh;
   return in;
 }
 

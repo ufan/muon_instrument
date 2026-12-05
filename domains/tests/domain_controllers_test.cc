@@ -183,6 +183,46 @@ void TestFrDom002HvRampTripStandbyAbort() {
   assert(hv.ClearTrip("mesh_top", err_code, err_msg));
   assert(!hv.FindChannel("mesh_top")->tripped);
   assert(hv.health() == muon::domains::DomainHealth::kOk);
+
+  // P0-4: autonomous domain-local condensation & extreme overtemperature cutoff inside HvController.
+  assert(hv.SetChannel("mesh_top", upd, err_code, err_msg));
+  (void)hv.Step(5.0);
+  assert(hv.FindChannel("mesh_top")->state == "on");
+
+  muon::domains::HvPlantInputs humid_in{};
+  humid_in.has_local_env = true;
+  humid_in.local_temp_c = 28.0;
+  humid_in.local_humidity_rh = 92.0;  // Condensation risk -> ramp-down interlock!
+  (void)hv.Step(1.0, &humid_in);
+  assert(hv.local_env_interlocked());
+  assert(hv.local_env_interlock_reason() == "local_condensation_risk");
+  assert(hv.FindChannel("mesh_top")->setpoint_v == 0.0);
+  assert(hv.FindChannel("mesh_top")->voltage_v < 500.0);
+  assert(hv.health() == muon::domains::DomainHealth::kFault);
+  // Cannot re-energize or clear while local env hazard is active!
+  assert(!hv.SetChannel("mesh_top", upd, err_code, err_msg));
+  assert(err_code == "HV_LOCAL_ENV_INTERLOCKED");
+  assert(!hv.ClearTrip("all", err_code, err_msg));
+  assert(err_code == "HV_LOCAL_ENV_HAZARD_ACTIVE");
+
+  // Extreme overtemp (>= 65 C) performs immediate 0 V cut!
+  muon::domains::HvPlantInputs hot_in{};
+  hot_in.has_local_env = true;
+  hot_in.local_temp_c = 67.0;
+  hot_in.local_humidity_rh = 30.0;
+  (void)hv.Step(0.1, &hot_in);
+  assert(hv.local_env_interlock_reason() == "local_extreme_overtemp");
+  assert(std::abs(hv.FindChannel("mesh_top")->voltage_v) < 1e-6);
+
+  // Recover local environment -> ClearTrip succeeds and HV can be re-enabled.
+  muon::domains::HvPlantInputs safe_env{};
+  safe_env.has_local_env = true;
+  safe_env.local_temp_c = 28.0;
+  safe_env.local_humidity_rh = 40.0;
+  (void)hv.Step(0.1, &safe_env);
+  assert(hv.ClearTrip("all", err_code, err_msg));
+  assert(!hv.local_env_interlocked());
+  assert(hv.health() == muon::domains::DomainHealth::kOk);
 }
 
 // Covers requirement: instrument:FR-DOM-003 (GasController 3s lead/lag, auto_cycle, relief)
@@ -311,11 +351,33 @@ void TestFrDom005VibrationShockLatch() {
   vib_in.AckShock();
   assert(!vib_in.shock_detected());
   assert(vib_in.health() == muon::domains::DomainHealth::kOk);
+
+  // P1-4: static 1g gravity on a tilted sensor (e.g. device-3 32.4 deg pitch) must be removed
+  // from dynamic_rms_g and peak_g, while a real +1.6g dynamic impulse still trips shock!
+  muon::domains::VibrationController vib_grav("external", "vibration/external", "shentie-device-3",
+                                              1.5, 15.0);
+  muon::domains::VibrationPlantInputs tilted_quiet{};
+  tilted_quiet.accel_g = {0.534, 0.840, 0.036};  // |a| = 0.996 g static gravity
+  tilted_quiet.vel_mm_s = {0.09, 0.06, 0.11};
+  for (int i = 0; i < 5; ++i) {
+    vib_grav.Step(1.0, &tilted_quiet);
+  }
+  assert(vib_grav.peak_g() < 0.01);
+  assert(vib_grav.dynamic_rms_g() < 0.01);
+  assert(!vib_grav.shock_detected());
+
+  muon::domains::VibrationPlantInputs tilted_shock = tilted_quiet;
+  tilted_shock.accel_g.z += 1.65;
+  vib_grav.Step(0.1, &tilted_shock);
+  assert(vib_grav.peak_g() > 1.5);
+  assert(vib_grav.shock_detected());
 }
 
-// Covers requirement: instrument:FR-DOM-006 (PoseController guarded tare & tilt shift)
+// Covers requirement: instrument:FR-DOM-006 (PoseController guarded tare, auto-latch & tilt shift)
 void TestFrDom006PoseGuardedTare() {
+  // 1. Explicit configured reference (0, 0) immediately flags a 1.25 deg tilt shift.
   muon::domains::PoseController pose("pose", "shentie-device-3", 0.5);
+  pose.SetReferenceAngles(0.0, 0.0);
   muon::domains::PosePlantInputs tilted{};
   tilted.raw_roll_deg = 1.25;
   tilted.raw_pitch_deg = -0.80;
@@ -337,6 +399,27 @@ void TestFrDom006PoseGuardedTare() {
   assert(!pose.tilt_shifted());
   assert(std::abs(pose.roll_deg()) < 1e-6);
   assert(std::abs(pose.pitch_deg()) < 1e-6);
+
+  // 2. P1-6: without configured reference, a detector mounted at 32.44 deg pitch latches its
+  //    reference after a stable window without false-alarming, then alarms on a >0.5 deg shift!
+  muon::domains::PoseController mounted("pose", "shentie-device-3", 0.5);
+  muon::domains::PosePlantInputs nominal{};
+  nominal.raw_roll_deg = 0.68;
+  nominal.raw_pitch_deg = 32.44;
+  nominal.raw_yaw_deg = -161.4;
+  for (int i = 0; i < 3; ++i) {
+    (void)mounted.Step(1.0, &nominal, false);
+    assert(!mounted.tilt_shifted());
+  }
+  assert(mounted.reference_latched());
+  assert(std::abs(mounted.ref_pitch_deg() - 32.44) < 1e-6);
+  assert(mounted.health() == muon::domains::DomainHealth::kOk);
+
+  muon::domains::PosePlantInputs shifted = nominal;
+  shifted.raw_pitch_deg = 33.20;  // +0.76 deg shift > 0.5 deg
+  (void)mounted.Step(1.0, &shifted, false);
+  assert(mounted.tilt_shifted());
+  assert(mounted.health() == muon::domains::DomainHealth::kDegraded);
 }
 
 // Covers requirement: instrument:FR-DOM-007 (LibhvDomainServer HTTP/SSE/Metrics + Mbusd E2E)
@@ -478,6 +561,46 @@ void TestFrDom007LibhvServerAndModbusE2e() {
     assert(sse_str.find("text/event-stream") != std::string::npos);
     assert(sse_str.find("\"specversion\":\"1.0\"") != std::string::npos);
     ::close(sse_fd);
+  }
+
+  // Verify Pose domain replay preserves historical observed_at.utc_ns across status GETs (P1-1)!
+  {
+    muon::hal::HistoricalStationFrame hf{};
+    hf.event_time_utc_ns = 1781409600000000000ULL;
+    hf.pose_roll_deg = 0.68;
+    hf.pose_pitch_deg = 32.44;
+    hf.pose_yaw_deg = -161.4;
+    auto cursor = std::make_shared<muon::hal::TraceReplayCursor>(
+        std::vector<muon::hal::HistoricalStationFrame>{hf}, 1.0);
+    muon::domains::DomainAdaptersBinding rp_bind{};
+    rp_bind.trace_cursor = cursor;
+    muon::domains::DomainServerConfig rp_cfg{};
+    rp_cfg.domain_instance = "pose";
+    auto rp_srv = muon::domains::MakeLibhvDomainServer(rp_cfg, rp_bind);
+    assert(rp_srv->Start(err));
+    assert(rp_srv->TickOnce(0.1, err));
+    const auto r1 = DoLocalHttp(rp_srv->bound_port(), "GET", "/api/v1/domain/status");
+    assert(r1.status == 200);
+    const Json pj = Json::parse(r1.body);
+    assert(pj["attitude"]["observed_at"]["utc_ns"].get<std::uint64_t>() == 1781409600000000000ULL);
+    assert(pj["attitude"]["tilt_shifted"].get<bool>() == false);
+    rp_srv->Stop();
+  }
+
+  // Verify Gen1VibrationModbusAdapter applies 0.01 mm/s velocity scaling (P1-5).
+  {
+    muon::hal::VibrationSnapshot vs{};
+    vs.accel_g = {0.01, 0.02, 0.98};
+    vs.vel_mm_s = {1.95, 1.83, 3.00};
+    muon::domains::Gen1VibrationModbusAdapter::SeedSimRegisters(*sim_bus, 9U, vs, 0.01);
+    assert(sim_bus->GetHoldingRegister(9U, 0x3AU) == 195U);
+    muon::domains::Gen1VibrationModbusAdapter vib_ad(
+        std::shared_ptr<muon::hal::IModbusClient>(muon::hal::MakeModbusClient(mux_uri, 500)), 9U,
+        0.01);
+    muon::domains::VibrationPlantInputs vpin{};
+    assert(vib_ad.PollInputs(vpin, err));
+    assert(std::abs(vpin.vel_mm_s.x - 1.95) < 1e-6);
+    assert(std::abs(vpin.vel_mm_s.z - 3.00) < 1e-6);
   }
 
   pose_srv->Stop();

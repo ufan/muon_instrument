@@ -203,6 +203,8 @@ struct HvStatusDto {
   std::string error{};
   std::string health{"unknown"};
   std::int64_t observed_utc_ns{0};
+  bool local_env_interlocked{false};
+  std::string local_env_interlock_reason{};
   std::vector<HvChannelDto> channels{};
 };
 

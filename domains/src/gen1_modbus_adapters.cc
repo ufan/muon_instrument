@@ -375,8 +375,12 @@ void Gen1EnvModbusAdapter::SeedSimTh10sbRegisters(hal::SimModbusBus& bus,
 // ============================================================================
 
 Gen1VibrationModbusAdapter::Gen1VibrationModbusAdapter(std::shared_ptr<hal::IModbusClient> client,
-                                                       std::uint8_t unit_id)
-    : client_(std::move(client)), unit_id_(unit_id) {}
+                                                       std::uint8_t unit_id,
+                                                       double velocity_scale)
+    : client_(std::move(client)),
+      unit_id_(unit_id),
+      velocity_scale_((std::isfinite(velocity_scale) && velocity_scale > 0.0) ? velocity_scale
+                                                                              : 0.01) {}
 
 bool Gen1VibrationModbusAdapter::PollInputs(VibrationPlantInputs& out, std::string& err) {
   if (!EnsureClientConnected(client_.get(), err)) return false;
@@ -391,9 +395,9 @@ bool Gen1VibrationModbusAdapter::PollInputs(VibrationPlantInputs& out, std::stri
   out.accel_g.y = static_cast<double>(static_cast<std::int16_t>(regs[1])) / 32768.0 * 16.0;
   out.accel_g.z = static_cast<double>(static_cast<std::int16_t>(regs[2])) / 32768.0 * 16.0;
 
-  out.vel_mm_s.x = static_cast<double>(static_cast<std::int16_t>(regs[6]));
-  out.vel_mm_s.y = static_cast<double>(static_cast<std::int16_t>(regs[7]));
-  out.vel_mm_s.z = static_cast<double>(static_cast<std::int16_t>(regs[8]));
+  out.vel_mm_s.x = static_cast<double>(static_cast<std::int16_t>(regs[6])) * velocity_scale_;
+  out.vel_mm_s.y = static_cast<double>(static_cast<std::int16_t>(regs[7])) * velocity_scale_;
+  out.vel_mm_s.z = static_cast<double>(static_cast<std::int16_t>(regs[8])) * velocity_scale_;
 
   out.sensor_temp_c = static_cast<double>(static_cast<std::int16_t>(regs[12])) / 100.0;
 
@@ -409,14 +413,17 @@ bool Gen1VibrationModbusAdapter::PollInputs(VibrationPlantInputs& out, std::stri
 
 void Gen1VibrationModbusAdapter::SeedSimRegisters(hal::SimModbusBus& bus,
                                                   std::uint8_t unit_id,
-                                                  const hal::VibrationSnapshot& snap) {
+                                                  const hal::VibrationSnapshot& snap,
+                                                  double velocity_scale) {
+  const double vscale =
+      (std::isfinite(velocity_scale) && velocity_scale > 0.0) ? velocity_scale : 0.01;
   std::vector<std::uint16_t> regs(19U, 0U);
   regs[0] = static_cast<std::uint16_t>(ClampI16(snap.accel_g.x / 16.0 * 32768.0));
   regs[1] = static_cast<std::uint16_t>(ClampI16(snap.accel_g.y / 16.0 * 32768.0));
   regs[2] = static_cast<std::uint16_t>(ClampI16(snap.accel_g.z / 16.0 * 32768.0));
-  regs[6] = static_cast<std::uint16_t>(ClampI16(snap.vel_mm_s.x));
-  regs[7] = static_cast<std::uint16_t>(ClampI16(snap.vel_mm_s.y));
-  regs[8] = static_cast<std::uint16_t>(ClampI16(snap.vel_mm_s.z));
+  regs[6] = static_cast<std::uint16_t>(ClampI16(snap.vel_mm_s.x / vscale));
+  regs[7] = static_cast<std::uint16_t>(ClampI16(snap.vel_mm_s.y / vscale));
+  regs[8] = static_cast<std::uint16_t>(ClampI16(snap.vel_mm_s.z / vscale));
   regs[12] = static_cast<std::uint16_t>(ClampI16(snap.temp_c * 100.0));
   regs[13] = static_cast<std::uint16_t>(ClampI16(snap.disp_um.x));
   regs[14] = static_cast<std::uint16_t>(ClampI16(snap.disp_um.y));
@@ -432,8 +439,13 @@ void Gen1VibrationModbusAdapter::SeedSimRegisters(hal::SimModbusBus& bus,
 // ============================================================================
 
 Gen1PoseModbusAdapter::Gen1PoseModbusAdapter(std::shared_ptr<hal::IModbusClient> client,
-                                             std::uint8_t unit_id)
-    : client_(std::move(client)), unit_id_(unit_id) {}
+                                             std::uint8_t unit_id,
+                                             std::array<int, 3> axis_map,
+                                             std::array<double, 3> axis_sign)
+    : client_(std::move(client)),
+      unit_id_(unit_id),
+      axis_map_(axis_map),
+      axis_sign_(axis_sign) {}
 
 bool Gen1PoseModbusAdapter::PollInputs(PosePlantInputs& out, std::string& err) {
   if (!EnsureClientConnected(client_.get(), err)) return false;
@@ -443,10 +455,21 @@ bool Gen1PoseModbusAdapter::PollInputs(PosePlantInputs& out, std::string& err) {
     return false;
   }
 
+  const double raw[3] = {
+      static_cast<double>(static_cast<std::int16_t>(regs[0])) / 32768.0 * 180.0,
+      static_cast<double>(static_cast<std::int16_t>(regs[1])) / 32768.0 * 180.0,
+      static_cast<double>(static_cast<std::int16_t>(regs[2])) / 32768.0 * 180.0,
+  };
+  auto map_axis = [&](std::size_t dst) -> double {
+    const int src = axis_map_[dst];
+    const int clamped = (src >= 0 && src <= 2) ? src : static_cast<int>(dst);
+    return raw[clamped] * axis_sign_[dst];
+  };
+
   out = PosePlantInputs{};
-  out.raw_roll_deg = static_cast<double>(static_cast<std::int16_t>(regs[0])) / 32768.0 * 180.0;
-  out.raw_pitch_deg = static_cast<double>(static_cast<std::int16_t>(regs[1])) / 32768.0 * 180.0;
-  out.raw_yaw_deg = static_cast<double>(static_cast<std::int16_t>(regs[2])) / 32768.0 * 180.0;
+  out.raw_roll_deg = map_axis(0U);
+  out.raw_pitch_deg = map_axis(1U);
+  out.raw_yaw_deg = map_axis(2U);
   out.sensor_temp_c = static_cast<double>(static_cast<std::int16_t>(regs[3])) / 100.0;
   return true;
 }

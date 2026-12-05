@@ -1026,6 +1026,8 @@ class HttpHvDomainClient final : public IHvDomainClient {
       out.ok = true;
       out.health = j.value("health", std::string{"ok"});
       out.observed_utc_ns = ReadObservedUtcNs(j);
+      out.local_env_interlocked = j.value("local_env_interlocked", false);
+      out.local_env_interlock_reason = j.value("local_env_interlock_reason", std::string{});
       if (j.contains("channels") && j["channels"].is_array()) {
         for (const auto& ch : j["channels"]) {
           HvChannelDto d{};

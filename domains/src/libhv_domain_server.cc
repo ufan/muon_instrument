@@ -179,7 +179,12 @@ class LibhvDomainServer final : public IDomainServer {
             (zone_ == "external") ? 3.0 : 1.5, (zone_ == "external") ? 30.0 : 15.0);
         break;
       case HostedDomainKind::kPose:
-        pose_ = std::make_unique<PoseController>(cfg_.domain_instance, cfg_.target_id);
+        pose_ = std::make_unique<PoseController>(cfg_.domain_instance, cfg_.target_id,
+                                                 cfg_.pose_tilt_warn_deg);
+        if (cfg_.pose_ref_roll_deg.has_value() || cfg_.pose_ref_pitch_deg.has_value()) {
+          pose_->SetReferenceAngles(cfg_.pose_ref_roll_deg.value_or(0.0),
+                                    cfg_.pose_ref_pitch_deg.value_or(0.0));
+        }
         break;
     }
 
@@ -393,7 +398,8 @@ class LibhvDomainServer final : public IDomainServer {
         break;
       }
       case HostedDomainKind::kHv: {
-        const HvPlantOutputs pout = hv_->Step(0.0, nullptr);
+        // Non-clobbering flush: never overwrite observed_at_ with wall-clock time on command.
+        const HvPlantOutputs pout = hv_->CurrentPlantOutputs();
         if (adapters_.hv_modbus) {
           (void)adapters_.hv_modbus->ApplyOutputs(pout, ignored_err);
         }
@@ -410,7 +416,8 @@ class LibhvDomainServer final : public IDomainServer {
         break;
       }
       case HostedDomainKind::kPose: {
-        const PosePlantOutputs pout = pose_->Step(0.0, nullptr, bypass_.IsActive());
+        pose_->RefreshBypassState(bypass_.IsActive());
+        const PosePlantOutputs pout = pose_->ConsumePendingOutputs();
         if (adapters_.pose_modbus) {
           (void)adapters_.pose_modbus->ApplyOutputs(pout, ignored_err);
         }
@@ -478,8 +485,8 @@ class LibhvDomainServer final : public IDomainServer {
 
   std::string RawContractJsonLocked() {
     if (kind_ == HostedDomainKind::kPose) {
-      // Refresh tare_locked against monotonic bypass TTL before serializing.
-      (void)pose_->Step(0.0, nullptr, bypass_.IsActive());
+      // Refresh tare_locked against monotonic bypass TTL WITHOUT clobbering observed_at_ (P1-1).
+      pose_->RefreshBypassState(bypass_.IsActive());
     }
     switch (kind_) {
       case HostedDomainKind::kLv:
@@ -1102,11 +1109,13 @@ DomainAdaptersBinding BuildModbusAdaptersFromDeviceMap(
         std::move(cli), devs.front().unit_id, devs.front().driver_model);
   } else if (domain_instance == "vibration/internal" || domain_instance == "vibration/external") {
     auto cli = MakeClientForDeviceBinding(map, devs.front(), std::move(sim_bus));
-    out.vib_modbus =
-        std::make_shared<Gen1VibrationModbusAdapter>(std::move(cli), devs.front().unit_id);
+    out.vib_modbus = std::make_shared<Gen1VibrationModbusAdapter>(
+        std::move(cli), devs.front().unit_id, devs.front().velocity_scale);
   } else if (domain_instance == "pose") {
     auto cli = MakeClientForDeviceBinding(map, devs.front(), std::move(sim_bus));
-    out.pose_modbus = std::make_shared<Gen1PoseModbusAdapter>(std::move(cli), devs.front().unit_id);
+    out.pose_modbus = std::make_shared<Gen1PoseModbusAdapter>(
+        std::move(cli), devs.front().unit_id, devs.front().pose_axis_map,
+        devs.front().pose_axis_sign);
   }
   return out;
 }
@@ -1154,6 +1163,14 @@ bool StationDomainBundle::StartAll(const std::string& target_id,
     DomainAdaptersBinding bind{};
     if (device_map != nullptr) {
       bind = BuildModbusAdaptersFromDeviceMap(*device_map, dom, sim_bus);
+      if (std::string_view(dom) == "pose") {
+        const auto pdevs = device_map->DevicesForDomain("pose");
+        if (!pdevs.empty()) {
+          cfg.pose_ref_roll_deg = pdevs.front().pose_ref_roll_deg;
+          cfg.pose_ref_pitch_deg = pdevs.front().pose_ref_pitch_deg;
+          cfg.pose_tilt_warn_deg = pdevs.front().pose_tilt_warn_deg;
+        }
+      }
     }
     bind.trace_cursor = trace_cursor;
 

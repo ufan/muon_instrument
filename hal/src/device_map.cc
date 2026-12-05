@@ -223,6 +223,67 @@ bool ParseDeviceMapJson(const Json& j, DeviceMap& out, std::string& error_out) {
       error_out = "duplicate unit_id " + std::to_string(uid) + " on bus '" + db.bus_id + "'";
       return false;
     }
+    if (dj.contains("velocity_scale")) {
+      if (!dj["velocity_scale"].is_number()) {
+        error_out = "device '" + db.component_id + "' velocity_scale must be numeric";
+        return false;
+      }
+      db.velocity_scale = dj["velocity_scale"].get<double>();
+      if (db.velocity_scale <= 0.0 || db.velocity_scale > 100.0) {
+        error_out = "device '" + db.component_id + "' velocity_scale out of (0, 100]";
+        return false;
+      }
+    }
+    if (dj.contains("pose_axis_map")) {
+      if (!dj["pose_axis_map"].is_array() || dj["pose_axis_map"].size() != 3U) {
+        error_out = "device '" + db.component_id + "' pose_axis_map must be array of 3 ints";
+        return false;
+      }
+      for (std::size_t i = 0; i < 3U; ++i) {
+        if (!dj["pose_axis_map"][i].is_number_integer()) {
+          error_out = "device '" + db.component_id + "' pose_axis_map elements must be integers";
+          return false;
+        }
+        const int idx = dj["pose_axis_map"][i].get<int>();
+        if (idx < 0 || idx > 2) {
+          error_out = "device '" + db.component_id + "' pose_axis_map element out of [0, 2]";
+          return false;
+        }
+        db.pose_axis_map[i] = idx;
+      }
+    }
+    if (dj.contains("pose_axis_sign")) {
+      if (!dj["pose_axis_sign"].is_array() || dj["pose_axis_sign"].size() != 3U) {
+        error_out = "device '" + db.component_id + "' pose_axis_sign must be array of 3 numbers";
+        return false;
+      }
+      for (std::size_t i = 0; i < 3U; ++i) {
+        if (!dj["pose_axis_sign"][i].is_number()) {
+          error_out = "device '" + db.component_id + "' pose_axis_sign elements must be numeric";
+          return false;
+        }
+        const double s = dj["pose_axis_sign"][i].get<double>();
+        if (s != 1.0 && s != -1.0) {
+          error_out = "device '" + db.component_id + "' pose_axis_sign elements must be 1 or -1";
+          return false;
+        }
+        db.pose_axis_sign[i] = s;
+      }
+    }
+    if (dj.contains("pose_ref_roll_deg") && dj["pose_ref_roll_deg"].is_number()) {
+      db.pose_ref_roll_deg = dj["pose_ref_roll_deg"].get<double>();
+    }
+    if (dj.contains("pose_ref_pitch_deg") && dj["pose_ref_pitch_deg"].is_number()) {
+      db.pose_ref_pitch_deg = dj["pose_ref_pitch_deg"].get<double>();
+    }
+    if (dj.contains("pose_tilt_warn_deg")) {
+      if (!dj["pose_tilt_warn_deg"].is_number() || dj["pose_tilt_warn_deg"].get<double>() <= 0.0) {
+        error_out = "device '" + db.component_id + "' pose_tilt_warn_deg must be > 0";
+        return false;
+      }
+      db.pose_tilt_warn_deg = dj["pose_tilt_warn_deg"].get<double>();
+    }
+
     parsed.devices.push_back(std::move(db));
   }
 
@@ -298,13 +359,20 @@ std::string SerializeDeviceMapToJson(const DeviceMap& map) {
 
   Json devs_arr = Json::array();
   for (const auto& d : map.devices) {
-    devs_arr.push_back(Json{
+    Json dj = {
         {"component_id", d.component_id},
         {"domain_instance", d.domain_instance},
         {"bus_id", d.bus_id},
         {"unit_id", d.unit_id},
         {"driver_model", d.driver_model},
-    });
+        {"velocity_scale", d.velocity_scale},
+        {"pose_axis_map", d.pose_axis_map},
+        {"pose_axis_sign", d.pose_axis_sign},
+        {"pose_tilt_warn_deg", d.pose_tilt_warn_deg},
+    };
+    if (d.pose_ref_roll_deg.has_value()) dj["pose_ref_roll_deg"] = *d.pose_ref_roll_deg;
+    if (d.pose_ref_pitch_deg.has_value()) dj["pose_ref_pitch_deg"] = *d.pose_ref_pitch_deg;
+    devs_arr.push_back(std::move(dj));
   }
 
   const Json root = {

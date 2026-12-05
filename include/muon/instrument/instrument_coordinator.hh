@@ -81,13 +81,20 @@ class InstrumentCoordinator {
   void BridgeCycle(const StationSnapshot& snap);
   // Strand: world-state, context FSM sync, hazard and staleness supervision.
   void OnStationSnapshot(const StationSnapshot& snap);
-  struct HazardAssessment {
-    std::string hazard{};               // stable hazard key, empty = none
+  struct ActiveHazard {
+    std::string key{};
+    std::string detail{};
     bool hard_shutdown{false};
-    std::string hazard_detail{};
+    bool bypassable{false};
+  };
+  struct HazardAssessment {
+    std::vector<ActiveHazard> hazards{};
     std::vector<std::string> degraded{};  // optional domains stale/unreachable
   };
   [[nodiscard]] HazardAssessment AssessHazards(const StationSnapshot& snap) const;
+  [[nodiscard]] bool IsHazardBypassed(const ActiveHazard& h) const noexcept;
+  [[nodiscard]] std::optional<ActiveHazard> SelectEffectiveHazard(
+      const HazardAssessment& assessment) const;
   void TriggerSafetyPreemption(const std::string& reason, bool hard_shutdown,
                                const std::string& detail = {});
   void DispatchDomainCommand(std::function<void()> fn);
@@ -98,7 +105,10 @@ class InstrumentCoordinator {
   void ArmManualAutoRevert(std::uint32_t seconds);
   void CancelManualAutoRevert();
 
-  void ArmMaintenanceBypass(std::uint32_t ttl_seconds, const std::string& reason);
+  void ArmMaintenanceBypass(std::uint32_t ttl_seconds,
+                            const std::string& reason,
+                            const std::string& operator_id,
+                            const std::vector<std::string>& scope);
   void CancelMaintenanceBypass();
 
   void StepBootstrap();
@@ -158,6 +168,8 @@ class InstrumentCoordinator {
   bool maintenance_bypass_active_{false};
   std::chrono::steady_clock::time_point bypass_deadline_{};
   std::string maintenance_bypass_reason_{};
+  std::string maintenance_bypass_operator_id_{};
+  std::vector<std::string> maintenance_bypass_scope_{};
   std::string safety_reason_{};
   std::uint64_t safety_preemptions_executed_{0};
 

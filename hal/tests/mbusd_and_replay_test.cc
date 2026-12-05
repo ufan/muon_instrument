@@ -289,16 +289,16 @@ void TestFrHal004BjtTimestampAndShentieCsvReplay() {
     ofs << "1,3,2026-06-14 12:00:00,28.5,82.0,34.2,41.5,"
         << "30.0,30.0,29.4,1200.5,0.22,1,1,"
         << "0.12,-0.08,15.3,"
-        << "0.02,0.03,0.15,2.0,3.0,6.0,10,12,25,32.5,33.0,45.2,"
-        << "0.01,0.01,0.04,0.5,0.5,1.2,2,2,5,18.0,19.0,22.4,"
+        << "0.02,0.03,0.15,200,300,600,10,12,25,32.5,33.0,45.2,"
+        << "0.01,0.01,0.04,50,50,120,2,2,5,18.0,19.0,22.4,"
         << "520.0,12.5,520.1,11.8,519.9,13.1,850.0,4.2,"
         << "NULL,NULL,NULL,停止,412,618.0\n";
 
     ofs << "2,3,2026-06-14 12:00:01,28.6,82.5,34.4,41.6,"
         << "30.1,30.0,29.5,1201.0,0.25,1,1,"
         << "0.14,-0.09,15.3,"
-        << "0.08,0.09,0.45,8.0,9.0,18.0,35,40,85,48.0,50.0,62.5,"
-        << "0.02,0.03,0.11,1.5,1.8,3.5,6,7,14,24.0,25.0,31.0,"
+        << "0.08,0.09,0.45,800,900,1800,35,40,85,48.0,50.0,62.5,"
+        << "0.02,0.03,0.11,150,180,350,6,7,14,24.0,25.0,31.0,"
         << "520.0,15.2,520.0,14.9,520.0,16.0,850.0,5.0,"
         << "NULL,NULL,NULL,掘进,413,619.5\n";
   }
@@ -306,9 +306,22 @@ void TestFrHal004BjtTimestampAndShentieCsvReplay() {
   std::vector<muon::hal::HistoricalStationFrame> frames;
   std::string err;
   assert(muon::hal::LoadShentieCsvTrace(csv_path, frames, err));
+
+  // Verify default 0.01 velocity_scale converts raw WTVB01 counts (200 -> 2.00 mm/s) (P1-5).
+  assert(frames.size() == 2U);
+  assert(std::abs(frames[0].vib_external.vel_mm_s.x - 2.0) < 1e-6);
+  assert(std::abs(frames[0].vib_internal.vel_mm_s.z - 1.2) < 1e-6);
+
+  // Verify custom pose_axis_map & sign remapping (P1-6).
+  muon::hal::TraceLoadOptions remap_opts{};
+  remap_opts.pose_axis_map = {1, 0, 2};
+  remap_opts.pose_axis_sign = {-1.0, 1.0, 1.0};
+  std::vector<muon::hal::HistoricalStationFrame> remapped;
+  assert(muon::hal::LoadShentieCsvTrace(csv_path, remapped, err, remap_opts));
+  assert(std::abs(remapped[0].pose_roll_deg - 0.08) < 1e-6);
+  assert(std::abs(remapped[0].pose_pitch_deg - 0.12) < 1e-6);
   std::remove(csv_path.c_str());
 
-  assert(frames.size() == 2U);
   assert(frames[0].event_time_utc_ns == 1781409600000000000ULL);
   assert(std::abs(frames[0].env_internal_temp_c - 34.2) < 1e-6);
   assert(std::abs(frames[0].env_external_rh - 82.0) < 1e-6);
@@ -318,6 +331,7 @@ void TestFrHal004BjtTimestampAndShentieCsvReplay() {
   assert(frames[0].tbm_shield_state.has_value() && *frames[0].tbm_shield_state == "停止");
   assert(frames[0].tbm_ring_no.has_value() && *frames[0].tbm_ring_no == 412);
 
+  // Recorded clock mode (default)
   muon::hal::TraceReplayCursor cursor(frames, 60.0);
   assert(cursor.size() == 2U);
   assert(cursor.current_index() == 0U);
@@ -325,8 +339,16 @@ void TestFrHal004BjtTimestampAndShentieCsvReplay() {
   assert(cursor.current_index() == 1U);
   const auto cur = cursor.CurrentFrame();
   assert(cur.has_value());
+  assert(cur->event_time_utc_ns == 1781409601000000000ULL);
   assert(cur->tbm_shield_state.has_value() && *cur->tbm_shield_state == "掘进");
   assert(cur->tbm_ring_no.has_value() && *cur->tbm_ring_no == 413);
+
+  // Rebased clock mode (P1-1): rebases all frame timestamps onto a single station origin!
+  constexpr std::uint64_t kOrigin = 1800000000000000000ULL;
+  muon::hal::TraceReplayCursor rebased(frames, 1.0, muon::hal::ReplayClockMode::kRebased, kOrigin);
+  assert(rebased.CurrentFrame()->event_time_utc_ns == kOrigin);
+  assert(rebased.StepByNs(1000000000ULL));
+  assert(rebased.CurrentFrame()->event_time_utc_ns == kOrigin + 1000000000ULL);
 }
 
 }  // namespace

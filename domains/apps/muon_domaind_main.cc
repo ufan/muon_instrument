@@ -26,7 +26,9 @@ void PrintUsage(const char* argv0) {
       << "  " << argv0 << " --domain <lv|hv|gas|env/internal|env/external|"
       << "vibration/internal|vibration/external|pose>\n"
       << "         [--host <127.0.0.1>] [--port <0>] [--device-map <device_map.toml>]\n"
-      << "         [--replay-csv <trace.csv>] [--speedup <60.0>] [--tick-ms <200>] [--no-lease]\n";
+      << "         [--replay-csv <trace.csv>] [--speedup <60.0>] [--tick-ms <200>]\n"
+      << "         [--replay-clock <recorded|rebased>] [--replay-rebase-origin-ns <ns>]\n"
+      << "         [--velocity-scale <0.01>] [--no-lease]\n";
 }
 
 }  // namespace
@@ -38,6 +40,9 @@ int main(int argc, char** argv) {
   std::string device_map_path;
   std::string replay_csv_path;
   double speedup = 1.0;
+  muon::hal::ReplayClockMode replay_clock_mode = muon::hal::ReplayClockMode::kRecorded;
+  std::uint64_t replay_rebase_origin_ns = 0ULL;
+  std::optional<double> velocity_scale_override;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -55,6 +60,20 @@ int main(int argc, char** argv) {
       replay_csv_path = argv[++i];
     } else if (arg == "--speedup" && i + 1 < argc) {
       speedup = std::stod(argv[++i]);
+    } else if (arg == "--replay-clock" && i + 1 < argc) {
+      const std::string mode = argv[++i];
+      if (mode == "rebased") {
+        replay_clock_mode = muon::hal::ReplayClockMode::kRebased;
+      } else if (mode == "recorded") {
+        replay_clock_mode = muon::hal::ReplayClockMode::kRecorded;
+      } else {
+        std::cerr << "Invalid --replay-clock (expected recorded|rebased): " << mode << "\n";
+        return 2;
+      }
+    } else if (arg == "--replay-rebase-origin-ns" && i + 1 < argc) {
+      replay_rebase_origin_ns = std::stoull(argv[++i]);
+    } else if (arg == "--velocity-scale" && i + 1 < argc) {
+      velocity_scale_override = std::stod(argv[++i]);
     } else if (arg == "--tick-ms" && i + 1 < argc) {
       cfg.background_tick_ms = std::stoi(argv[++i]);
     } else if (arg == "--no-lease") {
@@ -70,6 +89,7 @@ int main(int argc, char** argv) {
   }
 
   muon::domains::DomainAdaptersBinding adapters{};
+  muon::hal::TraceLoadOptions trace_opts{};
   if (!device_map_path.empty()) {
     muon::hal::DeviceMap dmap{};
     std::string err;
@@ -78,18 +98,36 @@ int main(int argc, char** argv) {
       return 1;
     }
     cfg.target_id = dmap.machine_id;
-    adapters = muon::domains::BuildModbusAdaptersFromDeviceMap(dmap, cfg.domain_instance);
+    // When --replay-csv is active, trace_cursor is the plant source; device_map provides
+    // machine_id and per-device scaling/mounting parameters without opening live Modbus buses.
+    if (replay_csv_path.empty()) {
+      adapters = muon::domains::BuildModbusAdaptersFromDeviceMap(dmap, cfg.domain_instance);
+    }
+    const auto devs = dmap.DevicesForDomain(cfg.domain_instance);
+    if (!devs.empty()) {
+      trace_opts.velocity_scale = devs.front().velocity_scale;
+      if (cfg.domain_instance == "pose") {
+        trace_opts.pose_axis_map = devs.front().pose_axis_map;
+        trace_opts.pose_axis_sign = devs.front().pose_axis_sign;
+        cfg.pose_ref_roll_deg = devs.front().pose_ref_roll_deg;
+        cfg.pose_ref_pitch_deg = devs.front().pose_ref_pitch_deg;
+        cfg.pose_tilt_warn_deg = devs.front().pose_tilt_warn_deg;
+      }
+    }
+  }
+  if (velocity_scale_override.has_value()) {
+    trace_opts.velocity_scale = *velocity_scale_override;
   }
 
   if (!replay_csv_path.empty()) {
     std::vector<muon::hal::HistoricalStationFrame> frames;
     std::string err;
-    if (!muon::hal::LoadShentieCsvTrace(replay_csv_path, frames, err)) {
+    if (!muon::hal::LoadShentieCsvTrace(replay_csv_path, frames, err, trace_opts)) {
       std::cerr << "Failed to load replay CSV: " << err << "\n";
       return 1;
     }
-    adapters.trace_cursor =
-        std::make_shared<muon::hal::TraceReplayCursor>(std::move(frames), speedup);
+    adapters.trace_cursor = std::make_shared<muon::hal::TraceReplayCursor>(
+        std::move(frames), speedup, replay_clock_mode, replay_rebase_origin_ns);
     adapters.trace_cursor->StartMonotonicPlayback(speedup);
   }
 

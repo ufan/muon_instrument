@@ -65,6 +65,11 @@ domain_instance = "pose"
 bus_id = "bus_box_tcp"
 unit_id = 7
 driver_model = "gen1_pose_inclinometer"
+pose_axis_map = [0, 1, 2]
+pose_axis_sign = [1.0, 1.0, 1.0]
+pose_tilt_warn_deg = 0.5
+# Omit pose_ref_roll_deg / pose_ref_pitch_deg to auto-latch from first stable window,
+# or set explicit mounting angles (e.g. device-3 field mount: roll ~0.68 deg, pitch ~32.44 deg).
 
 [[devices]]
 component_id = "box_vibration_sensor"
@@ -72,6 +77,7 @@ domain_instance = "vibration/internal"
 bus_id = "bus_box_tcp"
 unit_id = 8
 driver_model = "gen1_vib_witsensor"
+velocity_scale = 0.01
 
 [[devices]]
 component_id = "gas_mfc"
@@ -93,6 +99,7 @@ domain_instance = "vibration/external"
 bus_id = "bus_ext_tcp"
 unit_id = 9
 driver_model = "gen1_vib_witsensor"
+velocity_scale = 0.01
 
 [[devices]]
 component_id = "gas_usrio"

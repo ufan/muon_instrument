@@ -76,6 +76,42 @@ std::string JoinStrings(const std::vector<std::string>& v, const char* sep) {
   return out;
 }
 
+bool IsNonBypassableScopeToken(std::string_view tok) noexcept {
+  return tok == "*" || tok == "all" || tok == "env_internal_extreme_overtemp" ||
+         tok == "env_internal_overtemp" || tok == "env_internal_condensation_risk" ||
+         tok == "gas_overpressure_inlet_closed" || tok == "hv_channel_tripped" ||
+         tok == "hv_local_env_interlock";
+}
+
+bool IsRecognizedBypassScopeToken(std::string_view tok) noexcept {
+  if (tok == "pose_tare" || tok == "vibration" || tok == "vibration_internal_acute_shock" ||
+      tok == "staleness" || tok == "maintenance_domain_ops") {
+    return true;
+  }
+  constexpr std::string_view kReqPrefix = "required_";
+  constexpr std::string_view kStaleSuffix = "_stale";
+  return tok.size() > kReqPrefix.size() + kStaleSuffix.size() &&
+         tok.substr(0, kReqPrefix.size()) == kReqPrefix &&
+         tok.substr(tok.size() - kStaleSuffix.size()) == kStaleSuffix;
+}
+
+bool ScopeContains(const std::vector<std::string>& scope, std::string_view token) noexcept {
+  return std::any_of(scope.begin(), scope.end(),
+                     [&](const std::string& s) { return s == token; });
+}
+
+bool ScopeCoversHazardKey(const std::vector<std::string>& scope, std::string_view key) noexcept {
+  for (const auto& tok : scope) {
+    if (tok == key) return true;
+    if (tok == "vibration" && key == "vibration_internal_acute_shock") return true;
+    if (tok == "staleness" && key.size() > 15U && key.substr(0, 9U) == "required_" &&
+        key.substr(key.size() - 6U) == "_stale") {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
@@ -375,12 +411,13 @@ ControlActionResult InstrumentCoordinator::RequestSafetyAck(const SafetyAckReque
     ControlActionResult res{};
     // Non-blocking: reads the poller's latest freshness-evaluated snapshot (no domain HTTP here).
     const auto assessment = AssessHazards(poller_ ? poller_->Snapshot() : StationSnapshot{});
-    if (!maintenance_bypass_active_ && !assessment.hazard.empty()) {
+    const auto effective = SelectEffectiveHazard(assessment);
+    if (effective.has_value()) {
       res.ok = false;
       res.status_code = 409;
       res.error_code = "HAZARD_STILL_ACTIVE";
-      res.detail = "Cannot clear safety interlock; hazard still present: " + assessment.hazard +
-                   (assessment.hazard_detail.empty() ? "" : " (" + assessment.hazard_detail + ")");
+      res.detail = "Cannot clear safety interlock; hazard still present: " + effective->key +
+                   (effective->detail.empty() ? "" : " (" + effective->detail + ")");
       RefreshSnapshot();
       res.snapshot = SnapshotStatus();
       prom.set_value(std::move(res));
@@ -427,24 +464,70 @@ ControlActionResult InstrumentCoordinator::RequestSafetyBypass(const SafetyBypas
       CancelMaintenanceBypass();
       if (poller_) {
         const auto a = AssessHazards(poller_->Snapshot());
-        if (!a.hazard.empty()) {
-          TriggerSafetyPreemption(a.hazard, a.hard_shutdown, a.hazard_detail);
+        const auto eff = SelectEffectiveHazard(a);
+        if (eff.has_value()) {
+          TriggerSafetyPreemption(eff->key, eff->hard_shutdown, eff->detail);
         }
       }
     } else {
-      ArmMaintenanceBypass(req.ttl_seconds, req.reason);
+      if (req.operator_id.empty()) {
+        res.ok = false;
+        res.status_code = 400;
+        res.error_code = "OPERATOR_ID_REQUIRED";
+        res.detail = "maintenance_bypass requires a non-empty operator_id.";
+        res.snapshot = SnapshotStatus();
+        prom.set_value(std::move(res));
+        return;
+      }
+      if (req.scope.empty()) {
+        res.ok = false;
+        res.status_code = 400;
+        res.error_code = "BYPASS_SCOPE_REQUIRED";
+        res.detail =
+            "maintenance_bypass requires an explicit non-empty scope list of bypassable hazards/ops.";
+        res.snapshot = SnapshotStatus();
+        prom.set_value(std::move(res));
+        return;
+      }
+      for (const auto& tok : req.scope) {
+        if (IsNonBypassableScopeToken(tok)) {
+          res.ok = false;
+          res.status_code = 400;
+          res.error_code = "NON_BYPASSABLE_HAZARD";
+          res.detail = "Hazard/scope '" + tok + "' is non-bypassable and cannot be suppressed.";
+          res.snapshot = SnapshotStatus();
+          prom.set_value(std::move(res));
+          return;
+        }
+        if (!IsRecognizedBypassScopeToken(tok)) {
+          res.ok = false;
+          res.status_code = 400;
+          res.error_code = "INVALID_BYPASS_SCOPE";
+          res.detail = "Unrecognized maintenance_bypass scope token: '" + tok + "'.";
+          res.snapshot = SnapshotStatus();
+          prom.set_value(std::move(res));
+          return;
+        }
+      }
+
+      ArmMaintenanceBypass(req.ttl_seconds, req.reason, req.operator_id, req.scope);
       const std::uint32_t ttl = req.ttl_seconds;
-      const std::string reason = req.reason;
-      auto* lv = domains_.lv.get();
-      auto* hv = domains_.hv.get();
-      auto* gas = domains_.gas.get();
-      auto* pose = domains_.pose.get();
-      DispatchDomainCommand([lv, hv, gas, pose, ttl, reason]() {
-        if (lv) (void)lv->SetMaintenanceBypass(ttl, reason);
-        if (hv) (void)hv->SetMaintenanceBypass(ttl, reason);
-        if (gas) (void)gas->SetMaintenanceBypass(ttl, reason);
-        if (pose) (void)pose->SetMaintenanceBypass(ttl, reason);
-      });
+      const std::string audited_reason =
+          req.operator_id + (req.reason.empty() ? "" : (": " + req.reason));
+      const bool allow_pose_tare = ScopeContains(req.scope, "pose_tare");
+      const bool allow_domain_ops = ScopeContains(req.scope, "maintenance_domain_ops");
+      auto* lv = allow_domain_ops ? domains_.lv.get() : nullptr;
+      auto* hv = allow_domain_ops ? domains_.hv.get() : nullptr;
+      auto* gas = allow_domain_ops ? domains_.gas.get() : nullptr;
+      auto* pose = allow_pose_tare ? domains_.pose.get() : nullptr;
+      if (lv || hv || gas || pose) {
+        DispatchDomainCommand([lv, hv, gas, pose, ttl, audited_reason]() {
+          if (lv) (void)lv->SetMaintenanceBypass(ttl, audited_reason);
+          if (hv) (void)hv->SetMaintenanceBypass(ttl, audited_reason);
+          if (gas) (void)gas->SetMaintenanceBypass(ttl, audited_reason);
+          if (pose) (void)pose->SetMaintenanceBypass(ttl, audited_reason);
+        });
+      }
     }
 
     RefreshSnapshot();
@@ -505,22 +588,21 @@ void InstrumentCoordinator::DispatchDomainCommand(std::function<void()> fn) {
 InstrumentCoordinator::HazardAssessment InstrumentCoordinator::AssessHazards(
     const StationSnapshot& snap) const {
   HazardAssessment a{};
-  auto set_hazard = [&a](const std::string& key, const std::string& detail, bool hard = false) {
-    // Keep the most severe hazard: hard shutdown dominates; otherwise first wins.
-    if (a.hazard.empty() || (hard && !a.hard_shutdown)) {
-      a.hazard = key;
-      a.hazard_detail = detail;
-      a.hard_shutdown = hard;
-    }
+  auto add_hazard = [&a](const std::string& key,
+                         const std::string& detail,
+                         bool hard,
+                         bool bypassable) {
+    a.hazards.push_back(ActiveHazard{key, detail, hard, bypassable});
   };
-  // Staleness supervision (ADR-018 P0-3): required -> hazard, optional -> degraded.
+  // Staleness supervision (ADR-018 P0-3): required -> bypassable hazard, optional -> degraded.
   auto check_fresh = [&](const auto& view, const char* name) {
     if (!view.configured || view.fresh) {
       return;
     }
     const std::string why = view.stale_reason.empty() ? "stale" : view.stale_reason;
     if (view.required) {
-      set_hazard(std::string("required_") + name + "_stale", why);
+      add_hazard(std::string("required_") + name + "_stale", why, /*hard=*/false,
+                 /*bypassable=*/true);
     } else {
       a.degraded.push_back(std::string(name) + ":" + why);
     }
@@ -537,10 +619,16 @@ InstrumentCoordinator::HazardAssessment InstrumentCoordinator::AssessHazards(
   check_fresh(snap.pose, "pose");
 
   // Physical hazards are evaluated ONLY from fresh values (never trust stale data).
+  // ADR-018 P0-4: extreme overtemp, overtemp, condensation, overpressure, and HV trips/local
+  // env interlocks are NON-BYPASSABLE physical safety interlocks.
   if (snap.hv.configured && snap.hv.fresh) {
+    if (snap.hv.value.local_env_interlocked) {
+      add_hazard("hv_local_env_interlock", snap.hv.value.local_env_interlock_reason,
+                 /*hard=*/false, /*bypassable=*/false);
+    }
     for (const auto& ch : snap.hv.value.channels) {
       if (ch.tripped || ch.state == "tripped") {
-        set_hazard("hv_channel_tripped", ch.channel_id);
+        add_hazard("hv_channel_tripped", ch.channel_id, /*hard=*/false, /*bypassable=*/false);
         break;
       }
     }
@@ -548,35 +636,70 @@ InstrumentCoordinator::HazardAssessment InstrumentCoordinator::AssessHazards(
   if (snap.gas.configured && snap.gas.fresh) {
     const auto& g = snap.gas.value;
     if (g.pressure_protection_state == "inlet_forced_closed" || g.box_pressure_kpa >= 2.0) {
-      set_hazard("gas_overpressure_inlet_closed",
-                 "box_pressure_kpa=" + std::to_string(g.box_pressure_kpa));
+      add_hazard("gas_overpressure_inlet_closed",
+                 "box_pressure_kpa=" + std::to_string(g.box_pressure_kpa),
+                 /*hard=*/false, /*bypassable=*/false);
     }
   }
   if (snap.env_internal.configured && snap.env_internal.fresh) {
     const auto& e = snap.env_internal.value;
     if (e.temperature_c >= 65.0) {
-      set_hazard("env_internal_extreme_overtemp",
-                 "temperature_c=" + std::to_string(e.temperature_c), /*hard=*/true);
+      add_hazard("env_internal_extreme_overtemp",
+                 "temperature_c=" + std::to_string(e.temperature_c),
+                 /*hard=*/true, /*bypassable=*/false);
     } else if (e.temperature_c >= 55.0) {
-      set_hazard("env_internal_overtemp", "temperature_c=" + std::to_string(e.temperature_c));
+      add_hazard("env_internal_overtemp",
+                 "temperature_c=" + std::to_string(e.temperature_c),
+                 /*hard=*/false, /*bypassable=*/false);
     } else if (e.humidity_rh >= 85.0 || (e.temperature_c - e.dewpoint_c) < 2.0) {
-      set_hazard("env_internal_condensation_risk",
+      add_hazard("env_internal_condensation_risk",
                  "rh=" + std::to_string(e.humidity_rh) +
-                     " dewpoint_margin_c=" + std::to_string(e.temperature_c - e.dewpoint_c));
+                     " dewpoint_margin_c=" + std::to_string(e.temperature_c - e.dewpoint_c),
+                 /*hard=*/false, /*bypassable=*/false);
     }
   }
   if (snap.vibration_internal.configured && snap.vibration_internal.fresh &&
       snap.vibration_internal.value.shock_detected) {
-    set_hazard("vibration_internal_acute_shock",
-               "peak_g=" + std::to_string(snap.vibration_internal.value.peak_g));
+    add_hazard("vibration_internal_acute_shock",
+               "peak_g=" + std::to_string(snap.vibration_internal.value.peak_g),
+               /*hard=*/false, /*bypassable=*/true);
   }
   return a;
+}
+
+bool InstrumentCoordinator::IsHazardBypassed(const ActiveHazard& h) const noexcept {
+  if (!maintenance_bypass_active_ || !h.bypassable) {
+    return false;
+  }
+  return ScopeCoversHazardKey(maintenance_bypass_scope_, h.key);
+}
+
+std::optional<InstrumentCoordinator::ActiveHazard> InstrumentCoordinator::SelectEffectiveHazard(
+    const HazardAssessment& assessment) const {
+  std::optional<ActiveHazard> chosen;
+  for (const auto& h : assessment.hazards) {
+    if (IsHazardBypassed(h)) {
+      continue;
+    }
+    if (!chosen.has_value() || (h.hard_shutdown && !chosen->hard_shutdown) ||
+        (!h.bypassable && chosen->bypassable && !chosen->hard_shutdown)) {
+      chosen = h;
+    }
+  }
+  return chosen;
 }
 
 void InstrumentCoordinator::BridgeCycle(const StationSnapshot& snap) {
   // Runs on the poller aggregator thread: ConditionsBridge is internally synchronized and its
   // fsync'd SQLite writes stay off the coordinator strand. Only FRESH values are persisted.
   if (conditions_bridge_.IsOpen()) {
+    const bool is_replay =
+        (options_.topology.safety.time_source == StationTimeSource::kReplay);
+    auto pick_ts = [is_replay, &snap](std::int64_t domain_utc_ns) noexcept -> std::int64_t {
+      if (domain_utc_ns > 0) return domain_utc_ns;
+      return is_replay ? 0 : snap.taken_utc_ns;
+    };
+
     std::string run_id;
     AttitudeInput attitude{};
     std::optional<RingPositionInput> ring_pos{};
@@ -585,8 +708,7 @@ void InstrumentCoordinator::BridgeCycle(const StationSnapshot& snap) {
       run_id = bridge_run_id_;
       if (snap.pose.configured && snap.pose.fresh) {
         const auto& ps = snap.pose.value;
-        latest_attitude_.observed_utc_ns =
-            (ps.observed_utc_ns > 0) ? ps.observed_utc_ns : snap.taken_utc_ns;
+        latest_attitude_.observed_utc_ns = pick_ts(ps.observed_utc_ns);
         latest_attitude_.roll_deg = ps.roll_deg;
         latest_attitude_.pitch_deg = ps.pitch_deg;
         latest_attitude_.yaw_deg = ps.yaw_deg;
@@ -601,9 +723,7 @@ void InstrumentCoordinator::BridgeCycle(const StationSnapshot& snap) {
         rp.chainage_m = snap.context.value.chainage_m;
         rp.position_source = "tbm_ring_log";
         rp.revision = 1;
-        rp.valid_from_utc_ns = (snap.context.value.observed_utc_ns > 0)
-                                   ? snap.context.value.observed_utc_ns
-                                   : snap.taken_utc_ns;
+        rp.valid_from_utc_ns = pick_ts(snap.context.value.observed_utc_ns);
         latest_ring_pos_ = rp;
       }
       attitude = latest_attitude_;
@@ -646,29 +766,38 @@ void InstrumentCoordinator::BridgeCycle(const StationSnapshot& snap) {
         }
         gg.observed_utc_ns = std::max(gg.observed_utc_ns, snap.hv.value.observed_utc_ns);
       }
-      if (gg.observed_utc_ns <= 0) gg.observed_utc_ns = snap.taken_utc_ns;
-      bool emitted = false;
-      std::string sha, err;
-      note(conditions_bridge_.MaybeRecordGasGainEnv(gg, options_.campaign_id, run_id, emitted, sha,
-                                                    err));
+      gg.observed_utc_ns = pick_ts(gg.observed_utc_ns);
+      if (gg.observed_utc_ns > 0) {
+        bool emitted = false;
+        std::string sha, err;
+        note(conditions_bridge_.MaybeRecordGasGainEnv(gg, options_.campaign_id, run_id, emitted,
+                                                      sha, err));
+      }
     }
 
-    if (snap.pose.configured && snap.pose.fresh) {
+    if (snap.pose.configured && snap.pose.fresh && attitude.observed_utc_ns > 0) {
       bool emitted = false;
       std::string sha, err;
       note(conditions_bridge_.MaybeRecordDetectorAttitude(attitude, options_.campaign_id, run_id,
                                                           emitted, sha, err));
     }
     if ((snap.pose.configured && snap.pose.fresh) || ring_pos.has_value()) {
-      if (attitude.observed_utc_ns == 0) attitude.observed_utc_ns = snap.taken_utc_ns;
-      const bool shock = snap.vibration_internal.configured && snap.vibration_internal.fresh &&
-                         snap.vibration_internal.value.shock_detected;
-      const auto ext = extrinsics_synth_.Synthesize(attitude, ring_pos);
-      bool emitted = false;
-      std::string sha, err;
-      note(conditions_bridge_.MaybeRecordStationExtrinsics(ext, options_.campaign_id, run_id,
-                                                           /*force_write=*/shock, emitted, sha,
-                                                           err));
+      if (attitude.observed_utc_ns == 0) {
+        attitude.observed_utc_ns =
+            (ring_pos.has_value() && ring_pos->valid_from_utc_ns > 0)
+                ? ring_pos->valid_from_utc_ns
+                : pick_ts(0);
+      }
+      if (attitude.observed_utc_ns > 0) {
+        const bool shock = snap.vibration_internal.configured && snap.vibration_internal.fresh &&
+                           snap.vibration_internal.value.shock_detected;
+        const auto ext = extrinsics_synth_.Synthesize(attitude, ring_pos);
+        bool emitted = false;
+        std::string sha, err;
+        note(conditions_bridge_.MaybeRecordStationExtrinsics(ext, options_.campaign_id, run_id,
+                                                             /*force_write=*/shock, emitted, sha,
+                                                             err));
+      }
     }
 
     // Reconciled rev >= 2 backfill fetched off-strand by the context poll thread.
@@ -820,11 +949,12 @@ void InstrumentCoordinator::OnStationSnapshot(const StationSnapshot& snap) {
     }
   }
 
-  // 3. Hazard + staleness supervision.
+  // 3. Hazard + staleness supervision (ADR-018 P0-4: non-bypassable hazards always preempt).
   const auto a = AssessHazards(snap);
   degraded_detail_ = JoinStrings(a.degraded, ", ");
-  if (!a.hazard.empty() && !maintenance_bypass_active_) {
-    TriggerSafetyPreemption(a.hazard, a.hard_shutdown, a.hazard_detail);
+  const auto eff = SelectEffectiveHazard(a);
+  if (eff.has_value()) {
+    TriggerSafetyPreemption(eff->key, eff->hard_shutdown, eff->detail);
   } else if (!fsm_.is_safety_tripped()) {
     if (!a.degraded.empty() && fsm_.safety() == SafetySupervisorState::kNormal) {
       const auto rec = fsm_.Handle(CampaignEvent::kSafetyDegrade);
@@ -956,28 +1086,39 @@ void InstrumentCoordinator::CancelManualAutoRevert() {
 }
 
 void InstrumentCoordinator::ArmMaintenanceBypass(std::uint32_t ttl_seconds,
-                                                 const std::string& reason) {
+                                                 const std::string& reason,
+                                                 const std::string& operator_id,
+                                                 const std::vector<std::string>& scope) {
   maintenance_bypass_active_ = true;
   maintenance_bypass_reason_ = reason;
+  maintenance_bypass_operator_id_ = operator_id;
+  maintenance_bypass_scope_ = scope;
   bypass_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(ttl_seconds);
   bypass_timer_.expires_after(std::chrono::seconds(ttl_seconds));
   EmitEvent("muon.instrument.maintenance_bypass_armed",
             "warning",
-            "Armed TTL maintenance bypass",
-            Json{{"ttl_seconds", ttl_seconds}, {"reason", reason}}.dump());
+            "Armed scoped TTL maintenance bypass by " + operator_id,
+            Json{{"ttl_seconds", ttl_seconds},
+                 {"reason", reason},
+                 {"operator_id", operator_id},
+                 {"scope", scope}}
+                .dump());
   bypass_timer_.async_wait([this](const asio::error_code& ec) {
     if (ec || shutting_down_) {
       return;
     }
     maintenance_bypass_active_ = false;
     maintenance_bypass_reason_.clear();
+    maintenance_bypass_operator_id_.clear();
+    maintenance_bypass_scope_.clear();
     EmitEvent("muon.instrument.maintenance_bypass_expired",
               "warning",
               "Maintenance bypass TTL expired; re-evaluating station safety");
     if (poller_) {
       const auto a = AssessHazards(poller_->Snapshot());
-      if (!a.hazard.empty()) {
-        TriggerSafetyPreemption(a.hazard, a.hard_shutdown, a.hazard_detail);
+      const auto eff = SelectEffectiveHazard(a);
+      if (eff.has_value()) {
+        TriggerSafetyPreemption(eff->key, eff->hard_shutdown, eff->detail);
       }
     }
     RefreshSnapshot();
@@ -987,6 +1128,8 @@ void InstrumentCoordinator::ArmMaintenanceBypass(std::uint32_t ttl_seconds,
 void InstrumentCoordinator::CancelMaintenanceBypass() {
   maintenance_bypass_active_ = false;
   maintenance_bypass_reason_.clear();
+  maintenance_bypass_operator_id_.clear();
+  maintenance_bypass_scope_.clear();
   bypass_timer_.cancel();
 }
 
@@ -1778,6 +1921,8 @@ void InstrumentCoordinator::RefreshSnapshotLocked() {
   snapshot_.manual_auto_revert_armed = manual_auto_revert_armed_;
   snapshot_.maintenance_bypass_active = maintenance_bypass_active_;
   snapshot_.maintenance_bypass_reason = maintenance_bypass_reason_;
+  snapshot_.maintenance_bypass_operator_id = maintenance_bypass_operator_id_;
+  snapshot_.maintenance_bypass_scope = maintenance_bypass_scope_;
   snapshot_.safety_reason = safety_reason_;
 
   snapshot_.hardware_threshold_policy = config_.hardware_threshold_policy;

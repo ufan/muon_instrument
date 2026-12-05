@@ -26,6 +26,11 @@ struct DomainServerConfig {
   bool require_lease_for_commands{false};
   bool enable_background_loop{false};
   int background_tick_ms{200};
+  // Optional pose nominal mounting angles (if both omitted, PoseController auto-latches from
+  // first stable window).
+  std::optional<double> pose_ref_roll_deg;
+  std::optional<double> pose_ref_pitch_deg;
+  double pose_tilt_warn_deg{0.5};
 };
 
 struct DomainAdaptersBinding {

@@ -1,7 +1,9 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -30,6 +32,14 @@ struct DeviceBinding {
   std::string bus_id;
   std::uint8_t unit_id{1};
   std::string driver_model;
+
+  // Optional per-device sensor scaling & mounting calibration (P1-5, P1-6).
+  double velocity_scale{0.01};  // raw WTVB01-485 count -> mm/s (0.01 mm/s per LSB)
+  std::array<int, 3> pose_axis_map{0, 1, 2};
+  std::array<double, 3> pose_axis_sign{1.0, 1.0, 1.0};
+  std::optional<double> pose_ref_roll_deg;
+  std::optional<double> pose_ref_pitch_deg;
+  double pose_tilt_warn_deg{0.5};
 };
 
 struct DeviceMap {

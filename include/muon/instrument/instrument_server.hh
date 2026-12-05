@@ -79,6 +79,8 @@ struct InstrumentStatusSnapshot {
   bool maintenance_bypass_active{false};
   double maintenance_bypass_remaining_s{0.0};
   std::string maintenance_bypass_reason{};
+  std::string maintenance_bypass_operator_id{};
+  std::vector<std::string> maintenance_bypass_scope{};
   std::string safety_reason{};
 
   // Provenance of active & last-known-good thresholds + epoch tracking.
@@ -129,6 +131,8 @@ struct ModeChangeRequest {
 struct SafetyBypassRequest {
   std::uint32_t ttl_seconds{0};
   std::string reason{};
+  std::string operator_id{};
+  std::vector<std::string> scope{};
 };
 
 struct SafetyAckRequest {

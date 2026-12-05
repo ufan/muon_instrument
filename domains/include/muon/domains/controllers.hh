@@ -107,6 +107,10 @@ struct HvPlantInputs {
   std::array<double, 4> voltage_v{0.0, 0.0, 0.0, 0.0};
   std::array<double, 4> current_na{0.0, 0.0, 0.0, 0.0};
   std::array<bool, 4> hw_tripped{false, false, false, false};
+  // Local box environment feed for autonomous domain-level condensation/overtemp cutoff (P0-4).
+  bool has_local_env{false};
+  double local_temp_c{25.0};
+  double local_humidity_rh{45.0};
 };
 
 struct HvPlantOutputs {
@@ -141,10 +145,20 @@ class HvController {
   // Immediately cuts output to 0 V ("off") on non-tripped channels.
   void Abort();
 
+  void SetLocalEnvLimits(double overtemp_c,
+                         double extreme_overtemp_c,
+                         double max_rh,
+                         double min_dewpoint_margin_c) noexcept;
+
   HvPlantOutputs Step(double dt_s, const HvPlantInputs* plant_in = nullptr);
+  [[nodiscard]] HvPlantOutputs CurrentPlantOutputs() const noexcept;
 
   [[nodiscard]] const std::vector<HvChannelState>& channels() const noexcept { return channels_; }
   [[nodiscard]] const HvChannelState* FindChannel(std::string_view channel_id) const noexcept;
+  [[nodiscard]] bool local_env_interlocked() const noexcept { return local_env_interlocked_; }
+  [[nodiscard]] const std::string& local_env_interlock_reason() const noexcept {
+    return local_env_interlock_reason_;
+  }
   [[nodiscard]] DomainHealth health() const noexcept { return health_; }
   [[nodiscard]] const std::vector<AlarmRecord>& alarms() const noexcept { return alarms_; }
   [[nodiscard]] const ServiceIdentity& identity() const noexcept { return identity_; }
@@ -160,6 +174,14 @@ class HvController {
   DomainHealth health_{DomainHealth::kOk};
   std::vector<AlarmRecord> alarms_;
   bool emergency_cut_latched_{false};
+
+  double local_overtemp_c_{55.0};
+  double local_extreme_overtemp_c_{65.0};
+  double local_max_rh_{85.0};
+  double local_min_dewpoint_margin_c_{2.0};
+  bool local_env_interlocked_{false};
+  bool local_env_fault_active_{false};
+  std::string local_env_interlock_reason_{};
 };
 
 // ============================================================================
@@ -321,12 +343,15 @@ class VibrationController {
                                double shock_vel_mm_s = 15.0);
 
   void SetThresholds(double shock_threshold_g, double shock_vel_mm_s) noexcept;
+  void SetDcTauSeconds(double dc_tau_s) noexcept;
   void AckShock();
 
   void Step(double dt_s, const VibrationPlantInputs* plant_in = nullptr);
 
   [[nodiscard]] const std::string& zone() const noexcept { return zone_; }
   [[nodiscard]] const hal::Axis3d& accel_g() const noexcept { return accel_g_; }
+  [[nodiscard]] const hal::Axis3d& dynamic_accel_g() const noexcept { return dynamic_accel_g_; }
+  [[nodiscard]] const hal::Axis3d& gravity_dc_g() const noexcept { return gravity_dc_g_; }
   [[nodiscard]] const hal::Axis3d& vel_mm_s() const noexcept { return vel_mm_s_; }
   [[nodiscard]] const hal::Axis3d& disp_um() const noexcept { return disp_um_; }
   [[nodiscard]] const hal::Axis3d& dom_freq_hz() const noexcept { return dom_freq_hz_; }
@@ -350,6 +375,10 @@ class VibrationController {
   double shock_vel_mm_s_{15.0};
 
   hal::Axis3d accel_g_{};
+  hal::Axis3d gravity_dc_g_{};
+  hal::Axis3d dynamic_accel_g_{};
+  bool has_dc_baseline_{false};
+  double dc_tau_s_{30.0};
   hal::Axis3d vel_mm_s_{};
   hal::Axis3d disp_um_{};
   hal::Axis3d dom_freq_hz_{};
@@ -418,6 +447,11 @@ class PoseController {
 
   void SetTiltWarnDeg(double tilt_warn_deg) noexcept { tilt_warn_deg_ = tilt_warn_deg; }
   void SetReferenceAngles(double ref_roll_deg, double ref_pitch_deg) noexcept;
+  void SetRefLatchWindow(std::size_t samples) noexcept {
+    ref_latch_window_ = (samples > 0U) ? samples : 1U;
+  }
+  void RefreshBypassState(bool maintenance_bypass_active) noexcept;
+  [[nodiscard]] PosePlantOutputs ConsumePendingOutputs() noexcept;
 
   // Guarded Tare: REJECTS with error_code = "MAINTENANCE_BYPASS_REQUIRED" unless
   // maintenance_bypass_active is true!
@@ -435,6 +469,9 @@ class PoseController {
   [[nodiscard]] double roll_deg() const noexcept { return roll_deg_; }
   [[nodiscard]] double pitch_deg() const noexcept { return pitch_deg_; }
   [[nodiscard]] double yaw_deg() const noexcept { return yaw_deg_; }
+  [[nodiscard]] double ref_roll_deg() const noexcept { return ref_roll_deg_; }
+  [[nodiscard]] double ref_pitch_deg() const noexcept { return ref_pitch_deg_; }
+  [[nodiscard]] bool reference_latched() const noexcept { return has_reference_; }
   [[nodiscard]] double sensor_temp_c() const noexcept { return sensor_temp_c_; }
   [[nodiscard]] bool tare_locked() const noexcept { return tare_locked_; }
   [[nodiscard]] bool tilt_shifted() const noexcept { return tilt_shifted_; }
@@ -462,6 +499,9 @@ class PoseController {
   double tare_yaw_deg_{0.0};
   double ref_roll_deg_{0.0};
   double ref_pitch_deg_{0.0};
+  bool has_reference_{false};
+  std::size_t ref_latch_window_{3U};
+  std::vector<std::pair<double, double>> ref_samples_;
 
   double roll_deg_{0.0};
   double pitch_deg_{0.0};

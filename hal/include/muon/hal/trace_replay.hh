@@ -68,20 +68,43 @@ struct HistoricalStationFrame {
 // Formats UTC nanoseconds as ISO-8601 string ("YYYY-MM-DDTHH:MM:SSZ").
 [[nodiscard]] std::string FormatUtcNsAsIso8601(std::uint64_t utc_ns);
 
+struct TraceLoadOptions {
+  // WitMotion WTVB01-485 register 0x3A..0x3C counts are in 0.01 mm/s; legacy Node-RED / MySQL
+  // stored raw counts without scaling (P1-5). Override to 1.0 if CSV values are already in mm/s.
+  double velocity_scale{0.01};
+  // Inclinometer axis mapping [roll_src, pitch_src, yaw_src] from raw [angle_x, angle_y, angle_z].
+  std::array<int, 3> pose_axis_map{0, 1, 2};
+  std::array<double, 3> pose_axis_sign{1.0, 1.0, 1.0};
+};
+
 // Loads exported MySQL shentie 55-column CSVs (or Node-RED station CSVs) sorted by event_time_utc_ns.
 [[nodiscard]] bool LoadShentieCsvTrace(const std::string& csv_path,
                                        std::vector<HistoricalStationFrame>& out,
-                                       std::string& err);
+                                       std::string& err,
+                                       const TraceLoadOptions& options = {});
+
+// Station-wide replay clock policy (P1-1):
+//   kRecorded: emit historical event_time_utc_ns recorded in the CSV trace.
+//   kRebased:  rebase event_time_utc_ns monotonically onto rebase_origin_utc_ns + (t - t0).
+enum class ReplayClockMode {
+  kRecorded,
+  kRebased,
+};
 
 class TraceReplayCursor {
  public:
   TraceReplayCursor() = default;
   explicit TraceReplayCursor(std::vector<HistoricalStationFrame> frames,
-                             double speedup_factor = 1.0);
+                             double speedup_factor = 1.0,
+                             ReplayClockMode clock_mode = ReplayClockMode::kRecorded,
+                             std::uint64_t rebase_origin_utc_ns = 0U);
 
   void SetFrames(std::vector<HistoricalStationFrame> frames);
   void SetSpeedupFactor(double speedup_factor);
+  void SetClockMode(ReplayClockMode clock_mode, std::uint64_t rebase_origin_utc_ns = 0U);
   [[nodiscard]] double speedup_factor() const noexcept;
+  [[nodiscard]] ReplayClockMode clock_mode() const noexcept;
+  [[nodiscard]] std::uint64_t rebase_origin_utc_ns() const noexcept;
 
   [[nodiscard]] std::size_t size() const noexcept;
   [[nodiscard]] bool empty() const noexcept;
@@ -98,11 +121,15 @@ class TraceReplayCursor {
   [[nodiscard]] std::optional<HistoricalStationFrame> CurrentFrame() const;
 
  private:
+  [[nodiscard]] std::uint64_t MapTimestampLocked(std::uint64_t recorded_utc_ns) const noexcept;
+
   mutable std::mutex mu_;
   std::vector<HistoricalStationFrame> frames_;
   std::size_t current_index_{0};
   std::uint64_t cursor_utc_ns_{0};
   double speedup_factor_{1.0};
+  ReplayClockMode clock_mode_{ReplayClockMode::kRecorded};
+  std::uint64_t rebase_origin_utc_ns_{0};
   bool monotonic_active_{false};
   std::chrono::steady_clock::time_point anchor_mono_{};
   std::uint64_t anchor_utc_ns_{0};

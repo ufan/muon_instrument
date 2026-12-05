@@ -523,22 +523,87 @@ class FakeContextClient final : public IContextServiceClient {
   std::vector<RingPositionInput> backfill_rings{};
 };
 
+class FakeVibrationInternalClient final : public IVibrationDomainClient {
+ public:
+  VibrationStatusDto GetStatus() override {
+    std::lock_guard<std::mutex> lk(mu);
+    VibrationStatusDto d{};
+    d.ok = true;
+    d.health = shock ? "fault" : "ok";
+    d.observed_utc_ns = TestNowUtcNs();
+    d.zone = "internal";
+    d.vel_norm_mm_s = shock ? 20.0 : 0.1;
+    d.peak_g = shock ? 2.1 : 0.01;
+    d.shock_detected = shock;
+    return d;
+  }
+  DomainSafetyActionDto AckShock(const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu);
+    ++ack_calls;
+    return {true, 200, ""};
+  }
+  std::mutex mu;
+  bool shock{false};
+  int ack_calls{0};
+};
+
+void RunConditionsBridgeAppendOnlyAndMonotonicTest() {
+  // ADR-018 P1-2 & P1-3: ConditionsBridge enforces strictly monotonic valid_from_ns on open-ended
+  // causal IOVs and never mutates existing rows.
+  const std::string dir = "/tmp/muon_inst_bridge_mono_" + std::to_string(::getpid());
+  ConditionsBridge bridge;
+  std::string err;
+  EXPECT_TRUE(bridge.Open(dir, err));
+
+  GasGainBridgeSample s1{};
+  s1.observed_utc_ns = 1781409600000000000LL;
+  s1.box_temperature_c = 25.0;
+  s1.box_pressure_gauge_kpa = 0.2;
+  s1.mesh_voltages_v = {520.0, 520.0, 520.0};
+  bool emitted = false;
+  std::string sha;
+  EXPECT_TRUE(bridge.MaybeRecordGasGainEnv(s1, "camp-m", "run-1", emitted, sha, err));
+  EXPECT_TRUE(emitted);
+
+  // Forward timestamp succeeds (exceeds temp deadband).
+  GasGainBridgeSample s2 = s1;
+  s2.observed_utc_ns = 1781409660000000000LL;
+  s2.box_temperature_c = 27.0;
+  EXPECT_TRUE(bridge.MaybeRecordGasGainEnv(s2, "camp-m", "run-1", emitted, sha, err));
+  EXPECT_TRUE(emitted);
+  EXPECT_TRUE(bridge.gas_gain_iovs_written() == 2U);
+
+  // Backwards timestamp MUST be rejected!
+  GasGainBridgeSample s_back = s2;
+  s_back.observed_utc_ns = 1781409630000000000LL;  // < s2.observed_utc_ns
+  s_back.box_temperature_c = 30.0;
+  EXPECT_TRUE(!bridge.MaybeRecordGasGainEnv(s_back, "camp-m", "run-1", emitted, sha, err));
+  EXPECT_TRUE(err.find("non-monotonic") != std::string::npos);
+  EXPECT_TRUE(!emitted);
+  EXPECT_TRUE(bridge.gas_gain_iovs_written() == 2U);
+
+  bridge.Close();
+  std::cout << "  [PASS] ConditionsBridge append-only & monotonic valid_from_ns enforcement\n";
+}
+
 void RunV2SafetyBridgeAndFrozenPolicyScenarios() {
   // Covers ADR-018:
   //   1. Default `frozen` FPGA threshold policy (0x0F updates PedestalCalibration while keeping
   //      threshold_epoch_id == 1 & active_threshold_sha256 frozen!)
-  //   2. 24/7 SafetySupervisor preemption in ManualHold + TTL maintenance_bypass + SafetyAck
+  //   2. 24/7 SafetySupervisor preemption in ManualHold + scoped TTL maintenance_bypass + SafetyAck
   //   3. Single-writer ConditionsBridge + ExtrinsicsSynthesizer (GasGainEnv, Attitude,
   //      StationExtrinsics rev 1 + delayed TBM ring rev 2 backfill into conditions.db!)
   auto env = std::make_shared<FakeEnvState>();
   auto* hv_raw = new FakeHvClient(env);
   auto* envi_raw = new FakeEnvInternalClient();
+  auto* vibi_raw = new FakeVibrationInternalClient();
   auto* pose_raw = new FakePoseClient();
   auto* ctx_raw = new FakeContextClient();
 
   StationDomainClients doms{};
   doms.hv.reset(hv_raw);
   doms.env_internal.reset(envi_raw);
+  doms.vibration_internal.reset(vibi_raw);
   doms.pose.reset(pose_raw);
   doms.context.reset(ctx_raw);
 
@@ -649,17 +714,36 @@ void RunV2SafetyBridgeAndFrozenPolicyScenarios() {
         return hv_raw->safe_standby_calls >= 1;
       },
       2000));
-  // SafetyAck MUST fail with 409 while hazard is still active and un-bypassed!
+  // SafetyAck MUST fail with 409 while hazard is still active!
   EXPECT_TRUE(!coord.RequestSafetyAck({"premature_ack"}).ok);
 
-  // Arm a 1-second TTL maintenance_bypass -> allows SafetyAck, then when TTL expires while hazard
-  // is still present, SafetySupervisor automatically re-interlocks!
-  EXPECT_TRUE(coord.RequestSafetyBypass({1U, "sensor_drying_test"}).ok);
-  EXPECT_TRUE(coord.RequestSafetyAck({"bypassed_ack"}).ok);
-  EXPECT_TRUE(coord.SnapshotStatus().safety == SafetySupervisorState::kNormal);
-  EXPECT_TRUE(WaitUntil(
-      [&]() { return coord.SnapshotStatus().safety == SafetySupervisorState::kInterlocked; },
-      3000));
+  // P0-4: Maintenance bypass validation & non-bypassable physical hazard enforcement!
+  // (a) Missing operator_id -> rejected 400
+  {
+    const auto r = coord.RequestSafetyBypass({10U, "no_operator", "", {"vibration"}});
+    EXPECT_TRUE(!r.ok && r.status_code == 400 && r.error_code == "OPERATOR_ID_REQUIRED");
+  }
+  // (b) Missing scope -> rejected 400
+  {
+    const auto r = coord.RequestSafetyBypass({10U, "no_scope", "alice", {}});
+    EXPECT_TRUE(!r.ok && r.status_code == 400 && r.error_code == "BYPASS_SCOPE_REQUIRED");
+  }
+  // (c) Non-bypassable hazard or wildcard in scope -> rejected 400
+  {
+    const auto r1 =
+        coord.RequestSafetyBypass({10U, "bad_scope", "alice", {"env_internal_condensation_risk"}});
+    EXPECT_TRUE(!r1.ok && r1.status_code == 400 && r1.error_code == "NON_BYPASSABLE_HAZARD");
+    const auto r2 = coord.RequestSafetyBypass({10U, "wildcard", "alice", {"all"}});
+    EXPECT_TRUE(!r2.ok && r2.status_code == 400 && r2.error_code == "NON_BYPASSABLE_HAZARD");
+  }
+  // (d) Valid scoped bypass for vibration MUST NOT suppress active non-bypassable condensation!
+  {
+    const auto r = coord.RequestSafetyBypass({10U, "vib_work", "alice", {"vibration"}});
+    EXPECT_TRUE(r.ok);
+    EXPECT_TRUE(r.snapshot.maintenance_bypass_operator_id == "alice");
+    EXPECT_TRUE(!coord.RequestSafetyAck({"still_condensing"}).ok);
+    EXPECT_TRUE(coord.RequestSafetyBypass({0U, "cancel", "alice", {}}).ok);
+  }
 
   // Clear condensation hazard -> SafetyAck succeeds cleanly!
   {
@@ -667,9 +751,37 @@ void RunV2SafetyBridgeAndFrozenPolicyScenarios() {
     envi_raw->rh = 40.0;
     envi_raw->dewpoint_c = 10.0;
   }
-  // Ack is evaluated against the poller's latest snapshot, so allow one poll cycle to observe the
-  // cleared hazard before the operator acknowledgment succeeds.
   EXPECT_TRUE(WaitUntil([&]() { return coord.RequestSafetyAck({"hazard_cleared"}).ok; }, 2000));
+  EXPECT_TRUE(coord.SnapshotStatus().safety == SafetySupervisorState::kNormal);
+
+  // (e) Bypassable hazard (vibration shock): scoped 1s TTL bypass allows SafetyAck, and upon TTL
+  //     expiry while shock remains active, SafetySupervisor automatically re-interlocks!
+  {
+    std::lock_guard<std::mutex> lk(vibi_raw->mu);
+    vibi_raw->shock = true;
+  }
+  EXPECT_TRUE(WaitUntil(
+      [&]() { return coord.SnapshotStatus().safety == SafetySupervisorState::kInterlocked; },
+      3000));
+  EXPECT_TRUE(!coord.RequestSafetyAck({"shock_active"}).ok);
+  EXPECT_TRUE(
+      coord.RequestSafetyBypass({1U, "bench_shock_work", "bob", {"vibration_internal_acute_shock"}})
+          .ok);
+  EXPECT_TRUE(coord.RequestSafetyAck({"bypassed_shock_ack"}).ok);
+  EXPECT_TRUE(coord.SnapshotStatus().safety == SafetySupervisorState::kNormal);
+  // Keep shock latched so TTL expiry re-interlocks!
+  {
+    std::lock_guard<std::mutex> lk(vibi_raw->mu);
+    vibi_raw->shock = true;
+  }
+  EXPECT_TRUE(WaitUntil(
+      [&]() { return coord.SnapshotStatus().safety == SafetySupervisorState::kInterlocked; },
+      3000));
+  {
+    std::lock_guard<std::mutex> lk(vibi_raw->mu);
+    vibi_raw->shock = false;
+  }
+  EXPECT_TRUE(WaitUntil([&]() { return coord.RequestSafetyAck({"shock_cleared"}).ok; }, 2000));
   EXPECT_TRUE(coord.SnapshotStatus().safety == SafetySupervisorState::kNormal);
 
   coord.Shutdown();
@@ -1046,6 +1158,7 @@ void RunLiveWorkspaceProcessE2E() {
 
 int main() {
   RunDeterministicScenarios();
+  RunConditionsBridgeAppendOnlyAndMonotonicTest();
   RunV2SafetyBridgeAndFrozenPolicyScenarios();
   RunPollerRobustnessAndStalenessScenarios();
   RunLiveWorkspaceProcessE2E();

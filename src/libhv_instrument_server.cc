@@ -88,6 +88,8 @@ Json StatusToJson(const InstrumentStatusSnapshot& st) {
            {"maintenance_bypass_active", st.maintenance_bypass_active},
            {"maintenance_bypass_remaining_s", st.maintenance_bypass_remaining_s},
            {"maintenance_bypass_reason", st.maintenance_bypass_reason},
+           {"maintenance_bypass_operator_id", st.maintenance_bypass_operator_id},
+           {"maintenance_bypass_scope", st.maintenance_bypass_scope},
        }},
       {"lifecycle", std::string(CampaignStateMachine::ToString(st.lifecycle))},
       {"regime", std::string(CampaignStateMachine::ToString(st.regime))},
@@ -290,6 +292,22 @@ class LibhvInstrumentServer final : public IInstrumentServer {
         const int ttl = body.value("ttl_seconds", 0);
         breq.ttl_seconds = (ttl > 0) ? static_cast<std::uint32_t>(ttl) : 0U;
         breq.reason = body.value("reason", std::string{});
+        breq.operator_id = body.value("operator_id", std::string{});
+        if (body.contains("scope")) {
+          if (!body["scope"].is_array()) {
+            return SetProblemResponse(resp, 400, "https://muon.local/problems/bad-request",
+                                      "Invalid scope", "scope must be an array of strings",
+                                      "/api/v1/instrument/safety/bypass", "INVALID_SCOPE");
+          }
+          for (const auto& item : body["scope"]) {
+            if (!item.is_string()) {
+              return SetProblemResponse(resp, 400, "https://muon.local/problems/bad-request",
+                                        "Invalid scope", "scope entries must be strings",
+                                        "/api/v1/instrument/safety/bypass", "INVALID_SCOPE");
+            }
+            breq.scope.push_back(item.get<std::string>());
+          }
+        }
       } catch (const std::exception& e) {
         return SetProblemResponse(resp, 400, "https://muon.local/problems/bad-request",
                                   "Malformed JSON", e.what(),

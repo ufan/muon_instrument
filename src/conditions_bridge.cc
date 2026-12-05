@@ -312,21 +312,37 @@ struct ConditionsBridge::Impl {
       return false;
     }
 
-    // Close open previous IOV of identical (subsystem, tag, revision) if new open-ended causal IOV.
+    // ADR-018 P1-2 / P1-3: conditions_iov is strictly append-only (no UPDATE on existing rows).
+    // Open-ended causal IOVs must have monotonically non-decreasing valid_from_ns per
+    // (subsystem, tag, revision); readers derive effective validity from the next row.
     if (!valid_to_ns.has_value()) {
-      sqlite3_stmt* cstmt = nullptr;
-      const char* csql =
-          "UPDATE conditions_iov SET valid_to_ns = ? "
-          "WHERE subsystem = ? AND tag = ? AND revision = ? AND valid_to_ns IS NULL "
-          "AND valid_from_ns < ?;";
-      if (::sqlite3_prepare_v2(db, csql, -1, &cstmt, nullptr) == SQLITE_OK) {
-        ::sqlite3_bind_int64(cstmt, 1, static_cast<sqlite3_int64>(vfrom));
-        ::sqlite3_bind_text(cstmt, 2, subsystem.c_str(), -1, SQLITE_TRANSIENT);
-        ::sqlite3_bind_text(cstmt, 3, tag.c_str(), -1, SQLITE_TRANSIENT);
-        ::sqlite3_bind_int(cstmt, 4, revision);
-        ::sqlite3_bind_int64(cstmt, 5, static_cast<sqlite3_int64>(vfrom));
-        (void)::sqlite3_step(cstmt);
-        ::sqlite3_finalize(cstmt);
+      sqlite3_stmt* mstmt = nullptr;
+      const char* msql =
+          "SELECT MAX(valid_from_ns) FROM conditions_iov "
+          "WHERE subsystem = ? AND tag = ? AND revision = ? AND valid_to_ns IS NULL;";
+      if (::sqlite3_prepare_v2(db, msql, -1, &mstmt, nullptr) != SQLITE_OK) {
+        err = ::sqlite3_errmsg(db);
+        std::string dummy;
+        (void)ExecSql(db, "ROLLBACK;", dummy);
+        return false;
+      }
+      ::sqlite3_bind_text(mstmt, 1, subsystem.c_str(), -1, SQLITE_TRANSIENT);
+      ::sqlite3_bind_text(mstmt, 2, tag.c_str(), -1, SQLITE_TRANSIENT);
+      ::sqlite3_bind_int(mstmt, 3, revision);
+      bool has_prev = false;
+      std::int64_t prev_max = 0;
+      if (::sqlite3_step(mstmt) == SQLITE_ROW && ::sqlite3_column_type(mstmt, 0) != SQLITE_NULL) {
+        has_prev = true;
+        prev_max = static_cast<std::int64_t>(::sqlite3_column_int64(mstmt, 0));
+      }
+      ::sqlite3_finalize(mstmt);
+      if (has_prev && vfrom < prev_max) {
+        err = "non-monotonic valid_from_ns for open-ended IOV (" + subsystem + "/" + tag +
+              " rev=" + std::to_string(revision) + "): " + std::to_string(vfrom) + " < " +
+              std::to_string(prev_max);
+        std::string dummy;
+        (void)ExecSql(db, "ROLLBACK;", dummy);
+        return false;
       }
     }
 
@@ -424,6 +440,11 @@ bool ConditionsBridge::Open(const std::string& store_dir, std::string& error_out
     );
     CREATE INDEX IF NOT EXISTS idx_conditions_iov_lookup_v2
       ON conditions_iov(subsystem, tag, revision DESC, valid_from_ns DESC, id DESC);
+    CREATE TRIGGER IF NOT EXISTS trg_conditions_iov_no_update
+      BEFORE UPDATE ON conditions_iov
+      BEGIN
+        SELECT RAISE(ABORT, 'conditions_iov is append-only');
+      END;
   )sql";
   if (!ExecSql(raw, ddl, error_out)) {
     ::sqlite3_close(raw);
