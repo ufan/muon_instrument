@@ -273,6 +273,7 @@ class LibhvDomainServer final : public IDomainServer {
     const bool bypass_active = bypass_.IsActive();
     std::optional<hal::HistoricalStationFrame> trace_frame;
     if (adapters_.trace_cursor) {
+      (void)adapters_.trace_cursor->AdvanceFromMonotonic();
       trace_frame = adapters_.trace_cursor->CurrentFrame();
     }
 

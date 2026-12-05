@@ -67,10 +67,13 @@ bool HasChannelAddress(const std::vector<ChannelAddress>& list, const ChannelAdd
   });
 }
 
-bool HasAnyStationDomainClient(const StationDomainClients& d) noexcept {
-  return static_cast<bool>(d.context || d.lv || d.hv || d.gas || d.env_internal ||
-                           d.env_external || d.vibration_internal || d.vibration_external ||
-                           d.pose);
+std::string JoinStrings(const std::vector<std::string>& v, const char* sep) {
+  std::string out;
+  for (const auto& x : v) {
+    if (!out.empty()) out += sep;
+    out += x;
+  }
+  return out;
 }
 
 }  // namespace
@@ -86,7 +89,6 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
     : io_ctx_(io_ctx),
       strand_(asio::make_strand(io_ctx)),
       tick_timer_(strand_),
-      safety_timer_(strand_),
       lease_timer_(strand_),
       manual_revert_timer_(strand_),
       bypass_timer_(strand_),
@@ -105,15 +107,20 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
     (void)conditions_bridge_.Open(options_.conditions_db_dir, cb_err);
   }
   RefreshSnapshot();
-  if (HasAnyStationDomainClient(domains_)) {
-    asio::post(strand_, [this]() { ScheduleSafetyPoll(std::chrono::milliseconds(20)); });
+  // ADR-018 P0-2: every domain/DQM/context endpoint is polled on its own thread; the strand only
+  // consumes freshness-evaluated StationSnapshot copies and never blocks on domain HTTP.
+  poller_ = std::make_unique<StationPoller>(options_.topology, dqm_client_.get(), domains_);
+  if (poller_->has_any_source()) {
+    poller_->Start([this](const StationSnapshot& snap) { BridgeCycle(snap); });
   }
 }
 
 InstrumentCoordinator::~InstrumentCoordinator() {
+  if (poller_) {
+    poller_->Stop();
+  }
   try {
     tick_timer_.cancel();
-    safety_timer_.cancel();
     lease_timer_.cancel();
     manual_revert_timer_.cancel();
     bypass_timer_.cancel();
@@ -366,12 +373,14 @@ ControlActionResult InstrumentCoordinator::RequestSafetyAck(const SafetyAckReque
   auto fut = prom.get_future();
   asio::post(strand_, [this, req, &prom]() {
     ControlActionResult res{};
-    std::string active_hazard;
-    if (!maintenance_bypass_active_ && EvaluateStationSafetyAndBridge(active_hazard)) {
+    // Non-blocking: reads the poller's latest freshness-evaluated snapshot (no domain HTTP here).
+    const auto assessment = AssessHazards(poller_ ? poller_->Snapshot() : StationSnapshot{});
+    if (!maintenance_bypass_active_ && !assessment.hazard.empty()) {
       res.ok = false;
       res.status_code = 409;
       res.error_code = "HAZARD_STILL_ACTIVE";
-      res.detail = "Cannot clear safety interlock; hazard still present: " + active_hazard;
+      res.detail = "Cannot clear safety interlock; hazard still present: " + assessment.hazard +
+                   (assessment.hazard_detail.empty() ? "" : " (" + assessment.hazard_detail + ")");
       RefreshSnapshot();
       res.snapshot = SnapshotStatus();
       prom.set_value(std::move(res));
@@ -379,7 +388,9 @@ ControlActionResult InstrumentCoordinator::RequestSafetyAck(const SafetyAckReque
     }
 
     if (domains_.vibration_internal) {
-      (void)domains_.vibration_internal->AckShock(req.reason.empty() ? "operator_ack" : req.reason);
+      auto* vi = domains_.vibration_internal.get();
+      const std::string reason = req.reason.empty() ? "operator_ack" : req.reason;
+      DispatchDomainCommand([vi, reason]() { (void)vi->AckShock(reason); });
     }
     const auto rec = fsm_.Handle(CampaignEvent::kSafetyAckReset);
     safety_reason_.clear();
@@ -414,16 +425,26 @@ ControlActionResult InstrumentCoordinator::RequestSafetyBypass(const SafetyBypas
 
     if (req.ttl_seconds == 0U) {
       CancelMaintenanceBypass();
-      std::string active_hazard;
-      if (EvaluateStationSafetyAndBridge(active_hazard)) {
-        TriggerSafetyPreemption(active_hazard, false);
+      if (poller_) {
+        const auto a = AssessHazards(poller_->Snapshot());
+        if (!a.hazard.empty()) {
+          TriggerSafetyPreemption(a.hazard, a.hard_shutdown, a.hazard_detail);
+        }
       }
     } else {
       ArmMaintenanceBypass(req.ttl_seconds, req.reason);
-      if (domains_.lv) (void)domains_.lv->SetMaintenanceBypass(req.ttl_seconds, req.reason);
-      if (domains_.hv) (void)domains_.hv->SetMaintenanceBypass(req.ttl_seconds, req.reason);
-      if (domains_.gas) (void)domains_.gas->SetMaintenanceBypass(req.ttl_seconds, req.reason);
-      if (domains_.pose) (void)domains_.pose->SetMaintenanceBypass(req.ttl_seconds, req.reason);
+      const std::uint32_t ttl = req.ttl_seconds;
+      const std::string reason = req.reason;
+      auto* lv = domains_.lv.get();
+      auto* hv = domains_.hv.get();
+      auto* gas = domains_.gas.get();
+      auto* pose = domains_.pose.get();
+      DispatchDomainCommand([lv, hv, gas, pose, ttl, reason]() {
+        if (lv) (void)lv->SetMaintenanceBypass(ttl, reason);
+        if (hv) (void)hv->SetMaintenanceBypass(ttl, reason);
+        if (gas) (void)gas->SetMaintenanceBypass(ttl, reason);
+        if (pose) (void)pose->SetMaintenanceBypass(ttl, reason);
+      });
     }
 
     RefreshSnapshot();
@@ -436,6 +457,11 @@ ControlActionResult InstrumentCoordinator::RequestSafetyBypass(const SafetyBypas
 }
 
 void InstrumentCoordinator::Shutdown() {
+  // Join poll/aggregator threads first (outside the strand) so no new snapshots are posted.
+  if (poller_) {
+    poller_->WaitDispatchIdle(std::chrono::milliseconds(3000));
+    poller_->Stop();
+  }
   std::promise<void> prom;
   auto fut = prom.get_future();
   asio::post(strand_, [this, &prom]() {
@@ -443,7 +469,6 @@ void InstrumentCoordinator::Shutdown() {
     CancelManualAutoRevert();
     CancelMaintenanceBypass();
     tick_timer_.cancel();
-    safety_timer_.cancel();
     lease_timer_.cancel();
     const auto rec = fsm_.Handle(CampaignEvent::kStopCampaign);
     HandleTeardownFromTransition(rec);
@@ -469,234 +494,306 @@ void InstrumentCoordinator::ScheduleTick(std::chrono::milliseconds delay) {
   });
 }
 
-void InstrumentCoordinator::ScheduleSafetyPoll(std::chrono::milliseconds delay) {
-  if (shutting_down_) {
-    return;
+void InstrumentCoordinator::DispatchDomainCommand(std::function<void()> fn) {
+  if (poller_) {
+    poller_->Dispatch(std::move(fn));
+  } else {
+    fn();
   }
-  safety_timer_.expires_after(delay);
-  safety_timer_.async_wait([this](const asio::error_code& ec) {
-    if (ec || shutting_down_) {
+}
+
+InstrumentCoordinator::HazardAssessment InstrumentCoordinator::AssessHazards(
+    const StationSnapshot& snap) const {
+  HazardAssessment a{};
+  auto set_hazard = [&a](const std::string& key, const std::string& detail, bool hard = false) {
+    // Keep the most severe hazard: hard shutdown dominates; otherwise first wins.
+    if (a.hazard.empty() || (hard && !a.hard_shutdown)) {
+      a.hazard = key;
+      a.hazard_detail = detail;
+      a.hard_shutdown = hard;
+    }
+  };
+  // Staleness supervision (ADR-018 P0-3): required -> hazard, optional -> degraded.
+  auto check_fresh = [&](const auto& view, const char* name) {
+    if (!view.configured || view.fresh) {
       return;
     }
-    OnSafetyPoll();
-  });
+    const std::string why = view.stale_reason.empty() ? "stale" : view.stale_reason;
+    if (view.required) {
+      set_hazard(std::string("required_") + name + "_stale", why);
+    } else {
+      a.degraded.push_back(std::string(name) + ":" + why);
+    }
+  };
+  check_fresh(snap.dqm, "dqm");
+  check_fresh(snap.context, "regimed");
+  check_fresh(snap.lv, "lv");
+  check_fresh(snap.hv, "hv");
+  check_fresh(snap.gas, "gas");
+  check_fresh(snap.env_internal, "env_internal");
+  check_fresh(snap.env_external, "env_external");
+  check_fresh(snap.vibration_internal, "vibration_internal");
+  check_fresh(snap.vibration_external, "vibration_external");
+  check_fresh(snap.pose, "pose");
+
+  // Physical hazards are evaluated ONLY from fresh values (never trust stale data).
+  if (snap.hv.configured && snap.hv.fresh) {
+    for (const auto& ch : snap.hv.value.channels) {
+      if (ch.tripped || ch.state == "tripped") {
+        set_hazard("hv_channel_tripped", ch.channel_id);
+        break;
+      }
+    }
+  }
+  if (snap.gas.configured && snap.gas.fresh) {
+    const auto& g = snap.gas.value;
+    if (g.pressure_protection_state == "inlet_forced_closed" || g.box_pressure_kpa >= 2.0) {
+      set_hazard("gas_overpressure_inlet_closed",
+                 "box_pressure_kpa=" + std::to_string(g.box_pressure_kpa));
+    }
+  }
+  if (snap.env_internal.configured && snap.env_internal.fresh) {
+    const auto& e = snap.env_internal.value;
+    if (e.temperature_c >= 65.0) {
+      set_hazard("env_internal_extreme_overtemp",
+                 "temperature_c=" + std::to_string(e.temperature_c), /*hard=*/true);
+    } else if (e.temperature_c >= 55.0) {
+      set_hazard("env_internal_overtemp", "temperature_c=" + std::to_string(e.temperature_c));
+    } else if (e.humidity_rh >= 85.0 || (e.temperature_c - e.dewpoint_c) < 2.0) {
+      set_hazard("env_internal_condensation_risk",
+                 "rh=" + std::to_string(e.humidity_rh) +
+                     " dewpoint_margin_c=" + std::to_string(e.temperature_c - e.dewpoint_c));
+    }
+  }
+  if (snap.vibration_internal.configured && snap.vibration_internal.fresh &&
+      snap.vibration_internal.value.shock_detected) {
+    set_hazard("vibration_internal_acute_shock",
+               "peak_g=" + std::to_string(snap.vibration_internal.value.peak_g));
+  }
+  return a;
 }
 
-void InstrumentCoordinator::OnSafetyPoll() {
+void InstrumentCoordinator::BridgeCycle(const StationSnapshot& snap) {
+  // Runs on the poller aggregator thread: ConditionsBridge is internally synchronized and its
+  // fsync'd SQLite writes stay off the coordinator strand. Only FRESH values are persisted.
+  if (conditions_bridge_.IsOpen()) {
+    std::string run_id;
+    AttitudeInput attitude{};
+    std::optional<RingPositionInput> ring_pos{};
+    {
+      std::lock_guard<std::mutex> lk(bridge_mu_);
+      run_id = bridge_run_id_;
+      if (snap.pose.configured && snap.pose.fresh) {
+        const auto& ps = snap.pose.value;
+        latest_attitude_.observed_utc_ns =
+            (ps.observed_utc_ns > 0) ? ps.observed_utc_ns : snap.taken_utc_ns;
+        latest_attitude_.roll_deg = ps.roll_deg;
+        latest_attitude_.pitch_deg = ps.pitch_deg;
+        latest_attitude_.yaw_deg = ps.yaw_deg;
+        latest_attitude_.tare_locked = ps.tare_locked;
+        latest_attitude_.tilt_shifted = ps.tilt_shifted;
+      }
+      if (snap.context.configured && snap.context.fresh && snap.context.value.has_ring_no) {
+        RingPositionInput rp{};
+        rp.valid = true;
+        rp.ring_no = snap.context.value.ring_no;
+        rp.has_chainage_m = snap.context.value.has_chainage_m;
+        rp.chainage_m = snap.context.value.chainage_m;
+        rp.position_source = "tbm_ring_log";
+        rp.revision = 1;
+        rp.valid_from_utc_ns = (snap.context.value.observed_utc_ns > 0)
+                                   ? snap.context.value.observed_utc_ns
+                                   : snap.taken_utc_ns;
+        latest_ring_pos_ = rp;
+      }
+      attitude = latest_attitude_;
+      ring_pos = latest_ring_pos_;
+    }
+
+    std::uint64_t errors = 0;
+    auto note = [&errors](bool ok) {
+      if (!ok) ++errors;
+    };
+
+    // GasGainEnv(t) from fresh env/internal + gas + hv only.
+    const bool have_env = snap.env_internal.configured && snap.env_internal.fresh;
+    const bool have_gas = snap.gas.configured && snap.gas.fresh;
+    const bool have_hv = snap.hv.configured && snap.hv.fresh;
+    if (have_env || have_gas || have_hv) {
+      GasGainBridgeSample gg{};
+      gg.observed_utc_ns = 0;
+      if (have_env) {
+        const auto& e = snap.env_internal.value;
+        gg.box_temperature_c = e.temperature_c;
+        gg.box_humidity_rh = e.humidity_rh;
+        if (e.has_pressure_kpa) gg.ambient_baro_kpa = e.pressure_kpa;
+        gg.observed_utc_ns = std::max(gg.observed_utc_ns, e.observed_utc_ns);
+      } else if (snap.env_external.configured && snap.env_external.fresh &&
+                 snap.env_external.value.has_pressure_kpa) {
+        gg.ambient_baro_kpa = snap.env_external.value.pressure_kpa;
+      }
+      if (have_gas) {
+        gg.box_pressure_gauge_kpa = snap.gas.value.box_pressure_kpa;
+        gg.observed_utc_ns = std::max(gg.observed_utc_ns, snap.gas.value.observed_utc_ns);
+      }
+      if (have_hv) {
+        for (const auto& ch : snap.hv.value.channels) {
+          if (ch.role == "drift") {
+            gg.drift_voltage_v = ch.voltage_v;
+          } else {
+            gg.mesh_voltages_v.push_back(ch.voltage_v);
+          }
+        }
+        gg.observed_utc_ns = std::max(gg.observed_utc_ns, snap.hv.value.observed_utc_ns);
+      }
+      if (gg.observed_utc_ns <= 0) gg.observed_utc_ns = snap.taken_utc_ns;
+      bool emitted = false;
+      std::string sha, err;
+      note(conditions_bridge_.MaybeRecordGasGainEnv(gg, options_.campaign_id, run_id, emitted, sha,
+                                                    err));
+    }
+
+    if (snap.pose.configured && snap.pose.fresh) {
+      bool emitted = false;
+      std::string sha, err;
+      note(conditions_bridge_.MaybeRecordDetectorAttitude(attitude, options_.campaign_id, run_id,
+                                                          emitted, sha, err));
+    }
+    if ((snap.pose.configured && snap.pose.fresh) || ring_pos.has_value()) {
+      if (attitude.observed_utc_ns == 0) attitude.observed_utc_ns = snap.taken_utc_ns;
+      const bool shock = snap.vibration_internal.configured && snap.vibration_internal.fresh &&
+                         snap.vibration_internal.value.shock_detected;
+      const auto ext = extrinsics_synth_.Synthesize(attitude, ring_pos);
+      bool emitted = false;
+      std::string sha, err;
+      note(conditions_bridge_.MaybeRecordStationExtrinsics(ext, options_.campaign_id, run_id,
+                                                           /*force_write=*/shock, emitted, sha,
+                                                           err));
+    }
+
+    // Reconciled rev >= 2 backfill fetched off-strand by the context poll thread.
+    if (poller_) {
+      for (const auto& bf : poller_->DrainBackfill()) {
+        for (const auto& ci : bf.context_intervals) {
+          std::string sha, err;
+          note(conditions_bridge_.RecordContextInterval(ci, run_id, sha, err));
+        }
+        for (const auto& ri : bf.ring_intervals) {
+          AttitudeInput att = attitude;
+          if (att.observed_utc_ns == 0) att.observed_utc_ns = ri.valid_from_utc_ns;
+          const auto ext = extrinsics_synth_.Synthesize(att, ri);
+          bool emitted = false;
+          std::string sha, err;
+          note(conditions_bridge_.MaybeRecordStationExtrinsics(
+              ext, options_.campaign_id, run_id, /*force_write=*/true, emitted, sha, err));
+        }
+      }
+    }
+    if (errors > 0U) {
+      std::lock_guard<std::mutex> lk(bridge_mu_);
+      bridge_write_errors_ += errors;
+    }
+  }
+
+  asio::post(strand_, [this, snap]() { OnStationSnapshot(snap); });
+}
+
+void InstrumentCoordinator::OnStationSnapshot(const StationSnapshot& snap) {
   if (shutting_down_) {
     return;
   }
-  std::string hazard;
-  const bool hazard_active = EvaluateStationSafetyAndBridge(hazard);
-  if (hazard_active && !maintenance_bypass_active_) {
-    const bool hard = (hazard.find("extreme_overtemp") != std::string::npos);
-    TriggerSafetyPreemption(hazard, hard);
-  }
-  RefreshSnapshot();
-  ScheduleSafetyPoll(
-      std::chrono::milliseconds(std::max<std::uint32_t>(50U, options_.safety_poll_interval_ms)));
-}
+  latest_snapshot_ = snap;
 
-bool InstrumentCoordinator::EvaluateStationSafetyAndBridge(std::string& active_hazard_out) {
-  active_hazard_out.clear();
-  const std::int64_t fallback_utc_ns = NowUtcNs();
+  // 1. World-state blackboard (online == fresh).
+  world_domains_.lv_online = snap.lv.configured && snap.lv.fresh;
+  world_domains_.hv_online = snap.hv.configured && snap.hv.fresh;
+  world_domains_.gas_online = snap.gas.configured && snap.gas.fresh;
+  world_domains_.env_internal_online = snap.env_internal.configured && snap.env_internal.fresh;
+  world_domains_.env_external_online = snap.env_external.configured && snap.env_external.fresh;
+  world_domains_.vibration_internal_online =
+      snap.vibration_internal.configured && snap.vibration_internal.fresh;
+  world_domains_.vibration_external_online =
+      snap.vibration_external.configured && snap.vibration_external.fresh;
+  world_domains_.pose_online = snap.pose.configured && snap.pose.fresh;
+  world_domains_.regimed_online = snap.context.configured && snap.context.fresh;
 
-  bool has_gas_gain_inputs = false;
-  GasGainBridgeSample gg{};
-  gg.observed_utc_ns = fallback_utc_ns;
-
-  // 1. LV domain
-  if (domains_.lv) {
-    const auto lv = domains_.lv->GetStatus();
-    world_domains_.lv_online = lv.ok;
-    if (!lv.ok && options_.topology.lv.presence == DomainPresence::kRequired) {
-      active_hazard_out = "required_lv_unreachable";
+  if (world_domains_.hv_online) {
+    double mean_mesh = 0.0;
+    int n_mesh = 0;
+    bool ramping = false;
+    bool tripped = false;
+    for (const auto& ch : snap.hv.value.channels) {
+      if (ch.role != "drift") {
+        mean_mesh += ch.voltage_v;
+        ++n_mesh;
+      }
+      ramping = ramping || ch.state == "ramping_up" || ch.state == "ramping_down";
+      tripped = tripped || ch.tripped || ch.state == "tripped";
     }
+    world_domains_.mean_mesh_voltage_v = (n_mesh > 0) ? mean_mesh / n_mesh : 0.0;
+    world_domains_.hv_ramping = ramping;
+    world_domains_.hv_tripped = tripped;
+  } else {
+    world_domains_.hv_ramping = false;
+  }
+  if (world_domains_.gas_online) {
+    world_domains_.box_pressure_kpa = snap.gas.value.box_pressure_kpa;
+    world_domains_.gas_flow_in_sccm = snap.gas.value.flow_in_sccm;
+  }
+  if (world_domains_.env_internal_online) {
+    world_domains_.box_temp_c = snap.env_internal.value.temperature_c;
+    world_domains_.box_humidity_rh = snap.env_internal.value.humidity_rh;
+  }
+  if (world_domains_.env_external_online) {
+    world_domains_.ambient_temp_c = snap.env_external.value.temperature_c;
+  }
+  if (world_domains_.vibration_internal_online) {
+    world_domains_.vib_internal_vel_mm_s = snap.vibration_internal.value.vel_norm_mm_s;
+    world_domains_.vib_shock_detected = snap.vibration_internal.value.shock_detected;
+  }
+  if (world_domains_.vibration_external_online) {
+    world_domains_.vib_external_vel_mm_s = snap.vibration_external.value.vel_norm_mm_s;
+  }
+  world_domains_.vib_transmissibility =
+      (world_domains_.vibration_internal_online && world_domains_.vibration_external_online &&
+       world_domains_.vib_external_vel_mm_s > 0.01)
+          ? world_domains_.vib_internal_vel_mm_s / world_domains_.vib_external_vel_mm_s
+          : 0.0;
+  if (world_domains_.pose_online) {
+    world_domains_.pose_roll_deg = snap.pose.value.roll_deg;
+    world_domains_.pose_pitch_deg = snap.pose.value.pitch_deg;
+    world_domains_.pose_yaw_deg = snap.pose.value.yaw_deg;
+    world_domains_.pose_tilt_shifted = snap.pose.value.tilt_shifted;
   }
 
-  // 2. HV domain
-  if (domains_.hv) {
-    const auto hv = domains_.hv->GetStatus();
-    world_domains_.hv_online = hv.ok;
-    if (hv.ok) {
-      if (hv.observed_utc_ns > 0) gg.observed_utc_ns = hv.observed_utc_ns;
-      bool any_ramping = false;
-      bool any_tripped = false;
-      gg.mesh_voltages_v.clear();
-      for (const auto& ch : hv.channels) {
-        if (ch.state == "ramping_up" || ch.state == "ramping_down") {
-          any_ramping = true;
-        }
-        if (ch.tripped || ch.state == "tripped") {
-          any_tripped = true;
-        }
-        if (ch.role == "drift") {
-          gg.drift_voltage_v = ch.voltage_v;
-        } else {
-          gg.mesh_voltages_v.push_back(ch.voltage_v);
-        }
-      }
-      double mean_mesh = 0.0;
-      if (!gg.mesh_voltages_v.empty()) {
-        for (double v : gg.mesh_voltages_v) mean_mesh += v;
-        mean_mesh /= static_cast<double>(gg.mesh_voltages_v.size());
-      }
-      world_domains_.mean_mesh_voltage_v = mean_mesh;
-      world_domains_.hv_ramping = any_ramping;
-      world_domains_.hv_tripped = any_tripped;
-      has_gas_gain_inputs = true;
-      if (any_tripped && active_hazard_out.empty()) {
-        active_hazard_out = "hv_channel_tripped";
-      }
-    } else if (options_.topology.hv.presence == DomainPresence::kRequired &&
-               active_hazard_out.empty()) {
-      active_hazard_out = "required_hv_unreachable";
+  // 2. Orthogonal OperationalContext sync from fresh muon_regimed state.
+  if (world_domains_.regimed_online) {
+    const auto& ctx = snap.context.value;
+    regime_label_ = ctx.regime_label;
+    context_origin_tier_ = ctx.origin_tier;
+    context_disagreement_ = ctx.disagreement_active;
+    if (ctx.has_ring_no) {
+      world_domains_.has_ring_no = true;
+      world_domains_.ring_no = ctx.ring_no;
     }
-  }
-
-  // 3. Gas domain
-  if (domains_.gas) {
-    const auto gas = domains_.gas->GetStatus();
-    world_domains_.gas_online = gas.ok;
-    if (gas.ok) {
-      if (gas.observed_utc_ns > 0) gg.observed_utc_ns = std::max(gg.observed_utc_ns, gas.observed_utc_ns);
-      world_domains_.box_pressure_kpa = gas.box_pressure_kpa;
-      world_domains_.gas_flow_in_sccm = gas.flow_in_sccm;
-      gg.box_pressure_gauge_kpa = gas.box_pressure_kpa;
-      has_gas_gain_inputs = true;
-      if (gas.pressure_protection_state == "inlet_forced_closed" ||
-          gas.box_pressure_kpa >= 2.0) {
-        active_hazard_out = "gas_overpressure_inlet_closed";
+    if (ctx.noise_level != fsm_.noise_level()) {
+      CampaignEvent nev = CampaignEvent::kNoiseQuiet;
+      if (ctx.noise_level == ContextNoiseLevel::kElevatedCoherent) {
+        nev = CampaignEvent::kNoiseElevatedCoherent;
+      } else if (ctx.noise_level == ContextNoiseLevel::kExtreme) {
+        nev = CampaignEvent::kNoiseExtreme;
       }
-    } else if (options_.topology.gas.presence == DomainPresence::kRequired &&
-               active_hazard_out.empty()) {
-      active_hazard_out = "required_gas_unreachable";
-    }
-  }
-
-  // 4. Env internal & external
-  if (domains_.env_internal) {
-    const auto env_i = domains_.env_internal->GetStatus();
-    world_domains_.env_internal_online = env_i.ok;
-    if (env_i.ok) {
-      if (env_i.observed_utc_ns > 0) {
-        gg.observed_utc_ns = std::max(gg.observed_utc_ns, env_i.observed_utc_ns);
-      }
-      world_domains_.box_temp_c = env_i.temperature_c;
-      world_domains_.box_humidity_rh = env_i.humidity_rh;
-      gg.box_temperature_c = env_i.temperature_c;
-      gg.box_humidity_rh = env_i.humidity_rh;
-      if (env_i.has_pressure_kpa) {
-        gg.ambient_baro_kpa = env_i.pressure_kpa;
-      }
-      has_gas_gain_inputs = true;
-      if (env_i.temperature_c >= 65.0) {
-        active_hazard_out = "env_internal_extreme_overtemp";
-      } else if (env_i.temperature_c >= 55.0 && active_hazard_out.empty()) {
-        active_hazard_out = "env_internal_overtemp";
-      } else if ((env_i.humidity_rh >= 85.0 || (env_i.temperature_c - env_i.dewpoint_c) < 2.0) &&
-                 active_hazard_out.empty()) {
-        active_hazard_out = "env_internal_condensation_risk";
-      }
-    }
-  }
-
-  if (domains_.env_external) {
-    const auto env_e = domains_.env_external->GetStatus();
-    world_domains_.env_external_online = env_e.ok;
-    if (env_e.ok) {
-      world_domains_.ambient_temp_c = env_e.temperature_c;
-      if (env_e.has_pressure_kpa && !world_domains_.env_internal_online) {
-        gg.ambient_baro_kpa = env_e.pressure_kpa;
-      }
-    }
-  }
-
-  // 5. Vibration internal & external (shock protection + damper transmissibility)
-  bool shock_just_seen = false;
-  if (domains_.vibration_internal) {
-    const auto vi = domains_.vibration_internal->GetStatus();
-    world_domains_.vibration_internal_online = vi.ok;
-    if (vi.ok) {
-      world_domains_.vib_internal_vel_mm_s = vi.vel_norm_mm_s;
-      world_domains_.vib_shock_detected = vi.shock_detected;
-      if (vi.shock_detected) {
-        shock_just_seen = true;
-        if (active_hazard_out.empty()) {
-          active_hazard_out = "vibration_internal_acute_shock";
-        }
-      }
-    }
-  }
-  if (domains_.vibration_external) {
-    const auto ve = domains_.vibration_external->GetStatus();
-    world_domains_.vibration_external_online = ve.ok;
-    if (ve.ok) {
-      world_domains_.vib_external_vel_mm_s = ve.vel_norm_mm_s;
-    }
-  }
-  if (world_domains_.vibration_internal_online && world_domains_.vibration_external_online &&
-      world_domains_.vib_external_vel_mm_s > 0.01) {
-    world_domains_.vib_transmissibility =
-        world_domains_.vib_internal_vel_mm_s / world_domains_.vib_external_vel_mm_s;
-  }
-
-  // 6. Pose domain + ExtrinsicsSynthesizer
-  bool has_pose = false;
-  if (domains_.pose) {
-    const auto ps = domains_.pose->GetStatus();
-    world_domains_.pose_online = ps.ok;
-    if (ps.ok) {
-      has_pose = true;
-      latest_attitude_.observed_utc_ns =
-          (ps.observed_utc_ns > 0) ? ps.observed_utc_ns : fallback_utc_ns;
-      latest_attitude_.roll_deg = ps.roll_deg;
-      latest_attitude_.pitch_deg = ps.pitch_deg;
-      latest_attitude_.yaw_deg = ps.yaw_deg;
-      latest_attitude_.tare_locked = ps.tare_locked;
-      latest_attitude_.tilt_shifted = ps.tilt_shifted;
-      world_domains_.pose_roll_deg = ps.roll_deg;
-      world_domains_.pose_pitch_deg = ps.pitch_deg;
-      world_domains_.pose_yaw_deg = ps.yaw_deg;
-      world_domains_.pose_tilt_shifted = ps.tilt_shifted;
-    }
-  }
-
-  // 7. Context / Regimed + Backfill bridge
-  if (domains_.context) {
-    const auto ctx = domains_.context->GetContextState();
-    world_domains_.regimed_online = ctx.ok;
-    if (ctx.ok) {
-      regime_label_ = ctx.regime_label;
-      context_origin_tier_ = ctx.origin_tier;
-      context_disagreement_ = ctx.disagreement_active;
-      if (ctx.has_ring_no) {
-        world_domains_.has_ring_no = true;
-        world_domains_.ring_no = ctx.ring_no;
-        RingPositionInput rp{};
-        rp.valid = true;
-        rp.ring_no = ctx.ring_no;
-        rp.has_chainage_m = ctx.has_chainage_m;
-        rp.chainage_m = ctx.chainage_m;
-        rp.position_source = "tbm_ring_log";
-        rp.revision = 1;
-        rp.valid_from_utc_ns = (ctx.observed_utc_ns > 0) ? ctx.observed_utc_ns : fallback_utc_ns;
-        latest_ring_pos_ = rp;
-      }
-
-      // Synchronize orthogonal OperationalContext region (Noise x Motion).
-      const ContextNoiseLevel prev_noise = fsm_.noise_level();
-      const ContextMotionState prev_motion = fsm_.motion_state();
-      if (ctx.noise_level != prev_noise) {
-        CampaignEvent nev = CampaignEvent::kNoiseQuiet;
-        if (ctx.noise_level == ContextNoiseLevel::kElevatedCoherent) {
-          nev = CampaignEvent::kNoiseElevatedCoherent;
-        } else if (ctx.noise_level == ContextNoiseLevel::kExtreme) {
-          nev = CampaignEvent::kNoiseExtreme;
-        }
-        const auto rec = fsm_.Handle(nev);
-        if (rec.accepted && conditions_bridge_.IsOpen()) {
-          const std::int64_t ts = (ctx.observed_utc_ns > 0) ? ctx.observed_utc_ns : fallback_utc_ns;
+      const auto rec = fsm_.Handle(nev);
+      if (rec.accepted) {
+        EmitEvent("muon.instrument.regime_changed",
+                  ctx.noise_level == ContextNoiseLevel::kQuiet ? "info" : "warning",
+                  "Operational context noise switched to " +
+                      std::string(CampaignStateMachine::ToString(ctx.noise_level)),
+                  Json{{"noise_level", std::string(CampaignStateMachine::ToString(ctx.noise_level))},
+                       {"regime_label", ctx.regime_label},
+                       {"origin_tier", ctx.origin_tier}}
+                      .dump());
+        if (conditions_bridge_.IsOpen()) {
           ContextIntervalBridgeRecord irec{};
           irec.campaign_id = options_.campaign_id;
           irec.revision = 1;
@@ -705,73 +802,54 @@ bool InstrumentCoordinator::EvaluateStationSafetyAndBridge(std::string& active_h
           irec.regime_label = ctx.regime_label;
           irec.confidence = ctx.confidence;
           irec.origin_tier = ctx.origin_tier;
-          irec.start_utc_ns = ts;
+          irec.start_utc_ns = (ctx.observed_utc_ns > 0) ? ctx.observed_utc_ns : snap.taken_utc_ns;
           std::string sha, err;
-          (void)conditions_bridge_.RecordContextInterval(irec, current_run_id_, sha, err);
+          std::string run_id;
+          {
+            std::lock_guard<std::mutex> lk(bridge_mu_);
+            run_id = bridge_run_id_;
+          }
+          (void)conditions_bridge_.RecordContextInterval(irec, run_id, sha, err);
         }
-      }
-      if (ctx.motion_state != prev_motion) {
-        (void)fsm_.Handle(ctx.motion_state == ContextMotionState::kMoving
-                              ? CampaignEvent::kMotionMoving
-                              : CampaignEvent::kMotionStationary);
       }
     }
-
-    // Drain any reconciled rev >= 2 backfill intervals from muon_regimed into conditions.db!
-    if (conditions_bridge_.IsOpen()) {
-      const auto bf = domains_.context->PollBackfill(backfill_cursor_);
-      if (bf.ok && bf.next_cursor > backfill_cursor_) {
-        for (const auto& ci : bf.context_intervals) {
-          std::string sha, err;
-          (void)conditions_bridge_.RecordContextInterval(ci, current_run_id_, sha, err);
-        }
-        for (const auto& ri : bf.ring_intervals) {
-          AttitudeInput att = latest_attitude_;
-          if (att.observed_utc_ns == 0) att.observed_utc_ns = ri.valid_from_utc_ns;
-          const auto ext = extrinsics_synth_.Synthesize(att, ri);
-          bool emitted = false;
-          std::string sha, err;
-          (void)conditions_bridge_.MaybeRecordStationExtrinsics(
-              ext, options_.campaign_id, current_run_id_, /*force_write=*/true, emitted, sha, err);
-        }
-        backfill_cursor_ = bf.next_cursor;
-      }
+    if (ctx.motion_state != fsm_.motion_state()) {
+      (void)fsm_.Handle(ctx.motion_state == ContextMotionState::kMoving
+                            ? CampaignEvent::kMotionMoving
+                            : CampaignEvent::kMotionStationary);
     }
   }
 
-  // 8. Persist deadband-compressed Slow-Control & Pose IOVs into conditions.db!
-  if (conditions_bridge_.IsOpen()) {
-    if (has_gas_gain_inputs) {
-      bool emitted = false;
-      std::string sha, err;
-      (void)conditions_bridge_.MaybeRecordGasGainEnv(gg, options_.campaign_id, current_run_id_,
-                                                     emitted, sha, err);
-    }
-    if (has_pose || latest_ring_pos_.has_value()) {
-      if (latest_attitude_.observed_utc_ns == 0) {
-        latest_attitude_.observed_utc_ns = fallback_utc_ns;
+  // 3. Hazard + staleness supervision.
+  const auto a = AssessHazards(snap);
+  degraded_detail_ = JoinStrings(a.degraded, ", ");
+  if (!a.hazard.empty() && !maintenance_bypass_active_) {
+    TriggerSafetyPreemption(a.hazard, a.hard_shutdown, a.hazard_detail);
+  } else if (!fsm_.is_safety_tripped()) {
+    if (!a.degraded.empty() && fsm_.safety() == SafetySupervisorState::kNormal) {
+      const auto rec = fsm_.Handle(CampaignEvent::kSafetyDegrade);
+      if (rec.accepted) {
+        EmitEvent("muon.instrument.safety_degraded", "warning",
+                  "Optional station domain(s) stale or unreachable: " + degraded_detail_,
+                  Json{{"degraded", a.degraded}}.dump());
       }
-      if (has_pose) {
-        bool emitted = false;
-        std::string sha, err;
-        (void)conditions_bridge_.MaybeRecordDetectorAttitude(
-            latest_attitude_, options_.campaign_id, current_run_id_, emitted, sha, err);
+    } else if (a.degraded.empty() && fsm_.safety() == SafetySupervisorState::kDegraded) {
+      const auto rec = fsm_.Handle(CampaignEvent::kSafetyNormal);
+      if (rec.accepted) {
+        EmitEvent("muon.instrument.safety_recovered", "info",
+                  "All configured station domains fresh again");
       }
-      const auto ext = extrinsics_synth_.Synthesize(latest_attitude_, latest_ring_pos_);
-      bool emitted = false;
-      std::string sha, err;
-      (void)conditions_bridge_.MaybeRecordStationExtrinsics(
-          ext, options_.campaign_id, current_run_id_, shock_just_seen, emitted, sha, err);
     }
   }
-
-  return !active_hazard_out.empty();
+  RefreshSnapshot();
 }
 
-void InstrumentCoordinator::TriggerSafetyPreemption(const std::string& reason, bool hard_shutdown) {
+void InstrumentCoordinator::TriggerSafetyPreemption(const std::string& reason,
+                                                    bool hard_shutdown,
+                                                    const std::string& detail) {
   const bool already_tripped = fsm_.is_safety_tripped() && (safety_reason_ == reason);
   safety_reason_ = reason;
-  last_error_ = "Safety preemption: " + reason;
+  last_error_ = "Safety preemption: " + reason + (detail.empty() ? "" : " (" + detail + ")");
 
   const auto rec =
       fsm_.Handle(hard_shutdown ? CampaignEvent::kSafetyShutdown : CampaignEvent::kSafetyInterlock);
@@ -779,22 +857,28 @@ void InstrumentCoordinator::TriggerSafetyPreemption(const std::string& reason, b
 
   if (!already_tripped) {
     ++safety_preemptions_executed_;
-    // Downward lease-exempt safety preemption works even in ManualHold or Idle!
-    if (domains_.hv) {
-      if (hard_shutdown) {
-        (void)domains_.hv->Abort(reason);
-      } else {
-        (void)domains_.hv->SafeStandby(reason);
+    // Downward lease-exempt safety verbs run on the poller's command worker so a slow or hung
+    // domain endpoint can never block the strand (works in ManualHold and Idle too).
+    auto* hv = domains_.hv.get();
+    auto* lv = domains_.lv.get();
+    DispatchDomainCommand([hv, lv, reason, hard_shutdown]() {
+      if (hv) {
+        if (hard_shutdown) {
+          (void)hv->Abort(reason);
+        } else {
+          (void)hv->SafeStandby(reason);
+        }
       }
-    }
-    if (hard_shutdown && domains_.lv) {
-      (void)domains_.lv->SafeStandby(reason);
-    }
+      if (hard_shutdown && lv) {
+        (void)lv->SafeStandby(reason);
+      }
+    });
     StopDaqIfRunning();
     EmitEvent("muon.instrument.safety_preempted",
               "critical",
               "SafetySupervisor preempted station (" + reason + ")",
               Json{{"reason", reason},
+                   {"detail", detail},
                    {"hard_shutdown", hard_shutdown},
                    {"safety_state", std::string(CampaignStateMachine::ToString(fsm_.safety()))},
                    {"lifecycle", std::string(CampaignStateMachine::ToString(fsm_.lifecycle()))}}
@@ -890,9 +974,11 @@ void InstrumentCoordinator::ArmMaintenanceBypass(std::uint32_t ttl_seconds,
     EmitEvent("muon.instrument.maintenance_bypass_expired",
               "warning",
               "Maintenance bypass TTL expired; re-evaluating station safety");
-    std::string hazard;
-    if (EvaluateStationSafetyAndBridge(hazard)) {
-      TriggerSafetyPreemption(hazard, false);
+    if (poller_) {
+      const auto a = AssessHazards(poller_->Snapshot());
+      if (!a.hazard.empty()) {
+        TriggerSafetyPreemption(a.hazard, a.hard_shutdown, a.hazard_detail);
+      }
     }
     RefreshSnapshot();
   });
@@ -997,59 +1083,29 @@ bool InstrumentCoordinator::StartPhysicsWithThreshold(const std::string& thresho
   const auto run_man = daq_client_->GetCurrentRun();
   if (run_man.ok && !run_man.run_id.empty()) {
     current_run_id_ = run_man.run_id;
+    std::lock_guard<std::mutex> lk(bridge_mu_);
+    bridge_run_id_ = current_run_id_;
   }
   return true;
 }
 
 void InstrumentCoordinator::PollDqmAndContext(DqmStatusDto& dqm_out) {
-  if (dqm_client_) {
-    dqm_out = dqm_client_->GetStatus();
-    if (dqm_out.ok) {
-      latest_rate_1s_hz_ = dqm_out.trigger_rate_1s_hz;
-      latest_rate_10s_hz_ = dqm_out.trigger_rate_10s_hz;
-    }
+  // Non-blocking: DQM and context are polled off-strand by StationPoller (ADR-018 P0-2).
+  const StationSnapshot snap = poller_ ? poller_->Snapshot() : StationSnapshot{};
+  if (snap.dqm.configured && snap.dqm.fresh) {
+    dqm_out = snap.dqm.value;
+    latest_rate_1s_hz_ = dqm_out.trigger_rate_1s_hz;
+    latest_rate_10s_hz_ = dqm_out.trigger_rate_10s_hz;
+  } else {
+    dqm_out = DqmStatusDto{};
+    dqm_out.ok = false;
+    dqm_out.error = snap.dqm.configured ? ("dqm stale: " + snap.dqm.stale_reason) : "dqm not configured";
   }
 
-  // If external muon_regimed is NOT configured/online, fall back cleanly to muon_dqm's intrinsic
-  // coherent-burst regime classification!
-  bool used_regimed = false;
-  if (domains_.context) {
-    const auto ctx = domains_.context->GetContextState();
-    world_domains_.regimed_online = ctx.ok;
-    if (ctx.ok) {
-      used_regimed = true;
-      regime_label_ = ctx.regime_label;
-      context_origin_tier_ = ctx.origin_tier;
-      context_disagreement_ = ctx.disagreement_active;
-      if (ctx.noise_level != fsm_.noise_level()) {
-        CampaignEvent nev = CampaignEvent::kNoiseQuiet;
-        if (ctx.noise_level == ContextNoiseLevel::kElevatedCoherent) {
-          nev = CampaignEvent::kNoiseElevatedCoherent;
-        } else if (ctx.noise_level == ContextNoiseLevel::kExtreme) {
-          nev = CampaignEvent::kNoiseExtreme;
-        }
-        const auto rec = fsm_.Handle(nev);
-        if (rec.accepted) {
-          EmitEvent("muon.instrument.regime_changed",
-                    ctx.noise_level == ContextNoiseLevel::kQuiet ? "info" : "warning",
-                    "Operational context noise switched to " +
-                        std::string(CampaignStateMachine::ToString(ctx.noise_level)),
-                    Json{{"noise_level",
-                          std::string(CampaignStateMachine::ToString(ctx.noise_level))},
-                         {"regime_label", ctx.regime_label},
-                         {"origin_tier", ctx.origin_tier}}
-                        .dump());
-        }
-      }
-      if (ctx.motion_state != fsm_.motion_state()) {
-        (void)fsm_.Handle(ctx.motion_state == ContextMotionState::kMoving
-                              ? CampaignEvent::kMotionMoving
-                              : CampaignEvent::kMotionStationary);
-      }
-    }
-  }
-
-  if (!used_regimed && dqm_out.ok) {
+  // Context noise/motion sync happens in OnStationSnapshot from fresh muon_regimed state. When
+  // regimed is absent or stale, fall back cleanly to muon_dqm's intrinsic regime classification.
+  const bool regimed_fresh = snap.context.configured && snap.context.fresh;
+  if (!regimed_fresh && dqm_out.ok) {
     context_origin_tier_ = "muon_intrinsic";
     regime_label_ = (dqm_out.regime == AcousticRegime::kExcavating) ? "dqm_coherent_burst" : "quiet";
     if (dqm_out.regime == AcousticRegime::kExcavating &&
@@ -1207,6 +1263,7 @@ void InstrumentCoordinator::StepCalibrating() {
 
     calib_capture_running_ = true;
     calib_capture_started_ = now;
+    calib_capture_started_utc_ns_ = NowUtcNs();
     EmitEvent("muon.instrument.baseline_started", "info", "Started 0x0F baseline capture");
     ScheduleTick(std::chrono::milliseconds(options_.baseline_poll_step_ms));
     return;
@@ -1250,6 +1307,7 @@ void InstrumentCoordinator::StepCalibrating() {
   ext_req.regime = fsm_.regime();
   ext_req.campaign_id = options_.campaign_id;
   ext_req.snapshot_id = options_.campaign_id + "-ped-" + std::to_string(cycle_seq_);
+  ext_req.valid_from_utc_ns = calib_capture_started_utc_ns_;
 
   const auto ext_res = calib_runner_->ExtractBaseline(ext_req);
   if (!ext_res.ok) {
@@ -1259,6 +1317,14 @@ void InstrumentCoordinator::StepCalibrating() {
     HandleTeardownFromTransition(rec);
     ScheduleTick(std::chrono::milliseconds(50));
     return;
+  }
+
+  if (!options_.conditions_db_dir.empty() && !ext_res.pedestal_iov_published) {
+    // ADR-018 D4: without a pedestal IOV HitCalibrator silently falls back to static defaults.
+    EmitEvent("muon.instrument.pedestal_iov_missing",
+              "warning",
+              "Baseline extracted but no pedestal IOV was published to conditions.db",
+              Json{{"pedestal_sha256", ext_res.sha256}}.dump());
   }
 
   ++baselines_completed_;
@@ -1747,6 +1813,7 @@ void InstrumentCoordinator::RefreshSnapshotLocked() {
   snapshot_.latest_trigger_rate_1s_hz = latest_rate_1s_hz_;
   snapshot_.latest_trigger_rate_10s_hz = latest_rate_10s_hz_;
   snapshot_.domains = world_domains_;
+  snapshot_.domains.degraded_detail = degraded_detail_;
 }
 
 void InstrumentCoordinator::RefreshSnapshot() {

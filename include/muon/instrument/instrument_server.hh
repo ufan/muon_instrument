@@ -54,6 +54,7 @@ struct DomainSummarySnapshot {
   bool pose_tilt_shifted{false};
   bool has_ring_no{false};
   std::int64_t ring_no{0};
+  std::string degraded_detail{};  // optional domains currently stale/unreachable
 };
 
 struct InstrumentStatusSnapshot {

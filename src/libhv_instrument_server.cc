@@ -137,6 +137,7 @@ Json StatusToJson(const InstrumentStatusSnapshot& st) {
        }},
       {"domains",
        {
+           {"degraded_detail", st.domains.degraded_detail},
            {"lv_online", st.domains.lv_online},
            {"hv_online", st.domains.hv_online},
            {"gas_online", st.domains.gas_online},

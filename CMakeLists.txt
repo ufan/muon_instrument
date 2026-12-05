@@ -180,6 +180,7 @@ target_compile_options(muon_telem_tap PRIVATE -Wall -Wextra -Wpedantic)
 add_library(muon_instrument_core STATIC
   src/campaign_config.cc
   src/station_topology.cc
+  src/station_poller.cc
   src/campaign_state_machine.cc
   src/feedback_controller.cc
   src/extrinsics_synthesizer.cc

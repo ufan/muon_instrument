@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -20,6 +21,7 @@
 #include "muon/instrument/extrinsics_synthesizer.hh"
 #include "muon/instrument/feedback_controller.hh"
 #include "muon/instrument/instrument_server.hh"
+#include "muon/instrument/station_poller.hh"
 #include "muon/instrument/station_topology.hh"
 
 namespace muon::instrument {
@@ -75,10 +77,20 @@ class InstrumentCoordinator {
   void ScheduleTick(std::chrono::milliseconds delay);
   void OnTick();
 
-  void ScheduleSafetyPoll(std::chrono::milliseconds delay);
-  void OnSafetyPoll();
-  bool EvaluateStationSafetyAndBridge(std::string& active_hazard_out);
-  void TriggerSafetyPreemption(const std::string& reason, bool hard_shutdown);
+  // Aggregator thread (off-strand): deadband IOV bridging from fresh snapshot values only.
+  void BridgeCycle(const StationSnapshot& snap);
+  // Strand: world-state, context FSM sync, hazard and staleness supervision.
+  void OnStationSnapshot(const StationSnapshot& snap);
+  struct HazardAssessment {
+    std::string hazard{};               // stable hazard key, empty = none
+    bool hard_shutdown{false};
+    std::string hazard_detail{};
+    std::vector<std::string> degraded{};  // optional domains stale/unreachable
+  };
+  [[nodiscard]] HazardAssessment AssessHazards(const StationSnapshot& snap) const;
+  void TriggerSafetyPreemption(const std::string& reason, bool hard_shutdown,
+                               const std::string& detail = {});
+  void DispatchDomainCommand(std::function<void()> fn);
 
   void ScheduleLeaseRenew();
   void OnLeaseRenew();
@@ -117,7 +129,6 @@ class InstrumentCoordinator {
   asio::io_context& io_ctx_;
   asio::strand<asio::io_context::executor_type> strand_;
   asio::steady_timer tick_timer_;
-  asio::steady_timer safety_timer_;
   asio::steady_timer lease_timer_;
   asio::steady_timer manual_revert_timer_;
   asio::steady_timer bypass_timer_;
@@ -129,6 +140,8 @@ class InstrumentCoordinator {
   std::unique_ptr<ICalibrationRunner> calib_runner_;
   StationDomainClients domains_;
   IInstrumentServer* server_{nullptr};
+  // Declared after the clients it borrows so it is destroyed (threads joined) first.
+  std::unique_ptr<StationPoller> poller_;
 
   CampaignStateMachine fsm_;
   FeedbackController feedback_;
@@ -148,20 +161,27 @@ class InstrumentCoordinator {
   std::string safety_reason_{};
   std::uint64_t safety_preemptions_executed_{0};
 
-  // World-state blackboard + context/backfill tracking.
+  // World-state blackboard + context tracking (strand-owned).
   DomainSummarySnapshot world_domains_{};
-  AttitudeInput latest_attitude_{};
-  std::optional<RingPositionInput> latest_ring_pos_{};
+  StationSnapshot latest_snapshot_{};
+  std::string degraded_detail_{};
   std::string regime_label_{"quiet"};
   std::string context_origin_tier_{"muon_intrinsic"};
   bool context_disagreement_{false};
-  std::uint64_t backfill_cursor_{0};
   std::int64_t active_context_start_utc_ns_{0};
   FeedbackDecision latest_feedback_{};
+
+  // Bridge state (aggregator thread; guarded by bridge_mu_).
+  mutable std::mutex bridge_mu_;
+  std::string bridge_run_id_{};
+  AttitudeInput latest_attitude_{};
+  std::optional<RingPositionInput> latest_ring_pos_{};
+  std::uint64_t bridge_write_errors_{0};
 
   // Calibration & canary workflow sub-progress.
   bool calib_capture_running_{false};
   std::chrono::steady_clock::time_point calib_capture_started_{};
+  std::int64_t calib_capture_started_utc_ns_{0};
   std::chrono::steady_clock::time_point last_baseline_completed_{};
   bool has_completed_baseline_{false};
   bool baseline_deferral_active_{false};

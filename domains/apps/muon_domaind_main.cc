@@ -107,9 +107,6 @@ int main(int argc, char** argv) {
             << server->base_url() << std::endl;
 
   while (!g_stop_requested.load()) {
-    if (adapters.trace_cursor) {
-      (void)adapters.trace_cursor->AdvanceFromMonotonic();
-    }
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
 

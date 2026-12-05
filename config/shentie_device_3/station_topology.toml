@@ -16,6 +16,14 @@ lever_arm_x_m = 0.0
 lever_arm_y_m = 0.0
 lever_arm_z_m = 0.45
 
+[safety]
+time_source = "live"
+poll_interval_ms = 500
+default_max_age_s = 5.0
+max_clock_skew_s = 2.0
+domain_connect_timeout_ms = 500
+domain_read_timeout_ms = 1500
+
 [domains.daq]
 presence = "required"
 url = "http://127.0.0.1:8080"

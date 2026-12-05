@@ -32,6 +32,12 @@ namespace {
 
 using namespace muon::instrument;
 
+std::int64_t TestNowUtcNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
 struct FakeEnvState {
   std::mutex mu;
   std::string daq_state{"disconnected"};
@@ -299,6 +305,7 @@ void RunDeterministicScenarios() {
   opts.poll_interval_ms = 50U;
   opts.baseline_poll_step_ms = 50U;
   opts.canary_poll_step_ms = 50U;
+  opts.topology.safety.poll_interval_ms = 50U;
 
   asio::io_context io_ctx;
   auto guard = asio::make_work_guard(io_ctx);
@@ -410,7 +417,7 @@ class FakeHvClient final : public IHvDomainClient {
     HvStatusDto d{};
     d.ok = true;
     d.health = tripped_ ? "fault" : "ok";
-    d.observed_utc_ns = 1781409600000000000LL;
+    d.observed_utc_ns = TestNowUtcNs();
     d.channels.push_back(HvChannelDto{"mesh_top", "mesh", ramping_ ? "ramping_down" : "on", 880.0,
                                       mesh_v_, 12.0, tripped_});
     d.channels.push_back(HvChannelDto{"drift", "drift", "on", 980.0, 980.0, 5.0, false});
@@ -451,7 +458,7 @@ class FakeEnvInternalClient final : public IEnvDomainClient {
     EnvStatusDto d{};
     d.ok = true;
     d.health = "ok";
-    d.observed_utc_ns = observed_ns;
+    d.observed_utc_ns = TestNowUtcNs();
     d.zone = "internal";
     d.temperature_c = temp_c;
     d.humidity_rh = rh;
@@ -459,7 +466,6 @@ class FakeEnvInternalClient final : public IEnvDomainClient {
     return d;
   }
   std::mutex mu;
-  std::int64_t observed_ns{1781409600000000000LL};
   double temp_c{26.0};
   double rh{42.0};
   double dewpoint_c{12.0};
@@ -472,7 +478,7 @@ class FakePoseClient final : public IPoseDomainClient {
     PoseStatusDto d{};
     d.ok = true;
     d.health = "ok";
-    d.observed_utc_ns = 1781409600000000000LL;
+    d.observed_utc_ns = TestNowUtcNs();
     d.roll_deg = roll_deg;
     d.pitch_deg = pitch_deg;
     d.yaw_deg = yaw_deg;
@@ -491,7 +497,9 @@ class FakeContextClient final : public IContextServiceClient {
  public:
   ContextStateDto GetContextState() override {
     std::lock_guard<std::mutex> lk(mu);
-    return state;
+    ContextStateDto out = state;
+    out.observed_utc_ns = TestNowUtcNs();
+    return out;
   }
   ContextBackfillBatchDto PollBackfill(std::uint64_t since) override {
     std::lock_guard<std::mutex> lk(mu);
@@ -550,6 +558,7 @@ void RunV2SafetyBridgeAndFrozenPolicyScenarios() {
   opts.safety_poll_interval_ms = 50U;
   opts.baseline_poll_step_ms = 50U;
   opts.canary_poll_step_ms = 50U;
+  opts.topology.safety.poll_interval_ms = 50U;
   opts.topology.machine_id = "shentie-device-3";
   opts.topology.site.site_origin_id = "shentie-line-1";
   opts.topology.site.lever_arm_z_m = 1.25;
@@ -633,10 +642,13 @@ void RunV2SafetyBridgeAndFrozenPolicyScenarios() {
                s.safety_preemptions_executed >= 1U;
       },
       3000));
-  {
-    std::lock_guard<std::mutex> lk(hv_raw->mu_);
-    EXPECT_TRUE(hv_raw->safe_standby_calls >= 1);
-  }
+  // Lease-exempt safe_standby is dispatched asynchronously on the poller command worker.
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        std::lock_guard<std::mutex> lk(hv_raw->mu_);
+        return hv_raw->safe_standby_calls >= 1;
+      },
+      2000));
   // SafetyAck MUST fail with 409 while hazard is still active and un-bypassed!
   EXPECT_TRUE(!coord.RequestSafetyAck({"premature_ack"}).ok);
 
@@ -655,7 +667,9 @@ void RunV2SafetyBridgeAndFrozenPolicyScenarios() {
     envi_raw->rh = 40.0;
     envi_raw->dewpoint_c = 10.0;
   }
-  EXPECT_TRUE(coord.RequestSafetyAck({"hazard_cleared"}).ok);
+  // Ack is evaluated against the poller's latest snapshot, so allow one poll cycle to observe the
+  // cleared hazard before the operator acknowledgment succeeds.
+  EXPECT_TRUE(WaitUntil([&]() { return coord.RequestSafetyAck({"hazard_cleared"}).ok; }, 2000));
   EXPECT_TRUE(coord.SnapshotStatus().safety == SafetySupervisorState::kNormal);
 
   coord.Shutdown();
@@ -663,6 +677,156 @@ void RunV2SafetyBridgeAndFrozenPolicyScenarios() {
   io_ctx.stop();
   io_thread.join();
   std::cout << "  [PASS] v2 frozen-threshold, 24/7 safety preemption, TTL bypass & ConditionsBridge\n";
+}
+
+class BlockingHvClient final : public IHvDomainClient {
+ public:
+  HvStatusDto GetStatus() override {
+    // Simulates a hung/black-holed endpoint: every poll blocks far longer than the poll period.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    HvStatusDto d{};
+    d.ok = false;
+    d.error = "read timeout";
+    return d;
+  }
+  DomainSafetyActionDto SafeStandby(const std::string&) override {
+    safe_standby_calls.fetch_add(1);
+    return {true, 200, ""};
+  }
+  DomainSafetyActionDto Abort(const std::string&) override { return {true, 200, ""}; }
+  DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t, const std::string&) override {
+    return {true, 200, ""};
+  }
+  std::atomic<int> safe_standby_calls{0};
+};
+
+class ScriptedEnvClient final : public IEnvDomainClient {
+ public:
+  EnvStatusDto GetStatus() override {
+    std::lock_guard<std::mutex> lk(mu);
+    EnvStatusDto d{};
+    d.ok = true;
+    d.health = "ok";
+    d.zone = "internal";
+    d.temperature_c = 26.0;
+    d.humidity_rh = 40.0;
+    d.dewpoint_c = 11.0;
+    // frozen == the sensor keeps answering ok with the SAME sample (dead bus behind the service).
+    d.observed_utc_ns = frozen ? frozen_ns : TestNowUtcNs();
+    return d;
+  }
+  std::mutex mu;
+  bool frozen{false};
+  std::int64_t frozen_ns{0};
+};
+
+class UnreachablePoseClient final : public IPoseDomainClient {
+ public:
+  PoseStatusDto GetStatus() override {
+    PoseStatusDto d{};
+    d.ok = false;
+    d.error = "connection refused";
+    return d;
+  }
+  DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t, const std::string&) override {
+    return {true, 200, ""};
+  }
+};
+
+void RunPollerRobustnessAndStalenessScenarios() {
+  // ADR-018 P0-2 / P0-3 regression:
+  //   (a) a hung domain endpoint must NOT block the coordinator strand (API latency stays low);
+  //   (b) a REQUIRED domain returning frozen data must interlock the station;
+  //   (c) stale/unreachable OPTIONAL domains must put SafetySupervisor into Degraded;
+  //   (d) stale data is never used to evaluate physical hazards.
+  auto env = std::make_shared<FakeEnvState>();
+  auto* hv_raw = new BlockingHvClient();
+  auto* envi_raw = new ScriptedEnvClient();
+
+  StationDomainClients doms{};
+  doms.hv.reset(hv_raw);
+  doms.env_internal.reset(envi_raw);
+  doms.pose.reset(new UnreachablePoseClient());
+
+  CampaignConfig cfg = MakeDefaultLab3SigmaConfig();
+  CoordinatorOptions opts{};
+  opts.campaign_id = "camp-robust-test";
+  opts.work_dir = "/tmp/muon_inst_robust_work_" + std::to_string(::getpid());
+  opts.poll_interval_ms = 50U;
+  opts.topology.safety.poll_interval_ms = 50U;
+  opts.topology.safety.default_max_age_s = 1.0;
+  opts.topology.hv.presence = DomainPresence::kOptional;
+  opts.topology.pose.presence = DomainPresence::kOptional;
+  opts.topology.env_internal.presence = DomainPresence::kRequired;
+
+  asio::io_context io_ctx;
+  auto guard = asio::make_work_guard(io_ctx);
+  RecordingServer rec_server;
+  InstrumentCoordinator coord(io_ctx, opts, cfg, std::make_unique<FakeDaqClient>(env),
+                              std::make_unique<FakeDqmClient>(env),
+                              std::make_unique<FakeCalibRunner>(env), &rec_server,
+                              std::move(doms));
+  std::thread io_thread([&io_ctx]() { io_ctx.run(); });
+
+  // (c) hv (hung) and pose (unreachable) are optional -> Degraded, never Interlocked.
+  EXPECT_TRUE(WaitUntil(
+      [&]() { return coord.SnapshotStatus().safety == SafetySupervisorState::kDegraded; }, 4000));
+  {
+    const auto st = coord.SnapshotStatus();
+    EXPECT_TRUE(st.domains.degraded_detail.find("pose") != std::string::npos);
+    EXPECT_TRUE(st.domains.degraded_detail.find("hv") != std::string::npos);
+    EXPECT_TRUE(st.domains.env_internal_online);
+    EXPECT_TRUE(rec_server.HasEventType("muon.instrument.safety_degraded"));
+  }
+
+  // (a) operator API round-trips through the strand stay fast while hv polls block for 1.5 s.
+  for (int i = 0; i < 5; ++i) {
+    const auto t0 = std::chrono::steady_clock::now();
+    ModeChangeRequest m{};
+    m.mode = (i % 2 == 0) ? "manual" : "autonomous";
+    (void)coord.RequestSetMode(m);
+    const auto dt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count();
+    EXPECT_TRUE(dt_ms < 300);
+  }
+  ModeChangeRequest manual{};
+  manual.mode = "manual";
+  EXPECT_TRUE(coord.RequestSetMode(manual).ok);
+
+  // (b) required env/internal keeps answering ok but with a frozen sample -> Interlocked.
+  {
+    std::lock_guard<std::mutex> lk(envi_raw->mu);
+    envi_raw->frozen = true;
+    envi_raw->frozen_ns = TestNowUtcNs();
+  }
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        const auto s = coord.SnapshotStatus();
+        return s.safety == SafetySupervisorState::kInterlocked &&
+               s.safety_reason == "required_env_internal_stale";
+      },
+      4000));
+  // Lease-exempt safe_standby was dispatched off-strand even though hv's poll endpoint is hung.
+  EXPECT_TRUE(WaitUntil([&]() { return hv_raw->safe_standby_calls.load() >= 1; }, 2000));
+  EXPECT_TRUE(!coord.SnapshotStatus().domains.env_internal_online);
+  EXPECT_TRUE(!coord.RequestSafetyAck({"too_early"}).ok);
+
+  // Recover env (fresh samples again) -> ack succeeds -> optional domains still stale -> Degraded.
+  {
+    std::lock_guard<std::mutex> lk(envi_raw->mu);
+    envi_raw->frozen = false;
+  }
+  EXPECT_TRUE(WaitUntil([&]() { return coord.SnapshotStatus().domains.env_internal_online; }, 3000));
+  EXPECT_TRUE(coord.RequestSafetyAck({"env_recovered"}).ok);
+  EXPECT_TRUE(WaitUntil(
+      [&]() { return coord.SnapshotStatus().safety == SafetySupervisorState::kDegraded; }, 3000));
+
+  coord.Shutdown();
+  guard.reset();
+  io_ctx.stop();
+  io_thread.join();
+  std::cout << "  [PASS] off-strand polling, hung-domain isolation, staleness interlock/degrade\n";
 }
 
 bool FileExecutable(const std::string& path) {
@@ -788,6 +952,7 @@ void RunLiveWorkspaceProcessE2E() {
   opts.poll_interval_ms = 200U;
   opts.baseline_poll_step_ms = 200U;
   opts.canary_poll_step_ms = 200U;
+  opts.topology.safety.poll_interval_ms = 100U;
 
   asio::io_context io_ctx;
   auto guard = asio::make_work_guard(io_ctx);
@@ -882,6 +1047,7 @@ void RunLiveWorkspaceProcessE2E() {
 int main() {
   RunDeterministicScenarios();
   RunV2SafetyBridgeAndFrozenPolicyScenarios();
+  RunPollerRobustnessAndStalenessScenarios();
   RunLiveWorkspaceProcessE2E();
   std::cout << "instrument.e2e_test PASS\n";
   return 0;

@@ -323,6 +323,8 @@ struct BaselineExtractRequest {
   AcousticRegime regime{AcousticRegime::kQuiet};
   std::string campaign_id{};
   std::string snapshot_id{};
+  // UTC start of the 0x0F capture; published as the pedestal IOV valid_from (0 = muon_calib default).
+  std::int64_t valid_from_utc_ns{0};
 };
 
 struct BaselineExtractResult {
@@ -331,6 +333,7 @@ struct BaselineExtractResult {
   std::string out_csv{};
   std::string out_meta{};
   std::string sha256{};
+  bool pedestal_iov_published{false};
   std::uint64_t frames_processed{0};
   std::uint32_t channels_fitted{0};
   double median_mean_adc{0.0};

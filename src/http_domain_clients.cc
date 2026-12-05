@@ -701,6 +701,10 @@ class SubprocessCalibrationRunner final : public ICalibrationRunner {
       args.push_back("--snapshot-id");
       args.push_back(req.snapshot_id);
     }
+    if (req.valid_from_utc_ns > 0) {
+      args.push_back("--valid-from-utc-ns");
+      args.push_back(std::to_string(req.valid_from_utc_ns));
+    }
 
     int rc = -1;
     std::string out_json;
@@ -714,6 +718,7 @@ class SubprocessCalibrationRunner final : public ICalibrationRunner {
         return res;
       }
       res.ok = true;
+      res.pedestal_iov_published = j.contains("pedestal_iov");
       res.out_csv = j.value("out_csv", req.out_csv);
       res.out_meta = j.value("out_meta", req.out_meta);
       res.sha256 = j.value("payload_sha256", std::string{});

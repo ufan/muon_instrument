@@ -16,6 +16,24 @@ enum class DomainPresence {
 struct DomainEndpointSlot {
   DomainPresence presence{DomainPresence::kDisabled};
   std::string url{};
+  // Maximum tolerated age of the last good sample (poll freshness, frozen-value detection and,
+  // in live time mode, observed_at.utc_ns age). <= 0 uses StationSafetyConfig::default_max_age_s.
+  double max_age_s{0.0};
+};
+
+enum class StationTimeSource {
+  kLive,    // observed_at.utc_ns must track the host UTC clock within max_age + max_clock_skew
+  kReplay,  // historical traces: only poll freshness and frozen-value detection apply
+};
+
+// ADR-018 safety supervision tuning (all optional in station_topology.toml [safety]).
+struct StationSafetyConfig {
+  StationTimeSource time_source{StationTimeSource::kLive};
+  std::uint32_t poll_interval_ms{500};
+  double default_max_age_s{5.0};
+  double max_clock_skew_s{2.0};
+  std::uint32_t domain_connect_timeout_ms{500};
+  std::uint32_t domain_read_timeout_ms{1500};
 };
 
 struct TunnelAlignmentWaypoint {
@@ -51,6 +69,7 @@ struct StationTopology {
   int schema_version{1};
   std::string machine_id{"default-bench"};
   SiteExtrinsicsConfig site{};
+  StationSafetyConfig safety{};
 
   DomainEndpointSlot daq{DomainPresence::kRequired, "http://127.0.0.1:8080"};
   DomainEndpointSlot dqm{DomainPresence::kOptional, "http://127.0.0.1:8081"};

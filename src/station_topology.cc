@@ -1,5 +1,6 @@
 #include "muon/instrument/station_topology.hh"
 
+#include <algorithm>
 #include <string>
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -49,6 +50,11 @@ bool ParseSlotNode(const toml::node* node,
   }
   if (const auto* u = (*tbl)["url"].as_string()) {
     slot.url = u->get();
+  }
+  if (const auto* f = (*tbl)["max_age_s"].as_floating_point()) {
+    slot.max_age_s = f->get();
+  } else if (const auto* i = (*tbl)["max_age_s"].as_integer()) {
+    slot.max_age_s = static_cast<double>(i->get());
   }
   return true;
 }
@@ -147,6 +153,34 @@ bool LoadStationTopologyFromTomlFile(const std::string& path,
     }
 
     const toml::table* doms = root["domains"].as_table();
+
+    if (const auto* sf = root["safety"].as_table()) {
+      if (const auto* ts = (*sf)["time_source"].as_string()) {
+        if (ts->get() == "live") {
+          topo.safety.time_source = StationTimeSource::kLive;
+        } else if (ts->get() == "replay") {
+          topo.safety.time_source = StationTimeSource::kReplay;
+        } else {
+          error_out = "safety.time_source must be 'live' or 'replay', got: " + ts->get();
+          return false;
+        }
+      }
+      if (const auto* pi = (*sf)["poll_interval_ms"].as_integer()) {
+        topo.safety.poll_interval_ms = static_cast<std::uint32_t>(std::max<std::int64_t>(50, pi->get()));
+      }
+      if (const auto* ct = (*sf)["domain_connect_timeout_ms"].as_integer()) {
+        topo.safety.domain_connect_timeout_ms =
+            static_cast<std::uint32_t>(std::max<std::int64_t>(50, ct->get()));
+      }
+      if (const auto* rt = (*sf)["domain_read_timeout_ms"].as_integer()) {
+        topo.safety.domain_read_timeout_ms =
+            static_cast<std::uint32_t>(std::max<std::int64_t>(50, rt->get()));
+      }
+      topo.safety.default_max_age_s =
+          std::max(0.2, ReadDoubleOr(*sf, "default_max_age_s", topo.safety.default_max_age_s));
+      topo.safety.max_clock_skew_s =
+          std::max(0.0, ReadDoubleOr(*sf, "max_clock_skew_s", topo.safety.max_clock_skew_s));
+    }
     const toml::table& lookup = (doms != nullptr) ? *doms : root;
 
     auto parse_key = [&](const char* key, DomainEndpointSlot& dst) -> bool {
