@@ -44,6 +44,8 @@ struct RegimeServerConfig {
   std::string bind_host{"127.0.0.1"};
   std::uint16_t bind_port{8083};
   std::string instance_id{"muon-regime-01"};
+  // Optional Bearer / X-Muon-Auth-Token required for mutating POST routes (P1-8).
+  std::string auth_token{};
 };
 
 struct RegimeServerCallbacks {

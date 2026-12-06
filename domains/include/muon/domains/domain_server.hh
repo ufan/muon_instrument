@@ -31,6 +31,9 @@ struct DomainServerConfig {
   std::optional<double> pose_ref_roll_deg;
   std::optional<double> pose_ref_pitch_deg;
   double pose_tilt_warn_deg{0.5};
+  // Optional Bearer / X-Muon-Auth-Token required for all mutating POST routes (P1-8).
+  // Mandatory when bind_host is non-loopback.
+  std::string auth_token{};
 };
 
 struct DomainAdaptersBinding {

@@ -1,4 +1,5 @@
 #include "muon/instrument/instrument_server.hh"
+#include "muon/instrument/http_client.hh"
 
 #include <atomic>
 #include <chrono>
@@ -195,7 +196,11 @@ class LibhvInstrumentServer final : public IInstrumentServer {
       return SetJsonResponse(resp, 200, kMediaJson, StatusToJson(st));
     });
 
-    router_.POST("/api/v1/instrument/campaign/start", [this](HttpRequest*, HttpResponse* resp) {
+    router_.POST("/api/v1/instrument/campaign/start", [this](HttpRequest* req, HttpResponse* resp) {
+      if (!CheckMutatingAuth(req, resp, "/api/v1/instrument/campaign/start")) return 401;
+      AuditSafetyControlAction("muon_instrumentd", "/api/v1/instrument/campaign/start",
+                               ExtractCallerId(req), req ? req->client_addr.ip : "",
+                               "start_campaign", true);
       if (!cb_.start_campaign) {
         return SetProblemResponse(resp, 503, "https://muon.local/problems/unavailable",
                                   "Unavailable", "Coordinator callback not bound",
@@ -211,7 +216,11 @@ class LibhvInstrumentServer final : public IInstrumentServer {
                              Json{{"accepted", true}, {"status", StatusToJson(r.snapshot)}});
     });
 
-    router_.POST("/api/v1/instrument/campaign/stop", [this](HttpRequest*, HttpResponse* resp) {
+    router_.POST("/api/v1/instrument/campaign/stop", [this](HttpRequest* req, HttpResponse* resp) {
+      if (!CheckMutatingAuth(req, resp, "/api/v1/instrument/campaign/stop")) return 401;
+      AuditSafetyControlAction("muon_instrumentd", "/api/v1/instrument/campaign/stop",
+                               ExtractCallerId(req), req ? req->client_addr.ip : "",
+                               "stop_campaign", true);
       if (!cb_.stop_campaign) {
         return SetProblemResponse(resp, 503, "https://muon.local/problems/unavailable",
                                   "Unavailable", "Coordinator callback not bound",
@@ -223,6 +232,7 @@ class LibhvInstrumentServer final : public IInstrumentServer {
     });
 
     router_.POST("/api/v1/instrument/mode", [this](HttpRequest* req, HttpResponse* resp) {
+      if (!CheckMutatingAuth(req, resp, "/api/v1/instrument/mode")) return 401;
       if (!cb_.set_mode) {
         return SetProblemResponse(resp, 503, "https://muon.local/problems/unavailable",
                                   "Unavailable", "Coordinator callback not bound",
@@ -243,6 +253,9 @@ class LibhvInstrumentServer final : public IInstrumentServer {
                                   "Malformed JSON", e.what(), "/api/v1/instrument/mode",
                                   "MALFORMED_JSON");
       }
+      AuditSafetyControlAction("muon_instrumentd", "/api/v1/instrument/mode",
+                               ExtractCallerId(req), req ? req->client_addr.ip : "",
+                               mreq.mode + ":" + mreq.reason, true);
       const auto r = cb_.set_mode(mreq);
       if (!r.ok) {
         return SetProblemResponse(resp, r.status_code, "https://muon.local/problems/mode-error",
@@ -254,6 +267,7 @@ class LibhvInstrumentServer final : public IInstrumentServer {
     });
 
     router_.POST("/api/v1/instrument/safety/ack", [this](HttpRequest* req, HttpResponse* resp) {
+      if (!CheckMutatingAuth(req, resp, "/api/v1/instrument/safety/ack")) return 401;
       if (!cb_.safety_ack) {
         return SetProblemResponse(resp, 503, "https://muon.local/problems/unavailable",
                                   "Unavailable", "Safety ack callback not bound",
@@ -270,6 +284,9 @@ class LibhvInstrumentServer final : public IInstrumentServer {
                                     "MALFORMED_JSON");
         }
       }
+      AuditSafetyControlAction("muon_instrumentd", "/api/v1/instrument/safety/ack",
+                               ExtractCallerId(req), req ? req->client_addr.ip : "",
+                               areq.reason, true);
       const auto r = cb_.safety_ack(areq);
       if (!r.ok) {
         return SetProblemResponse(resp, r.status_code, "https://muon.local/problems/safety-error",
@@ -281,6 +298,7 @@ class LibhvInstrumentServer final : public IInstrumentServer {
     });
 
     router_.POST("/api/v1/instrument/safety/bypass", [this](HttpRequest* req, HttpResponse* resp) {
+      if (!CheckMutatingAuth(req, resp, "/api/v1/instrument/safety/bypass")) return 401;
       if (!cb_.safety_bypass) {
         return SetProblemResponse(resp, 503, "https://muon.local/problems/unavailable",
                                   "Unavailable", "Safety bypass callback not bound",
@@ -313,6 +331,11 @@ class LibhvInstrumentServer final : public IInstrumentServer {
                                   "Malformed JSON", e.what(),
                                   "/api/v1/instrument/safety/bypass", "MALFORMED_JSON");
       }
+      const std::string caller =
+          !breq.operator_id.empty() ? breq.operator_id : ExtractCallerId(req);
+      AuditSafetyControlAction("muon_instrumentd", "/api/v1/instrument/safety/bypass", caller,
+                               req ? req->client_addr.ip : "",
+                               "ttl=" + std::to_string(breq.ttl_seconds) + " " + breq.reason, true);
       const auto r = cb_.safety_bypass(breq);
       if (!r.ok) {
         return SetProblemResponse(resp, r.status_code, "https://muon.local/problems/safety-error",
@@ -369,6 +392,9 @@ class LibhvInstrumentServer final : public IInstrumentServer {
 
   bool Start(std::string& error_out) override {
     if (running_) return true;
+    if (!ValidateBindHostAndAuth(cfg_.bind_host, cfg_.auth_token, error_out)) {
+      return false;
+    }
     server_.registerHttpService(&router_);
     server_.setHost(cfg_.bind_host.c_str());
     server_.setPort(static_cast<int>(cfg_.bind_port));
@@ -434,6 +460,28 @@ class LibhvInstrumentServer final : public IInstrumentServer {
   }
 
  private:
+  static std::string ExtractCallerId(HttpRequest* req) {
+    if (req == nullptr) return "";
+    const std::string cid = req->GetHeader("X-Muon-Caller-Id");
+    return !cid.empty() ? cid : req->client_addr.ip;
+  }
+
+  bool CheckMutatingAuth(HttpRequest* req, HttpResponse* resp, const std::string& endpoint) {
+    if (cfg_.auth_token.empty()) return true;
+    const std::string auth_hdr = req ? req->GetHeader("Authorization") : "";
+    const std::string alt_hdr = req ? req->GetHeader("X-Muon-Auth-Token") : "";
+    if (VerifyBearerToken(auth_hdr, alt_hdr, cfg_.auth_token)) {
+      return true;
+    }
+    AuditSafetyControlAction("muon_instrumentd", endpoint, ExtractCallerId(req),
+                             req ? req->client_addr.ip : "", "unauthorized", false);
+    resp->SetHeader("WWW-Authenticate", "Bearer realm=\"muon-instrument\"");
+    (void)SetProblemResponse(resp, 401, "https://muon.local/problems/unauthorized",
+                             "Unauthorized", "Valid Bearer token required for control surface",
+                             endpoint, "UNAUTHORIZED");
+    return false;
+  }
+
   InstrumentServerConfig cfg_;
   InstrumentServerCallbacks cb_;
   hv::HttpService router_;

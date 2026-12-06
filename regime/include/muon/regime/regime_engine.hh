@@ -22,13 +22,13 @@ struct RegimeEngineConfig {
   std::uint64_t max_live_lag_ns{30ULL * 1000000000ULL};
   std::uint64_t holdover_ttl_ns{120ULL * 1000000000ULL};
 
-  // Vibration thresholds calibrated for shentie TBM rock/box telemetry:
-  // quiet < 0.3 mm/s, excavating >= 0.8 mm/s with dom_freq_hz >= 40 Hz,
-  // extreme shock >= 5.0 mm/s, guarded by STA/LTA + sample hysteresis.
+  // Vibration thresholds calibrated for correctly scaled (0.01 mm/s per LSB) shentie device-3
+  // rock/box telemetry (P1-5): quiet < 0.3 mm/s, sustained TBM excavation 0.8..8.0 mm/s with
+  // dom_freq_hz >= 40 Hz, extreme acute shock >= 12.0 mm/s, guarded by STA/LTA + hysteresis.
   double vib_quiet_vel_max_mm_s{0.3};
   double vib_excavating_vel_min_mm_s{0.8};
   double vib_excavating_freq_min_hz{40.0};
-  double vib_extreme_vel_min_mm_s{5.0};
+  double vib_extreme_vel_min_mm_s{12.0};
   std::size_t vib_sta_window_samples{3};
   std::size_t vib_lta_window_samples{15};
   double vib_sta_lta_enter_ratio{2.0};

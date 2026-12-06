@@ -77,6 +77,16 @@ void TestFrHal001DeviceMapParsing() {
   assert(box_vib_devs[0].unit_id == 8U);
   assert(box_vib_devs[0].bus_id == "bus_box_tcp");
 
+  const auto env_int_devs = dmap.DevicesForDomain("env/internal");
+  assert(env_int_devs.size() == 1U);
+  assert(env_int_devs[0].unit_id == 5U);
+  assert(env_int_devs[0].driver_model == "gen1_env_float100");
+
+  const auto env_ext_devs = dmap.DevicesForDomain("env/external");
+  assert(env_ext_devs.size() == 1U);
+  assert(env_ext_devs[0].unit_id == 6U);
+  assert(env_ext_devs[0].driver_model == "gen1_env_float100");
+
   const auto gas_devs = dmap.DevicesForDomain("gas");
   assert(gas_devs.size() == 2U);
 
@@ -351,6 +361,121 @@ void TestFrHal004BjtTimestampAndShentieCsvReplay() {
   assert(rebased.CurrentFrame()->event_time_utc_ns == kOrigin + 1000000000ULL);
 }
 
+// Covers P2-8: Node-RED local CSV export format (hv__1_voltage, out_tempture, out_humidity,
+// flow_pressure, flow_out, and 53-cell data rows vs 51-col header).
+void TestFrHal005NodeRedLocalCsvExport() {
+  const std::string csv_path =
+      "/tmp/muon_nodered_local_test_" + std::to_string(::getpid()) + ".csv";
+  {
+    std::ofstream ofs(csv_path);
+    assert(ofs.is_open());
+    ofs << "time,out_tempture,out_humidity,box_tempture,box_humidity,"
+        << "flow,flow_set,flow_out,flow_pressure,flow_switch,flow_valve,"
+        << "hv__1_voltage,hv__1_current,hv__2_voltage,hv__2_current,"
+        << "hv__3_voltage,hv__3_current,hv__4_voltage,hv__4_current,"
+        << "angle_x,angle_y,angle_z,"
+        << "vibrate_vx,vibrate_vy,vibrate_vz\n";
+    // Row has 2 extra trailing null cells (matching Node-RED 53-cell array vs 51-col header).
+    ofs << "2026-06-14 12:00:00,27.3,79.5,33.1,42.0,"
+        << "28.5,30.0,27.9,0.24,1,1,"
+        << "518.5,11.2,519.0,10.8,520.0,12.1,849.5,4.1,"
+        << "0.68,32.44,-161.4,"
+        << "350,400,500,null,null\n";
+  }
+
+  std::vector<muon::hal::HistoricalStationFrame> frames;
+  std::string err;
+  assert(muon::hal::LoadShentieCsvTrace(csv_path, frames, err));
+  std::remove(csv_path.c_str());
+
+  assert(frames.size() == 1U);
+  assert(frames[0].event_time_utc_ns == 1781409600000000000ULL);
+  assert(std::abs(frames[0].env_external_temp_c - 27.3) < 1e-6);
+  assert(std::abs(frames[0].env_external_rh - 79.5) < 1e-6);
+  assert(std::abs(frames[0].flow_out_sccm - 27.9) < 1e-6);
+  assert(std::abs(frames[0].box_pressure_kpa - 0.24) < 1e-6);
+  assert(std::abs(frames[0].hv_v[0] - 518.5) < 1e-6);
+  assert(std::abs(frames[0].hv_v[3] - 849.5) < 1e-6);
+  assert(std::abs(frames[0].vib_external.vel_mm_s.x - 3.5) < 1e-6);
+}
+
+// Covers P2-7: rtu-tcp:// CRC16-Modbus wire framing loopback test (valid frame + bad-CRC rejection).
+void TestFrHal006RtuOverTcpWireFraming() {
+  const int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+  assert(lfd >= 0);
+  int opt = 1;
+  (void)::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+  sockaddr_in sin{};
+  sin.sin_family = AF_INET;
+  sin.sin_port = 0;
+  ::inet_pton(AF_INET, "127.0.0.1", &sin.sin_addr);
+  assert(::bind(lfd, reinterpret_cast<sockaddr*>(&sin), sizeof(sin)) == 0);
+  socklen_t slen = sizeof(sin);
+  assert(::getsockname(lfd, reinterpret_cast<sockaddr*>(&sin), &slen) == 0);
+  const std::uint16_t port = ntohs(sin.sin_port);
+  assert(::listen(lfd, 2) == 0);
+
+  std::atomic<bool> saw_valid_req_crc{false};
+  std::thread srv([&]() {
+    const int cfd = ::accept(lfd, nullptr, nullptr);
+    if (cfd < 0) return;
+
+    // Transaction 1: read holding registers (uid=5, addr=100, count=2) -> reply with valid CRC16.
+    std::uint8_t req[8]{};
+    std::size_t got = 0;
+    while (got < 8U) {
+      const ssize_t n = ::recv(cfd, req + got, 8U - got, 0);
+      if (n <= 0) break;
+      got += static_cast<std::size_t>(n);
+    }
+    if (got == 8U) {
+      const std::uint16_t rx_crc = static_cast<std::uint16_t>(
+          static_cast<std::uint16_t>(req[6]) | (static_cast<std::uint16_t>(req[7]) << 8U));
+      const std::uint16_t calc_crc = muon::hal::ComputeModbusCrc16(req, 6U);
+      if (rx_crc == calc_crc && req[0] == 5U && req[1] == 0x03U && req[3] == 100U &&
+          req[5] == 2U) {
+        saw_valid_req_crc.store(true);
+      }
+      // Build valid RTU response: uid=5, fc=0x03, bytes=4, regs={0x41D8, 0x0000} (27.0f ABCD).
+      std::uint8_t resp[9] = {5U, 0x03U, 4U, 0x41U, 0xD8U, 0x00U, 0x00U, 0U, 0U};
+      const std::uint16_t rcrc = muon::hal::ComputeModbusCrc16(resp, 7U);
+      resp[7] = static_cast<std::uint8_t>(rcrc & 0xFFU);
+      resp[8] = static_cast<std::uint8_t>((rcrc >> 8U) & 0xFFU);
+      (void)::send(cfd, resp, sizeof(resp), MSG_NOSIGNAL);
+    }
+
+    // Transaction 2: reply with intentionally corrupted CRC -> client MUST reject!
+    got = 0;
+    while (got < 8U) {
+      const ssize_t n = ::recv(cfd, req + got, 8U - got, 0);
+      if (n <= 0) break;
+      got += static_cast<std::size_t>(n);
+    }
+    if (got == 8U) {
+      std::uint8_t bad_resp[9] = {5U, 0x03U, 4U, 0x41U, 0xD8U, 0x00U, 0x00U, 0xFFU, 0xFFU};
+      (void)::send(cfd, bad_resp, sizeof(bad_resp), MSG_NOSIGNAL);
+    }
+    ::close(cfd);
+  });
+
+  auto cli = muon::hal::MakeModbusClient("rtu-tcp://127.0.0.1:" + std::to_string(port), 1000);
+  std::string err;
+  assert(cli->Connect(err));
+  std::vector<std::uint16_t> regs;
+  assert(cli->ReadHoldingRegisters(5U, 100U, 2U, regs, err));
+  assert(saw_valid_req_crc.load());
+  assert(regs.size() == 2U);
+  assert(regs[0] == 0x41D8U && regs[1] == 0x0000U);
+
+  // Corrupted CRC must be rejected.
+  assert(!cli->ReadHoldingRegisters(5U, 100U, 2U, regs, err));
+  assert(err.find("CRC-16") != std::string::npos);
+
+  cli->Close();
+  srv.join();
+  ::close(lfd);
+}
+
 }  // namespace
 
 int main() {
@@ -358,6 +483,8 @@ int main() {
   TestFrHal002MbusdWritePriorityPreemption();
   TestFrHal003MbusdAbruptDisconnectResilience();
   TestFrHal004BjtTimestampAndShentieCsvReplay();
+  TestFrHal005NodeRedLocalCsvExport();
+  TestFrHal006RtuOverTcpWireFraming();
   std::cout << "All hal mbusd & trace replay tests passed.\n";
   return 0;
 }

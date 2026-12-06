@@ -1,5 +1,8 @@
 #include "muon/instrument/campaign_state_machine.hh"
+#include "muon/instrument/feedback_controller.hh"
+#include "muon/instrument/safety_supervisor_service.hh"
 
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 
@@ -116,6 +119,62 @@ int main() {
   EXPECT_TRUE(fsm.Handle(CampaignEvent::kSafetyAckReset).accepted);
   EXPECT_TRUE(fsm.safety() == SafetySupervisorState::kNormal);
   EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kIdle);
+
+  // Standalone SafetySupervisorService tests (P2-4 pose:tilt_shifted -> degraded, P2-6 decoupled).
+  {
+    StationSnapshot snap{};
+    snap.pose.configured = true;
+    snap.pose.fresh = true;
+    snap.pose.value.ok = true;
+    snap.pose.value.tilt_shifted = true;
+    const auto a = SafetySupervisorService::AssessHazards(snap);
+    EXPECT_TRUE(a.hazards.empty());
+    EXPECT_TRUE(a.degraded.size() == 1U && a.degraded[0] == "pose:tilt_shifted");
+
+    // Non-bypassable condensation takes precedence over bypassable vibration shock.
+    snap.env_internal.configured = true;
+    snap.env_internal.fresh = true;
+    snap.env_internal.value.temperature_c = 26.0;
+    snap.env_internal.value.humidity_rh = 90.0;
+    snap.env_internal.value.dewpoint_c = 25.0;
+    snap.vibration_internal.configured = true;
+    snap.vibration_internal.fresh = true;
+    snap.vibration_internal.value.shock_detected = true;
+    const auto a2 = SafetySupervisorService::AssessHazards(snap);
+    const auto eff = SafetySupervisorService::SelectEffectiveHazard(
+        a2, /*bypass_active=*/true, {"vibration_internal_acute_shock"});
+    EXPECT_TRUE(eff.has_value());
+    EXPECT_TRUE(eff->key == "env_internal_condensation_risk");
+    EXPECT_TRUE(!eff->bypassable);
+  }
+
+  // Standalone FeedbackController Poisson sigma-scaling test (P2-3):
+  // Underground low-rate station (~2 Hz) derives sigma ~ sqrt(2/10) = 0.447 Hz, so a +1.5 Hz
+  // sustained drift triggers slow_drift_flagged cleanly (impossible with hardcoded 5 Hz sigma!).
+  {
+    FeedbackControlPolicy fpol{};
+    fpol.settling_blank_seconds = 0U;
+    fpol.slow_ewma_alpha = 0.25;
+    fpol.cusum_slack_k = 0.5;
+    fpol.cusum_threshold_h = 4.0;
+    RateBandPolicy rpol{};
+    FeedbackController fc(fpol, rpol);
+    fc.ResetBaselineReference(2.0);
+
+    auto t = std::chrono::steady_clock::now();
+    FeedbackDecision last{};
+    for (int i = 0; i < 12; ++i) {
+      t += std::chrono::seconds(1);
+      FeedbackObservation obs{};
+      obs.mono_now = t;
+      obs.trigger_rate_hz = 3.5;  // +1.5 Hz (~3.35 sigma at 2 Hz Poisson 10s scale)
+      obs.baseline_sigma_scale_hz = 0.0;  // auto Poisson
+      obs.is_quiet_regime = true;
+      last = fc.Observe(obs);
+    }
+    EXPECT_TRUE(last.slow_drift_flagged);
+    EXPECT_TRUE(fc.slow_drift_triggers() >= 1U);
+  }
 
   std::cout << "instrument.hfsm2_statechart_test PASS (transitions=" << fsm.transition_count()
             << ", active_exits=" << fsm.active_exit_count()

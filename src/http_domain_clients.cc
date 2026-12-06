@@ -1,20 +1,13 @@
 #include "muon/instrument/domain_clients.hh"
+#include "muon/instrument/http_client.hh"
 
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netdb.h>
-#include <poll.h>
-#include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
-#include <cctype>
 #include <cerrno>
-#include <chrono>
 #include <cmath>
-#include <cstring>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -38,271 +31,30 @@ namespace {
 
 using Json = nlohmann::json;
 
-struct ParsedUrl {
-  std::string host;
-  std::uint16_t port{80};
-  std::string base_path;
-};
-
-bool ParseHttpUrl(const std::string& url, ParsedUrl& out, std::string& err) {
-  const std::string prefix = "http://";
-  if (url.rfind(prefix, 0) != 0) {
-    err = "unsupported URL scheme (expected http://): " + url;
-    return false;
-  }
-  const std::string rest = url.substr(prefix.size());
-  const std::size_t slash = rest.find('/');
-  const std::string hostport = (slash == std::string::npos) ? rest : rest.substr(0, slash);
-  out.base_path = (slash == std::string::npos) ? "" : rest.substr(slash);
-  while (!out.base_path.empty() && out.base_path.back() == '/') {
-    out.base_path.pop_back();
-  }
-  const std::size_t colon = hostport.rfind(':');
-  if (colon != std::string::npos) {
-    out.host = hostport.substr(0, colon);
-    try {
-      const int p = std::stoi(hostport.substr(colon + 1));
-      if (p <= 0 || p > 65535) {
-        err = "port out of range in URL: " + url;
-        return false;
-      }
-      out.port = static_cast<std::uint16_t>(p);
-    } catch (...) {
-      err = "invalid port in URL: " + url;
-      return false;
-    }
-  } else {
-    out.host = hostport;
-    out.port = 80;
-  }
-  if (out.host.empty()) {
-    err = "empty host in URL: " + url;
-    return false;
-  }
-  return true;
-}
-
-std::string ToLowerAscii(std::string s) {
-  for (char& c : s) {
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  }
-  return s;
-}
-
-std::string Trim(std::string s) {
-  std::size_t a = 0;
-  while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
-  std::size_t b = s.size();
-  while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
-  return s.substr(a, b - a);
-}
-
-struct SimpleHttpResp {
-  int status_code{0};
-  std::map<std::string, std::string> headers;
-  std::string body;
-  std::string error;
-};
-
-int ConnectWithTimeout(const std::string& host,
-                       std::uint16_t port,
-                       int timeout_ms,
-                       std::string& err) {
-  addrinfo hints{};
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-  addrinfo* res = nullptr;
-  const std::string port_str = std::to_string(port);
-  const int gai = ::getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res);
-  if (gai != 0 || res == nullptr) {
-    err = std::string("getaddrinfo failed: ") + ::gai_strerror(gai);
-    return -1;
-  }
-  int fd = -1;
-  for (addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
-    fd = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-    if (fd < 0) continue;
-    const int flags = ::fcntl(fd, F_GETFL, 0);
-    ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    const int rc = ::connect(fd, rp->ai_addr, rp->ai_addrlen);
-    if (rc == 0) {
-      ::fcntl(fd, F_SETFL, flags);
-      break;
-    }
-    if (errno == EINPROGRESS) {
-      pollfd pfd{};
-      pfd.fd = fd;
-      pfd.events = POLLOUT;
-      const int pr = ::poll(&pfd, 1, timeout_ms);
-      int so_err = 0;
-      socklen_t slen = sizeof(so_err);
-      if (pr > 0 && ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
-        ::fcntl(fd, F_SETFL, flags);
-        break;
-      }
-    }
-    ::close(fd);
-    fd = -1;
-  }
-  ::freeaddrinfo(res);
-  if (fd < 0) {
-    err = "failed to connect to " + host + ":" + port_str;
-  }
-  return fd;
-}
-
-bool DecodeChunked(const std::string& raw, std::string& out) {
-  out.clear();
-  std::size_t pos = 0;
-  while (pos < raw.size()) {
-    const std::size_t crlf = raw.find("\r\n", pos);
-    if (crlf == std::string::npos) return false;
-    const std::string size_str = Trim(raw.substr(pos, crlf - pos));
-    std::size_t chunk_sz = 0;
-    try {
-      chunk_sz = std::stoull(size_str, nullptr, 16);
-    } catch (...) {
-      return false;
-    }
-    pos = crlf + 2U;
-    if (chunk_sz == 0U) return true;
-    if (pos + chunk_sz + 2U > raw.size()) return false;
-    out.append(raw, pos, chunk_sz);
-    pos += chunk_sz + 2U;
-  }
-  return true;
-}
-
-SimpleHttpResp DoHttpRequest(const std::string& base_url,
-                             const std::string& method,
-                             const std::string& path,
-                             const std::string& body,
-                             const std::map<std::string, std::string>& extra_headers,
-                             int connect_timeout_ms,
-                             int read_timeout_ms) {
-  SimpleHttpResp resp{};
-  ParsedUrl u{};
-  if (!ParseHttpUrl(base_url, u, resp.error)) {
-    return resp;
-  }
-  const int fd = ConnectWithTimeout(u.host, u.port, connect_timeout_ms, resp.error);
-  if (fd < 0) {
-    return resp;
-  }
-
-  std::ostringstream req;
-  req << method << " " << u.base_path << path << " HTTP/1.1\r\n"
-      << "Host: " << u.host << ":" << u.port << "\r\n"
-      << "Connection: close\r\n";
-  if (!body.empty()) {
-    req << "Content-Type: application/json\r\n"
-        << "Content-Length: " << body.size() << "\r\n";
-  }
-  for (const auto& [k, v] : extra_headers) {
-    req << k << ": " << v << "\r\n";
-  }
-  req << "\r\n" << body;
-  const std::string wire = req.str();
-
-  std::size_t sent = 0;
-  while (sent < wire.size()) {
-    pollfd pfd{};
-    pfd.fd = fd;
-    pfd.events = POLLOUT;
-    if (::poll(&pfd, 1, read_timeout_ms) <= 0) {
-      resp.error = "write timeout";
-      ::close(fd);
-      return resp;
-    }
-    const ssize_t n = ::send(fd, wire.data() + sent, wire.size() - sent, MSG_NOSIGNAL);
-    if (n <= 0) {
-      resp.error = "send failed";
-      ::close(fd);
-      return resp;
-    }
-    sent += static_cast<std::size_t>(n);
-  }
-
-  std::string raw;
-  char buf[4096];
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::milliseconds(read_timeout_ms);
-  while (true) {
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) {
-      resp.error = "read timeout";
-      ::close(fd);
-      return resp;
-    }
-    const int rem_ms =
-        static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
-    pollfd pfd{};
-    pfd.fd = fd;
-    pfd.events = POLLIN;
-    const int pr = ::poll(&pfd, 1, std::max(1, rem_ms));
-    if (pr <= 0) {
-      resp.error = "read timeout";
-      ::close(fd);
-      return resp;
-    }
-    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      resp.error = "recv failed";
-      ::close(fd);
-      return resp;
-    }
-    if (n == 0) break;
-    raw.append(buf, static_cast<std::size_t>(n));
-  }
-  ::close(fd);
-
-  const std::size_t hdr_end = raw.find("\r\n\r\n");
-  if (hdr_end == std::string::npos) {
-    resp.error = "malformed HTTP response";
-    return resp;
-  }
-  const std::string hdr_block = raw.substr(0, hdr_end);
-  std::string body_raw = raw.substr(hdr_end + 4U);
-
-  std::istringstream hss(hdr_block);
-  std::string status_line;
-  if (!std::getline(hss, status_line)) {
-    resp.error = "empty HTTP status line";
-    return resp;
-  }
-  {
-    std::istringstream sl(status_line);
-    std::string http_ver;
-    sl >> http_ver >> resp.status_code;
-  }
-  std::string line;
-  while (std::getline(hss, line)) {
-    const std::size_t c = line.find(':');
-    if (c != std::string::npos) {
-      resp.headers[ToLowerAscii(Trim(line.substr(0, c)))] = Trim(line.substr(c + 1U));
-    }
-  }
-
-  auto te_it = resp.headers.find("transfer-encoding");
-  if (te_it != resp.headers.end() && ToLowerAscii(te_it->second).find("chunked") != std::string::npos) {
-    if (!DecodeChunked(body_raw, resp.body)) {
-      resp.body = std::move(body_raw);
-    }
-  } else {
-    resp.body = std::move(body_raw);
-  }
-  return resp;
+HttpClientResponse DoHttpRequest(const std::string& base_url,
+                                 const std::string& method,
+                                 const std::string& path,
+                                 const std::string& body,
+                                 const std::map<std::string, std::string>& extra_headers,
+                                 int connect_timeout_ms,
+                                 int read_timeout_ms,
+                                 const std::string& auth_token = "") {
+  return HttpRequestSync(base_url, method, path, body, extra_headers, connect_timeout_ms,
+                         read_timeout_ms, auth_token, "muon_instrumentd");
 }
 
 class HttpDaqServiceClient final : public IDaqServiceClient {
  public:
-  HttpDaqServiceClient(std::string base_url, int connect_ms, int read_ms)
-      : base_url_(std::move(base_url)), connect_ms_(connect_ms), read_ms_(read_ms) {}
+  HttpDaqServiceClient(std::string base_url, int connect_ms, int read_ms, std::string auth_token)
+      : base_url_(std::move(base_url)),
+        connect_ms_(connect_ms),
+        read_ms_(read_ms),
+        auth_token_(std::move(auth_token)) {}
 
   DaqStatusDto GetStatus() override {
     DaqStatusDto out{};
-    const auto r = DoHttpRequest(base_url_, "GET", "/api/v1/daq/status", "", {}, connect_ms_, read_ms_);
+    const auto r = DoHttpRequest(base_url_, "GET", "/api/v1/daq/status", "", {}, connect_ms_,
+                                 read_ms_, auth_token_);
     if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
       out.error = !r.error.empty() ? r.error : ("HTTP " + std::to_string(r.status_code) + ": " + r.body);
       return out;
@@ -329,7 +81,8 @@ class HttpDaqServiceClient final : public IDaqServiceClient {
 
   DaqRunManifestDto GetCurrentRun() override {
     DaqRunManifestDto out{};
-    const auto r = DoHttpRequest(base_url_, "GET", "/api/v1/daq/runs/current", "", {}, connect_ms_, read_ms_);
+    const auto r = DoHttpRequest(base_url_, "GET", "/api/v1/daq/runs/current", "", {}, connect_ms_,
+                                 read_ms_, auth_token_);
     if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
       out.error = !r.error.empty() ? r.error : ("HTTP " + std::to_string(r.status_code) + ": " + r.body);
       return out;
@@ -436,7 +189,8 @@ class HttpDaqServiceClient final : public IDaqServiceClient {
       hdrs["X-Muon-Lease-Id"] = lease_id;
     }
     const auto r = DoHttpRequest(
-        base_url_, "POST", "/api/v1/daq/lease", payload.dump(), hdrs, connect_ms_, read_ms_);
+        base_url_, "POST", "/api/v1/daq/lease", payload.dump(), hdrs, connect_ms_, read_ms_,
+        auth_token_);
     if (!r.error.empty()) {
       out.error = r.error;
       return out;
@@ -476,7 +230,8 @@ class HttpDaqServiceClient final : public IDaqServiceClient {
     if (!lease_id.empty()) {
       hdrs["X-Muon-Lease-Id"] = lease_id;
     }
-    const auto r = DoHttpRequest(base_url_, "POST", path, req.dump(), hdrs, connect_ms_, read_ms_);
+    const auto r =
+        DoHttpRequest(base_url_, "POST", path, req.dump(), hdrs, connect_ms_, read_ms_, auth_token_);
     out.status_code = r.status_code;
     if (!r.error.empty()) {
       out.error = r.error;
@@ -506,17 +261,22 @@ class HttpDaqServiceClient final : public IDaqServiceClient {
   std::string base_url_;
   int connect_ms_;
   int read_ms_;
+  std::string auth_token_;
   std::uint64_t req_seq_{0};
 };
 
 class HttpDqmServiceClient final : public IDqmServiceClient {
  public:
-  HttpDqmServiceClient(std::string base_url, int connect_ms, int read_ms)
-      : base_url_(std::move(base_url)), connect_ms_(connect_ms), read_ms_(read_ms) {}
+  HttpDqmServiceClient(std::string base_url, int connect_ms, int read_ms, std::string auth_token)
+      : base_url_(std::move(base_url)),
+        connect_ms_(connect_ms),
+        read_ms_(read_ms),
+        auth_token_(std::move(auth_token)) {}
 
   DqmStatusDto GetStatus() override {
     DqmStatusDto out{};
-    const auto r = DoHttpRequest(base_url_, "GET", "/api/v1/dqm/status", "", {}, connect_ms_, read_ms_);
+    const auto r = DoHttpRequest(base_url_, "GET", "/api/v1/dqm/status", "", {}, connect_ms_,
+                                 read_ms_, auth_token_);
     if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
       out.error = !r.error.empty() ? r.error : ("HTTP " + std::to_string(r.status_code) + ": " + r.body);
       return out;
@@ -572,6 +332,7 @@ class HttpDqmServiceClient final : public IDqmServiceClient {
   std::string base_url_;
   int connect_ms_;
   int read_ms_;
+  std::string auth_token_;
 };
 
 bool RunSubprocessCaptureStdout(const std::vector<std::string>& args,
@@ -834,9 +595,11 @@ DomainSafetyActionDto PostDomainSimple(const std::string& base_url,
                                        const std::string& path,
                                        const Json& payload,
                                        int connect_ms,
-                                       int read_ms) {
+                                       int read_ms,
+                                       const std::string& auth_token) {
   DomainSafetyActionDto out{};
-  const auto r = DoHttpRequest(base_url, "POST", path, payload.dump(), {}, connect_ms, read_ms);
+  const auto r = DoHttpRequest(base_url, "POST", path, payload.dump(), {}, connect_ms, read_ms,
+                               auth_token);
   out.status_code = r.status_code;
   if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
     out.error = !r.error.empty() ? r.error
@@ -860,13 +623,19 @@ ContextMotionState ParseMotionState(const std::string& s) {
 
 class HttpContextServiceClient final : public IContextServiceClient {
  public:
-  HttpContextServiceClient(std::string base_url, int connect_ms, int read_ms)
-      : base_url_(std::move(base_url)), connect_ms_(connect_ms), read_ms_(read_ms) {}
+  HttpContextServiceClient(std::string base_url,
+                           int connect_ms,
+                           int read_ms,
+                           std::string auth_token)
+      : base_url_(std::move(base_url)),
+        connect_ms_(connect_ms),
+        read_ms_(read_ms),
+        auth_token_(std::move(auth_token)) {}
 
   ContextStateDto GetContextState() override {
     ContextStateDto out{};
-    const auto r =
-        DoHttpRequest(base_url_, "GET", "/api/v1/regime/status", "", {}, connect_ms_, read_ms_);
+    const auto r = DoHttpRequest(base_url_, "GET", "/api/v1/regime/status", "", {}, connect_ms_,
+                                 read_ms_, auth_token_);
     if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
       out.error = !r.error.empty() ? r.error
                                    : ("HTTP " + std::to_string(r.status_code) + ": " + r.body);
@@ -901,7 +670,7 @@ class HttpContextServiceClient final : public IContextServiceClient {
   ContextBackfillBatchDto PollBackfill(std::uint64_t since_cursor) override {
     ContextBackfillBatchDto out{};
     const std::string path = "/api/v1/regime/backfill?since_id=" + std::to_string(since_cursor);
-    const auto r = DoHttpRequest(base_url_, "GET", path, "", {}, connect_ms_, read_ms_);
+    const auto r = DoHttpRequest(base_url_, "GET", path, "", {}, connect_ms_, read_ms_, auth_token_);
     if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
       out.error = !r.error.empty() ? r.error
                                    : ("HTTP " + std::to_string(r.status_code) + ": " + r.body);
@@ -953,17 +722,21 @@ class HttpContextServiceClient final : public IContextServiceClient {
   std::string base_url_;
   int connect_ms_;
   int read_ms_;
+  std::string auth_token_;
 };
 
 class HttpLvDomainClient final : public ILvDomainClient {
  public:
-  HttpLvDomainClient(std::string base_url, int connect_ms, int read_ms)
-      : base_url_(std::move(base_url)), connect_ms_(connect_ms), read_ms_(read_ms) {}
+  HttpLvDomainClient(std::string base_url, int connect_ms, int read_ms, std::string auth_token)
+      : base_url_(std::move(base_url)),
+        connect_ms_(connect_ms),
+        read_ms_(read_ms),
+        auth_token_(std::move(auth_token)) {}
 
   LvStatusDto GetStatus() override {
     LvStatusDto out{};
-    const auto r =
-        DoHttpRequest(base_url_, "GET", "/api/v1/domain/status", "", {}, connect_ms_, read_ms_);
+    const auto r = DoHttpRequest(base_url_, "GET", "/api/v1/domain/status", "", {}, connect_ms_,
+                                 read_ms_, auth_token_);
     if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
       out.error = !r.error.empty() ? r.error : ("HTTP " + std::to_string(r.status_code));
       return out;
@@ -993,34 +766,38 @@ class HttpLvDomainClient final : public ILvDomainClient {
 
   DomainSafetyActionDto SafeStandby(const std::string& reason) override {
     return PostDomainSimple(base_url_, "/api/v1/domain/safe_standby", Json{{"reason", reason}},
-                            connect_ms_, read_ms_);
+                            connect_ms_, read_ms_, auth_token_);
   }
   DomainSafetyActionDto Abort(const std::string& reason) override {
     return PostDomainSimple(base_url_, "/api/v1/domain/abort", Json{{"reason", reason}},
-                            connect_ms_, read_ms_);
+                            connect_ms_, read_ms_, auth_token_);
   }
   DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
                                              const std::string& reason) override {
     return PostDomainSimple(base_url_, "/api/v1/domain/bypass",
                             Json{{"ttl_seconds", ttl_seconds}, {"reason", reason}}, connect_ms_,
-                            read_ms_);
+                            read_ms_, auth_token_);
   }
 
  private:
   std::string base_url_;
   int connect_ms_;
   int read_ms_;
+  std::string auth_token_;
 };
 
 class HttpHvDomainClient final : public IHvDomainClient {
  public:
-  HttpHvDomainClient(std::string base_url, int connect_ms, int read_ms)
-      : base_url_(std::move(base_url)), connect_ms_(connect_ms), read_ms_(read_ms) {}
+  HttpHvDomainClient(std::string base_url, int connect_ms, int read_ms, std::string auth_token)
+      : base_url_(std::move(base_url)),
+        connect_ms_(connect_ms),
+        read_ms_(read_ms),
+        auth_token_(std::move(auth_token)) {}
 
   HvStatusDto GetStatus() override {
     HvStatusDto out{};
-    const auto r =
-        DoHttpRequest(base_url_, "GET", "/api/v1/domain/status", "", {}, connect_ms_, read_ms_);
+    const auto r = DoHttpRequest(base_url_, "GET", "/api/v1/domain/status", "", {}, connect_ms_,
+                                 read_ms_, auth_token_);
     if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
       out.error = !r.error.empty() ? r.error : ("HTTP " + std::to_string(r.status_code));
       return out;
@@ -1054,34 +831,38 @@ class HttpHvDomainClient final : public IHvDomainClient {
 
   DomainSafetyActionDto SafeStandby(const std::string& reason) override {
     return PostDomainSimple(base_url_, "/api/v1/domain/safe_standby", Json{{"reason", reason}},
-                            connect_ms_, read_ms_);
+                            connect_ms_, read_ms_, auth_token_);
   }
   DomainSafetyActionDto Abort(const std::string& reason) override {
     return PostDomainSimple(base_url_, "/api/v1/domain/abort", Json{{"reason", reason}},
-                            connect_ms_, read_ms_);
+                            connect_ms_, read_ms_, auth_token_);
   }
   DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
                                              const std::string& reason) override {
     return PostDomainSimple(base_url_, "/api/v1/domain/bypass",
                             Json{{"ttl_seconds", ttl_seconds}, {"reason", reason}}, connect_ms_,
-                            read_ms_);
+                            read_ms_, auth_token_);
   }
 
  private:
   std::string base_url_;
   int connect_ms_;
   int read_ms_;
+  std::string auth_token_;
 };
 
 class HttpGasDomainClient final : public IGasDomainClient {
  public:
-  HttpGasDomainClient(std::string base_url, int connect_ms, int read_ms)
-      : base_url_(std::move(base_url)), connect_ms_(connect_ms), read_ms_(read_ms) {}
+  HttpGasDomainClient(std::string base_url, int connect_ms, int read_ms, std::string auth_token)
+      : base_url_(std::move(base_url)),
+        connect_ms_(connect_ms),
+        read_ms_(read_ms),
+        auth_token_(std::move(auth_token)) {}
 
   GasStatusDto GetStatus() override {
     GasStatusDto out{};
-    const auto r =
-        DoHttpRequest(base_url_, "GET", "/api/v1/domain/status", "", {}, connect_ms_, read_ms_);
+    const auto r = DoHttpRequest(base_url_, "GET", "/api/v1/domain/status", "", {}, connect_ms_,
+                                 read_ms_, auth_token_);
     if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
       out.error = !r.error.empty() ? r.error : ("HTTP " + std::to_string(r.status_code));
       return out;
@@ -1109,34 +890,38 @@ class HttpGasDomainClient final : public IGasDomainClient {
 
   DomainSafetyActionDto SafeStandby(const std::string& reason) override {
     return PostDomainSimple(base_url_, "/api/v1/domain/safe_standby", Json{{"reason", reason}},
-                            connect_ms_, read_ms_);
+                            connect_ms_, read_ms_, auth_token_);
   }
   DomainSafetyActionDto Abort(const std::string& reason) override {
     return PostDomainSimple(base_url_, "/api/v1/domain/abort", Json{{"reason", reason}},
-                            connect_ms_, read_ms_);
+                            connect_ms_, read_ms_, auth_token_);
   }
   DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
                                              const std::string& reason) override {
     return PostDomainSimple(base_url_, "/api/v1/domain/bypass",
                             Json{{"ttl_seconds", ttl_seconds}, {"reason", reason}}, connect_ms_,
-                            read_ms_);
+                            read_ms_, auth_token_);
   }
 
  private:
   std::string base_url_;
   int connect_ms_;
   int read_ms_;
+  std::string auth_token_;
 };
 
 class HttpEnvDomainClient final : public IEnvDomainClient {
  public:
-  HttpEnvDomainClient(std::string base_url, int connect_ms, int read_ms)
-      : base_url_(std::move(base_url)), connect_ms_(connect_ms), read_ms_(read_ms) {}
+  HttpEnvDomainClient(std::string base_url, int connect_ms, int read_ms, std::string auth_token)
+      : base_url_(std::move(base_url)),
+        connect_ms_(connect_ms),
+        read_ms_(read_ms),
+        auth_token_(std::move(auth_token)) {}
 
   EnvStatusDto GetStatus() override {
     EnvStatusDto out{};
-    const auto r =
-        DoHttpRequest(base_url_, "GET", "/api/v1/domain/status", "", {}, connect_ms_, read_ms_);
+    const auto r = DoHttpRequest(base_url_, "GET", "/api/v1/domain/status", "", {}, connect_ms_,
+                                 read_ms_, auth_token_);
     if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
       out.error = !r.error.empty() ? r.error : ("HTTP " + std::to_string(r.status_code));
       return out;
@@ -1165,17 +950,24 @@ class HttpEnvDomainClient final : public IEnvDomainClient {
   std::string base_url_;
   int connect_ms_;
   int read_ms_;
+  std::string auth_token_;
 };
 
 class HttpVibrationDomainClient final : public IVibrationDomainClient {
  public:
-  HttpVibrationDomainClient(std::string base_url, int connect_ms, int read_ms)
-      : base_url_(std::move(base_url)), connect_ms_(connect_ms), read_ms_(read_ms) {}
+  HttpVibrationDomainClient(std::string base_url,
+                            int connect_ms,
+                            int read_ms,
+                            std::string auth_token)
+      : base_url_(std::move(base_url)),
+        connect_ms_(connect_ms),
+        read_ms_(read_ms),
+        auth_token_(std::move(auth_token)) {}
 
   VibrationStatusDto GetStatus() override {
     VibrationStatusDto out{};
-    const auto r =
-        DoHttpRequest(base_url_, "GET", "/api/v1/domain/status", "", {}, connect_ms_, read_ms_);
+    const auto r = DoHttpRequest(base_url_, "GET", "/api/v1/domain/status", "", {}, connect_ms_,
+                                 read_ms_, auth_token_);
     if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
       out.error = !r.error.empty() ? r.error : ("HTTP " + std::to_string(r.status_code));
       return out;
@@ -1210,24 +1002,28 @@ class HttpVibrationDomainClient final : public IVibrationDomainClient {
   DomainSafetyActionDto AckShock(const std::string& reason) override {
     return PostDomainSimple(base_url_, "/api/v1/domain/command",
                             Json{{"action", "ack_shock"}, {"reason", reason}}, connect_ms_,
-                            read_ms_);
+                            read_ms_, auth_token_);
   }
 
  private:
   std::string base_url_;
   int connect_ms_;
   int read_ms_;
+  std::string auth_token_;
 };
 
 class HttpPoseDomainClient final : public IPoseDomainClient {
  public:
-  HttpPoseDomainClient(std::string base_url, int connect_ms, int read_ms)
-      : base_url_(std::move(base_url)), connect_ms_(connect_ms), read_ms_(read_ms) {}
+  HttpPoseDomainClient(std::string base_url, int connect_ms, int read_ms, std::string auth_token)
+      : base_url_(std::move(base_url)),
+        connect_ms_(connect_ms),
+        read_ms_(read_ms),
+        auth_token_(std::move(auth_token)) {}
 
   PoseStatusDto GetStatus() override {
     PoseStatusDto out{};
-    const auto r =
-        DoHttpRequest(base_url_, "GET", "/api/v1/domain/status", "", {}, connect_ms_, read_ms_);
+    const auto r = DoHttpRequest(base_url_, "GET", "/api/v1/domain/status", "", {}, connect_ms_,
+                                 read_ms_, auth_token_);
     if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
       out.error = !r.error.empty() ? r.error : ("HTTP " + std::to_string(r.status_code));
       return out;
@@ -1254,78 +1050,88 @@ class HttpPoseDomainClient final : public IPoseDomainClient {
                                              const std::string& reason) override {
     return PostDomainSimple(base_url_, "/api/v1/domain/bypass",
                             Json{{"ttl_seconds", ttl_seconds}, {"reason", reason}}, connect_ms_,
-                            read_ms_);
+                            read_ms_, auth_token_);
   }
 
  private:
   std::string base_url_;
   int connect_ms_;
   int read_ms_;
+  std::string auth_token_;
 };
 
 }  // namespace
 
 std::unique_ptr<IDaqServiceClient> MakeHttpDaqServiceClient(std::string base_url,
                                                             int connect_timeout_ms,
-                                                            int read_timeout_ms) {
+                                                            int read_timeout_ms,
+                                                            std::string auth_token) {
   return std::make_unique<HttpDaqServiceClient>(
-      std::move(base_url), connect_timeout_ms, read_timeout_ms);
+      std::move(base_url), connect_timeout_ms, read_timeout_ms, std::move(auth_token));
 }
 
 std::unique_ptr<IDqmServiceClient> MakeHttpDqmServiceClient(std::string base_url,
                                                             int connect_timeout_ms,
-                                                            int read_timeout_ms) {
+                                                            int read_timeout_ms,
+                                                            std::string auth_token) {
   return std::make_unique<HttpDqmServiceClient>(
-      std::move(base_url), connect_timeout_ms, read_timeout_ms);
+      std::move(base_url), connect_timeout_ms, read_timeout_ms, std::move(auth_token));
 }
 
 std::unique_ptr<IContextServiceClient> MakeHttpContextServiceClient(std::string base_url,
                                                                     int connect_timeout_ms,
-                                                                    int read_timeout_ms) {
+                                                                    int read_timeout_ms,
+                                                                    std::string auth_token) {
   return std::make_unique<HttpContextServiceClient>(
-      std::move(base_url), connect_timeout_ms, read_timeout_ms);
+      std::move(base_url), connect_timeout_ms, read_timeout_ms, std::move(auth_token));
 }
 
 std::unique_ptr<ILvDomainClient> MakeHttpLvDomainClient(std::string base_url,
                                                         int connect_timeout_ms,
-                                                        int read_timeout_ms) {
+                                                        int read_timeout_ms,
+                                                        std::string auth_token) {
   return std::make_unique<HttpLvDomainClient>(
-      std::move(base_url), connect_timeout_ms, read_timeout_ms);
+      std::move(base_url), connect_timeout_ms, read_timeout_ms, std::move(auth_token));
 }
 
 std::unique_ptr<IHvDomainClient> MakeHttpHvDomainClient(std::string base_url,
                                                         int connect_timeout_ms,
-                                                        int read_timeout_ms) {
+                                                        int read_timeout_ms,
+                                                        std::string auth_token) {
   return std::make_unique<HttpHvDomainClient>(
-      std::move(base_url), connect_timeout_ms, read_timeout_ms);
+      std::move(base_url), connect_timeout_ms, read_timeout_ms, std::move(auth_token));
 }
 
 std::unique_ptr<IGasDomainClient> MakeHttpGasDomainClient(std::string base_url,
                                                           int connect_timeout_ms,
-                                                          int read_timeout_ms) {
+                                                          int read_timeout_ms,
+                                                          std::string auth_token) {
   return std::make_unique<HttpGasDomainClient>(
-      std::move(base_url), connect_timeout_ms, read_timeout_ms);
+      std::move(base_url), connect_timeout_ms, read_timeout_ms, std::move(auth_token));
 }
 
 std::unique_ptr<IEnvDomainClient> MakeHttpEnvDomainClient(std::string base_url,
                                                           int connect_timeout_ms,
-                                                          int read_timeout_ms) {
+                                                          int read_timeout_ms,
+                                                          std::string auth_token) {
   return std::make_unique<HttpEnvDomainClient>(
-      std::move(base_url), connect_timeout_ms, read_timeout_ms);
+      std::move(base_url), connect_timeout_ms, read_timeout_ms, std::move(auth_token));
 }
 
 std::unique_ptr<IVibrationDomainClient> MakeHttpVibrationDomainClient(std::string base_url,
                                                                       int connect_timeout_ms,
-                                                                      int read_timeout_ms) {
+                                                                      int read_timeout_ms,
+                                                                      std::string auth_token) {
   return std::make_unique<HttpVibrationDomainClient>(
-      std::move(base_url), connect_timeout_ms, read_timeout_ms);
+      std::move(base_url), connect_timeout_ms, read_timeout_ms, std::move(auth_token));
 }
 
 std::unique_ptr<IPoseDomainClient> MakeHttpPoseDomainClient(std::string base_url,
                                                             int connect_timeout_ms,
-                                                            int read_timeout_ms) {
+                                                            int read_timeout_ms,
+                                                            std::string auth_token) {
   return std::make_unique<HttpPoseDomainClient>(
-      std::move(base_url), connect_timeout_ms, read_timeout_ms);
+      std::move(base_url), connect_timeout_ms, read_timeout_ms, std::move(auth_token));
 }
 
 std::unique_ptr<ICalibrationRunner> MakeSubprocessCalibrationRunner(std::string calib_binary_path) {

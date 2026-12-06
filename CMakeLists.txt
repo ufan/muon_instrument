@@ -28,6 +28,36 @@ set(WITH_HTTP_SERVER ON CACHE BOOL "" FORCE)
 set(WITH_WEBSOCKET ON CACHE BOOL "" FORCE)
 add_subdirectory(third_party/libhv EXCLUDE_FROM_ALL)
 
+# Inject build-time git SHA for service identity / provenance (P2-9).
+execute_process(
+  COMMAND git rev-parse --short=12 HEAD
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  OUTPUT_VARIABLE MUON_INSTRUMENT_GIT_SHA
+  OUTPUT_STRIP_TRAILING_WHITESPACE
+  ERROR_QUIET
+)
+if(NOT MUON_INSTRUMENT_GIT_SHA)
+  set(MUON_INSTRUMENT_GIT_SHA "unknown")
+endif()
+
+# Shared RFC 7230 HTTP/1.1 client (libhv Http1Parser) + auth/audit helpers (P1-8, P2-5).
+add_library(muon_http_client STATIC
+  src/http_client.cc
+)
+target_include_directories(muon_http_client
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libhv/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libhv/http
+)
+target_link_libraries(muon_http_client
+  PRIVATE
+    muon_hv_static
+    Threads::Threads
+)
+target_compile_options(muon_http_client PRIVATE -Wall -Wextra -Wpedantic)
+
 # Vendored Standalone Asio v1.39.0 (separate compilation TU).
 add_library(muon_instrument_asio STATIC
   src/asio_separate.cc
@@ -90,14 +120,18 @@ target_link_libraries(muon_domains
     muon_hal
     Threads::Threads
   PRIVATE
+    muon_http_client
     muon_hv_static
+)
+target_compile_definitions(muon_domains PUBLIC
+  MUON_INSTRUMENT_GIT_SHA="${MUON_INSTRUMENT_GIT_SHA}"
 )
 target_compile_options(muon_domains PRIVATE -Wall -Wextra -Wpedantic)
 
 add_executable(muon_domaind
   domains/apps/muon_domaind_main.cc
 )
-target_link_libraries(muon_domaind PRIVATE muon_domains)
+target_link_libraries(muon_domaind PRIVATE muon_domains muon_http_client)
 target_compile_options(muon_domaind PRIVATE -Wall -Wextra -Wpedantic)
 
 # ---------------- 3. muon_regime + muon_regimed ----------------
@@ -133,6 +167,8 @@ target_link_libraries(muon_regime_server
     muon_regime_core
     muon_hv_static
     Threads::Threads
+  PRIVATE
+    muon_http_client
 )
 target_compile_options(muon_regime_server PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -144,6 +180,7 @@ target_include_directories(muon_regimed PRIVATE
 )
 target_link_libraries(muon_regimed PRIVATE
   muon_regime_server
+  muon_http_client
   muon_instrument_asio
   Threads::Threads
 )
@@ -163,6 +200,8 @@ target_link_libraries(muon_telem_tap_lib
   PUBLIC
     PkgConfig::ZMQ
     Threads::Threads
+  PRIVATE
+    muon_http_client
 )
 target_compile_options(muon_telem_tap_lib PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -181,11 +220,14 @@ add_library(muon_instrument_core STATIC
   src/campaign_config.cc
   src/station_topology.cc
   src/station_poller.cc
+  src/safety_supervisor_service.cc
   src/campaign_state_machine.cc
   src/feedback_controller.cc
   src/extrinsics_synthesizer.cc
   src/conditions_bridge.cc
   src/instrument_coordinator.cc
+  src/instrument_coordinator_bridge.cc
+  src/instrument_coordinator_calibration.cc
 )
 target_include_directories(muon_instrument_core
   PUBLIC
@@ -217,6 +259,7 @@ target_include_directories(muon_instrument_adapters
 target_link_libraries(muon_instrument_adapters
   PUBLIC
     muon_instrument_core
+    muon_http_client
     muon_hv_static
     Threads::Threads
 )
@@ -269,7 +312,7 @@ if(BUILD_TESTING)
   target_include_directories(domains_controllers_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libhv/cpputil
   )
-  target_link_libraries(domains_controllers_test PRIVATE muon_domains muon_hal Threads::Threads)
+  target_link_libraries(domains_controllers_test PRIVATE muon_domains muon_hal muon_http_client Threads::Threads)
   target_compile_options(domains_controllers_test PRIVATE -Wall -Wextra -Wpedantic)
   target_compile_definitions(domains_controllers_test PRIVATE
     MUON_INSTRUMENT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
@@ -282,7 +325,7 @@ if(BUILD_TESTING)
   target_include_directories(instrument_regime_engine_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libhv/cpputil
   )
-  target_link_libraries(instrument_regime_engine_test PRIVATE muon_regime_server Threads::Threads)
+  target_link_libraries(instrument_regime_engine_test PRIVATE muon_regime_server muon_http_client Threads::Threads)
   target_compile_options(instrument_regime_engine_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME instrument.regime_engine_test COMMAND instrument_regime_engine_test)
 

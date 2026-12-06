@@ -1,9 +1,7 @@
 #include "muon/telem_tap/telem_tap.hh"
+#include "muon/instrument/http_client.hh"
 
-#include <arpa/inet.h>
 #include <fcntl.h>
-#include <netdb.h>
-#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -173,140 +171,16 @@ bool EnsureParentDirectory(const std::string& file_path, std::string& err) {
   return true;
 }
 
-struct ParsedUrl {
-  std::string host;
-  std::uint16_t port{80};
-  std::string base_path;
-};
-
-bool ParseHttpUrl(const std::string& url, ParsedUrl& out) {
-  const std::string prefix = "http://";
-  if (url.rfind(prefix, 0) != 0) return false;
-  const std::string rest = url.substr(prefix.size());
-  const std::size_t slash = rest.find('/');
-  const std::string hostport = (slash == std::string::npos) ? rest : rest.substr(0, slash);
-  out.base_path = (slash == std::string::npos) ? "" : rest.substr(slash);
-  while (!out.base_path.empty() && out.base_path.back() == '/') {
-    out.base_path.pop_back();
-  }
-  const std::size_t colon = hostport.rfind(':');
-  if (colon != std::string::npos) {
-    out.host = hostport.substr(0, colon);
-    try {
-      const int p = std::stoi(hostport.substr(colon + 1U));
-      if (p <= 0 || p > 65535) return false;
-      out.port = static_cast<std::uint16_t>(p);
-    } catch (...) {
-      return false;
-    }
-  } else {
-    out.host = hostport;
-    out.port = 80;
-  }
-  return !out.host.empty();
-}
-
 bool HttpGetBounded(const std::string& base_url,
                     const std::string& status_path,
                     int timeout_ms,
                     std::string& body_out) {
-  ParsedUrl u{};
-  if (!ParseHttpUrl(base_url, u)) return false;
-
-  addrinfo hints{};
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-  addrinfo* res = nullptr;
-  const std::string port_str = std::to_string(u.port);
-  if (::getaddrinfo(u.host.c_str(), port_str.c_str(), &hints, &res) != 0 || res == nullptr) {
+  const auto r = muon::instrument::HttpRequestSync(base_url, "GET", status_path, "", {}, timeout_ms,
+                                                   timeout_ms, "", "muon_telem_tap");
+  if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
     return false;
   }
-
-  int fd = -1;
-  for (addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
-    fd = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-    if (fd < 0) continue;
-    const int flags = ::fcntl(fd, F_GETFL, 0);
-    ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    const int rc = ::connect(fd, rp->ai_addr, rp->ai_addrlen);
-    if (rc == 0) {
-      ::fcntl(fd, F_SETFL, flags);
-      break;
-    }
-    if (errno == EINPROGRESS) {
-      pollfd pfd{fd, POLLOUT, 0};
-      int so_err = 0;
-      socklen_t slen = sizeof(so_err);
-      if (::poll(&pfd, 1, timeout_ms) > 0 &&
-          ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
-        ::fcntl(fd, F_SETFL, flags);
-        break;
-      }
-    }
-    ::close(fd);
-    fd = -1;
-  }
-  ::freeaddrinfo(res);
-  if (fd < 0) return false;
-
-  const std::string req_path = u.base_path.empty() ? status_path : (u.base_path + status_path);
-  std::ostringstream req;
-  req << "GET " << req_path << " HTTP/1.1\r\n"
-      << "Host: " << u.host << ":" << u.port << "\r\n"
-      << "Connection: close\r\n\r\n";
-  const std::string wire = req.str();
-
-  std::size_t sent = 0;
-  while (sent < wire.size()) {
-    pollfd pfd{fd, POLLOUT, 0};
-    if (::poll(&pfd, 1, timeout_ms) <= 0) {
-      ::close(fd);
-      return false;
-    }
-    const ssize_t n = ::send(fd, wire.data() + sent, wire.size() - sent, MSG_NOSIGNAL);
-    if (n <= 0) {
-      ::close(fd);
-      return false;
-    }
-    sent += static_cast<std::size_t>(n);
-  }
-
-  std::string raw;
-  char buf[4096];
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-  while (true) {
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) {
-      ::close(fd);
-      return false;
-    }
-    const int rem_ms = std::max(
-        1, static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
-    pollfd pfd{fd, POLLIN, 0};
-    if (::poll(&pfd, 1, rem_ms) <= 0) {
-      ::close(fd);
-      return false;
-    }
-    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      ::close(fd);
-      return false;
-    }
-    if (n == 0) break;
-    raw.append(buf, static_cast<std::size_t>(n));
-  }
-  ::close(fd);
-
-  const std::size_t sep = raw.find("\r\n\r\n");
-  if (sep == std::string::npos) return false;
-  std::istringstream hss(raw.substr(0, sep));
-  std::string http_ver;
-  int status = 0;
-  hss >> http_ver >> status;
-  if (status < 200 || status >= 300) return false;
-  body_out = raw.substr(sep + 4U);
+  body_out = r.body;
   return true;
 }
 

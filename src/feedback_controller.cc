@@ -112,7 +112,13 @@ FeedbackDecision FeedbackController::Observe(const FeedbackObservation& obs) {
     ewma_rate_hz_ = alpha * obs.trigger_rate_hz + (1.0 - alpha) * ewma_rate_hz_;
   }
 
-  const double sigma = std::max(0.5, obs.baseline_sigma_scale_hz);
+  // ADR-018 P2-3: Derive Poisson rate std-dev over a 10 s integration window when caller does
+  // not override baseline_sigma_scale_hz (> 0), with a 0.25 Hz floor so low-rate underground
+  // stations remain sensitive without noise chatter.
+  const double sigma =
+      (obs.baseline_sigma_scale_hz > 0.0)
+          ? std::max(0.25, obs.baseline_sigma_scale_hz)
+          : std::max(0.25, std::sqrt(std::max(1.0, ref_rate_hz_) / 10.0));
   const double z = (ewma_rate_hz_ - ref_rate_hz_) / sigma;
   const double k = std::max(0.0, policy_.cusum_slack_k);
   const double h = std::max(0.5, policy_.cusum_threshold_h);

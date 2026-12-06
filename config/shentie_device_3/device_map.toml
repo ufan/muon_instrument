@@ -57,7 +57,7 @@ component_id = "box_th_sensor"
 domain_instance = "env/internal"
 bus_id = "bus_box_tcp"
 unit_id = 5
-driver_model = "gen1_env_th10sb"
+driver_model = "gen1_env_float100"
 
 [[devices]]
 component_id = "box_inclinometer"
@@ -91,7 +91,7 @@ component_id = "ext_th_sensor"
 domain_instance = "env/external"
 bus_id = "bus_ext_tcp"
 unit_id = 6
-driver_model = "gen1_env_th10sb"
+driver_model = "gen1_env_float100"
 
 [[devices]]
 component_id = "ext_vibration_sensor"

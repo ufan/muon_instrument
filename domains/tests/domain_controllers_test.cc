@@ -4,6 +4,7 @@
 #include "muon/domains/gen1_modbus_adapters.hh"
 #include "muon/hal/mbusd_server.hh"
 #include "muon/hal/modbus_client.hh"
+#include "muon/instrument/http_client.hh"
 
 #include <arpa/inet.h>
 #include <poll.h>
@@ -56,39 +57,19 @@ RawHttpResponse DoLocalHttp(std::uint16_t port,
                             const std::string& method,
                             const std::string& path,
                             const std::string& body = "",
-                            const std::string& lease_id = "") {
-  const int fd = ConnectLoopback(port);
-  std::ostringstream req;
-  req << method << " " << path << " HTTP/1.1\r\n"
-      << "Host: 127.0.0.1:" << port << "\r\n"
-      << "Connection: close\r\n";
+                            const std::string& lease_id = "",
+                            const std::string& auth_token = "") {
+  std::map<std::string, std::string> hdrs;
   if (!lease_id.empty()) {
-    req << "X-Muon-Lease-Id: " << lease_id << "\r\n";
+    hdrs["X-Muon-Lease-Id"] = lease_id;
   }
-  if (!body.empty()) {
-    req << "Content-Type: application/json\r\n"
-        << "Content-Length: " << body.size() << "\r\n";
-  }
-  req << "\r\n" << body;
-  const std::string wire = req.str();
-  assert(::send(fd, wire.data(), wire.size(), MSG_NOSIGNAL) ==
-         static_cast<ssize_t>(wire.size()));
-
-  std::string raw;
-  char buf[4096];
-  ssize_t n = 0;
-  while ((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) {
-    raw.append(buf, static_cast<std::size_t>(n));
-  }
-  ::close(fd);
-
+  const auto r = muon::instrument::HttpRequestSync(
+      "http://127.0.0.1:" + std::to_string(port), method, path, body, hdrs, 2000, 4000, auth_token,
+      "domain_controllers_test");
+  assert(r.error.empty());
   RawHttpResponse resp{};
-  const std::size_t hdr_end = raw.find("\r\n\r\n");
-  assert(hdr_end != std::string::npos);
-  std::istringstream hss(raw.substr(0, hdr_end));
-  std::string ver;
-  hss >> ver >> resp.status;
-  resp.body = raw.substr(hdr_end + 4U);
+  resp.status = r.status_code;
+  resp.body = r.body;
   return resp;
 }
 
@@ -584,7 +565,50 @@ void TestFrDom007LibhvServerAndModbusE2e() {
     const Json pj = Json::parse(r1.body);
     assert(pj["attitude"]["observed_at"]["utc_ns"].get<std::uint64_t>() == 1781409600000000000ULL);
     assert(pj["attitude"]["tilt_shifted"].get<bool>() == false);
+    assert(pj["identity"]["core_git_sha"].get<std::string>() != "0000000");
+    assert(!pj["identity"]["core_git_sha"].get<std::string>().empty());
+
+    // Activating bypass on Pose MUST NOT overwrite observed_at.utc_ns with wall clock!
+    const auto bp_r = DoLocalHttp(rp_srv->bound_port(), "POST", "/api/v1/domain/bypass",
+                                  R"({"ttl_seconds":30,"reason":"pose bypass check"})");
+    assert(bp_r.status == 200);
+    const auto r2 = DoLocalHttp(rp_srv->bound_port(), "GET", "/api/v1/domain/status");
+    assert(r2.status == 200);
+    const Json pj2 = Json::parse(r2.body);
+    assert(pj2["attitude"]["observed_at"]["utc_ns"].get<std::uint64_t>() ==
+           1781409600000000000ULL);
+    assert(pj2["attitude"]["tare_locked"].get<bool>() == false);
     rp_srv->Stop();
+  }
+
+  // Verify P1-8 auth guard: non-loopback refused without token; 401 without Bearer; 200 with Bearer.
+  {
+    muon::domains::DomainServerConfig bad_cfg{};
+    bad_cfg.domain_instance = "lv";
+    bad_cfg.bind_host = "0.0.0.0";
+    bad_cfg.bind_port = 0U;
+    auto bad_srv = muon::domains::MakeLibhvDomainServer(bad_cfg);
+    std::string bind_err;
+    assert(!bad_srv->Start(bind_err));
+    assert(bind_err.find("auth_token") != std::string::npos);
+
+    muon::domains::DomainServerConfig auth_cfg{};
+    auth_cfg.domain_instance = "lv";
+    auth_cfg.bind_host = "127.0.0.1";
+    auth_cfg.bind_port = 0U;
+    auth_cfg.auth_token = "shentie-secret-token";
+    auto auth_srv = muon::domains::MakeLibhvDomainServer(auth_cfg);
+    assert(auth_srv->Start(err));
+    // GET remains readable for telemetry/status; mutating POSTs require Bearer token.
+    const auto g = DoLocalHttp(auth_srv->bound_port(), "GET", "/api/v1/domain/status");
+    assert(g.status == 200);
+    const auto p_noauth = DoLocalHttp(auth_srv->bound_port(), "POST", "/api/v1/domain/safe_standby",
+                                      R"({"reason":"unauth test"})");
+    assert(p_noauth.status == 401);
+    const auto p_ok = DoLocalHttp(auth_srv->bound_port(), "POST", "/api/v1/domain/safe_standby",
+                                  R"({"reason":"auth test"})", "", "shentie-secret-token");
+    assert(p_ok.status == 200);
+    auth_srv->Stop();
   }
 
   // Verify Gen1VibrationModbusAdapter applies 0.01 mm/s velocity scaling (P1-5).

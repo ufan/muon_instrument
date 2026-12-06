@@ -315,24 +315,26 @@ bool LoadShentieCsvTrace(const std::string& csv_path,
   }
 
   const int c_hv_v[4] = {
-      FindCol(hdr, {"hv_1_v_measure", "hv_1_voltage", "hv__1_voltage"}),
-      FindCol(hdr, {"hv_2_v_measure", "hv_2_voltage", "hv__2_voltage"}),
-      FindCol(hdr, {"hv_3_v_measure", "hv_3_voltage", "hv__3_voltage"}),
-      FindCol(hdr, {"hv_4_v_measure", "hv_4_voltage", "hv__4_voltage"}),
+      FindCol(hdr, {"hv_1_v_measure", "hv_1_voltage", "hv__1_voltage", "hv__1_v_measure"}),
+      FindCol(hdr, {"hv_2_v_measure", "hv_2_voltage", "hv__2_voltage", "hv__2_v_measure"}),
+      FindCol(hdr, {"hv_3_v_measure", "hv_3_voltage", "hv__3_voltage", "hv__3_v_measure"}),
+      FindCol(hdr, {"hv_4_v_measure", "hv_4_voltage", "hv__4_voltage", "hv__4_v_measure"}),
   };
   const int c_hv_i[4] = {
-      FindCol(hdr, {"hv_1_i_measure", "hv_1_current", "hv__1_current"}),
-      FindCol(hdr, {"hv_2_i_measure", "hv_2_current", "hv__2_current"}),
-      FindCol(hdr, {"hv_3_i_measure", "hv_3_current", "hv__3_current"}),
-      FindCol(hdr, {"hv_4_i_measure", "hv_4_current", "hv__4_current"}),
+      FindCol(hdr, {"hv_1_i_measure", "hv_1_current", "hv__1_current", "hv__1_i_measure"}),
+      FindCol(hdr, {"hv_2_i_measure", "hv_2_current", "hv__2_current", "hv__2_i_measure"}),
+      FindCol(hdr, {"hv_3_i_measure", "hv_3_current", "hv__3_current", "hv__3_i_measure"}),
+      FindCol(hdr, {"hv_4_i_measure", "hv_4_current", "hv__4_current", "hv__4_i_measure"}),
   };
 
-  const int c_ext_temp = FindCol(hdr, {"tempture", "out_tempture", "env_external_temp_c"});
+  const int c_ext_temp =
+      FindCol(hdr, {"tempture", "out_tempture", "out_temp", "env_external_temp_c"});
   const int c_ext_rh = FindCol(hdr, {"humidity", "out_humidity", "env_external_rh"});
-  const int c_box_temp = FindCol(hdr, {"box_tempture", "env_internal_temp_c"});
-  const int c_box_rh = FindCol(hdr, {"box_humidity", "env_internal_rh"});
+  const int c_box_temp =
+      FindCol(hdr, {"box_tempture", "in_tempture", "box_temp", "env_internal_temp_c"});
+  const int c_box_rh = FindCol(hdr, {"box_humidity", "in_humidity", "env_internal_rh"});
 
-  const int c_flow_in = FindCol(hdr, {"flow", "flow_in_sccm"});
+  const int c_flow_in = FindCol(hdr, {"flow", "flow_in", "flow_in_sccm"});
   const int c_flow_set = FindCol(hdr, {"flow_set", "flow_set_sccm"});
   const int c_flow_out = FindCol(hdr, {"flow_2", "flow_out", "flow_out_sccm"});
   const int c_flow_sum = FindCol(hdr, {"flow_sum", "flow_sum_sccm"});
@@ -354,9 +356,9 @@ bool LoadShentieCsvTrace(const std::string& csv_path,
   const int c_b_dx = FindCol(hdr, {"box_vibrate_dx"});
   const int c_b_dy = FindCol(hdr, {"box_vibrate_dy"});
   const int c_b_dz = FindCol(hdr, {"box_vibrate_dz"});
-  const int c_b_hzx = FindCol(hdr, {"box_vibrate_hzx", "box_vibrate_fx"});
-  const int c_b_hzy = FindCol(hdr, {"box_vibrate_hzy", "box_vibrate_fy"});
-  const int c_b_hzz = FindCol(hdr, {"box_vibrate_hzz", "box_vibrate_fz"});
+  const int c_b_hzx = FindCol(hdr, {"box_vibrate_hzx", "box_vibrate_fx", "box_vibrate_hz_x"});
+  const int c_b_hzy = FindCol(hdr, {"box_vibrate_hzy", "box_vibrate_fy", "box_vibrate_hz_y"});
+  const int c_b_hzz = FindCol(hdr, {"box_vibrate_hzz", "box_vibrate_fz", "box_vibrate_hz_z"});
   const int c_b_vt = FindCol(hdr, {"box_vibrate_temp"});
 
   const int c_e_ax = FindCol(hdr, {"vibrate_ax"});
@@ -368,9 +370,9 @@ bool LoadShentieCsvTrace(const std::string& csv_path,
   const int c_e_dx = FindCol(hdr, {"vibrate_dx"});
   const int c_e_dy = FindCol(hdr, {"vibrate_dy"});
   const int c_e_dz = FindCol(hdr, {"vibrate_dz"});
-  const int c_e_hzx = FindCol(hdr, {"vibrate_hzx", "vibrate_fx"});
-  const int c_e_hzy = FindCol(hdr, {"vibrate_hzy", "vibrate_fy"});
-  const int c_e_hzz = FindCol(hdr, {"vibrate_hzz", "vibrate_fz"});
+  const int c_e_hzx = FindCol(hdr, {"vibrate_hzx", "vibrate_fx", "vibrate_hz_x"});
+  const int c_e_hzy = FindCol(hdr, {"vibrate_hzy", "vibrate_fy", "vibrate_hz_y"});
+  const int c_e_hzz = FindCol(hdr, {"vibrate_hzz", "vibrate_fz", "vibrate_hz_z"});
   const int c_e_vt = FindCol(hdr, {"vibrate_temp"});
 
   const int c_shield_state = FindCol(hdr, {"shield_state", "tbm_shield_state"});

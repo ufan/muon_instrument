@@ -1,5 +1,6 @@
 #include "muon/instrument/campaign_config.hh"
 #include "muon/instrument/domain_clients.hh"
+#include "muon/instrument/http_client.hh"
 #include "muon/instrument/instrument_coordinator.hh"
 #include "muon/instrument/instrument_server.hh"
 
@@ -797,8 +798,8 @@ void RunV2SafetyBridgeAndFrozenPolicyScenarios() {
 class BlockingHvClient final : public IHvDomainClient {
  public:
   HvStatusDto GetStatus() override {
-    // Simulates a hung/black-holed endpoint: every poll blocks far longer than the poll period.
-    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    // Simulates a hung/black-holed endpoint: every poll blocks far longer than the 50 ms poll period.
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
     HvStatusDto d{};
     d.ok = false;
     d.error = "read timeout";
@@ -1049,13 +1050,17 @@ void RunLiveWorkspaceProcessE2E() {
   }
 
   CampaignConfig cfg = MakeDefaultLab3SigmaConfig();
-  cfg.baseline_schedule.duration_seconds = 3U;
+  cfg.baseline_schedule.duration_seconds = 3U;  // schema minimum = 3
   cfg.baseline_schedule.interval_seconds = 3600U;
-  cfg.rate_bands.canary_duration_seconds = 5U;
+  cfg.rate_bands.canary_duration_seconds = 5U;  // schema minimum = 5
   cfg.rate_bands.abs_min_hz = 0.0;
   cfg.rate_bands.abs_max_hz = 50000.0;
   cfg.rate_bands.runaway_hz = 100000.0;
   cfg.health_budgets.plane_max_masked_frac = 1.0;
+  {
+    std::string cfg_err;
+    EXPECT_TRUE(ValidateCampaignConfig(cfg, cfg_err));
+  }
 
   CoordinatorOptions opts{};
   opts.campaign_id = "camp-live-mock-e2e";
@@ -1064,9 +1069,9 @@ void RunLiveWorkspaceProcessE2E() {
   opts.channel_map_path = channel_map_dir;
   opts.conditions_db_dir = cond_db;
   opts.contracts_dir = contracts_dir;
-  opts.poll_interval_ms = 200U;
-  opts.baseline_poll_step_ms = 200U;
-  opts.canary_poll_step_ms = 200U;
+  opts.poll_interval_ms = 100U;
+  opts.baseline_poll_step_ms = 100U;
+  opts.canary_poll_step_ms = 100U;
   opts.topology.safety.poll_interval_ms = 100U;
 
   asio::io_context io_ctx;
@@ -1130,7 +1135,7 @@ void RunLiveWorkspaceProcessE2E() {
   mreq.mode = "manual";
   mreq.reason = "live_e2e_handoff";
   mreq.has_auto_revert_override = true;
-  mreq.auto_revert_seconds = 2U;
+  mreq.auto_revert_seconds = 1U;
   const auto mres = coord.RequestSetMode(mreq);
   EXPECT_TRUE(mres.ok);
   EXPECT_TRUE(!mres.snapshot.lease_held);
@@ -1293,8 +1298,43 @@ void RunThresholdEpochPersistenceAcrossRestartTest() {
   std::cout << "  [PASS] Threshold epoch & LKG persistence across restart + DAQ Configure forwarding\n";
 }
 
+void RunInstrumentServerAuthTest() {
+  // ADR-018 P1-8: non-loopback bind without auth_token is rejected; mutating POST requires Bearer.
+  InstrumentServerConfig bad_cfg{};
+  bad_cfg.bind_host = "0.0.0.0";
+  bad_cfg.bind_port = 0U;
+  auto bad_srv = MakeLibhvInstrumentServer(bad_cfg, InstrumentServerCallbacks{});
+  std::string err;
+  EXPECT_TRUE(!bad_srv->Start(err));
+  EXPECT_TRUE(err.find("auth_token") != std::string::npos);
+
+  InstrumentServerConfig ok_cfg{};
+  ok_cfg.bind_host = "127.0.0.1";
+  ok_cfg.bind_port = 0U;
+  ok_cfg.auth_token = "inst-secret-token";
+  InstrumentServerCallbacks cb{};
+  cb.get_status = []() { return InstrumentStatusSnapshot{}; };
+  cb.stop_campaign = []() {
+    ControlActionResult r{};
+    r.ok = true;
+    r.status_code = 200;
+    return r;
+  };
+  auto srv = MakeLibhvInstrumentServer(ok_cfg, std::move(cb));
+  EXPECT_TRUE(srv->Start(err));
+  const std::string base = "http://127.0.0.1:" + std::to_string(srv->bound_port());
+  EXPECT_TRUE(HttpRequestSync(base, "GET", "/api/v1/instrument/status").status_code == 200);
+  EXPECT_TRUE(HttpRequestSync(base, "POST", "/api/v1/instrument/campaign/stop").status_code == 401);
+  EXPECT_TRUE(HttpRequestSync(base, "POST", "/api/v1/instrument/campaign/stop", "", {}, 2000, 4000,
+                              "inst-secret-token", "test-operator")
+                  .status_code == 200);
+  srv->Stop();
+  std::cout << "  [PASS] LibhvInstrumentServer non-loopback guard & Bearer auth (P1-8)\n";
+}
+
 int main() {
   RunCampaignConfigSchemaParityAndValidationTest();
+  RunInstrumentServerAuthTest();
   RunDeterministicScenarios();
   RunConditionsBridgeAppendOnlyAndMonotonicTest();
   RunThresholdEpochPersistenceAcrossRestartTest();

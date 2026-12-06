@@ -1,3 +1,4 @@
+#include "muon/instrument/http_client.hh"
 #include "muon/regime/regime_engine.hh"
 #include "muon/regime/regime_server.hh"
 #include "muon/regime/regime_store.hh"
@@ -65,43 +66,20 @@ int ConnectLoopback(std::uint16_t port) {
 RawHttpReply HttpRequest(std::uint16_t port,
                          const std::string& method,
                          const std::string& path,
-                         const std::string& body = "") {
+                         const std::string& body = "",
+                         const std::string& auth_token = "") {
+  const auto r = muon::instrument::HttpRequestSync(
+      "http://127.0.0.1:" + std::to_string(port), method, path, body, {}, 2000, 4000, auth_token,
+      "regime_engine_test");
+  EXPECT_TRUE(r.error.empty());
   RawHttpReply out{};
-  const int fd = ConnectLoopback(port);
-  EXPECT_TRUE(fd >= 0);
-
-  std::ostringstream req;
-  req << method << " " << path << " HTTP/1.1\r\n"
-      << "Host: 127.0.0.1:" << port << "\r\n"
-      << "Connection: close\r\n";
-  if (!body.empty()) {
-    req << "Content-Type: application/json\r\n"
-        << "Content-Length: " << body.size() << "\r\n";
+  out.status_code = r.status_code;
+  std::ostringstream hdrs;
+  for (const auto& [k, v] : r.headers) {
+    hdrs << k << ": " << v << "\r\n";
   }
-  req << "\r\n" << body;
-  const std::string wire = req.str();
-  EXPECT_TRUE(::send(fd, wire.data(), wire.size(), MSG_NOSIGNAL) ==
-              static_cast<ssize_t>(wire.size()));
-
-  std::string raw;
-  char buf[4096];
-  while (true) {
-    pollfd pfd{fd, POLLIN, 0};
-    if (::poll(&pfd, 1, 3000) <= 0) break;
-    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-    if (n <= 0) break;
-    raw.append(buf, static_cast<std::size_t>(n));
-  }
-  ::close(fd);
-
-  const std::size_t sep = raw.find("\r\n\r\n");
-  EXPECT_TRUE(sep != std::string::npos);
-  out.headers = raw.substr(0, sep);
-  out.body = raw.substr(sep + 4U);
-
-  std::istringstream ss(out.headers);
-  std::string http_ver;
-  ss >> http_ver >> out.status_code;
+  out.headers = hdrs.str();
+  out.body = r.body;
   return out;
 }
 
@@ -252,6 +230,56 @@ void TestVibrationStaLtaAndHysteresis() {
   }
 
   std::cout << "  [PASS] Test 2: STA/LTA + hysteresis classification without single-spike chatter\n";
+}
+
+// Covers P1-5: default RegimeEngine thresholds calibrated against scaled shentie-device-3 data
+// (quiet ~0.15 mm/s, sustained excavation 3.5..7.9 mm/s @ 44 Hz -> elevated_coherent,
+// shock 25..68 mm/s -> extreme).
+void TestScaledDevice3RegimeThresholds() {
+  RegimeEngineConfig cfg{};  // default config: vib_extreme_vel_min_mm_s = 12.0 mm/s
+  cfg.campaign_id = "camp-shentie-device3-scaled";
+  RegimeEngine engine(cfg, nullptr);
+  std::uint64_t ts = 1781409600000000000ULL;
+
+  auto feed = [&](double vel_mm_s, double freq_hz, bool shock = false) -> ContextState {
+    ts += 1000000000ULL;
+    Json p = {
+        {"zone", "external"},
+        {"vel_norm_mm_s", vel_mm_s},
+        {"dom_freq_hz", {{"x", freq_hz}, {"y", freq_hz}, {"z", freq_hz}}},
+        {"shock_detected", shock},
+    };
+    SignalObservation obs{};
+    obs.source_id = "vibration/external";
+    obs.origin_tier = OriginTier::kExternalSensor;
+    obs.event_time_utc_ns = ts;
+    obs.ingested_at_utc_ns = ts + 5000000ULL;
+    obs.payload_json = p.dump();
+    auto res = engine.IngestObservation(obs);
+    EXPECT_TRUE(res.ok);
+    return res.state;
+  };
+
+  for (int i = 0; i < 6; ++i) {
+    EXPECT_TRUE(feed(0.15, 12.0).noise_level == NoiseLevel::kQuiet);
+  }
+  // Normal TBM excavation (p50=3.54, p95=7.92 mm/s @ 44 Hz) MUST classify as elevated_coherent,
+  // NOT extreme!
+  ContextState exc_state{};
+  const double exc_vels[] = {3.54, 5.78, 7.09, 7.92, 6.20, 7.40};
+  for (double v : exc_vels) {
+    exc_state = feed(v, 43.9);
+  }
+  EXPECT_TRUE(exc_state.noise_level == NoiseLevel::kElevatedCoherent);
+  EXPECT_TRUE(exc_state.regime_label == "vib_excavating");
+
+  // Severe impact/blasting shock (25..68 mm/s) MUST escalate to extreme.
+  ContextState shock_state{};
+  shock_state = feed(28.5, 55.0);
+  shock_state = feed(68.09, 60.0, true);
+  EXPECT_TRUE(shock_state.noise_level == NoiseLevel::kExtreme);
+
+  std::cout << "  [PASS] Test 2b: scaled shentie-device-3 quiet/excavating/extreme thresholds\n";
 }
 
 void TestDelayed24hBackfillAndHttpServerE2E() {
@@ -493,7 +521,38 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
 
   server->Stop();
   store.Close();
-  std::cout << "  [PASS] Test 3 & 4: 24h backfill isolation + LibhvRegimeServer HTTP/SSE/OpenMetrics E2E\n";
+
+  // Verify P1-8 auth guard on LibhvRegimeServer.
+  {
+    RegimeServerConfig bad_cfg = srv_cfg;
+    bad_cfg.bind_host = "0.0.0.0";
+    bad_cfg.auth_token.clear();
+    auto bad_srv = MakeLibhvRegimeServer(bad_cfg, RegimeServerCallbacks{});
+    std::string bind_err;
+    EXPECT_TRUE(!bad_srv->Start(bind_err));
+
+    RegimeServerConfig auth_cfg = srv_cfg;
+    auth_cfg.bind_host = "127.0.0.1";
+    auth_cfg.bind_port = 0U;
+    auth_cfg.auth_token = "regime-tok-123";
+    RegimeServerCallbacks acb{};
+    acb.get_status = [&engine]() { return engine.SnapshotStatus(); };
+    acb.ingest_observations = [&engine](const std::vector<SignalObservation>& b) {
+      return engine.IngestObservations(b);
+    };
+    auto auth_srv = MakeLibhvRegimeServer(auth_cfg, std::move(acb));
+    EXPECT_TRUE(auth_srv->Start(err));
+    const std::string obs_json =
+        R"({"source_id":"tbm_plc","origin_tier":"official_log","event_time_utc_ns":1700000000000000000,"payload":{"SHIELD_STATE":"停止"}})";
+    EXPECT_TRUE(HttpRequest(auth_srv->bound_port(), "POST", "/api/v1/regime/observations", obs_json)
+                    .status_code == 401);
+    EXPECT_TRUE(HttpRequest(auth_srv->bound_port(), "POST", "/api/v1/regime/observations", obs_json,
+                            "regime-tok-123")
+                    .status_code == 200);
+    auth_srv->Stop();
+  }
+
+  std::cout << "  [PASS] Test 3 & 4: 24h backfill isolation + LibhvRegimeServer HTTP/SSE/OpenMetrics/Auth E2E\n";
 }
 
 }  // namespace
@@ -501,6 +560,7 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
 int main() {
   TestPriorityFusionAndSafetyMax();
   TestVibrationStaLtaAndHysteresis();
+  TestScaledDevice3RegimeThresholds();
   TestDelayed24hBackfillAndHttpServerE2E();
   std::cout << "regime_engine_test PASS\n";
   return 0;

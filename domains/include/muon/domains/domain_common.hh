@@ -27,11 +27,15 @@ struct HostTimestamp {
 
 [[nodiscard]] HostTimestamp MakeCurrentHostTimestamp(std::uint64_t override_utc_ns = 0);
 
+#ifndef MUON_INSTRUMENT_GIT_SHA
+#define MUON_INSTRUMENT_GIT_SHA "unknown"
+#endif
+
 struct ServiceIdentity {
   std::string domain;
   std::string instance_id;
   std::string target_id{"shentie-device-3"};
-  std::string core_git_sha{"0000000"};
+  std::string core_git_sha{MUON_INSTRUMENT_GIT_SHA};
   int contract_version{1};
   std::vector<std::string> capabilities;
 };

@@ -1,4 +1,5 @@
 #include "muon/domains/domain_server.hh"
+#include "muon/instrument/http_client.hh"
 
 #include <atomic>
 #include <chrono>
@@ -199,6 +200,9 @@ class LibhvDomainServer final : public IDomainServer {
     std::string dummy_err;
     if (!ParseDomainInstance(cfg_.domain_instance, kind_, zone_, dummy_err)) {
       error_out = dummy_err;
+      return false;
+    }
+    if (!muon::instrument::ValidateBindHostAndAuth(cfg_.bind_host, cfg_.auth_token, error_out)) {
       return false;
     }
 
@@ -713,16 +717,25 @@ class LibhvDomainServer final : public IDomainServer {
   }
 
   int HandleSafetyPreemption(HttpRequest* req, HttpResponse* resp, bool is_abort) {
+    const std::string endpoint = is_abort ? "/api/v1/domain/abort" : "/api/v1/domain/safe_standby";
+    if (!CheckMutatingAuth(req, resp, endpoint)) return 401;
     std::string req_id = "safety-" + std::to_string(++req_seq_);
+    std::string reason;
     if (!req->body.empty()) {
       try {
         const Json b = Json::parse(req->body);
         if (b.is_object() && b.contains("request_id") && b["request_id"].is_string()) {
           req_id = b["request_id"].get<std::string>();
         }
+        if (b.is_object() && b.contains("reason") && b["reason"].is_string()) {
+          reason = b["reason"].get<std::string>();
+        }
       } catch (...) {
       }
     }
+    muon::instrument::AuditSafetyControlAction("muon_domaind:" + cfg_.domain_instance, endpoint,
+                                               ExtractCallerId(req), req ? req->client_addr.ip : "",
+                                               reason, true);
 
     Json cmd_resp;
     Json sse_payload;
@@ -788,18 +801,22 @@ class LibhvDomainServer final : public IDomainServer {
     });
 
     router_.POST("/api/v1/domain/lease/acquire", [this](HttpRequest* req, HttpResponse* resp) {
+      if (!CheckMutatingAuth(req, resp, "/api/v1/domain/lease/acquire")) return 401;
       return HandleLeaseAction(req, resp, "acquire", "/api/v1/domain/lease/acquire");
     });
 
     router_.POST("/api/v1/domain/lease/renew", [this](HttpRequest* req, HttpResponse* resp) {
+      if (!CheckMutatingAuth(req, resp, "/api/v1/domain/lease/renew")) return 401;
       return HandleLeaseAction(req, resp, "renew", "/api/v1/domain/lease/renew");
     });
 
     router_.POST("/api/v1/domain/lease/release", [this](HttpRequest* req, HttpResponse* resp) {
+      if (!CheckMutatingAuth(req, resp, "/api/v1/domain/lease/release")) return 401;
       return HandleLeaseAction(req, resp, "release", "/api/v1/domain/lease/release");
     });
 
     router_.POST("/api/v1/domain/lease", [this](HttpRequest* req, HttpResponse* resp) {
+      if (!CheckMutatingAuth(req, resp, "/api/v1/domain/lease")) return 401;
       std::string action = "acquire";
       try {
         if (!req->body.empty()) {
@@ -824,6 +841,7 @@ class LibhvDomainServer final : public IDomainServer {
     });
 
     router_.POST("/api/v1/domain/bypass", [this](HttpRequest* req, HttpResponse* resp) {
+      if (!CheckMutatingAuth(req, resp, "/api/v1/domain/bypass")) return 401;
       Json body;
       try {
         body = Json::parse(req->body);
@@ -836,6 +854,11 @@ class LibhvDomainServer final : public IDomainServer {
       const double ttl_s = body.value("ttl_seconds", 0.0);
       const std::string reason = body.value("reason", std::string{});
       const std::string issued_by = body.value("issued_by", std::string{"operator"});
+
+      muon::instrument::AuditSafetyControlAction(
+          "muon_domaind:" + cfg_.domain_instance, "/api/v1/domain/bypass",
+          !issued_by.empty() ? issued_by : ExtractCallerId(req), req ? req->client_addr.ip : "",
+          "ttl=" + std::to_string(ttl_s) + " " + reason, true);
 
       if (!bypass_.Activate(ttl_s, reason, issued_by)) {
         return SetProblemResponse(
@@ -850,7 +873,7 @@ class LibhvDomainServer final : public IDomainServer {
         std::lock_guard<std::mutex> lk(ctrl_mu_);
         snap = bypass_.GetSnapshot();
         if (kind_ == HostedDomainKind::kPose) {
-          (void)pose_->Step(0.0, nullptr, snap.active);
+          pose_->RefreshBypassState(snap.active);
         }
       }
 
@@ -865,6 +888,7 @@ class LibhvDomainServer final : public IDomainServer {
     });
 
     router_.POST("/api/v1/domain/command", [this](HttpRequest* req, HttpResponse* resp) {
+      if (!CheckMutatingAuth(req, resp, "/api/v1/domain/command")) return 401;
       Json body;
       try {
         body = Json::parse(req->body);
@@ -1036,6 +1060,29 @@ class LibhvDomainServer final : public IDomainServer {
       resp->SetBody(metrics_text);
       return 200;
     });
+  }
+
+  static std::string ExtractCallerId(HttpRequest* req) {
+    if (req == nullptr) return "";
+    const std::string cid = req->GetHeader("X-Muon-Caller-Id");
+    return !cid.empty() ? cid : req->client_addr.ip;
+  }
+
+  bool CheckMutatingAuth(HttpRequest* req, HttpResponse* resp, const std::string& endpoint) {
+    if (cfg_.auth_token.empty()) return true;
+    const std::string auth_hdr = req ? req->GetHeader("Authorization") : "";
+    const std::string alt_hdr = req ? req->GetHeader("X-Muon-Auth-Token") : "";
+    if (muon::instrument::VerifyBearerToken(auth_hdr, alt_hdr, cfg_.auth_token)) {
+      return true;
+    }
+    muon::instrument::AuditSafetyControlAction("muon_domaind:" + cfg_.domain_instance, endpoint,
+                                               ExtractCallerId(req), req ? req->client_addr.ip : "",
+                                               "unauthorized", false);
+    resp->SetHeader("WWW-Authenticate", "Bearer realm=\"muon-domain\"");
+    (void)SetProblemResponse(resp, 401, "https://muon.local/problems/unauthorized",
+                             "Unauthorized", "Valid Bearer token required for domain control",
+                             endpoint, "UNAUTHORIZED");
+    return false;
   }
 
   DomainServerConfig cfg_;

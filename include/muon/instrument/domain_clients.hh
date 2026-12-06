@@ -382,31 +382,40 @@ class ICalibrationRunner {
 // Concrete edge HTTP/1.1 + subprocess factory functions (implemented in http_domain_clients.cc).
 std::unique_ptr<IDaqServiceClient> MakeHttpDaqServiceClient(std::string base_url,
                                                             int connect_timeout_ms = 3000,
-                                                            int read_timeout_ms = 10000);
+                                                            int read_timeout_ms = 10000,
+                                                            std::string auth_token = {});
 std::unique_ptr<IDqmServiceClient> MakeHttpDqmServiceClient(std::string base_url,
                                                             int connect_timeout_ms = 3000,
-                                                            int read_timeout_ms = 5000);
+                                                            int read_timeout_ms = 5000,
+                                                            std::string auth_token = {});
 std::unique_ptr<IContextServiceClient> MakeHttpContextServiceClient(std::string base_url,
                                                                     int connect_timeout_ms = 2000,
-                                                                    int read_timeout_ms = 4000);
+                                                                    int read_timeout_ms = 4000,
+                                                                    std::string auth_token = {});
 std::unique_ptr<ILvDomainClient> MakeHttpLvDomainClient(std::string base_url,
                                                         int connect_timeout_ms = 2000,
-                                                        int read_timeout_ms = 4000);
+                                                        int read_timeout_ms = 4000,
+                                                        std::string auth_token = {});
 std::unique_ptr<IHvDomainClient> MakeHttpHvDomainClient(std::string base_url,
                                                         int connect_timeout_ms = 2000,
-                                                        int read_timeout_ms = 4000);
+                                                        int read_timeout_ms = 4000,
+                                                        std::string auth_token = {});
 std::unique_ptr<IGasDomainClient> MakeHttpGasDomainClient(std::string base_url,
                                                           int connect_timeout_ms = 2000,
-                                                          int read_timeout_ms = 4000);
+                                                          int read_timeout_ms = 4000,
+                                                          std::string auth_token = {});
 std::unique_ptr<IEnvDomainClient> MakeHttpEnvDomainClient(std::string base_url,
                                                           int connect_timeout_ms = 2000,
-                                                          int read_timeout_ms = 4000);
+                                                          int read_timeout_ms = 4000,
+                                                          std::string auth_token = {});
 std::unique_ptr<IVibrationDomainClient> MakeHttpVibrationDomainClient(std::string base_url,
                                                                       int connect_timeout_ms = 2000,
-                                                                      int read_timeout_ms = 4000);
+                                                                      int read_timeout_ms = 4000,
+                                                                      std::string auth_token = {});
 std::unique_ptr<IPoseDomainClient> MakeHttpPoseDomainClient(std::string base_url,
                                                             int connect_timeout_ms = 2000,
-                                                            int read_timeout_ms = 4000);
+                                                            int read_timeout_ms = 4000,
+                                                            std::string auth_token = {});
 std::unique_ptr<ICalibrationRunner> MakeSubprocessCalibrationRunner(std::string calib_binary_path);
 
 }  // namespace muon::instrument

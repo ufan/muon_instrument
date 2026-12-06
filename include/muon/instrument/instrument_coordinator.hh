@@ -21,6 +21,7 @@
 #include "muon/instrument/extrinsics_synthesizer.hh"
 #include "muon/instrument/feedback_controller.hh"
 #include "muon/instrument/instrument_server.hh"
+#include "muon/instrument/safety_supervisor_service.hh"
 #include "muon/instrument/station_poller.hh"
 #include "muon/instrument/station_topology.hh"
 
@@ -81,16 +82,6 @@ class InstrumentCoordinator {
   void BridgeCycle(const StationSnapshot& snap);
   // Strand: world-state, context FSM sync, hazard and staleness supervision.
   void OnStationSnapshot(const StationSnapshot& snap);
-  struct ActiveHazard {
-    std::string key{};
-    std::string detail{};
-    bool hard_shutdown{false};
-    bool bypassable{false};
-  };
-  struct HazardAssessment {
-    std::vector<ActiveHazard> hazards{};
-    std::vector<std::string> degraded{};  // optional domains stale/unreachable
-  };
   [[nodiscard]] HazardAssessment AssessHazards(const StationSnapshot& snap) const;
   [[nodiscard]] bool IsHazardBypassed(const ActiveHazard& h) const noexcept;
   [[nodiscard]] std::optional<ActiveHazard> SelectEffectiveHazard(
@@ -183,6 +174,9 @@ class InstrumentCoordinator {
   bool context_disagreement_{false};
   std::int64_t active_context_start_utc_ns_{0};
   FeedbackDecision latest_feedback_{};
+  bool slow_drift_event_emitted_{false};
+  bool has_slow_drift_recal_{false};
+  std::chrono::steady_clock::time_point last_slow_drift_recal_{};
 
   // Bridge state (aggregator thread; guarded by bridge_mu_).
   mutable std::mutex bridge_mu_;

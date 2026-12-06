@@ -161,6 +161,9 @@ struct InstrumentServerConfig {
   std::string bind_host{"127.0.0.1"};
   std::uint16_t bind_port{8082};
   std::string instance_id{"muon-instrument-01"};
+  // Optional Bearer / X-Muon-Auth-Token required for all mutating POST control routes (P1-8).
+  // Mandatory when bind_host is non-loopback.
+  std::string auth_token{};
 };
 
 class IInstrumentServer {

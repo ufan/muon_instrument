@@ -11,6 +11,7 @@
 
 #include "muon/instrument/campaign_config.hh"
 #include "muon/instrument/domain_clients.hh"
+#include "muon/instrument/http_client.hh"
 #include "muon/instrument/instrument_coordinator.hh"
 #include "muon/instrument/instrument_server.hh"
 #include "muon/instrument/station_topology.hh"
@@ -34,6 +35,7 @@ void PrintUsage() {
             << "  --instance-id <id>              Service instance ID (default: muon-instrument-01)\n"
             << "  --http-host <host>              HTTP bind host (default: 127.0.0.1)\n"
             << "  --http-port <port>              HTTP bind port (default: 8082)\n"
+            << "  --auth-token <token>            Bearer token for control POSTs (or MUON_AUTH_TOKEN)\n"
             << "  --auto-start                    Start autonomous campaign immediately\n"
             << "  --help                          Show this message\n";
 }
@@ -49,6 +51,7 @@ int main(int argc, char** argv) {
   std::string calib_bin = "muon_calib";
   muon::instrument::CoordinatorOptions opts{};
   muon::instrument::InstrumentServerConfig srv_cfg{};
+  srv_cfg.auth_token = muon::instrument::ReadDefaultAuthTokenFromEnv();
   bool auto_start = false;
 
   for (int i = 1; i < argc; ++i) {
@@ -94,6 +97,8 @@ int main(int argc, char** argv) {
       std::string p;
       if (!next(p)) return 2;
       srv_cfg.bind_port = static_cast<std::uint16_t>(std::stoi(p));
+    } else if (arg == "--auth-token") {
+      if (!next(srv_cfg.auth_token)) return 2;
     } else if (arg == "--auto-start") {
       auto_start = true;
     } else if (arg == "--help" || arg == "-h") {
@@ -150,37 +155,43 @@ int main(int argc, char** argv) {
   // persistent timeouts into Degraded (optional) or Interlocked (required).
   const int cto = static_cast<int>(opts.topology.safety.domain_connect_timeout_ms);
   const int rto = static_cast<int>(opts.topology.safety.domain_read_timeout_ms);
+  const std::string& tok = srv_cfg.auth_token;
   muon::instrument::StationDomainClients dom_clients{};
   if (is_enabled(opts.topology.regimed)) {
-    dom_clients.context = muon::instrument::MakeHttpContextServiceClient(opts.topology.regimed.url, cto, rto);
+    dom_clients.context =
+        muon::instrument::MakeHttpContextServiceClient(opts.topology.regimed.url, cto, rto, tok);
   }
   if (is_enabled(opts.topology.lv)) {
-    dom_clients.lv = muon::instrument::MakeHttpLvDomainClient(opts.topology.lv.url, cto, rto);
+    dom_clients.lv =
+        muon::instrument::MakeHttpLvDomainClient(opts.topology.lv.url, cto, rto, tok);
   }
   if (is_enabled(opts.topology.hv)) {
-    dom_clients.hv = muon::instrument::MakeHttpHvDomainClient(opts.topology.hv.url, cto, rto);
+    dom_clients.hv =
+        muon::instrument::MakeHttpHvDomainClient(opts.topology.hv.url, cto, rto, tok);
   }
   if (is_enabled(opts.topology.gas)) {
-    dom_clients.gas = muon::instrument::MakeHttpGasDomainClient(opts.topology.gas.url, cto, rto);
+    dom_clients.gas =
+        muon::instrument::MakeHttpGasDomainClient(opts.topology.gas.url, cto, rto, tok);
   }
   if (is_enabled(opts.topology.env_internal)) {
     dom_clients.env_internal =
-        muon::instrument::MakeHttpEnvDomainClient(opts.topology.env_internal.url, cto, rto);
+        muon::instrument::MakeHttpEnvDomainClient(opts.topology.env_internal.url, cto, rto, tok);
   }
   if (is_enabled(opts.topology.env_external)) {
     dom_clients.env_external =
-        muon::instrument::MakeHttpEnvDomainClient(opts.topology.env_external.url, cto, rto);
+        muon::instrument::MakeHttpEnvDomainClient(opts.topology.env_external.url, cto, rto, tok);
   }
   if (is_enabled(opts.topology.vibration_internal)) {
-    dom_clients.vibration_internal =
-        muon::instrument::MakeHttpVibrationDomainClient(opts.topology.vibration_internal.url, cto, rto);
+    dom_clients.vibration_internal = muon::instrument::MakeHttpVibrationDomainClient(
+        opts.topology.vibration_internal.url, cto, rto, tok);
   }
   if (is_enabled(opts.topology.vibration_external)) {
-    dom_clients.vibration_external =
-        muon::instrument::MakeHttpVibrationDomainClient(opts.topology.vibration_external.url, cto, rto);
+    dom_clients.vibration_external = muon::instrument::MakeHttpVibrationDomainClient(
+        opts.topology.vibration_external.url, cto, rto, tok);
   }
   if (is_enabled(opts.topology.pose)) {
-    dom_clients.pose = muon::instrument::MakeHttpPoseDomainClient(opts.topology.pose.url, cto, rto);
+    dom_clients.pose =
+        muon::instrument::MakeHttpPoseDomainClient(opts.topology.pose.url, cto, rto, tok);
   }
 
   asio::io_context io_ctx;
@@ -188,11 +199,11 @@ int main(int argc, char** argv) {
 
   std::unique_ptr<muon::instrument::IDaqServiceClient> daq_client;
   if (is_enabled(opts.topology.daq)) {
-    daq_client = muon::instrument::MakeHttpDaqServiceClient(opts.topology.daq.url);
+    daq_client = muon::instrument::MakeHttpDaqServiceClient(opts.topology.daq.url, 3000, 10000, tok);
   }
   std::unique_ptr<muon::instrument::IDqmServiceClient> dqm_client;
   if (is_enabled(opts.topology.dqm)) {
-    dqm_client = muon::instrument::MakeHttpDqmServiceClient(opts.topology.dqm.url, cto, rto);
+    dqm_client = muon::instrument::MakeHttpDqmServiceClient(opts.topology.dqm.url, cto, rto, tok);
   }
 
   muon::instrument::InstrumentCoordinator coordinator(

@@ -1,6 +1,7 @@
 #include "muon/domains/domain_server.hh"
 #include "muon/hal/device_map.hh"
 #include "muon/hal/trace_replay.hh"
+#include "muon/instrument/http_client.hh"
 
 #include <atomic>
 #include <chrono>
@@ -28,7 +29,7 @@ void PrintUsage(const char* argv0) {
       << "         [--host <127.0.0.1>] [--port <0>] [--device-map <device_map.toml>]\n"
       << "         [--replay-csv <trace.csv>] [--speedup <60.0>] [--tick-ms <200>]\n"
       << "         [--replay-clock <recorded|rebased>] [--replay-rebase-origin-ns <ns>]\n"
-      << "         [--velocity-scale <0.01>] [--no-lease]\n";
+      << "         [--velocity-scale <0.01>] [--auth-token <token>] [--no-lease]\n";
 }
 
 }  // namespace
@@ -36,6 +37,7 @@ void PrintUsage(const char* argv0) {
 int main(int argc, char** argv) {
   muon::domains::DomainServerConfig cfg{};
   cfg.enable_background_loop = true;
+  cfg.auth_token = muon::instrument::ReadDefaultAuthTokenFromEnv();
 
   std::string device_map_path;
   std::string replay_csv_path;
@@ -76,6 +78,8 @@ int main(int argc, char** argv) {
       velocity_scale_override = std::stod(argv[++i]);
     } else if (arg == "--tick-ms" && i + 1 < argc) {
       cfg.background_tick_ms = std::stoi(argv[++i]);
+    } else if (arg == "--auth-token" && i + 1 < argc) {
+      cfg.auth_token = argv[++i];
     } else if (arg == "--no-lease") {
       cfg.require_lease_for_commands = false;
     } else if (arg == "--help" || arg == "-h") {

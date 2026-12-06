@@ -1,4 +1,5 @@
 #include "muon/regime/regime_server.hh"
+#include "muon/instrument/http_client.hh"
 
 #include <atomic>
 #include <chrono>
@@ -222,6 +223,21 @@ class LibhvRegimeServer final : public IRegimeServer {
     });
 
     router_.POST("/api/v1/regime/observations", [this](HttpRequest* req, HttpResponse* resp) {
+      if (!cfg_.auth_token.empty()) {
+        const std::string auth_hdr = req ? req->GetHeader("Authorization") : "";
+        const std::string alt_hdr = req ? req->GetHeader("X-Muon-Auth-Token") : "";
+        if (!muon::instrument::VerifyBearerToken(auth_hdr, alt_hdr, cfg_.auth_token)) {
+          muon::instrument::AuditSafetyControlAction(
+              "muon_regimed", "/api/v1/regime/observations",
+              req ? req->GetHeader("X-Muon-Caller-Id") : "",
+              req ? req->client_addr.ip : "", "unauthorized", false);
+          resp->SetHeader("WWW-Authenticate", "Bearer realm=\"muon-regime\"");
+          return SetProblemResponse(resp, 401, "https://muon.local/problems/unauthorized",
+                                    "Unauthorized",
+                                    "Valid Bearer token required to ingest observations",
+                                    "/api/v1/regime/observations", "UNAUTHORIZED");
+        }
+      }
       if (!cb_.ingest_observations) {
         return SetProblemResponse(resp,
                                   503,
@@ -450,6 +466,9 @@ class LibhvRegimeServer final : public IRegimeServer {
 
   bool Start(std::string& error_out) override {
     if (running_) return true;
+    if (!muon::instrument::ValidateBindHostAndAuth(cfg_.bind_host, cfg_.auth_token, error_out)) {
+      return false;
+    }
     server_.registerHttpService(&router_);
     server_.setHost(cfg_.bind_host.c_str());
     server_.setPort(static_cast<int>(cfg_.bind_port));

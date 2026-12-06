@@ -12,7 +12,9 @@ namespace muon::instrument {
 struct FeedbackObservation {
   std::chrono::steady_clock::time_point mono_now{};
   double trigger_rate_hz{0.0};
-  double baseline_sigma_scale_hz{5.0};  // Normalization sigma for CUSUM standardized z-score
+  // Normalization sigma for CUSUM z-score. <= 0.0 derives a Poisson 10s-window scale
+  // max(0.25, sqrt(max(1.0, ref_rate_hz) / 10.0)) automatically (ADR-018 P2-3).
+  double baseline_sigma_scale_hz{0.0};
   bool is_quiet_regime{true};
   bool hv_ramping{false};
 };
