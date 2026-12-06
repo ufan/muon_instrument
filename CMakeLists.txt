@@ -17,6 +17,7 @@ else()
 endif()
 
 option(MUON_INSTRUMENT_BUILD_ONLINE_PIPE "Build integrated online_pipe targets when MuonCore is available" ON)
+option(MUON_INSTRUMENT_BUILD_TESTS "Build instrument unit and integration tests" ${BUILD_TESTING})
 
 set(_muon_stage_cfg "${CMAKE_BUILD_TYPE}")
 if(NOT _muon_stage_cfg)
@@ -26,7 +27,7 @@ endif()
 # ---------------- Locate / Auto-stage Platform v3 Packages ----------------
 if(NOT TARGET Muon::ContractsProto OR NOT TARGET Muon::WireFx3)
   find_package(MuonContracts CONFIG QUIET COMPONENTS WireFx3 ContractsProto)
-  if(NOT MuonContracts_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../contracts/CMakeLists.txt")
+  if(NOT MuonContracts_FOUND AND NOT CMAKE_CROSSCOMPILING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../contracts/CMakeLists.txt")
     set(_contracts_stage_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/contracts_stage")
     set(_contracts_build_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/contracts_build")
     if(NOT EXISTS "${_contracts_stage_dir}/lib/cmake/MuonContracts/MuonContractsConfig.cmake")
@@ -70,7 +71,7 @@ endif()
 
 if(NOT TARGET Muon::Backbone)
   find_package(MuonBackbone CONFIG QUIET)
-  if(NOT MuonBackbone_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../backbone/CMakeLists.txt")
+  if(NOT MuonBackbone_FOUND AND NOT CMAKE_CROSSCOMPILING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../backbone/CMakeLists.txt")
     set(_backbone_stage_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/backbone_stage")
     set(_backbone_build_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/backbone_build")
     if(NOT EXISTS "${_backbone_stage_dir}/lib/cmake/MuonBackbone/MuonBackboneConfig.cmake")
@@ -114,7 +115,7 @@ endif()
 if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND NOT TARGET Muon::Core)
   find_package(MuonCore CONFIG QUIET COMPONENTS
     Edm Conditions Pipeline Preprocess Recon Calibration Monitoring Io Core)
-  if(NOT MuonCore_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../core/CMakeLists.txt")
+  if(NOT MuonCore_FOUND AND NOT CMAKE_CROSSCOMPILING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../core/CMakeLists.txt")
     set(_core_stage_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/core_stage")
     set(_core_build_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/core_build")
     if(NOT EXISTS "${_core_stage_dir}/lib/cmake/MuonCore/MuonCoreConfig.cmake")
@@ -149,7 +150,10 @@ if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND NOT TARGET Muon::Core)
       endif()
     endif()
     list(PREPEND CMAKE_PREFIX_PATH "${_core_stage_dir}")
-    find_package(MuonCore CONFIG QUIET COMPONENTS
+    find_package(MuonCore CONFIG REQUIRED COMPONENTS
+      Edm Conditions Pipeline Preprocess Recon Calibration Monitoring Io Core)
+  elseif(NOT MuonCore_FOUND)
+    find_package(MuonCore CONFIG REQUIRED COMPONENTS
       Edm Conditions Pipeline Preprocess Recon Calibration Monitoring Io Core)
   endif()
 endif()
@@ -163,8 +167,6 @@ muon_provide_nlohmann_json()
 muon_provide_cli11()
 muon_provide_libmodbus()
 muon_provide_sqlite3()
-muon_provide_catch2()
-find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
 # Inject build-time git SHA for service identity / provenance.
 find_package(Git QUIET)
@@ -428,7 +430,13 @@ muon_apply_compile_options(muonctl PEDANTIC)
 
 # ---------------- 6. Integrated online_pipe (when MuonCore is available) ----------------
 if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND TARGET Muon::Core)
-  set(MUON_ONLINE_PIPE_BUILD_TESTS ${BUILD_TESTING} CACHE BOOL "" FORCE)
+  if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
+    set(_online_pipe_tests ON)
+  else()
+    set(_online_pipe_tests OFF)
+  endif()
+  set(MUON_ONLINE_PIPE_BUILD_TESTS ${_online_pipe_tests} CACHE BOOL "" FORCE)
+  unset(_online_pipe_tests)
   add_subdirectory(online_pipe)
 endif()
 
@@ -452,7 +460,9 @@ if(TARGET muon_online_pipe)
 endif()
 
 # ---------------- CTest Suite ----------------
-if(BUILD_TESTING)
+if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  muon_provide_catch2()
   add_test(
     NAME instrument.contracts_check
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_contracts.py

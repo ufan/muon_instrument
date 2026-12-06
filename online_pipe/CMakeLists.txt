@@ -11,7 +11,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   include(CTest)
 endif()
 
-option(MUON_ONLINE_PIPE_BUILD_TESTS "Build online pipeline unit and integration tests" ON)
+option(MUON_ONLINE_PIPE_BUILD_TESTS "Build online pipeline unit and integration tests" ${BUILD_TESTING})
 
 if(NOT TARGET Muon::ContractsProto OR NOT TARGET Muon::WireFx3)
   find_package(MuonContracts CONFIG REQUIRED COMPONENTS WireFx3 ContractsProto)
