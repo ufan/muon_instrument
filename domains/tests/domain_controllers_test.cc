@@ -141,10 +141,13 @@ void TestFrDom002HvRampTripStandbyAbort() {
   assert(hv.FindChannel("mesh_top")->state == "ramping_down");
   assert(std::abs(hv.FindChannel("mesh_top")->voltage_v - 400.0) < 1e-6);
 
-  // Abort cuts output to 0 V immediately!
+  // Abort cuts output to 0 V immediately and latches emergency cut until ClearTrip!
   hv.Abort();
   assert(hv.FindChannel("mesh_top")->state == "off");
   assert(std::abs(hv.FindChannel("mesh_top")->voltage_v) < 1e-6);
+  assert(!hv.SetChannel("mesh_top", upd, err_code, err_msg));
+  assert(err_code == "HV_EMERGENCY_CUT_LATCHED");
+  assert(hv.ClearTrip("all", err_code, err_msg));
 
   // Re-ramp and inject over-current trip.
   assert(hv.SetChannel("mesh_top", upd, err_code, err_msg));
@@ -591,6 +594,58 @@ void TestFrDom007LibhvServerAndModbusE2e() {
     std::string bind_err;
     assert(!bad_srv->Start(bind_err));
     assert(bind_err.find("auth_token") != std::string::npos);
+
+    // Empty bind_host maps to INADDR_ANY in libhv and must also be refused without auth_token.
+    muon::domains::DomainServerConfig empty_host_cfg{};
+    empty_host_cfg.domain_instance = "lv";
+    empty_host_cfg.bind_host = "";
+    empty_host_cfg.bind_port = 0U;
+    auto empty_srv = muon::domains::MakeLibhvDomainServer(empty_host_cfg);
+    bind_err.clear();
+    assert(!empty_srv->Start(bind_err));
+    assert(bind_err.find("auth_token") != std::string::npos);
+
+    // Malformed JSON parameter type must return HTTP 400 cleanly (never crash domaind).
+    const auto bad_type = DoLocalHttp(
+        hv_srv->bound_port(), "POST", "/api/v1/domain/command",
+        R"({"command":"set_channel","parameters":{"channel_id":"mesh_top","setpoint_v":"bad"}})",
+        lease_a);
+    assert(bad_type.status == 400);
+
+    // TryDecodeFloatAbcd rejects NaN/Inf; HV read-modify-write preserves unknown vendor regs.
+    float f_nan = 0.0F;
+    assert(!muon::domains::TryDecodeFloatAbcd(0x7FC0U, 0x0000U, f_nan));
+    assert(!muon::domains::TryDecodeFloatAbcd(0x7F80U, 0x0000U, f_nan));
+    sim_bus->SetHoldingRegister(8U, 44U, 0x1234U);  // unknown vendor reg offset 4 of ch0 (base 40)
+    muon::domains::Gen1HvModbusAdapter hv_rmw_ad(
+        std::shared_ptr<muon::hal::IModbusClient>(muon::hal::MakeModbusClient(mux_uri, 500)), 8U);
+    muon::domains::HvPlantOutputs hv_out{};
+    hv_out.power_enable[0] = true;
+    hv_out.setpoint_v[0] = 850.0;
+    assert(hv_rmw_ad.ApplyOutputs(hv_out, err));
+    assert(sim_bus->GetHoldingRegister(8U, 44U) == 0x1234U);
+
+    // Live HV local env interlock via direct hv_local_env_modbus adapter (Claude P0-2).
+    {
+      muon::domains::Gen1EnvModbusAdapter::SeedSimTh10sbRegisters(*sim_bus, 5U, 70.0, 40.0);
+      muon::domains::DomainAdaptersBinding hv_env_bind{};
+      hv_env_bind.hv_modbus = std::make_shared<muon::domains::Gen1HvModbusAdapter>(
+          std::shared_ptr<muon::hal::IModbusClient>(muon::hal::MakeModbusClient(mux_uri, 500)), 8U);
+      hv_env_bind.hv_local_env_modbus = std::make_shared<muon::domains::Gen1EnvModbusAdapter>(
+          std::shared_ptr<muon::hal::IModbusClient>(muon::hal::MakeModbusClient(mux_uri, 500)), 5U,
+          "th10sb");
+      muon::domains::DomainServerConfig hv_env_cfg{};
+      hv_env_cfg.domain_instance = "hv";
+      auto hv_env_srv = muon::domains::MakeLibhvDomainServer(hv_env_cfg, hv_env_bind);
+      assert(hv_env_srv->Start(err));
+      assert(hv_env_srv->TickOnce(0.1, err));
+      const auto hst = DoLocalHttp(hv_env_srv->bound_port(), "GET", "/api/v1/domain/status");
+      assert(hst.status == 200);
+      const Json hj = Json::parse(hst.body);
+      assert(hj["local_env_interlocked"].get<bool>() == true);
+      assert(hj["local_env_interlock_reason"].get<std::string>() == "local_extreme_overtemp");
+      hv_env_srv->Stop();
+    }
 
     muon::domains::DomainServerConfig auth_cfg{};
     auth_cfg.domain_instance = "lv";

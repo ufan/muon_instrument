@@ -8,6 +8,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <asio/io_context.hpp>
@@ -104,6 +105,11 @@ class InstrumentCoordinator {
 
   void StepBootstrap();
   void StepCalibrating();
+  void OnBaselineExtractFinished(std::uint64_t job_gen,
+                                 const std::string& cycle_dir,
+                                 BaselineExtractResult ext_res);
+  void OnThresholdsBuilt(std::uint64_t job_gen, BuildThresholdsResult bld_res);
+  void JoinCalibWorker();
   void StepCanaryVerify();
   void StepRunningPhysics();
   void StepPausedExcavating();
@@ -187,6 +193,9 @@ class InstrumentCoordinator {
 
   // Calibration & canary workflow sub-progress.
   bool calib_capture_running_{false};
+  bool calib_job_inflight_{false};
+  std::uint64_t calib_job_gen_{0};
+  std::thread calib_worker_;
   std::chrono::steady_clock::time_point calib_capture_started_{};
   std::int64_t calib_capture_started_utc_ns_{0};
   std::chrono::steady_clock::time_point last_baseline_completed_{};
@@ -205,6 +214,7 @@ class InstrumentCoordinator {
   std::chrono::steady_clock::time_point canary_started_{};
   std::uint32_t canary_samples_{0};
   std::uint32_t canary_violations_{0};
+  double canary_rate_sum_{0.0};
   std::uint64_t canary_start_frames_{0};
 
   std::string active_threshold_file_{};
@@ -237,6 +247,8 @@ class InstrumentCoordinator {
 
   mutable std::mutex snapshot_mu_;
   InstrumentStatusSnapshot snapshot_{};
+  std::chrono::steady_clock::time_point snapshot_manual_revert_deadline_{};
+  std::chrono::steady_clock::time_point snapshot_bypass_deadline_{};
 };
 
 }  // namespace muon::instrument

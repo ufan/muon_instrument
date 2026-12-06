@@ -7,6 +7,8 @@
 #include <fstream>
 #include <string>
 
+#include <asio/post.hpp>
+
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
@@ -53,6 +55,20 @@ bool WriteTextFile(const std::string& path, const std::string& content) {
     return false;
   }
   ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+  return ofs.good();
+}
+
+bool CopyFileToImmutablePath(const std::string& src, const std::string& dst) {
+  struct stat st {};
+  if (::stat(src.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+    return false;
+  }
+  std::ifstream ifs(src, std::ios::binary);
+  if (!ifs.is_open()) return false;
+  std::ofstream ofs(dst, std::ios::binary | std::ios::trunc);
+  if (!ofs.is_open()) return false;
+  ofs << ifs.rdbuf();
+  ofs.flush();
   return ofs.good();
 }
 
@@ -151,6 +167,10 @@ void InstrumentCoordinator::StepBootstrap() {
 }
 
 void InstrumentCoordinator::StepCalibrating() {
+  if (calib_job_inflight_) {
+    ScheduleTick(std::chrono::milliseconds(options_.baseline_poll_step_ms));
+    return;
+  }
   const auto now = std::chrono::steady_clock::now();
 
   if (!calib_capture_running_) {
@@ -234,12 +254,45 @@ void InstrumentCoordinator::StepCalibrating() {
   ext_req.snapshot_id = options_.campaign_id + "-ped-" + std::to_string(cycle_seq_);
   ext_req.valid_from_utc_ns = calib_capture_started_utc_ns_;
 
-  const auto ext_res = calib_runner_->ExtractBaseline(ext_req);
+  // Offload synchronous muon_calib extraction off the coordinator strand so SafetySupervisor
+  // OnStationSnapshot callbacks remain strictly non-blocking during calibration (Claude P0-1).
+  JoinCalibWorker();
+  calib_job_inflight_ = true;
+  const std::uint64_t job_gen = ++calib_job_gen_;
+  calib_worker_ = std::thread([this, job_gen, cycle_dir, ext_req]() {
+    BaselineExtractResult ext_res{};
+    try {
+      ext_res = calib_runner_->ExtractBaseline(ext_req);
+    } catch (const std::exception& e) {
+      ext_res.ok = false;
+      ext_res.error = e.what();
+    } catch (...) {
+      ext_res.ok = false;
+      ext_res.error = "unknown exception in ExtractBaseline";
+    }
+    asio::post(strand_, [this, job_gen, cycle_dir, ext_res = std::move(ext_res)]() mutable {
+      OnBaselineExtractFinished(job_gen, cycle_dir, std::move(ext_res));
+    });
+  });
+  ScheduleTick(std::chrono::milliseconds(options_.baseline_poll_step_ms));
+}
+
+void InstrumentCoordinator::OnBaselineExtractFinished(std::uint64_t job_gen,
+                                                      const std::string& cycle_dir,
+                                                      BaselineExtractResult ext_res) {
+  if (shutting_down_ || job_gen != calib_job_gen_ ||
+      fsm_.lifecycle() != CampaignLifecycleState::kCalibrating) {
+    calib_job_inflight_ = false;
+    return;
+  }
+
   if (!ext_res.ok) {
+    calib_job_inflight_ = false;
     last_error_ = "Baseline extraction failed: " + ext_res.error;
     EmitEvent("muon.instrument.calibration_failed", "critical", last_error_);
     const auto rec = fsm_.Handle(CampaignEvent::kCanaryFailed);
     HandleTeardownFromTransition(rec);
+    RefreshSnapshot();
     ScheduleTick(std::chrono::milliseconds(50));
     return;
   }
@@ -271,6 +324,7 @@ void InstrumentCoordinator::StepCalibrating() {
       has_prev_baseline_stats_ = true;
       std::string err;
       if (StartPhysicsWithThreshold(lkg_threshold_file_, lkg_threshold_sha256_, "cosmic", err)) {
+        calib_job_inflight_ = false;
         active_threshold_file_ = lkg_threshold_file_;
         active_threshold_sha256_ = lkg_threshold_sha256_;
         PersistThresholdEpochState();
@@ -281,6 +335,7 @@ void InstrumentCoordinator::StepCalibrating() {
                        {"threshold_epoch_id", threshold_epoch_id_}}
                       .dump());
         (void)fsm_.Handle(CampaignEvent::kCanaryPassed);
+        RefreshSnapshot();
         ScheduleTick(std::chrono::milliseconds(options_.poll_interval_ms));
         return;
       }
@@ -295,6 +350,7 @@ void InstrumentCoordinator::StepCalibrating() {
           d_sigma_ratio < config_.thresholds.drift_deadband_sigma_ratio) {
         std::string err;
         if (StartPhysicsWithThreshold(lkg_threshold_file_, lkg_threshold_sha256_, "cosmic", err)) {
+          calib_job_inflight_ = false;
           active_threshold_file_ = lkg_threshold_file_;
           active_threshold_sha256_ = lkg_threshold_sha256_;
           EmitEvent("muon.instrument.baseline_within_deadband",
@@ -302,6 +358,7 @@ void InstrumentCoordinator::StepCalibrating() {
                     "Baseline drift within deadband; keeping active LKG threshold",
                     Json{{"delta_mean_adc", d_mean}, {"delta_sigma_ratio", d_sigma_ratio}}.dump());
           (void)fsm_.Handle(CampaignEvent::kCanaryPassed);
+          RefreshSnapshot();
           ScheduleTick(std::chrono::milliseconds(options_.poll_interval_ms));
           return;
         }
@@ -329,12 +386,37 @@ void InstrumentCoordinator::StepCalibrating() {
   bld_req.snapshot_id = options_.campaign_id + "-th-" + std::to_string(cycle_seq_);
   bld_req.hot_mask_overlay = runtime_hot_mask_;
 
-  const auto bld_res = calib_runner_->BuildThresholds(bld_req);
+  JoinCalibWorker();
+  calib_worker_ = std::thread([this, job_gen, bld_req]() {
+    BuildThresholdsResult bld_res{};
+    try {
+      bld_res = calib_runner_->BuildThresholds(bld_req);
+    } catch (const std::exception& e) {
+      bld_res.ok = false;
+      bld_res.error = e.what();
+    } catch (...) {
+      bld_res.ok = false;
+      bld_res.error = "unknown exception in BuildThresholds";
+    }
+    asio::post(strand_, [this, job_gen, bld_res = std::move(bld_res)]() mutable {
+      OnThresholdsBuilt(job_gen, std::move(bld_res));
+    });
+  });
+}
+
+void InstrumentCoordinator::OnThresholdsBuilt(std::uint64_t job_gen,
+                                              BuildThresholdsResult bld_res) {
+  calib_job_inflight_ = false;
+  if (shutting_down_ || job_gen != calib_job_gen_ ||
+      fsm_.lifecycle() != CampaignLifecycleState::kCalibrating) {
+    return;
+  }
   if (!bld_res.ok || !bld_res.plane_budget_ok) {
     last_error_ = "Threshold build rejected: " + bld_res.error;
     EmitEvent("muon.instrument.threshold_build_rejected", "critical", last_error_);
     const auto rec = fsm_.Handle(CampaignEvent::kCanaryFailed);
     HandleTeardownFromTransition(rec);
+    RefreshSnapshot();
     ScheduleTick(std::chrono::milliseconds(50));
     return;
   }
@@ -343,6 +425,7 @@ void InstrumentCoordinator::StepCalibrating() {
   candidate_threshold_sha256_ = bld_res.sha256;
   canary_running_ = false;
   (void)fsm_.Handle(CampaignEvent::kBaselineComplete);
+  RefreshSnapshot();
   ScheduleTick(std::chrono::milliseconds(10));
 }
 
@@ -367,6 +450,7 @@ void InstrumentCoordinator::StepCanaryVerify() {
     canary_started_ = now;
     canary_samples_ = 0U;
     canary_violations_ = 0U;
+    canary_rate_sum_ = 0.0;
     EmitEvent("muon.instrument.canary_started",
               "info",
               "Started 0x0B canary verification",
@@ -394,6 +478,7 @@ void InstrumentCoordinator::StepCanaryVerify() {
   if (dqm.ok && elapsed_s >= std::min(1.0, 0.5 * config_.rate_bands.canary_duration_seconds)) {
     ++canary_samples_;
     const double rate = dqm.trigger_rate_1s_hz;
+    canary_rate_sum_ += rate;
     const bool rate_too_high =
         (fsm_.regime() == AcousticRegime::kQuiet) && (rate > config_.rate_bands.abs_max_hz);
     const bool rate_too_low = (rate < config_.rate_bands.abs_min_hz);
@@ -436,11 +521,28 @@ void InstrumentCoordinator::StepCanaryVerify() {
   ++canaries_passed_;
   ++threshold_epoch_id_;
   feedback_.NoteEpochChange("threshold_epoch_" + std::to_string(threshold_epoch_id_), now);
-  if (latest_rate_1s_hz_ > 0.0) {
-    feedback_.ResetBaselineReference(latest_rate_1s_hz_);
+  const double canary_mean_rate =
+      (canary_samples_ > 0U) ? (canary_rate_sum_ / static_cast<double>(canary_samples_))
+                             : latest_rate_1s_hz_;
+  if (canary_mean_rate > 0.0) {
+    feedback_.ResetBaselineReference(canary_mean_rate);
   }
 
-  lkg_threshold_file_ = candidate_threshold_file_;
+  // Promote candidate threshold CSV to an immutable epoch-keyed path so future cycles/restarts
+  // can never overwrite the restored LKG threshold file in place (Claude P0-3).
+  std::string promoted_lkg_path = candidate_threshold_file_;
+  if (!options_.work_dir.empty() && !candidate_threshold_file_.empty()) {
+    const std::string sha_prefix =
+        candidate_threshold_sha256_.size() >= 12U ? candidate_threshold_sha256_.substr(0, 12U)
+                                                  : std::string("epoch");
+    const std::string immutable_dst = options_.work_dir + "/lkg_epoch_" +
+                                      std::to_string(threshold_epoch_id_) + "_" + sha_prefix +
+                                      ".csv";
+    if (CopyFileToImmutablePath(candidate_threshold_file_, immutable_dst)) {
+      promoted_lkg_path = immutable_dst;
+    }
+  }
+  lkg_threshold_file_ = promoted_lkg_path;
   lkg_threshold_sha256_ = candidate_threshold_sha256_;
   active_threshold_file_ = lkg_threshold_file_;
   active_threshold_sha256_ = lkg_threshold_sha256_;

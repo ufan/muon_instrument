@@ -14,6 +14,7 @@ namespace muon::domains {
 
 // IEEE-754 big-endian word-pair (ABCD) helpers used by Gen-1 COTS gateways/sensors.
 void EncodeFloatAbcd(float value, std::uint16_t& hi_out, std::uint16_t& lo_out) noexcept;
+[[nodiscard]] bool TryDecodeFloatAbcd(std::uint16_t hi, std::uint16_t lo, float& out) noexcept;
 [[nodiscard]] float DecodeFloatAbcd(std::uint16_t hi, std::uint16_t lo) noexcept;
 
 class Gen1LvModbusAdapter {

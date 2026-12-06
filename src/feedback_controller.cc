@@ -103,6 +103,11 @@ FeedbackDecision FeedbackController::Observe(const FeedbackObservation& obs) {
 
   const double alpha = std::clamp(policy_.slow_ewma_alpha, 0.001, 1.0);
   if (!has_ewma_) {
+    // Do not lock CUSUM reference to a 0 Hz startup sample before triggers arrive.
+    if (ref_rate_hz_ <= 0.0 && obs.trigger_rate_hz <= 0.0) {
+      dec.slow_ewma_rate_hz = 0.0;
+      return dec;
+    }
     has_ewma_ = true;
     ewma_rate_hz_ = obs.trigger_rate_hz;
     if (ref_rate_hz_ <= 0.0) {

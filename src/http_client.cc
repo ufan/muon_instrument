@@ -104,6 +104,34 @@ std::string EscapeJsonString(std::string_view sv) {
   return out;
 }
 
+bool ContainsCrOrLf(std::string_view s) noexcept {
+  return s.find('\r') != std::string_view::npos || s.find('\n') != std::string_view::npos;
+}
+
+bool HasBearerPrefixIgnoreCase(std::string_view hdr) noexcept {
+  constexpr std::string_view kBearer = "bearer ";
+  if (hdr.size() <= kBearer.size()) return false;
+  for (std::size_t i = 0; i < kBearer.size(); ++i) {
+    if (static_cast<char>(std::tolower(static_cast<unsigned char>(hdr[i]))) != kBearer[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+int PollSingleFdWithRetry(pollfd& pfd, std::chrono::steady_clock::time_point deadline) noexcept {
+  while (true) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return 0;
+    const int rem_ms = std::max(
+        1, static_cast<int>(
+               std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
+    const int pr = ::poll(&pfd, 1, rem_ms);
+    if (pr < 0 && errno == EINTR) continue;
+    return pr;
+  }
+}
+
 int ConnectWithTimeout(const std::string& host,
                        std::uint16_t port,
                        int timeout_ms,
@@ -118,8 +146,11 @@ int ConnectWithTimeout(const std::string& host,
     err = std::string("getaddrinfo failed: ") + ::gai_strerror(gai);
     return -1;
   }
+  const auto connect_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
   int fd = -1;
   for (addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
+    if (std::chrono::steady_clock::now() >= connect_deadline) break;
     fd = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
     if (fd < 0) continue;
     const int flags = ::fcntl(fd, F_GETFL, 0);
@@ -133,7 +164,7 @@ int ConnectWithTimeout(const std::string& host,
       pollfd pfd{};
       pfd.fd = fd;
       pfd.events = POLLOUT;
-      const int pr = ::poll(&pfd, 1, std::max(1, timeout_ms));
+      const int pr = PollSingleFdWithRetry(pfd, connect_deadline);
       int so_err = 0;
       socklen_t slen = sizeof(so_err);
       if (pr > 0 && ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
@@ -201,6 +232,11 @@ HttpClientResponse HttpRequestSync(const std::string& base_url,
     req << "Content-Length: " << body.size() << "\r\n";
   }
   for (const auto& [k, v] : extra_headers) {
+    if (ContainsCrOrLf(k) || ContainsCrOrLf(v)) {
+      resp.error = "illegal CR/LF in HTTP header";
+      ::close(fd);
+      return resp;
+    }
     req << k << ": " << v << "\r\n";
   }
   req << "\r\n" << body;
@@ -211,19 +247,10 @@ HttpClientResponse HttpRequestSync(const std::string& base_url,
 
   std::size_t sent = 0;
   while (sent < wire.size()) {
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) {
-      resp.error = "write timeout";
-      ::close(fd);
-      return resp;
-    }
-    const int rem_ms = std::max(
-        1, static_cast<int>(
-               std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
     pollfd pfd{};
     pfd.fd = fd;
     pfd.events = POLLOUT;
-    if (::poll(&pfd, 1, rem_ms) <= 0) {
+    if (PollSingleFdWithRetry(pfd, deadline) <= 0) {
       resp.error = "write timeout";
       ::close(fd);
       return resp;
@@ -240,25 +267,19 @@ HttpClientResponse HttpRequestSync(const std::string& base_url,
 
   // Parse HTTP/1.1 response using libhv's standards-compliant Http1Parser (handles Content-Length
   // and chunked transfer encoding cleanly without waiting for peer FIN if message is complete).
+  constexpr std::size_t kMaxResponseBytes = 16U * 1024U * 1024U;
+  std::size_t total_received = 0U;
   HttpResponse hv_resp;
   Http1Parser parser(HTTP_CLIENT);
   parser.InitResponse(&hv_resp);
 
   char buf[4096];
+  bool saw_eof = false;
   while (!parser.IsComplete()) {
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) {
-      resp.error = "read timeout";
-      ::close(fd);
-      return resp;
-    }
-    const int rem_ms = std::max(
-        1, static_cast<int>(
-               std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
     pollfd pfd{};
     pfd.fd = fd;
     pfd.events = POLLIN;
-    const int pr = ::poll(&pfd, 1, rem_ms);
+    const int pr = PollSingleFdWithRetry(pfd, deadline);
     if (pr <= 0) {
       resp.error = "read timeout";
       ::close(fd);
@@ -272,8 +293,15 @@ HttpClientResponse HttpRequestSync(const std::string& base_url,
       return resp;
     }
     if (n == 0) {
+      saw_eof = true;
       (void)parser.IsEof();
       break;
+    }
+    total_received += static_cast<std::size_t>(n);
+    if (total_received > kMaxResponseBytes) {
+      resp.error = "HTTP response exceeded 16 MiB size cap";
+      ::close(fd);
+      return resp;
     }
     const int parsed = parser.FeedRecvData(buf, static_cast<std::size_t>(n));
     if (parsed < 0 || parser.GetError() != 0) {
@@ -285,21 +313,42 @@ HttpClientResponse HttpRequestSync(const std::string& base_url,
   }
   ::close(fd);
 
-  if (!parser.IsComplete() && hv_resp.status_code == 0) {
-    resp.error = "incomplete HTTP response";
-    return resp;
+  bool has_content_length = false;
+  std::size_t declared_content_length = 0U;
+  bool is_chunked = false;
+  for (const auto& [k, v] : hv_resp.headers) {
+    const std::string lk = ToLowerAscii(k);
+    resp.headers[lk] = v;
+    if (lk == "content-length") {
+      try {
+        declared_content_length = static_cast<std::size_t>(std::stoull(v));
+        has_content_length = true;
+      } catch (...) {
+      }
+    } else if (lk == "transfer-encoding" && ToLowerAscii(v).find("chunked") != std::string::npos) {
+      is_chunked = true;
+    }
+  }
+
+  if (!parser.IsComplete()) {
+    const bool truncated_framed =
+        hv_resp.status_code == 0 || is_chunked ||
+        (has_content_length && hv_resp.body.size() < declared_content_length) || !saw_eof;
+    if (truncated_framed) {
+      resp.headers.clear();
+      resp.error = "incomplete or truncated HTTP response";
+      return resp;
+    }
   }
 
   resp.status_code = static_cast<int>(hv_resp.status_code);
-  for (const auto& [k, v] : hv_resp.headers) {
-    resp.headers[ToLowerAscii(k)] = v;
-  }
   resp.body = std::move(hv_resp.body);
   return resp;
 }
 
 bool IsLoopbackBindHost(std::string_view host) noexcept {
-  return host.empty() || host == "127.0.0.1" || host == "::1" || host == "localhost";
+  // Never treat empty string as loopback: libhv maps "" to INADDR_ANY (0.0.0.0).
+  return host == "127.0.0.1" || host == "::1" || host == "localhost";
 }
 
 bool ValidateBindHostAndAuth(std::string_view bind_host,
@@ -324,10 +373,9 @@ bool VerifyBearerToken(std::string_view auth_header,
   if (!alt_token_header.empty() && ConstantTimeEquals(alt_token_header, expected_token)) {
     return true;
   }
-  constexpr std::string_view kBearer = "Bearer ";
-  if (auth_header.size() > kBearer.size() &&
-      auth_header.substr(0, kBearer.size()) == kBearer) {
-    return ConstantTimeEquals(auth_header.substr(kBearer.size()), expected_token);
+  constexpr std::size_t kBearerLen = 7U;
+  if (HasBearerPrefixIgnoreCase(auth_header)) {
+    return ConstantTimeEquals(auth_header.substr(kBearerLen), expected_token);
   }
   return false;
 }

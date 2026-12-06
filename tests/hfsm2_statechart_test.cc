@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 
 #define EXPECT_TRUE(cond)                                                              \
   do {                                                                                 \
@@ -146,6 +147,30 @@ int main() {
     EXPECT_TRUE(eff.has_value());
     EXPECT_TRUE(eff->key == "env_internal_condensation_risk");
     EXPECT_TRUE(!eff->bypassable);
+
+    // Claude P0-2: NaN env/gas telemetry fails closed as non-bypassable hazards, and blanket
+    // "staleness" bypass never suppresses safety-critical required_env_internal_stale.
+    StationSnapshot nan_snap{};
+    nan_snap.env_internal.configured = true;
+    nan_snap.env_internal.fresh = true;
+    nan_snap.env_internal.value.temperature_c = std::numeric_limits<double>::quiet_NaN();
+    const auto nan_a = SafetySupervisorService::AssessHazards(nan_snap);
+    const auto nan_eff =
+        SafetySupervisorService::SelectEffectiveHazard(nan_a, /*bypass_active=*/true, {"staleness"});
+    EXPECT_TRUE(nan_eff.has_value());
+    EXPECT_TRUE(nan_eff->key == "env_internal_sensor_nan");
+    EXPECT_TRUE(!nan_eff->bypassable);
+
+    StationSnapshot stale_env{};
+    stale_env.env_internal.configured = true;
+    stale_env.env_internal.required = true;
+    stale_env.env_internal.fresh = false;
+    stale_env.env_internal.stale_reason = "timeout";
+    const auto se_a = SafetySupervisorService::AssessHazards(stale_env);
+    const auto se_eff =
+        SafetySupervisorService::SelectEffectiveHazard(se_a, /*bypass_active=*/true, {"staleness"});
+    EXPECT_TRUE(se_eff.has_value());
+    EXPECT_TRUE(se_eff->key == "required_env_internal_stale");
   }
 
   // Standalone FeedbackController Poisson sigma-scaling test (P2-3):

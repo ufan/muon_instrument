@@ -236,9 +236,10 @@ bool HvController::SetChannel(std::string_view channel_id,
         return false;
       }
       if (update.setpoint_v.has_value()) {
-        if (*update.setpoint_v < 0.0 || !std::isfinite(*update.setpoint_v)) {
+        if (!std::isfinite(*update.setpoint_v) || *update.setpoint_v < 0.0 ||
+            *update.setpoint_v > 2500.0) {
           error_code = "INVALID_SETPOINT";
-          error_msg = "setpoint_v must be >= 0";
+          error_msg = "setpoint_v must be finite and in [0, 2500] V";
           return false;
         }
         if (local_env_interlocked_ && *update.setpoint_v > 0.0) {
@@ -247,28 +248,35 @@ bool HvController::SetChannel(std::string_view channel_id,
                       "); clear_trip required after environment returns to safe range";
           return false;
         }
+        if (emergency_cut_latched_ && *update.setpoint_v > 0.0) {
+          error_code = "HV_EMERGENCY_CUT_LATCHED";
+          error_msg = "HV emergency cut is latched; clear_trip required before energizing";
+          return false;
+        }
         ch.setpoint_v = *update.setpoint_v;
       }
       if (update.ramp_up_v_per_s.has_value()) {
-        if (*update.ramp_up_v_per_s < 0.1) {
+        if (!std::isfinite(*update.ramp_up_v_per_s) || *update.ramp_up_v_per_s < 0.1 ||
+            *update.ramp_up_v_per_s > 500.0) {
           error_code = "INVALID_RAMP_RATE";
-          error_msg = "ramp_up_v_per_s must be >= 0.1";
+          error_msg = "ramp_up_v_per_s must be finite and in [0.1, 500]";
           return false;
         }
         ch.ramp_up_v_per_s = *update.ramp_up_v_per_s;
       }
       if (update.ramp_down_v_per_s.has_value()) {
-        if (*update.ramp_down_v_per_s < 0.1) {
+        if (!std::isfinite(*update.ramp_down_v_per_s) || *update.ramp_down_v_per_s < 0.1 ||
+            *update.ramp_down_v_per_s > 1000.0) {
           error_code = "INVALID_RAMP_RATE";
-          error_msg = "ramp_down_v_per_s must be >= 0.1";
+          error_msg = "ramp_down_v_per_s must be finite and in [0.1, 1000]";
           return false;
         }
         ch.ramp_down_v_per_s = *update.ramp_down_v_per_s;
       }
       if (update.current_limit_na.has_value()) {
-        if (*update.current_limit_na < 0.0) {
+        if (!std::isfinite(*update.current_limit_na) || *update.current_limit_na < 0.0) {
           error_code = "INVALID_CURRENT_LIMIT";
-          error_msg = "current_limit_na must be >= 0";
+          error_msg = "current_limit_na must be finite and >= 0";
           return false;
         }
         ch.current_limit_na = *update.current_limit_na;
@@ -276,7 +284,6 @@ bool HvController::SetChannel(std::string_view channel_id,
       if (update.current_limit_enabled.has_value()) {
         ch.current_limit_enabled = *update.current_limit_enabled;
       }
-      emergency_cut_latched_ = false;
       RecomputeHealthAndState(i);
       return true;
     }
@@ -314,8 +321,8 @@ bool HvController::ClearTrip(std::string_view channel_id_or_all,
     }
     local_env_interlocked_ = false;
     local_env_interlock_reason_.clear();
-    emergency_cut_latched_ = false;
   }
+  emergency_cut_latched_ = false;
   alarms_.clear();
   health_ = DomainHealth::kOk;
   for (const auto& ch : channels_) {
@@ -400,19 +407,27 @@ HvPlantOutputs HvController::Step(double dt_s, const HvPlantInputs* plant_in) {
   // Domain-local autonomous condensation/overtemperature interlock (P0-4 / future MCU firmware).
   if (plant_in != nullptr && plant_in->has_local_env) {
     const double t_c = plant_in->local_temp_c;
-    const double rh = std::clamp(plant_in->local_humidity_rh, 0.0, 100.0);
-    const double dew_c = EnvController::ComputeMagnusDewpointC(t_c, rh);
-    const double margin_c = t_c - dew_c;
-
+    const double raw_rh = plant_in->local_humidity_rh;
     std::string env_reason;
     bool extreme_cut = false;
-    if (t_c >= local_extreme_overtemp_c_) {
-      env_reason = "local_extreme_overtemp";
-      extreme_cut = true;
-    } else if (t_c >= local_overtemp_c_) {
-      env_reason = "local_overtemp";
-    } else if (rh >= local_max_rh_ || margin_c < local_min_dewpoint_margin_c_) {
-      env_reason = "local_condensation_risk";
+    double rh = 0.0;
+    double margin_c = 0.0;
+    if (!std::isfinite(t_c) || !std::isfinite(raw_rh)) {
+      env_reason = "local_env_sensor_nan";
+    } else {
+      rh = std::clamp(raw_rh, 0.0, 100.0);
+      const double dew_c = EnvController::ComputeMagnusDewpointC(t_c, rh);
+      margin_c = t_c - dew_c;
+      if (!std::isfinite(dew_c) || !std::isfinite(margin_c)) {
+        env_reason = "local_env_sensor_nan";
+      } else if (t_c >= local_extreme_overtemp_c_) {
+        env_reason = "local_extreme_overtemp";
+        extreme_cut = true;
+      } else if (t_c >= local_overtemp_c_) {
+        env_reason = "local_overtemp";
+      } else if (rh >= local_max_rh_ || margin_c < local_min_dewpoint_margin_c_) {
+        env_reason = "local_condensation_risk";
+      }
     }
 
     local_env_fault_active_ = !env_reason.empty();

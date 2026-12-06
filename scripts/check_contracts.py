@@ -51,6 +51,7 @@ def main() -> int:
             "CREATE TABLE IF NOT EXISTS conditions_iov",
             "idx_conditions_iov_lookup_v2",
             "trg_conditions_iov_no_update",
+            "trg_conditions_iov_no_delete",
         ):
             if token not in bridge_src:
                 print(f"FAIL: conditions_bridge.cc missing canonical DDL token '{token}'", file=sys.stderr)

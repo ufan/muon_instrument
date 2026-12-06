@@ -56,12 +56,21 @@ void EncodeFloatAbcd(float value, std::uint16_t& hi_out, std::uint16_t& lo_out) 
   lo_out = static_cast<std::uint16_t>(bits & 0xFFFFU);
 }
 
-float DecodeFloatAbcd(std::uint16_t hi, std::uint16_t lo) noexcept {
+bool TryDecodeFloatAbcd(std::uint16_t hi, std::uint16_t lo, float& out) noexcept {
   const std::uint32_t bits =
       (static_cast<std::uint32_t>(hi) << 16U) | static_cast<std::uint32_t>(lo);
   float val = 0.0F;
   std::memcpy(&val, &bits, sizeof(val));
-  return std::isfinite(val) ? val : 0.0F;
+  if (!std::isfinite(val)) {
+    return false;
+  }
+  out = val;
+  return true;
+}
+
+float DecodeFloatAbcd(std::uint16_t hi, std::uint16_t lo) noexcept {
+  float val = 0.0F;
+  return TryDecodeFloatAbcd(hi, lo, val) ? val : 0.0F;
 }
 
 std::shared_ptr<hal::IModbusClient> MakeClientForDeviceBinding(
@@ -183,7 +192,13 @@ bool Gen1HvModbusAdapter::ApplyOutputs(const HvPlantOutputs& outputs, std::strin
     if (!changed) continue;
 
     const auto base_addr = static_cast<std::uint16_t>(40U * (ch + 1U));
-    std::vector<std::uint16_t> block(14U, 0U);
+    // Read-modify-write so unknown vendor limit/protection registers are never clobbered with 0.
+    std::vector<std::uint16_t> block;
+    std::string rmw_err;
+    if (!client_->ReadHoldingRegisters(unit_id_, base_addr, 14U, block, rmw_err) ||
+        block.size() != 14U) {
+      block.assign(14U, 0U);
+    }
     block[0] = 1U;
     block[1] = outputs.power_enable[ch] ? 1U : 0U;
     block[2] = ClampU16(outputs.setpoint_v[ch] * 10.0);
@@ -257,8 +272,17 @@ bool Gen1GasModbusAdapter::PollInputs(GasPlantInputs& out, std::string& err) {
   out.flow_sum_sccm =
       static_cast<double>(CombineInt32Be(mfc_ctrl[3], mfc_ctrl[2])) / 50.0;
 
-  const float ai1_ua = DecodeFloatAbcd(io_ai[0], io_ai[1]);
-  const float ai2_ua = DecodeFloatAbcd(io_ai[2], io_ai[3]);
+  float ai1_ua = 0.0F;
+  float ai2_ua = 0.0F;
+  if (!TryDecodeFloatAbcd(io_ai[0], io_ai[1], ai1_ua) ||
+      !TryDecodeFloatAbcd(io_ai[2], io_ai[3], ai2_ua)) {
+    err = "non-finite IEEE-754 float in USR-IO analog input registers";
+    return false;
+  }
+  if (ai2_ua < 3500.0F) {
+    err = "gas pressure 4-20mA sensor loop fault (current < 3.5 mA)";
+    return false;
+  }
   out.flow_out_sccm =
       (ai1_ua >= 3130.0F) ? ((static_cast<double>(ai1_ua) / 1000.0 - 3.125) * 8.0) : 0.0;
   out.box_pressure_kpa =
@@ -346,8 +370,15 @@ bool Gen1EnvModbusAdapter::PollInputs(EnvPlantInputs& out, std::string& err) {
     if (!client_->ReadHoldingRegisters(unit_id_, 100U, 4U, regs, err)) {
       return false;
     }
-    out.temperature_c = static_cast<double>(DecodeFloatAbcd(regs[0], regs[1]));
-    out.humidity_rh = static_cast<double>(DecodeFloatAbcd(regs[2], regs[3]));
+    float t_f = 0.0F;
+    float rh_f = 0.0F;
+    if (!TryDecodeFloatAbcd(regs[0], regs[1], t_f) ||
+        !TryDecodeFloatAbcd(regs[2], regs[3], rh_f)) {
+      err = "non-finite IEEE-754 float in gen1_env_float100 registers";
+      return false;
+    }
+    out.temperature_c = static_cast<double>(t_f);
+    out.humidity_rh = static_cast<double>(rh_f);
     return true;
   }
 

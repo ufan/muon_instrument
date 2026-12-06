@@ -50,7 +50,7 @@ int SetJsonResponse(HttpResponse* resp,
                     const Json& body) {
   // Mandatory libhv guardrail: ALWAYS use SetHeader("Content-Type", ...).
   resp->SetHeader("Content-Type", media_type);
-  resp->SetBody(body.dump());
+  resp->SetBody(body.dump(-1, ' ', false, Json::error_handler_t::replace));
   return status_code;
 }
 

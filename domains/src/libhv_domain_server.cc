@@ -107,7 +107,7 @@ int SetJsonResponse(HttpResponse* resp,
                     const Json& body) {
   // Mandatory libhv guardrail: ALWAYS use SetHeader("Content-Type", ...).
   resp->SetHeader("Content-Type", media_type);
-  resp->SetBody(body.dump());
+  resp->SetBody(body.dump(-1, ' ', false, Json::error_handler_t::replace));
   return status_code;
 }
 
@@ -313,6 +313,35 @@ class LibhvDomainServer final : public IDomainServer {
         } else if (trace_frame.has_value()) {
           pin = MakeHvInputsFromTrace(*trace_frame);
           have_in = true;
+        }
+        // Live HV autonomous local environmental interlock feed (Claude P0-2):
+        // prefer direct local env Modbus read when bound from device_map, else optional HTTP URL.
+        if (!pin.has_local_env && adapters_.hv_local_env_modbus) {
+          EnvPlantInputs env_in{};
+          std::string env_err;
+          if (adapters_.hv_local_env_modbus->PollInputs(env_in, env_err)) {
+            pin.has_local_env = true;
+            pin.local_temp_c = env_in.temperature_c;
+            pin.local_humidity_rh = env_in.humidity_rh;
+            have_in = true;
+          }
+        } else if (!pin.has_local_env && !cfg_.local_env_url.empty()) {
+          const auto er = muon::instrument::HttpRequestSync(
+              cfg_.local_env_url, "GET", "/api/v1/domain/status", "", {}, 200, 300,
+              cfg_.auth_token, "muon_domaind:hv");
+          if (er.error.empty() && er.status_code >= 200 && er.status_code < 300) {
+            try {
+              const Json ej = Json::parse(er.body);
+              if (ej.contains("temperature_c") && ej["temperature_c"].is_number() &&
+                  ej.contains("humidity_rh") && ej["humidity_rh"].is_number()) {
+                pin.has_local_env = true;
+                pin.local_temp_c = ej["temperature_c"].get<double>();
+                pin.local_humidity_rh = ej["humidity_rh"].get<double>();
+                have_in = true;
+              }
+            } catch (...) {
+            }
+          }
         }
         const HvPlantOutputs pout = hv_->Step(dt_s, have_in ? &pin : nullptr);
         if (adapters_.hv_modbus && !adapters_.hv_modbus->ApplyOutputs(pout, error_out)) {
@@ -684,19 +713,25 @@ class LibhvDomainServer final : public IDomainServer {
 
     const std::string lid = ExtractRequestLeaseId(req, body);
     LeaseResult res{};
-    if (action == "acquire") {
-      const std::string owner = body.value("owner", std::string{"anonymous"});
-      const double ttl_s = body.value("ttl_seconds", 60.0);
-      res = lease_mgr_.Acquire(owner, ttl_s, lid);
-    } else if (action == "renew") {
-      const double ttl_s = body.value("ttl_seconds", 60.0);
-      res = lease_mgr_.Renew(lid, ttl_s);
-    } else if (action == "release") {
-      res = lease_mgr_.Release(lid);
-    } else {
+    try {
+      if (action == "acquire") {
+        const std::string owner = body.value("owner", std::string{"anonymous"});
+        const double ttl_s = body.value("ttl_seconds", 60.0);
+        res = lease_mgr_.Acquire(owner, ttl_s, lid);
+      } else if (action == "renew") {
+        const double ttl_s = body.value("ttl_seconds", 60.0);
+        res = lease_mgr_.Renew(lid, ttl_s);
+      } else if (action == "release") {
+        res = lease_mgr_.Release(lid);
+      } else {
+        return SetProblemResponse(resp, 400, "https://muon.local/problems/bad-request",
+                                  "Invalid lease action", "Unsupported action: " + action,
+                                  instance_path, "INVALID_LEASE_ACTION");
+      }
+    } catch (const std::exception& e) {
       return SetProblemResponse(resp, 400, "https://muon.local/problems/bad-request",
-                                "Invalid lease action", "Unsupported action: " + action,
-                                instance_path, "INVALID_LEASE_ACTION");
+                                "Invalid lease parameters", e.what(), instance_path,
+                                "INVALID_PARAMETERS");
     }
 
     if (!res.ok) {
@@ -934,56 +969,63 @@ class LibhvDomainServer final : public IDomainServer {
         std::string err_code;
         std::string err_msg;
 
-        if (kind_ == HostedDomainKind::kLv && cmd == "set_rail") {
-          const std::string rail_id = params.value("rail_id", std::string{});
-          const bool enabled = params.value("enabled", true);
-          ok = lv_->SetRail(rail_id, enabled, err_code, err_msg);
-        } else if (kind_ == HostedDomainKind::kHv && cmd == "set_channel") {
-          const std::string ch_id = params.value("channel_id", std::string{});
-          HvChannelConfigUpdate upd{};
-          if (params.contains("setpoint_v")) upd.setpoint_v = params["setpoint_v"].get<double>();
-          if (params.contains("ramp_up_v_per_s")) {
-            upd.ramp_up_v_per_s = params["ramp_up_v_per_s"].get<double>();
+        try {
+          if (kind_ == HostedDomainKind::kLv && cmd == "set_rail") {
+            const std::string rail_id = params.value("rail_id", std::string{});
+            const bool enabled = params.value("enabled", true);
+            ok = lv_->SetRail(rail_id, enabled, err_code, err_msg);
+          } else if (kind_ == HostedDomainKind::kHv && cmd == "set_channel") {
+            const std::string ch_id = params.value("channel_id", std::string{});
+            HvChannelConfigUpdate upd{};
+            if (params.contains("setpoint_v")) upd.setpoint_v = params["setpoint_v"].get<double>();
+            if (params.contains("ramp_up_v_per_s")) {
+              upd.ramp_up_v_per_s = params["ramp_up_v_per_s"].get<double>();
+            }
+            if (params.contains("ramp_down_v_per_s")) {
+              upd.ramp_down_v_per_s = params["ramp_down_v_per_s"].get<double>();
+            }
+            if (params.contains("current_limit_na")) {
+              upd.current_limit_na = params["current_limit_na"].get<double>();
+            }
+            if (params.contains("current_limit_enabled")) {
+              upd.current_limit_enabled = params["current_limit_enabled"].get<bool>();
+            }
+            ok = hv_->SetChannel(ch_id, upd, err_code, err_msg);
+          } else if (kind_ == HostedDomainKind::kHv && cmd == "clear_trip") {
+            const std::string ch_id = params.value("channel_id", std::string{"all"});
+            ok = hv_->ClearTrip(ch_id, err_code, err_msg);
+          } else if (kind_ == HostedDomainKind::kGas && cmd == "set_mode") {
+            const std::string mode = params.value("mode", std::string{});
+            std::optional<double> on_m;
+            std::optional<double> off_m;
+            if (params.contains("cycle_on_minutes")) {
+              on_m = params["cycle_on_minutes"].get<double>();
+            }
+            if (params.contains("cycle_off_minutes")) {
+              off_m = params["cycle_off_minutes"].get<double>();
+            }
+            ok = gas_->SetMode(mode, on_m, off_m, err_code, err_msg);
+          } else if (kind_ == HostedDomainKind::kGas && cmd == "set_flow") {
+            const double flow = params.value("flow_set_sccm", -1.0);
+            ok = gas_->SetFlow(flow, err_code, err_msg);
+          } else if (kind_ == HostedDomainKind::kPose && cmd == "tare") {
+            ok = pose_->Tare(bypass_.IsActive(), err_code, err_msg);
+            if (!ok && err_code == "MAINTENANCE_BYPASS_REQUIRED") {
+              reject_http_code = 409;
+            }
+          } else if (kind_ == HostedDomainKind::kVibration && cmd == "ack_shock") {
+            vib_->AckShock();
+            ok = true;
+          } else {
+            reject_http_code = 400;
+            err_code = "UNSUPPORTED_COMMAND";
+            err_msg = "command '" + cmd + "' not supported on domain '" + cfg_.domain_instance + "'";
           }
-          if (params.contains("ramp_down_v_per_s")) {
-            upd.ramp_down_v_per_s = params["ramp_down_v_per_s"].get<double>();
-          }
-          if (params.contains("current_limit_na")) {
-            upd.current_limit_na = params["current_limit_na"].get<double>();
-          }
-          if (params.contains("current_limit_enabled")) {
-            upd.current_limit_enabled = params["current_limit_enabled"].get<bool>();
-          }
-          ok = hv_->SetChannel(ch_id, upd, err_code, err_msg);
-        } else if (kind_ == HostedDomainKind::kHv && cmd == "clear_trip") {
-          const std::string ch_id = params.value("channel_id", std::string{"all"});
-          ok = hv_->ClearTrip(ch_id, err_code, err_msg);
-        } else if (kind_ == HostedDomainKind::kGas && cmd == "set_mode") {
-          const std::string mode = params.value("mode", std::string{});
-          std::optional<double> on_m;
-          std::optional<double> off_m;
-          if (params.contains("cycle_on_minutes")) {
-            on_m = params["cycle_on_minutes"].get<double>();
-          }
-          if (params.contains("cycle_off_minutes")) {
-            off_m = params["cycle_off_minutes"].get<double>();
-          }
-          ok = gas_->SetMode(mode, on_m, off_m, err_code, err_msg);
-        } else if (kind_ == HostedDomainKind::kGas && cmd == "set_flow") {
-          const double flow = params.value("flow_set_sccm", -1.0);
-          ok = gas_->SetFlow(flow, err_code, err_msg);
-        } else if (kind_ == HostedDomainKind::kPose && cmd == "tare") {
-          ok = pose_->Tare(bypass_.IsActive(), err_code, err_msg);
-          if (!ok && err_code == "MAINTENANCE_BYPASS_REQUIRED") {
-            reject_http_code = 409;
-          }
-        } else if (kind_ == HostedDomainKind::kVibration && cmd == "ack_shock") {
-          vib_->AckShock();
-          ok = true;
-        } else {
+        } catch (const std::exception& e) {
           reject_http_code = 400;
-          err_code = "UNSUPPORTED_COMMAND";
-          err_msg = "command '" + cmd + "' not supported on domain '" + cfg_.domain_instance + "'";
+          err_code = "INVALID_PARAMETERS";
+          err_msg = e.what();
+          ok = false;
         }
 
         if (!ok) {
@@ -1130,8 +1172,16 @@ DomainAdaptersBinding BuildModbusAdaptersFromDeviceMap(
     auto cli = MakeClientForDeviceBinding(map, devs.front(), std::move(sim_bus));
     out.lv_modbus = std::make_shared<Gen1LvModbusAdapter>(std::move(cli), devs.front().unit_id);
   } else if (domain_instance == "hv") {
-    auto cli = MakeClientForDeviceBinding(map, devs.front(), std::move(sim_bus));
+    auto cli = MakeClientForDeviceBinding(map, devs.front(), sim_bus);
     out.hv_modbus = std::make_shared<Gen1HvModbusAdapter>(std::move(cli), devs.front().unit_id);
+    // Wire direct local env/internal Modbus read when configured so HV autonomous local
+    // condensation/overtemperature interlock runs on live hardware (Claude P0-2).
+    const auto env_devs = map.DevicesForDomain("env/internal");
+    if (!env_devs.empty()) {
+      auto env_cli = MakeClientForDeviceBinding(map, env_devs.front(), std::move(sim_bus));
+      out.hv_local_env_modbus = std::make_shared<Gen1EnvModbusAdapter>(
+          std::move(env_cli), env_devs.front().unit_id, env_devs.front().driver_model);
+    }
   } else if (domain_instance == "gas") {
     const hal::DeviceBinding* mfc_b = nullptr;
     const hal::DeviceBinding* io_b = nullptr;

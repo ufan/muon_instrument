@@ -34,11 +34,15 @@ struct DomainServerConfig {
   // Optional Bearer / X-Muon-Auth-Token required for all mutating POST routes (P1-8).
   // Mandatory when bind_host is non-loopback.
   std::string auth_token{};
+  // Optional env/internal domain service URL for HV autonomous local environmental interlock
+  // when HV does not have a direct local env Modbus binding (Claude P0-2).
+  std::string local_env_url{};
 };
 
 struct DomainAdaptersBinding {
   std::shared_ptr<Gen1LvModbusAdapter> lv_modbus;
   std::shared_ptr<Gen1HvModbusAdapter> hv_modbus;
+  std::shared_ptr<Gen1EnvModbusAdapter> hv_local_env_modbus;
   std::shared_ptr<Gen1GasModbusAdapter> gas_modbus;
   std::shared_ptr<Gen1EnvModbusAdapter> env_modbus;
   std::shared_ptr<Gen1VibrationModbusAdapter> vib_modbus;

@@ -29,7 +29,7 @@ void PrintUsage(const char* argv0) {
       << "         [--host <127.0.0.1>] [--port <0>] [--device-map <device_map.toml>]\n"
       << "         [--replay-csv <trace.csv>] [--speedup <60.0>] [--tick-ms <200>]\n"
       << "         [--replay-clock <recorded|rebased>] [--replay-rebase-origin-ns <ns>]\n"
-      << "         [--velocity-scale <0.01>] [--auth-token <token>] [--no-lease]\n";
+      << "         [--velocity-scale <0.01>] [--auth-token <token>] [--local-env-url <url>] [--no-lease]\n";
 }
 
 }  // namespace
@@ -80,6 +80,8 @@ int main(int argc, char** argv) {
       cfg.background_tick_ms = std::stoi(argv[++i]);
     } else if (arg == "--auth-token" && i + 1 < argc) {
       cfg.auth_token = argv[++i];
+    } else if (arg == "--local-env-url" && i + 1 < argc) {
+      cfg.local_env_url = argv[++i];
     } else if (arg == "--no-lease") {
       cfg.require_lease_for_commands = false;
     } else if (arg == "--help" || arg == "-h") {

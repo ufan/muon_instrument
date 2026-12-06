@@ -49,7 +49,7 @@ int SetJsonResponse(HttpResponse* resp,
                     const Json& body) {
   // Mandatory Stage-2 libhv guardrail: ALWAYS use SetHeader("Content-Type", ...).
   resp->SetHeader("Content-Type", media_type);
-  resp->SetBody(body.dump());
+  resp->SetBody(body.dump(-1, ' ', false, Json::error_handler_t::replace));
   return status_code;
 }
 
@@ -307,8 +307,23 @@ class LibhvInstrumentServer final : public IInstrumentServer {
       SafetyBypassRequest breq{};
       try {
         const Json body = Json::parse(req->body);
-        const int ttl = body.value("ttl_seconds", 0);
-        breq.ttl_seconds = (ttl > 0) ? static_cast<std::uint32_t>(ttl) : 0U;
+        std::int64_t ttl64 = 0;
+        if (body.contains("ttl_seconds")) {
+          if (!body["ttl_seconds"].is_number_integer()) {
+            return SetProblemResponse(resp, 400, "https://muon.local/problems/bad-request",
+                                      "Invalid ttl_seconds",
+                                      "ttl_seconds must be an integer in [0, 86400]",
+                                      "/api/v1/instrument/safety/bypass", "INVALID_TTL");
+          }
+          ttl64 = body["ttl_seconds"].get<std::int64_t>();
+          if (ttl64 > 86400) {
+            return SetProblemResponse(resp, 400, "https://muon.local/problems/bad-request",
+                                      "Invalid ttl_seconds",
+                                      "maintenance_bypass ttl_seconds must be <= 86400.",
+                                      "/api/v1/instrument/safety/bypass", "TTL_TOO_LARGE");
+          }
+        }
+        breq.ttl_seconds = (ttl64 > 0) ? static_cast<std::uint32_t>(ttl64) : 0U;
         breq.reason = body.value("reason", std::string{});
         breq.operator_id = body.value("operator_id", std::string{});
         if (body.contains("scope")) {

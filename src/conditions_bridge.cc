@@ -159,12 +159,26 @@ bool AtomicWriteBlob(const std::string& kind_dir,
     ptr += n;
     rem -= static_cast<std::size_t>(n);
   }
-  (void)::fdatasync(fd);
-  ::close(fd);
+  if (::fdatasync(fd) != 0) {
+    err = "fdatasync(" + tmp_path + ") failed: " + std::strerror(errno);
+    ::close(fd);
+    ::unlink(tmp_path.c_str());
+    return false;
+  }
+  if (::close(fd) != 0) {
+    err = "close(" + tmp_path + ") failed: " + std::strerror(errno);
+    ::unlink(tmp_path.c_str());
+    return false;
+  }
   if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
     err = "rename(" + tmp_path + " -> " + final_path + ") failed: " + std::strerror(errno);
     ::unlink(tmp_path.c_str());
     return false;
+  }
+  const int dir_fd = ::open(kind_dir.c_str(), O_RDONLY | O_DIRECTORY);
+  if (dir_fd >= 0) {
+    (void)::fsync(dir_fd);
+    ::close(dir_fd);
   }
   return true;
 }
@@ -380,7 +394,12 @@ struct ConditionsBridge::Impl {
       return false;
     }
 
-    return ExecSql(db, "COMMIT;", err);
+    if (!ExecSql(db, "COMMIT;", err)) {
+      std::string dummy;
+      (void)ExecSql(db, "ROLLBACK;", dummy);
+      return false;
+    }
+    return true;
   }
 };
 
@@ -443,6 +462,11 @@ bool ConditionsBridge::Open(const std::string& store_dir, std::string& error_out
       ON conditions_iov(subsystem, tag, revision DESC, valid_from_ns DESC, id DESC);
     CREATE TRIGGER IF NOT EXISTS trg_conditions_iov_no_update
       BEFORE UPDATE ON conditions_iov
+      BEGIN
+        SELECT RAISE(ABORT, 'conditions_iov is append-only');
+      END;
+    CREATE TRIGGER IF NOT EXISTS trg_conditions_iov_no_delete
+      BEFORE DELETE ON conditions_iov
       BEGIN
         SELECT RAISE(ABORT, 'conditions_iov is append-only');
       END;

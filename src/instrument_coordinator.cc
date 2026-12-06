@@ -1,8 +1,10 @@
 #include "muon/instrument/instrument_coordinator.hh"
 
+#include <dirent.h>
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <cstring>
 #include <future>
 #include <sstream>
 #include <utility>
@@ -44,6 +46,23 @@ bool EnsureDir(const std::string& dir) {
   return ::stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+std::uint64_t ScanMaxCycleSeqInDir(const std::string& work_dir) noexcept {
+  std::uint64_t max_seq = 0U;
+  DIR* d = ::opendir(work_dir.c_str());
+  if (d == nullptr) return 0U;
+  struct dirent* ent = nullptr;
+  while ((ent = ::readdir(d)) != nullptr) {
+    if (std::strncmp(ent->d_name, "cycle_", 6) != 0) continue;
+    char* end = nullptr;
+    const unsigned long long val = std::strtoull(ent->d_name + 6, &end, 10);
+    if (end != ent->d_name + 6 && *end == '\0') {
+      max_seq = std::max(max_seq, static_cast<std::uint64_t>(val));
+    }
+  }
+  ::closedir(d);
+  return max_seq;
+}
+
 std::string JoinStrings(const std::vector<std::string>& v, const char* sep) {
   std::string out;
   for (const auto& x : v) {
@@ -79,6 +98,7 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
       feedback_(config_.feedback_control, config_.rate_bands),
       extrinsics_synth_(options_.topology.site) {
   EnsureDir(options_.work_dir);
+  cycle_seq_ = ScanMaxCycleSeqInDir(options_.work_dir);
   if (!options_.conditions_db_dir.empty()) {
     std::string cb_err;
     if (conditions_bridge_.Open(options_.conditions_db_dir, cb_err)) {
@@ -89,6 +109,7 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
           restored.has_value() && restored->threshold_epoch_id > 0U &&
           !restored->lkg_threshold_file.empty()) {
         threshold_epoch_id_ = restored->threshold_epoch_id;
+        cycle_seq_ = std::max(cycle_seq_, threshold_epoch_id_);
         lkg_threshold_file_ = restored->lkg_threshold_file;
         lkg_threshold_sha256_ = restored->lkg_threshold_sha256;
         active_threshold_file_ = restored->active_threshold_file.empty()
@@ -122,12 +143,19 @@ InstrumentCoordinator::~InstrumentCoordinator() {
   if (poller_) {
     poller_->Stop();
   }
+  JoinCalibWorker();
   try {
     tick_timer_.cancel();
     lease_timer_.cancel();
     manual_revert_timer_.cancel();
     bypass_timer_.cancel();
   } catch (...) {
+  }
+}
+
+void InstrumentCoordinator::JoinCalibWorker() {
+  if (calib_worker_.joinable() && calib_worker_.get_id() != std::this_thread::get_id()) {
+    calib_worker_.join();
   }
 }
 
@@ -141,14 +169,14 @@ InstrumentStatusSnapshot InstrumentCoordinator::SnapshotStatus() const {
   const auto now = std::chrono::steady_clock::now();
   if (snap.manual_auto_revert_armed) {
     snap.manual_auto_revert_remaining_s =
-        (manual_revert_deadline_ > now)
-            ? std::chrono::duration<double>(manual_revert_deadline_ - now).count()
+        (snapshot_manual_revert_deadline_ > now)
+            ? std::chrono::duration<double>(snapshot_manual_revert_deadline_ - now).count()
             : 0.0;
   }
   if (snap.maintenance_bypass_active) {
     snap.maintenance_bypass_remaining_s =
-        (bypass_deadline_ > now)
-            ? std::chrono::duration<double>(bypass_deadline_ - now).count()
+        (snapshot_bypass_deadline_ > now)
+            ? std::chrono::duration<double>(snapshot_bypass_deadline_ - now).count()
             : 0.0;
   }
   return snap;
@@ -478,6 +506,8 @@ void InstrumentCoordinator::Shutdown() {
   auto fut = prom.get_future();
   asio::post(strand_, [this, &prom]() {
     shutting_down_ = true;
+    ++calib_job_gen_;
+    calib_job_inflight_ = false;
     CancelManualAutoRevert();
     CancelMaintenanceBypass();
     tick_timer_.cancel();
@@ -491,6 +521,8 @@ void InstrumentCoordinator::Shutdown() {
     prom.set_value();
   });
   fut.get();
+  // Join any in-flight off-strand calibration worker outside the strand (no deadlock).
+  JoinCalibWorker();
 }
 
 void InstrumentCoordinator::ScheduleTick(std::chrono::milliseconds delay) {
@@ -685,12 +717,11 @@ void InstrumentCoordinator::TriggerSafetyPreemption(const std::string& reason,
 
   const auto rec =
       fsm_.Handle(hard_shutdown ? CampaignEvent::kSafetyShutdown : CampaignEvent::kSafetyInterlock);
-  HandleTeardownFromTransition(rec);
 
+  // ALWAYS dispatch downward HV/LV safety cutoffs FIRST (non-blocking via poller command queue)
+  // before any DAQ HTTP teardown so a slow/hung muon_daqd can NEVER delay HV safing!
   if (!already_tripped) {
     ++safety_preemptions_executed_;
-    // Downward lease-exempt safety verbs run on the poller's command worker so a slow or hung
-    // domain endpoint can never block the strand (works in ManualHold and Idle too).
     auto* hv = domains_.hv.get();
     auto* lv = domains_.lv.get();
     DispatchDomainCommand([hv, lv, reason, hard_shutdown]() {
@@ -705,7 +736,14 @@ void InstrumentCoordinator::TriggerSafetyPreemption(const std::string& reason,
         (void)lv->SafeStandby(reason);
       }
     });
-    StopDaqIfRunning();
+  }
+
+  HandleTeardownFromTransition(rec);
+
+  if (!already_tripped) {
+    if (rec.active_exits_triggered == 0U) {
+      StopDaqIfRunning();
+    }
     EmitEvent("muon.instrument.safety_preempted",
               "critical",
               "SafetySupervisor preempted station (" + reason + ")",
@@ -891,7 +929,9 @@ void InstrumentCoordinator::RefreshSnapshotLocked() {
   snapshot_.lease_held = lease_held_;
   snapshot_.lease_id = lease_id_;
   snapshot_.manual_auto_revert_armed = manual_auto_revert_armed_;
+  snapshot_manual_revert_deadline_ = manual_revert_deadline_;
   snapshot_.maintenance_bypass_active = maintenance_bypass_active_;
+  snapshot_bypass_deadline_ = bypass_deadline_;
   snapshot_.maintenance_bypass_reason = maintenance_bypass_reason_;
   snapshot_.maintenance_bypass_operator_id = maintenance_bypass_operator_id_;
   snapshot_.maintenance_bypass_scope = maintenance_bypass_scope_;

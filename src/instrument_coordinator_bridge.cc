@@ -192,6 +192,8 @@ void InstrumentCoordinator::PersistThresholdEpochState() {
 
 void InstrumentCoordinator::HandleTeardownFromTransition(const StateTransitionRecord& rec) {
   if (rec.active_exits_triggered > 0U) {
+    ++calib_job_gen_;
+    calib_job_inflight_ = false;
     calib_capture_running_ = false;
     canary_running_ = false;
     StopDaqIfRunning();

@@ -1308,6 +1308,15 @@ void RunInstrumentServerAuthTest() {
   EXPECT_TRUE(!bad_srv->Start(err));
   EXPECT_TRUE(err.find("auth_token") != std::string::npos);
 
+  // Empty bind_host resolves to INADDR_ANY in libhv and must also be refused without auth_token.
+  InstrumentServerConfig empty_cfg{};
+  empty_cfg.bind_host = "";
+  empty_cfg.bind_port = 0U;
+  auto empty_srv = MakeLibhvInstrumentServer(empty_cfg, InstrumentServerCallbacks{});
+  err.clear();
+  EXPECT_TRUE(!empty_srv->Start(err));
+  EXPECT_TRUE(err.find("auth_token") != std::string::npos);
+
   InstrumentServerConfig ok_cfg{};
   ok_cfg.bind_host = "127.0.0.1";
   ok_cfg.bind_port = 0U;

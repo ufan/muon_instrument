@@ -2,6 +2,9 @@
 #include "muon/instrument/http_client.hh"
 
 #include <sys/types.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -338,12 +341,21 @@ class HttpDqmServiceClient final : public IDqmServiceClient {
 bool RunSubprocessCaptureStdout(const std::vector<std::string>& args,
                                 int& exit_code_out,
                                 std::string& stdout_out,
-                                std::string& error_out) {
+                                std::string& error_out,
+                                int timeout_s = 120) {
   int pipefd[2];
-  if (::pipe(pipefd) != 0) {
-    error_out = "pipe() failed";
+  if (::pipe2(pipefd, O_CLOEXEC) != 0) {
+    error_out = "pipe2() failed";
     return false;
   }
+
+  // Build execvp argv BEFORE fork() so child executes strictly async-signal-safe calls only.
+  std::vector<char*> argv;
+  argv.reserve(args.size() + 1U);
+  for (const auto& a : args) {
+    argv.push_back(const_cast<char*>(a.c_str()));
+  }
+  argv.push_back(nullptr);
 
   const pid_t pid = ::fork();
   if (pid < 0) {
@@ -356,27 +368,63 @@ bool RunSubprocessCaptureStdout(const std::vector<std::string>& args,
     ::close(pipefd[0]);
     ::dup2(pipefd[1], STDOUT_FILENO);
     ::close(pipefd[1]);
-    std::vector<char*> argv;
-    argv.reserve(args.size() + 1U);
-    for (const auto& a : args) {
-      argv.push_back(const_cast<char*>(a.c_str()));
-    }
-    argv.push_back(nullptr);
     ::execvp(argv[0], argv.data());
     _exit(127);
   }
 
   ::close(pipefd[1]);
+  const int rflags = ::fcntl(pipefd[0], F_GETFL, 0);
+  if (rflags >= 0) {
+    (void)::fcntl(pipefd[0], F_SETFL, rflags | O_NONBLOCK);
+  }
+
   stdout_out.clear();
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(std::max(1, timeout_s));
+  bool timed_out = false;
   char buf[4096];
-  ssize_t n = 0;
-  while ((n = ::read(pipefd[0], buf, sizeof(buf))) > 0) {
-    stdout_out.append(buf, static_cast<std::size_t>(n));
+  while (true) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      timed_out = true;
+      break;
+    }
+    const int rem_ms = std::max(
+        1, static_cast<int>(
+               std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
+    pollfd pfd{};
+    pfd.fd = pipefd[0];
+    pfd.events = POLLIN;
+    const int pr = ::poll(&pfd, 1, rem_ms);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (pr == 0) {
+      timed_out = true;
+      break;
+    }
+    const ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+    if (n > 0) {
+      stdout_out.append(buf, static_cast<std::size_t>(n));
+    } else if (n == 0) {
+      break;
+    } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+      break;
+    }
   }
   ::close(pipefd[0]);
 
+  if (timed_out) {
+    (void)::kill(pid, SIGKILL);
+  }
   int status = 0;
   while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  if (timed_out) {
+    exit_code_out = -1;
+    error_out = "subprocess timed out after " + std::to_string(timeout_s) + "s";
+    return false;
+  }
   if (WIFEXITED(status)) {
     exit_code_out = WEXITSTATUS(status);
   } else {

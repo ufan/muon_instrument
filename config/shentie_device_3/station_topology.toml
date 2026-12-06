@@ -1,5 +1,6 @@
 # Per-machine station domain service topology for shentie-device-3 (ADR-018).
-# All 8 slow-control/sensor domains + regimed are configured as "optional".
+# Safety-critical physical domains (daq, hv, gas, env/internal) are "required" so staleness
+# or dropout triggers SafetySupervisor interlocks rather than silently running unprotected.
 
 schema_version = 1
 machine_id = "shentie-device-3"
@@ -41,15 +42,15 @@ presence = "optional"
 url = "http://127.0.0.1:18090"
 
 [domains.hv]
-presence = "optional"
+presence = "required"
 url = "http://127.0.0.1:18091"
 
 [domains.gas]
-presence = "optional"
+presence = "required"
 url = "http://127.0.0.1:18092"
 
 [domains."env/internal"]
-presence = "optional"
+presence = "required"
 url = "http://127.0.0.1:18093"
 
 [domains."env/external"]

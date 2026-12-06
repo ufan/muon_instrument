@@ -1,6 +1,7 @@
 #include "muon/instrument/safety_supervisor_service.hh"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 
 namespace muon::instrument {
@@ -8,7 +9,8 @@ namespace muon::instrument {
 bool SafetySupervisorService::IsNonBypassableScopeToken(std::string_view tok) noexcept {
   return tok == "*" || tok == "all" || tok == "env_internal_extreme_overtemp" ||
          tok == "env_internal_overtemp" || tok == "env_internal_condensation_risk" ||
-         tok == "gas_overpressure_inlet_closed" || tok == "hv_channel_tripped" ||
+         tok == "env_internal_sensor_nan" || tok == "gas_overpressure_inlet_closed" ||
+         tok == "gas_pressure_sensor_nan" || tok == "hv_channel_tripped" ||
          tok == "hv_local_env_interlock";
 }
 
@@ -37,6 +39,12 @@ bool SafetySupervisorService::ScopeCoversHazardKey(const std::vector<std::string
     if (tok == "vibration" && key == "vibration_internal_acute_shock") return true;
     if (tok == "staleness" && key.size() > 15U && key.substr(0, 9U) == "required_" &&
         key.substr(key.size() - 6U) == "_stale") {
+      // Blanket "staleness" bypass must not silently blind safety-critical physical-interlock
+      // domains; operators must explicitly name e.g. "required_env_internal_stale" if needed.
+      if (key == "required_env_internal_stale" || key == "required_hv_stale" ||
+          key == "required_gas_stale") {
+        continue;
+      }
       return true;
     }
   }
@@ -135,7 +143,11 @@ HazardAssessment SafetySupervisorService::AssessHazards(const StationSnapshot& s
   }
   if (snap.gas.configured && snap.gas.fresh) {
     const auto& g = snap.gas.value;
-    if (g.pressure_protection_state == "inlet_forced_closed" || g.box_pressure_kpa >= 2.0) {
+    if (!std::isfinite(g.box_pressure_kpa)) {
+      add_hazard("gas_pressure_sensor_nan", "non-finite box_pressure_kpa",
+                 /*hard=*/false, /*bypassable=*/false);
+    } else if (g.pressure_protection_state == "inlet_forced_closed" ||
+               g.box_pressure_kpa >= 2.0) {
       add_hazard("gas_overpressure_inlet_closed",
                  "box_pressure_kpa=" + std::to_string(g.box_pressure_kpa),
                  /*hard=*/false, /*bypassable=*/false);
@@ -143,7 +155,11 @@ HazardAssessment SafetySupervisorService::AssessHazards(const StationSnapshot& s
   }
   if (snap.env_internal.configured && snap.env_internal.fresh) {
     const auto& e = snap.env_internal.value;
-    if (e.temperature_c >= 65.0) {
+    if (!std::isfinite(e.temperature_c) || !std::isfinite(e.humidity_rh) ||
+        !std::isfinite(e.dewpoint_c)) {
+      add_hazard("env_internal_sensor_nan", "non-finite internal env telemetry",
+                 /*hard=*/false, /*bypassable=*/false);
+    } else if (e.temperature_c >= 65.0) {
       add_hazard("env_internal_extreme_overtemp",
                  "temperature_c=" + std::to_string(e.temperature_c),
                  /*hard=*/true, /*bypassable=*/false);
