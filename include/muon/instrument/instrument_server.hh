@@ -155,15 +155,22 @@ struct InstrumentServerCallbacks {
   std::function<ControlActionResult(const SafetyAckRequest&)> safety_ack;
   std::function<ControlActionResult(const SafetyBypassRequest&)> safety_bypass;
   std::function<std::string()> get_openmetrics;
+  std::function<ControlActionResult(const std::string& verb,
+                                    const std::string& issued_by,
+                                    const std::string& reason)>
+      safety_preempt;
+  std::function<std::string()> fill_overview_proto_bytes;
 };
 
 struct InstrumentServerConfig {
-  std::string bind_host{"127.0.0.1"};
-  std::uint16_t bind_port{8082};
+  std::string rpc_endpoint{"ipc:///tmp/muon_station_rpc.ipc"};
+  std::string state_endpoint{"ipc:///tmp/muon_station_state.ipc"};
   std::string instance_id{"muon-instrument-01"};
-  // Optional Bearer / X-Muon-Auth-Token required for all mutating POST control routes (P1-8).
-  // Mandatory when bind_host is non-loopback.
-  std::string auth_token{};
+
+  // Optional shared Backbone primitives (for consolidated inproc:// / stationd hosting).
+  void* shared_context{nullptr};
+  void* shared_rpc_endpoint{nullptr};
+  void* shared_state_pub{nullptr};
 };
 
 class IInstrumentServer {
@@ -171,11 +178,14 @@ class IInstrumentServer {
   virtual ~IInstrumentServer() = default;
   virtual bool Start(std::string& error_out) = 0;
   virtual void Stop() = 0;
-  virtual std::uint16_t bound_port() const noexcept = 0;
+  virtual std::string rpc_endpoint() const = 0;
+  virtual std::string state_endpoint() const = 0;
   virtual void PublishEvent(const InstrumentCloudEvent& ev) = 0;
+  virtual void PublishCurrentState() {}
 };
 
-std::unique_ptr<IInstrumentServer> MakeLibhvInstrumentServer(InstrumentServerConfig config,
-                                                             InstrumentServerCallbacks callbacks);
+std::unique_ptr<IInstrumentServer> MakeBackboneInstrumentServer(
+    InstrumentServerConfig config,
+    InstrumentServerCallbacks callbacks);
 
 }  // namespace muon::instrument

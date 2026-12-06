@@ -1,0 +1,37 @@
+#pragma once
+
+#include <cstdint>
+#include <string_view>
+
+#include "muon/edm/batch_frame.hh"
+#include "muon/edm/column_schema.hh"
+#include "muon/v1/common.pb.h"
+#include "muon/v1/telemetry.pb.h"
+
+namespace muon::online {
+
+/// Slab protocol constants shared with muon::daq publishers (daq:slab_protocol.hh).
+inline constexpr std::uint32_t kSlabFlagNone = 0U;
+inline constexpr std::uint32_t kSlabFlagRunStart = 1U << 0U;
+inline constexpr std::uint32_t kSlabFlagEndOfStream = 1U << 1U;
+inline constexpr std::uint32_t kSlabFlagSync = 1U << 2U;
+
+/// Canonical StateBus topics published by muon_online_pipe.
+inline constexpr const char* kTopicPipelineMetrics = "pipeline/metrics";
+inline constexpr const char* kTopicPipelineTracks = "pipeline/tracks";
+inline constexpr const char* kTopicPipelineTapPrefix = "tap/pipeline/";
+
+/// Populates a protobuf Timestamp from host clocks with explicit sync state.
+void FillHostTimestamp(muon::v1::Timestamp& out) noexcept;
+
+/// Converts a BatchFrame + BatchSchema into a structured PipelineTapSample protobuf.
+/// Respects max_rows_per_collection cap so dynamic live taps cannot saturate StateBus.
+void PopulateTapSampleFromFrame(const muon::edm::BatchFrame& frame,
+                                const muon::edm::BatchSchema& schema,
+                                std::string_view stage_id,
+                                std::string_view run_id,
+                                std::uint64_t seq_id,
+                                muon::v1::PipelineTapSample& out,
+                                std::size_t max_rows_per_collection = 64U);
+
+}  // namespace muon::online

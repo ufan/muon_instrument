@@ -1,18 +1,18 @@
 #include "muon/telem_tap/telem_tap.hh"
 
-#include <arpa/inet.h>
 #include <poll.h>
+#include <sqlite3.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
-#include <zmq.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -20,15 +20,13 @@
 #include <thread>
 #include <vector>
 
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wpedantic"
-#pragma GCC diagnostic ignored "-Wshadow"
-#endif
-#include <json.hpp>
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
+#include <nlohmann/json.hpp>
+
+#include "muon/backbone/backbone.hh"
+#include "muon/v1/common.pb.h"
+#include "muon/v1/domains.pb.h"
+#include "muon/v1/instrument.pb.h"
+#include "muon/v1/telemetry.pb.h"
 
 #define EXPECT_TRUE(cond)                                                              \
   do {                                                                                 \
@@ -131,102 +129,117 @@ void TestHistoricalEventTimePreservation() {
   std::cout << "  [PASS] Test 1: historical event_time_utc_ns preserved in Influx LP & JSONL\n";
 }
 
-void TestNonBlockingZmqSubAndHttpPolling() {
-  // Start a tiny local POSIX HTTP mock status server for dqm.
-  const int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  EXPECT_TRUE(listen_fd >= 0);
-  int reuse = 1;
-  ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_port = 0;
-  ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-  EXPECT_TRUE(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
-  EXPECT_TRUE(::listen(listen_fd, 8) == 0);
-  socklen_t alen = sizeof(addr);
-  EXPECT_TRUE(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0);
-  const std::uint16_t http_port = ntohs(addr.sin_port);
+void TestBackboneStateBusAndBoundedSqliteSpool() {
+  const std::string base = "/tmp/muon_telem_tap_bb_test_" + std::to_string(::getpid());
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
 
-  const std::uint64_t kDqmSourceNs = 1700555666777888999ULL;
-  std::atomic<bool> stop_http{false};
-  std::thread http_srv([&]() {
-    while (!stop_http.load()) {
-      pollfd pfd{listen_fd, POLLIN, 0};
-      if (::poll(&pfd, 1, 50) <= 0) continue;
-      const int cfd = ::accept(listen_fd, nullptr, nullptr);
-      if (cfd < 0) continue;
-      char req_buf[1024];
-      (void)::recv(cfd, req_buf, sizeof(req_buf), 0);
-      const std::string body =
-          R"({"health":"ok","observed_at":{"utc_ns":1700555666777888999,"mono_ns":100,"boot_id":"b","uncertainty_ns":1,"sync_state":"synced_ntp"},"event":{"trigger_rate_1s_hz":64.5,"coherent_burst_count":0}})";
-      std::ostringstream resp;
-      resp << "HTTP/1.1 200 OK\r\n"
-           << "Content-Type: application/json\r\n"
-           << "Content-Length: " << body.size() << "\r\n"
-           << "Connection: close\r\n\r\n"
-           << body;
-      const std::string wire = resp.str();
-      (void)::send(cfd, wire.data(), wire.size(), MSG_NOSIGNAL);
-      ::close(cfd);
-    }
-  });
-
-  // Start a local ZMQ_PUB socket over IPC.
-  const std::string base = "/tmp/muon_telem_tap_test_" + std::to_string(::getpid());
-  ::mkdir(base.c_str(), 0755);
-  const std::string zmq_ep = "ipc://" + base + "/pub.ipc";
+  const std::string daq_state_ep = "ipc://" + base + "/daq_state.ipc";
+  const std::string dom_state_ep = "ipc://" + base + "/dom_state.ipc";
   const std::string spool_file = base + "/telem_spool.jsonl";
+  const std::string sqlite_file = base + "/telem_spool.db";
 
-  void* zctx = ::zmq_ctx_new();
-  void* zpub = ::zmq_socket(zctx, ZMQ_PUB);
-  const int linger = 0;
-  ::zmq_setsockopt(zpub, ZMQ_LINGER, &linger, sizeof(linger));
-  EXPECT_TRUE(::zmq_bind(zpub, zmq_ep.c_str()) == 0);
+  muon::bb::BackboneContext pub_ctx(1);
+  muon::bb::StatePublisher daq_pub(pub_ctx, daq_state_ep);
+  muon::bb::StatePublisher dom_pub(pub_ctx, dom_state_ep);
+
+  const std::uint64_t kDaqHistNs = 1700555666777888999ULL;
+  const std::uint64_t kHvHistNs = 1700555666000111222ULL;
+
+  // Populate LVC BEFORE starting TelemTap!
+  {
+    muon::v1::DaqStatus daq;
+    daq.mutable_identity()->set_domain("daq");
+    daq.mutable_identity()->set_instance_id("daq-01");
+    daq.set_health(muon::v1::HEALTH_OK);
+    daq.set_state(muon::v1::DAQ_STATE_RUNNING);
+    daq.mutable_observed_at()->set_utc_ns(kDaqHistNs);
+    daq.set_valid_frames(4242U);
+    daq.set_run_id("run-hist-1");
+    daq_pub.publish_proto("daq/status", daq);
+
+    muon::v1::HvStatus hv;
+    hv.mutable_identity()->set_domain("hv");
+    hv.mutable_identity()->set_instance_id("hv-01");
+    hv.set_health(muon::v1::HEALTH_OK);
+    hv.mutable_observed_at()->set_utc_ns(kHvHistNs);
+    auto* ch = hv.add_channels();
+    ch->set_channel_id("mesh_top");
+    ch->set_voltage_v(880.5);
+    dom_pub.publish_proto("domains/hv/status", hv);
+  }
+  daq_pub.start();
+  dom_pub.start();
 
   TelemTapConfig cfg{};
   cfg.station_id = "st-test";
-  cfg.zmq_sub_endpoint = zmq_ep;
-  cfg.dqm_url = "http://127.0.0.1:" + std::to_string(http_port);
+  cfg.state_endpoints = {daq_state_ep, dom_state_ep};
   cfg.spool_path = spool_file;
+  cfg.sqlite_spool_path = sqlite_file;
+  cfg.max_sqlite_spool_rows = 5U;
   cfg.format = OutputFormat::kBoth;
 
   TelemTap tap(cfg);
   std::string err;
   EXPECT_TRUE(tap.Start(err));
 
-  // Allow ZMQ_SUB subscription handshake to settle briefly, then publish frames.
-  std::this_thread::sleep_for(std::chrono::milliseconds(80));
-  const std::string zmsg =
-      R"({"event_time_utc_ns":1700111000222333444,"hit_count":42,"plane_mask":15})";
-  for (int i = 0; i < 5; ++i) {
-    ::zmq_send(zpub, zmsg.data(), zmsg.size(), ZMQ_DONTWAIT);
+  // Wait for LVC replay from both XPUB publishers.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+  while (tap.SnapshotCounters().records_emitted < 4U &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
   }
-  std::this_thread::sleep_for(std::chrono::milliseconds(30));
 
-  tap.PollOnce();
+  // Also test bounded SQLite WAL eviction (> max_sqlite_spool_rows = 5).
+  for (int i = 0; i < 6; ++i) {
+    TelemetryPoint pt{};
+    pt.measurement = "muon_env";
+    pt.station_id = "st-test";
+    pt.domain = "env";
+    pt.instance_id = "env-int";
+    pt.event_time_utc_ns = kHvHistNs + static_cast<std::uint64_t>(i);
+    pt.ingested_at_utc_ns = pt.event_time_utc_ns;
+    pt.has_source_event_time = true;
+    pt.fields["temperature_c"] = 25.0 + i;
+    EXPECT_TRUE(tap.EmitPoint(pt));
+  }
+
   const auto c = tap.SnapshotCounters();
-  EXPECT_TRUE(c.http_polls_ok >= 1U);
-  EXPECT_TRUE(c.zmq_frames_received >= 1U);
-  EXPECT_TRUE(c.records_emitted >= 2U);
+  EXPECT_TRUE(c.state_messages_received >= 2U);
+  EXPECT_TRUE(c.sqlite_rows_written >= 8U);
+  EXPECT_TRUE(c.sqlite_rows_evicted >= 3U);
 
-  // Verify spool file contains exact source timestamps from both ZMQ frame and DQM HTTP status!
+  // Verify JSONL/InfluxLP file preserved exact historical timestamps from protobufs!
   {
     std::ifstream ifs(spool_file);
     std::stringstream buffer;
     buffer << ifs.rdbuf();
     const std::string content = buffer.str();
-    EXPECT_TRUE(content.find(std::to_string(kDqmSourceNs)) != std::string::npos);
-    EXPECT_TRUE(content.find("1700111000222333444") != std::string::npos);
+    EXPECT_TRUE(content.find(std::to_string(kDaqHistNs)) != std::string::npos);
+    EXPECT_TRUE(content.find(std::to_string(kHvHistNs)) != std::string::npos);
   }
 
   tap.Stop();
-  ::zmq_close(zpub);
-  ::zmq_ctx_term(zctx);
-  stop_http.store(true);
-  http_srv.join();
-  ::close(listen_fd);
 
-  std::cout << "  [PASS] Test 2: non-blocking ZMQ_SUB + HTTP polling + spool projection\n";
+  // Verify SQLite WAL DB has at most max_sqlite_spool_rows == 5 rows!
+  {
+    sqlite3* db = nullptr;
+    EXPECT_TRUE(::sqlite3_open(sqlite_file.c_str(), &db) == SQLITE_OK);
+    sqlite3_stmt* st = nullptr;
+    EXPECT_TRUE(::sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM telem_spool;", -1, &st, nullptr) ==
+                SQLITE_OK);
+    EXPECT_TRUE(::sqlite3_step(st) == SQLITE_ROW);
+    EXPECT_TRUE(::sqlite3_column_int64(st, 0) <= 5);
+    ::sqlite3_finalize(st);
+    ::sqlite3_close(db);
+  }
+
+  daq_pub.stop();
+  dom_pub.stop();
+  pub_ctx.shutdown();
+  std::filesystem::remove_all(base);
+
+  std::cout << "  [PASS] Test 2: multi-endpoint StateSubscriber + proto/JSON projection + bounded SQLite WAL spool\n";
 }
 
 void TestUnixSocketWedgedPeerZeroStallBackpressure() {
@@ -298,7 +311,7 @@ void TestUnixSocketWedgedPeerZeroStallBackpressure() {
 
 int main() {
   TestHistoricalEventTimePreservation();
-  TestNonBlockingZmqSubAndHttpPolling();
+  TestBackboneStateBusAndBoundedSqliteSpool();
   TestUnixSocketWedgedPeerZeroStallBackpressure();
   std::cout << "telem_tap_test PASS\n";
   return 0;

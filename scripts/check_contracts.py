@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Validate instrument/contracts/instrument_api.openapi.yaml."""
+"""Validate instrument v3 Backbone contracts, ConditionsBridge DDL, and CampaignConfig enums."""
 
 from __future__ import annotations
 
+import json
 import pathlib
 import sys
 
@@ -14,37 +15,40 @@ except ImportError:
 
 
 def main() -> int:
-    contract = pathlib.Path(__file__).resolve().parent.parent / "contracts/instrument_api.openapi.yaml"
+    inst_root = pathlib.Path(__file__).resolve().parent.parent
+    contract = inst_root / "contracts/station_backbone_services.yaml"
     doc = yaml.safe_load(contract.read_text(encoding="utf-8"))
-    if doc.get("openapi") != "3.1.0":
-        print(f"FAIL: expected openapi 3.1.0, got {doc.get('openapi')}", file=sys.stderr)
-        return 1
-    expected_paths = {
-        "/api/v1/instrument/status",
-        "/api/v1/instrument/campaign/start",
-        "/api/v1/instrument/campaign/stop",
-        "/api/v1/instrument/mode",
-        "/api/v1/instrument/safety/ack",
-        "/api/v1/instrument/safety/bypass",
-        "/api/v1/instrument/events",
-        "/metrics",
-    }
-    actual_paths = set(doc.get("paths", {}).keys())
-    if not expected_paths.issubset(actual_paths):
-        print(f"FAIL: missing paths {expected_paths - actual_paths}", file=sys.stderr)
-        return 1
-    metrics_ct = (
-        doc["paths"]["/metrics"]["get"]["responses"]["200"]["content"]
-    )
-    if "application/openmetrics-text; version=1.0.0; charset=utf-8" not in metrics_ct:
-        print("FAIL: /metrics missing OpenMetrics 1.0 media type", file=sys.stderr)
+    if doc.get("contract_version") != 3:
+        print(f"FAIL: expected contract_version 3, got {doc.get('contract_version')}", file=sys.stderr)
         return 1
 
-    # P2-1: Cross-check ConditionsBridge DDL & CampaignConfig enums against sibling contracts/
-    # when running inside the unified workspace.
-    inst_root = pathlib.Path(__file__).resolve().parent.parent
-    ws_contracts = inst_root.parent / "contracts/system/conditions"
-    if ws_contracts.is_dir():
+    expected_services = {"station", "regime", "hv", "lv", "gas", "pose", "env", "vibration"}
+    actual_services = set(doc.get("rpc_services", {}).keys())
+    if not expected_services.issubset(actual_services):
+        print(f"FAIL: missing Backbone RPC services {expected_services - actual_services}", file=sys.stderr)
+        return 1
+
+    expected_topics = {
+        "coordinator/status",
+        "station/overview",
+        "station/context",
+        "regime/status",
+        "domains/hv/status",
+        "domains/lv/status",
+        "domains/gas/status",
+        "domains/env/status",
+        "domains/vibration/status",
+        "domains/pose/status",
+    }
+    actual_topics = set(doc.get("state_topics", {}).keys())
+    if not expected_topics.issubset(actual_topics):
+        print(f"FAIL: missing StateBus topics {expected_topics - actual_topics}", file=sys.stderr)
+        return 1
+
+    # Verify ConditionsBridge DDL & CampaignConfig enums against sibling contracts/
+    ws_contracts = inst_root.parent / "contracts"
+    cond_schemas = ws_contracts / "system/conditions"
+    if cond_schemas.is_dir():
         bridge_src = (inst_root / "src/conditions_bridge.cc").read_text(encoding="utf-8")
         for token in (
             "CREATE TABLE IF NOT EXISTS conditions_blobs",
@@ -56,9 +60,9 @@ def main() -> int:
             if token not in bridge_src:
                 print(f"FAIL: conditions_bridge.cc missing canonical DDL token '{token}'", file=sys.stderr)
                 return 1
-        import json
+
         enums_doc = json.loads(
-            (ws_contracts / "campaign_config_enums.schema.json").read_text(encoding="utf-8")
+            (cond_schemas / "campaign_config_enums.schema.json").read_text(encoding="utf-8")
         )
         cfg_src = (inst_root / "src/campaign_config.cc").read_text(encoding="utf-8")
         for def_name in ("hardware_threshold_policy", "rethreshold_policy", "hot_strip_policy", "microphonics_policy"):
@@ -70,7 +74,17 @@ def main() -> int:
                     )
                     return 1
 
-    print("instrument_contracts check ok")
+    proto_dir = ws_contracts / "proto/muon/v1"
+    if proto_dir.is_dir():
+        proto_text = (proto_dir / "instrument.proto").read_text(encoding="utf-8") + "\n" + (
+            proto_dir / "domains.proto"
+        ).read_text(encoding="utf-8")
+        for msg in ("CoordinatorStatus", "StationOverview", "RegimeStatus", "HvStatus", "LvStatus", "GasStatus", "EnvStatus", "VibrationStatus", "PoseStatus"):
+            if f"message {msg}" not in proto_text:
+                print(f"FAIL: sibling contracts proto missing message {msg}", file=sys.stderr)
+                return 1
+
+    print("instrument_contracts check ok (v3 Backbone/ContractsProto)")
     return 0
 
 

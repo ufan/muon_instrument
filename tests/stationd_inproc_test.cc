@@ -1,0 +1,448 @@
+#include "muon/backbone/backbone.hh"
+#include "muon/hal/modbus_client.hh"
+#include "muon/instrument/station_host.hh"
+#include "muon/v1/common.pb.h"
+#include "muon/v1/domains.pb.h"
+#include "muon/v1/instrument.pb.h"
+
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#define EXPECT_TRUE(cond)                                                              \
+  do {                                                                                 \
+    if (!(cond)) {                                                                     \
+      std::cerr << "FAIL [" << __FILE__ << ":" << __LINE__ << "]: " #cond << "\n";     \
+      std::exit(1);                                                                    \
+    }                                                                                  \
+  } while (0)
+
+namespace {
+
+using namespace muon::instrument;
+
+template <typename Pred>
+bool WaitUntil(Pred&& pred, int timeout_ms) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (pred()) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  return pred();
+}
+
+void SeedFloat100Env(muon::hal::SimModbusBus& bus,
+                     std::uint8_t unit_id,
+                     double temperature_c,
+                     double humidity_rh) {
+  auto encode_abcd = [](float v, std::uint16_t& hi, std::uint16_t& lo) {
+    std::uint32_t bits = 0U;
+    std::memcpy(&bits, &v, sizeof(bits));
+    hi = static_cast<std::uint16_t>((bits >> 16U) & 0xFFFFU);
+    lo = static_cast<std::uint16_t>(bits & 0xFFFFU);
+  };
+  std::uint16_t t_hi = 0U, t_lo = 0U, h_hi = 0U, h_lo = 0U;
+  encode_abcd(static_cast<float>(temperature_c), t_hi, t_lo);
+  encode_abcd(static_cast<float>(humidity_rh), h_hi, h_lo);
+  bus.SetHoldingRegisters(unit_id, 100U, {t_hi, t_lo, h_hi, h_lo});
+}
+
+class InprocFakeDaqClient final : public IDaqServiceClient {
+ public:
+  DaqStatusDto GetStatus() override {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (state_ == "running") valid_frames_ += 25;
+    DaqStatusDto d{};
+    d.ok = true;
+    d.state = state_;
+    d.health = "ok";
+    d.link_state = (state_ == "disconnected") ? "offline" : "online";
+    d.valid_frames = valid_frames_;
+    return d;
+  }
+  DaqRunManifestDto GetCurrentRun() override {
+    std::lock_guard<std::mutex> lk(mu_);
+    DaqRunManifestDto m{};
+    m.ok = !run_id_.empty();
+    m.run_id = run_id_;
+    m.run_dir = "/tmp/inproc_daq/" + run_id_;
+    return m;
+  }
+  DaqLeaseDto AcquireLease(const std::string& owner, double ttl_s, const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    lease_held_ = true;
+    return {true, false, "", true, owner, "inproc-lease-1", ttl_s};
+  }
+  DaqLeaseDto RenewLease(const std::string& lid, double ttl_s) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    return {lease_held_, false, "", lease_held_, "coord", lid, ttl_s};
+  }
+  DaqLeaseDto ReleaseLease(const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    lease_held_ = false;
+    return {true, false, "", false, "", "", 0.0};
+  }
+  DaqCommandResultDto Connect(const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    state_ = "connected";
+    return {true, false, 200, "disconnected", "connected", ""};
+  }
+  DaqCommandResultDto Configure(const DaqConfigureParams&, const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    state_ = "configured";
+    return {true, false, 200, "connected", "configured", ""};
+  }
+  DaqCommandResultDto Start(const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    run_id_ = "inproc-run-" + std::to_string(++run_seq_);
+    state_ = "running";
+    return {true, false, 200, "configured", "running", ""};
+  }
+  DaqCommandResultDto Stop(const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    state_ = "configured";
+    return {true, false, 200, "running", "configured", ""};
+  }
+  DaqCommandResultDto Abort(const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    state_ = "fault";
+    return {true, false, 200, "running", "fault", ""};
+  }
+  DaqCommandResultDto Reset(const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    state_ = "disconnected";
+    return {true, false, 200, "fault", "disconnected", ""};
+  }
+
+ private:
+  std::mutex mu_;
+  std::string state_{"disconnected"};
+  std::string run_id_{};
+  std::uint64_t run_seq_{0};
+  std::uint64_t valid_frames_{100};
+  bool lease_held_{false};
+};
+
+class InprocFakeDqmClient final : public IDqmServiceClient {
+ public:
+  DqmStatusDto GetStatus() override {
+    DqmStatusDto d{};
+    d.ok = true;
+    d.health = "ok";
+    d.frames = 1000;
+    d.valid_frames = 1000;
+    d.trigger_rate_1s_hz = 55.0;
+    d.trigger_rate_10s_hz = 55.0;
+    return d;
+  }
+};
+
+class InprocFakeCalibRunner final : public ICalibrationRunner {
+ public:
+  BaselineExtractResult ExtractBaseline(const BaselineExtractRequest& req) override {
+    BaselineExtractResult r{};
+    r.ok = true;
+    r.out_csv = req.out_csv;
+    r.out_meta = req.out_meta;
+    r.sha256 = "inproc-ped-sha";
+    r.frames_processed = 500;
+    r.channels_fitted = 2304;
+    r.median_mean_adc = 10000.0;
+    r.median_sigma_adc = 500.0;
+    return r;
+  }
+  BuildThresholdsResult BuildThresholds(const BuildThresholdsRequest& req) override {
+    BuildThresholdsResult r{};
+    r.ok = true;
+    r.plane_budget_ok = true;
+    r.out_csv = req.out_csv;
+    r.out_meta = req.out_meta;
+    r.daq_th_csv = req.daq_th_csv;
+    r.sha256 = "inproc-th-sha";
+    r.masked_total = 768U;
+    return r;
+  }
+};
+
+void TestZeroIoThreadInprocStationd() {
+  const std::string base = "/tmp/muon_stationd_inproc_test_" + std::to_string(::getpid());
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+
+  const std::string cfg_path = base + "/campaign.json";
+  {
+    CampaignConfig cfg = MakeDefaultLab3SigmaConfig();
+    cfg.baseline_schedule.duration_seconds = 3U;
+    cfg.rate_bands.canary_duration_seconds = 5U;
+    std::ofstream ofs(cfg_path);
+    ofs << SerializeCampaignConfigToJson(cfg);
+  }
+
+  // Seed separate SimModbusBus instances matching shentie_device_3 physical buses so
+  // bus_pwr_rtu (HV uid=8) and bus_box_tcp (vibration/internal uid=8) never alias!
+  auto sim_pwr = std::make_shared<muon::hal::SimModbusBus>(1);
+  auto sim_box = std::make_shared<muon::hal::SimModbusBus>(1);
+  auto sim_other = std::make_shared<muon::hal::SimModbusBus>(1);
+  muon::domains::Gen1HvModbusAdapter::SeedSimInputRegisters(
+      *sim_pwr, 8U, {880.0, 880.0, 880.0, 980.0}, {10.0, 10.0, 10.0, 5.0});
+  sim_pwr->SetHoldingRegisters(
+      8U, 40U, {1U, 1U, 8800U, 500U, 20U, 300U, 10U, 0U, 0U, 20000U, 4U, 0U, 30000U, 0U});
+  sim_pwr->SetHoldingRegisters(
+      8U, 80U, {1U, 1U, 8800U, 500U, 20U, 300U, 10U, 0U, 0U, 20000U, 4U, 0U, 30000U, 0U});
+  sim_pwr->SetHoldingRegisters(
+      8U, 120U, {1U, 1U, 8800U, 500U, 20U, 300U, 10U, 0U, 0U, 20000U, 4U, 0U, 30000U, 0U});
+  sim_pwr->SetHoldingRegisters(
+      8U, 160U, {1U, 1U, 9800U, 500U, 20U, 300U, 10U, 0U, 0U, 20000U, 4U, 0U, 30000U, 0U});
+  SeedFloat100Env(*sim_box, 5U, 25.0, 42.0);
+  SeedFloat100Env(*sim_other, 6U, 22.0, 50.0);
+  muon::domains::Gen1GasModbusAdapter::SeedSimRegisters(
+      *sim_other, 4U, *sim_other, 10U, 15.0, 15.0, 9.45, 100.0, 0.2, true, true);
+  muon::domains::Gen1PoseModbusAdapter::SeedSimRegisters(*sim_box, 7U, 0.5, 32.0, 10.0, 25.0);
+  {
+    muon::hal::VibrationSnapshot vs{};
+    vs.vel_mm_s = {0.05, 0.05, 0.05};
+    muon::domains::Gen1VibrationModbusAdapter::SeedSimRegisters(*sim_box, 8U, vs, 0.01);
+    muon::domains::Gen1VibrationModbusAdapter::SeedSimRegisters(*sim_other, 9U, vs, 0.01);
+  }
+
+  StationHostConfig hcfg{};
+  hcfg.mode = StationMode::kGen1;
+  hcfg.device_map_path =
+      std::string(MUON_INSTRUMENT_SOURCE_DIR) + "/config/shentie_device_3/device_map.toml";
+  hcfg.campaign_config_path = cfg_path;
+  hcfg.db_dir = base + "/db";
+  hcfg.campaign_id = "camp-inproc-0";
+  hcfg.instance_id = "station-inproc-0";
+  hcfg.domain_tick_ms = 50U;
+  hcfg.sim_modbus_bus = sim_other;
+  hcfg.sim_modbus_buses["bus_pwr_rtu"] = sim_pwr;
+  hcfg.sim_modbus_buses["bus_box_tcp"] = sim_box;
+  hcfg.daq_client_factory = []() { return std::make_unique<InprocFakeDaqClient>(); };
+  hcfg.dqm_client_factory = []() { return std::make_unique<InprocFakeDqmClient>(); };
+  hcfg.calib_runner_factory = []() { return std::make_unique<InprocFakeCalibRunner>(); };
+
+  StationHost host(hcfg);
+  std::string err;
+  const bool started = host.Start(err);
+  if (!started) {
+    std::cerr << "host.Start failed: " << err << "\n";
+  }
+  EXPECT_TRUE(started);
+
+  // CRITICAL INVARIANT: consolidated pure inproc:// mode uses ZERO ZMQ I/O threads!
+  EXPECT_TRUE(host.backbone_io_threads() == 0);
+  EXPECT_TRUE(host.rpc_endpoint().rfind("inproc://", 0U) == 0U);
+  EXPECT_TRUE(host.state_endpoint().rfind("inproc://", 0U) == 0U);
+
+  auto* ctx = host.backbone_context();
+  EXPECT_TRUE(ctx != nullptr);
+
+  // Subscribe on inproc:// StateBus for coordinator/status + station/overview + domains/hv/status!
+  std::atomic<int> overview_msgs{0};
+  std::atomic<int> hv_msgs{0};
+  muon::bb::StateSubscriber sub(*ctx, host.state_endpoint());
+  sub.subscribe("station/overview");
+  sub.subscribe("domains/hv/status");
+  sub.set_handler([&](std::string_view topic, std::string_view payload) {
+    if (topic == "station/overview") {
+      muon::v1::StationOverview ov;
+      if (muon::bb::StateSubscriber::parse_proto(payload, ov) &&
+          ov.coordinator().identity().instance_id() == "station-inproc-0") {
+        overview_msgs.fetch_add(1, std::memory_order_relaxed);
+      }
+    } else if (topic == "domains/hv/status") {
+      muon::v1::HvStatus hv;
+      if (muon::bb::StateSubscriber::parse_proto(payload, hv) && hv.channels_size() == 4) {
+        hv_msgs.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  });
+  sub.start();
+  EXPECT_TRUE(WaitUntil([&]() { return overview_msgs.load() >= 1 && hv_msgs.load() >= 1; }, 3000));
+
+  // Talk to inproc:// station via RpcClient!
+  muon::bb::RpcClient rpc(*ctx, host.rpc_endpoint());
+  muon::bb::RpcCallOptions ropts{};
+  ropts.timeout = std::chrono::milliseconds(1500);
+
+  // Wait until poller marks required domains online (Safety == Normal).
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        const auto s = host.coordinator()->SnapshotStatus();
+        return s.domains.hv_online && s.domains.gas_online && s.domains.env_internal_online &&
+               s.safety == SafetySupervisorState::kNormal;
+      },
+      4000));
+
+  // Start campaign over inproc:// RPC!
+  {
+    muon::v1::CommandRequest req;
+    req.set_command("StartCampaign");
+    const auto res = rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+        "station", "StartCampaign", req, ropts);
+    EXPECT_TRUE(res.status.ok && res.reply.accepted());
+  }
+  if (!WaitUntil(
+          [&]() {
+            const auto st = host.coordinator()->SnapshotStatus();
+            return st.lifecycle == CampaignLifecycleState::kRunningPhysics ||
+                   st.lifecycle == CampaignLifecycleState::kSafeFault;
+          },
+          20000)) {
+    const auto st = host.coordinator()->SnapshotStatus();
+    std::cerr << "Timed out waiting for kRunningPhysics (lifecycle="
+              << CampaignStateMachine::ToString(st.lifecycle) << ", last_error=" << st.last_error
+              << ")\n";
+  }
+  EXPECT_TRUE(host.coordinator()->SnapshotStatus().lifecycle ==
+              CampaignLifecycleState::kRunningPhysics);
+
+  // Verify GetOverview over inproc:// contains live HV + Gas + Regime protos!
+  {
+    muon::v1::CommandRequest qreq;
+    qreq.set_command("GetOverview");
+    const auto ov = rpc.call<muon::v1::CommandRequest, muon::v1::StationOverview>(
+        "station", "GetOverview", qreq, ropts);
+    EXPECT_TRUE(ov.status.ok);
+    EXPECT_TRUE(ov.reply.hv().channels_size() == 4);
+    EXPECT_TRUE(ov.reply.gas().mfc_open());
+    EXPECT_TRUE(ov.reply.envs_size() >= 1);
+    EXPECT_TRUE(ov.reply.coordinator().lifecycle_state() == "running_physics");
+  }
+
+  // Trigger condensation risk on SimModbusBus uid=5 (env/internal -> 26 C, 95% RH) ->
+  // SafetySupervisor preempts HV over inproc:// Backbone RPC and clears HV holding regs!
+  SeedFloat100Env(*sim_box, 5U, 26.0, 95.0);
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        const auto s = host.coordinator()->SnapshotStatus();
+        return s.safety == SafetySupervisorState::kInterlocked &&
+               sim_pwr->GetHoldingRegister(8U, 42U) == 0U;
+      },
+      4000));
+
+  // Clear condensation hazard -> clear latched HV local env interlock -> SafetyAck over inproc://!
+  SeedFloat100Env(*sim_box, 5U, 25.0, 40.0);
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        muon::v1::CommandRequest clr;
+        clr.set_command("clear_trip");
+        clr.set_json_params(R"({"channel_id":"all"})");
+        const auto cr = rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+            "hv", "Command", clr, ropts);
+        return cr.status.ok && cr.reply.accepted();
+      },
+      4000));
+  std::string last_ack_err;
+  const bool ack_ok = WaitUntil(
+      [&]() {
+        muon::v1::CommandRequest ack;
+        ack.set_command("SafetyAck");
+        ack.set_json_params(R"({"reason":"inproc_cleared"})");
+        const auto r = rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+            "station", "SafetyAck", ack, ropts);
+        if (r.status.ok && r.reply.accepted()) {
+          return true;
+        }
+        last_ack_err = "ok=" + std::to_string(r.status.ok) + " code=" + r.status.error_code +
+                       " detail=" + r.status.detail + " msg=" + r.reply.message();
+        return false;
+      },
+      4000);
+  if (!ack_ok) {
+    std::cerr << "SafetyAck failed: " << last_ack_err << "\n";
+  }
+  EXPECT_TRUE(ack_ok);
+  EXPECT_TRUE(host.coordinator()->SnapshotStatus().safety == SafetySupervisorState::kNormal);
+
+  sub.stop();
+  rpc.stop();
+  host.Stop();
+  std::filesystem::remove_all(base);
+  std::cout << "  [PASS] BackboneContext(0) inproc:// consolidated StationHost E2E\n";
+}
+
+void TestIpcStationHostAndMuonctlCli() {
+  const std::string muonctl_bin =
+#ifdef MUON_CTL_BIN_HINT
+      MUON_CTL_BIN_HINT;
+#else
+      "";
+#endif
+  if (muonctl_bin.empty() || ::access(muonctl_bin.c_str(), X_OK) != 0) {
+    return;
+  }
+
+  const std::string base = "/tmp/muon_stationd_ipc_ctl_" + std::to_string(::getpid());
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+
+  StationHostConfig hcfg{};
+  hcfg.mode = StationMode::kSim;
+  hcfg.ipc_dir = base + "/ipc";
+  hcfg.db_dir = base + "/db";
+  hcfg.campaign_id = "camp-ctl-ipc";
+  hcfg.instance_id = "station-ctl-ipc";
+  hcfg.daq_client_factory = []() { return std::make_unique<InprocFakeDaqClient>(); };
+  hcfg.dqm_client_factory = []() { return std::make_unique<InprocFakeDqmClient>(); };
+  hcfg.calib_runner_factory = []() { return std::make_unique<InprocFakeCalibRunner>(); };
+
+  StationHost host(hcfg);
+  std::string err;
+  const bool started = host.Start(err);
+  if (!started) {
+    std::cerr << "host.Start failed: " << err << "\n";
+  }
+  EXPECT_TRUE(started);
+  EXPECT_TRUE(host.backbone_io_threads() == 1);
+
+  auto run_ctl = [&](const std::vector<std::string>& extra_args) -> int {
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+      std::vector<std::string> full = {
+          muonctl_bin,
+          "--station-rpc=" + host.rpc_endpoint(),
+          "--station-state=" + host.state_endpoint(),
+          "--json",
+      };
+      full.insert(full.end(), extra_args.begin(), extra_args.end());
+      std::vector<char*> argv;
+      for (const auto& a : full) argv.push_back(const_cast<char*>(a.c_str()));
+      argv.push_back(nullptr);
+      ::execv(argv[0], argv.data());
+      _exit(127);
+    }
+    int st = 0;
+    ::waitpid(pid, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+  };
+
+  EXPECT_TRUE(run_ctl({"status"}) == 0);
+  EXPECT_TRUE(run_ctl({"overview"}) == 0);
+  EXPECT_TRUE(run_ctl({"domains", "hv"}) == 0);
+  EXPECT_TRUE(run_ctl({"watch", "--count=1", "--duration-ms=1500"}) == 0);
+
+  host.Stop();
+  std::filesystem::remove_all(base);
+  std::cout << "  [PASS] IPC StationHost + unified muonctl CLI round-trip\n";
+}
+
+}  // namespace
+
+int main() {
+  TestZeroIoThreadInprocStationd();
+  TestIpcStationHostAndMuonctlCli();
+  std::cout << "instrument.stationd_inproc_test PASS\n";
+  return 0;
+}

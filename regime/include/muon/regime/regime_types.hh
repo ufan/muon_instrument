@@ -1,9 +1,11 @@
 #ifndef MUON_REGIME_REGIME_TYPES_HH_
 #define MUON_REGIME_REGIME_TYPES_HH_
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace muon::regime {
 
@@ -190,6 +192,46 @@ struct RegimeStatusSnapshot {
   std::string health{"ok"};
   ContextState state{};
   RegimeCounters counters{};
+};
+
+struct RegimeCloudEvent {
+  std::uint64_t seq{0};
+  std::string id;
+  std::string source;
+  std::string type;
+  std::string severity{"ok"};
+  std::string message;
+  std::string data_json;
+};
+
+struct IngestResult {
+  bool ok{true};
+  int status_code{200};
+  std::string error_code;
+  std::string detail;
+  std::size_t ingested_count{0};
+  std::size_t live_count{0};
+  std::size_t backfill_count{0};
+  std::size_t reconciled_intervals{0};
+  ContextState state{};
+};
+
+struct BackfillQueryResult {
+  std::uint64_t since_id{0};
+  std::uint64_t next_id{0};
+  std::vector<PendingBackfillItem> items;
+};
+
+class IRegimeServer {
+ public:
+  virtual ~IRegimeServer() = default;
+
+  virtual bool Start(std::string& error_out) = 0;
+  virtual void Stop() = 0;
+  virtual const std::string& rpc_endpoint() const noexcept = 0;
+  virtual const std::string& state_endpoint() const noexcept = 0;
+  virtual void PublishEvent(const RegimeCloudEvent& event) = 0;
+  virtual void PublishCurrentStatus() = 0;
 };
 
 }  // namespace muon::regime

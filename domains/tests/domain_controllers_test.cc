@@ -1,76 +1,39 @@
+#include "muon/backbone/backbone.hh"
 #include "muon/domains/controllers.hh"
 #include "muon/domains/domain_common.hh"
 #include "muon/domains/domain_server.hh"
 #include "muon/domains/gen1_modbus_adapters.hh"
 #include "muon/hal/mbusd_server.hh"
 #include "muon/hal/modbus_client.hh"
-#include "muon/instrument/http_client.hh"
+#include "muon/v1/common.pb.h"
+#include "muon/v1/domains.pb.h"
 
-#include <arpa/inet.h>
-#include <poll.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wpedantic"
-#pragma GCC diagnostic ignored "-Wshadow"
-#endif
-#include <json.hpp>
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
+#include <nlohmann/json.hpp>
 
 namespace {
 
 using Json = nlohmann::json;
 
-struct RawHttpResponse {
-  int status{0};
-  std::string body;
-};
-
-int ConnectLoopback(std::uint16_t port) {
-  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  assert(fd >= 0);
-  sockaddr_in sin{};
-  sin.sin_family = AF_INET;
-  sin.sin_port = htons(port);
-  ::inet_pton(AF_INET, "127.0.0.1", &sin.sin_addr);
-  const int rc = ::connect(fd, reinterpret_cast<sockaddr*>(&sin), sizeof(sin));
-  assert(rc == 0);
-  return fd;
-}
-
-RawHttpResponse DoLocalHttp(std::uint16_t port,
-                            const std::string& method,
-                            const std::string& path,
-                            const std::string& body = "",
-                            const std::string& lease_id = "",
-                            const std::string& auth_token = "") {
-  std::map<std::string, std::string> hdrs;
-  if (!lease_id.empty()) {
-    hdrs["X-Muon-Lease-Id"] = lease_id;
-  }
-  const auto r = muon::instrument::HttpRequestSync(
-      "http://127.0.0.1:" + std::to_string(port), method, path, body, hdrs, 2000, 4000, auth_token,
-      "domain_controllers_test");
-  assert(r.error.empty());
-  RawHttpResponse resp{};
-  resp.status = r.status_code;
-  resp.body = r.body;
-  return resp;
+muon::bb::RpcCallOptions DefaultRpcOpts() {
+  muon::bb::RpcCallOptions opts;
+  opts.timeout = std::chrono::milliseconds(1500);
+  return opts;
 }
 
 // Covers requirement: instrument:FR-DOM-001 (LvController protected rails ipc & comms)
@@ -406,8 +369,12 @@ void TestFrDom006PoseGuardedTare() {
   assert(mounted.health() == muon::domains::DomainHealth::kDegraded);
 }
 
-// Covers requirement: instrument:FR-DOM-007 (LibhvDomainServer HTTP/SSE/Metrics + Mbusd E2E)
-void TestFrDom007LibhvServerAndModbusE2e() {
+// Covers requirement: instrument:FR-DOM-007 (BackboneDomainServer RPC/StateBus + Mbusd E2E)
+void TestFrDom007BackboneServerAndModbusE2e() {
+  const std::string tmp_dir =
+      "/tmp/muon_domains_bb_test_" + std::to_string(static_cast<long>(::getpid()));
+  std::filesystem::create_directories(tmp_dir);
+
   auto sim_bus = std::make_shared<muon::hal::SimModbusBus>(1);
   muon::domains::Gen1HvModbusAdapter::SeedSimInputRegisters(
       *sim_bus, 8U, {520.0, 520.0, 520.0, 850.0}, {10.0, 11.0, 12.0, 5.0});
@@ -424,6 +391,8 @@ void TestFrDom007LibhvServerAndModbusE2e() {
   assert(mbusd.Start(err));
   const std::string mux_uri = "tcp://127.0.0.1:" + std::to_string(mbusd.bound_port());
 
+  muon::bb::BackboneContext cli_ctx(1);
+
   // 1. HV Domain Server over MbusdServer + Gen1HvModbusAdapter
   muon::domains::DomainAdaptersBinding hv_bind{};
   hv_bind.hv_modbus = std::make_shared<muon::domains::Gen1HvModbusAdapter>(
@@ -431,123 +400,158 @@ void TestFrDom007LibhvServerAndModbusE2e() {
 
   muon::domains::DomainServerConfig hv_cfg{};
   hv_cfg.domain_instance = "hv";
+  hv_cfg.rpc_endpoint = "ipc://" + tmp_dir + "/hv_rpc.ipc";
+  hv_cfg.state_endpoint = "ipc://" + tmp_dir + "/hv_state.ipc";
   hv_cfg.require_lease_for_commands = true;
-  auto hv_srv = muon::domains::MakeLibhvDomainServer(hv_cfg, hv_bind);
+  auto hv_srv = muon::domains::MakeBackboneDomainServer(hv_cfg, hv_bind);
   assert(hv_srv->Start(err));
   assert(hv_srv->TickOnce(0.1, err));
 
-  const auto hv_st_resp = DoLocalHttp(hv_srv->bound_port(), "GET", "/api/v1/domain/status");
-  assert(hv_st_resp.status == 200);
-  const Json hv_st = Json::parse(hv_st_resp.body);
-  assert(hv_st["identity"]["domain"] == "hv");
-  assert(hv_st.contains("capabilities"));
-  assert(hv_st.contains("lease"));
-  assert(hv_st.contains("maintenance_bypass"));
-  assert(hv_st.contains("alarms"));
-  assert(std::abs(hv_st["channels"][0]["voltage_v"].get<double>() - 520.0) < 0.2);
+  muon::bb::RpcClient hv_rpc(cli_ctx, hv_srv->rpc_endpoint());
+  {
+    muon::v1::CommandRequest req;
+    req.set_command("GetStatus");
+    const auto st_res = hv_rpc.call<muon::v1::CommandRequest, muon::v1::HvStatus>(
+        "hv", "GetStatus", req, DefaultRpcOpts());
+    assert(st_res.status.ok);
+    assert(st_res.reply.identity().domain() == "hv");
+    assert(st_res.reply.channels_size() == 4);
+    assert(std::abs(st_res.reply.channels(0).voltage_v() - 520.0) < 0.2);
+  }
 
   // Acquire lease for operator_a
-  const auto lease_resp = DoLocalHttp(
-      hv_srv->bound_port(), "POST", "/api/v1/domain/lease/acquire",
-      R"({"owner":"operator_a","ttl_seconds":60})");
-  assert(lease_resp.status == 200);
-  const std::string lease_a = Json::parse(lease_resp.body)["lease_id"].get<std::string>();
-  assert(!lease_a.empty());
+  std::string lease_a;
+  {
+    muon::v1::CommandRequest lreq;
+    lreq.set_command("acquire");
+    lreq.set_json_params(R"({"action":"acquire","owner":"operator_a","ttl_seconds":60})");
+    const auto lres = hv_rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+        "hv", "ManageLease", lreq, DefaultRpcOpts());
+    assert(lres.status.ok && lres.reply.accepted());
+    lease_a = Json::parse(lres.reply.action_summary())["lease_id"].get<std::string>();
+    assert(!lease_a.empty());
+  }
 
   // Competing lease acquire rejected with 423!
-  const auto conflict_resp = DoLocalHttp(
-      hv_srv->bound_port(), "POST", "/api/v1/domain/lease/acquire",
-      R"({"owner":"operator_b","ttl_seconds":60})");
-  assert(conflict_resp.status == 423);
+  {
+    muon::v1::CommandRequest lreq;
+    lreq.set_command("acquire");
+    lreq.set_json_params(R"({"action":"acquire","owner":"operator_b","ttl_seconds":60})");
+    const auto lres = hv_rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+        "hv", "ManageLease", lreq, DefaultRpcOpts());
+    assert(!lres.status.ok && lres.status.status == 423);
+  }
 
   // Mutating command without lease_a rejected with 423!
-  const auto unleased_cmd = DoLocalHttp(
-      hv_srv->bound_port(), "POST", "/api/v1/domain/command",
-      R"({"request_id":"r1","command":"set_channel","parameters":{"channel_id":"mesh_top","setpoint_v":530.0}})");
-  assert(unleased_cmd.status == 423);
+  {
+    muon::v1::HvSetChannelRequest creq;
+    creq.set_channel_id("mesh_top");
+    creq.set_enable(true);
+    creq.set_setpoint_v(530.0);
+    const auto cres = hv_rpc.call<muon::v1::HvSetChannelRequest, muon::v1::CommandResponse>(
+        "hv", "SetChannel", creq, DefaultRpcOpts());
+    assert(!cres.status.ok && cres.status.status == 423);
+  }
 
   // Mutating command WITH lease_a accepted (and written through MbusdServer to SimModbusBus)!
-  const auto leased_cmd = DoLocalHttp(
-      hv_srv->bound_port(), "POST", "/api/v1/domain/command",
-      R"({"request_id":"r2","command":"set_channel","parameters":{"channel_id":"mesh_top","setpoint_v":530.0}})",
-      lease_a);
-  assert(leased_cmd.status == 200);
-  assert(sim_bus->GetHoldingRegister(8U, 42U) == 5300U);  // 530.0 V * 10
+  {
+    muon::v1::HvSetChannelRequest creq;
+    creq.set_channel_id("mesh_top");
+    creq.set_enable(true);
+    creq.set_setpoint_v(530.0);
+    creq.set_lease_token(lease_a);
+    const auto cres = hv_rpc.call<muon::v1::HvSetChannelRequest, muon::v1::CommandResponse>(
+        "hv", "SetChannel", creq, DefaultRpcOpts());
+    assert(cres.status.ok && cres.reply.accepted());
+    assert(sim_bus->GetHoldingRegister(8U, 42U) == 5300U);  // 530.0 V * 10
+  }
 
-  // Lease-exempt safe_standby and abort succeed WITHOUT lease even while operator_a holds lease!
-  const auto sb_resp =
-      DoLocalHttp(hv_srv->bound_port(), "POST", "/api/v1/domain/safe_standby", R"({"reason":"test"})");
-  assert(sb_resp.status == 200);
-  assert(sim_bus->GetHoldingRegister(8U, 42U) == 0U);
+  // Lease-exempt SafetyCommand safe_standby and abort succeed WITHOUT lease even while leased!
+  {
+    muon::v1::SafetyCommandRequest sreq;
+    sreq.set_verb(muon::v1::SAFETY_PREEMPTION_SAFE_STANDBY);
+    sreq.set_issued_by("test");
+    sreq.set_reason("test_standby");
+    const auto sres = hv_rpc.call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
+        "hv", "SafetyCommand", sreq, DefaultRpcOpts());
+    assert(sres.status.ok && sres.reply.accepted());
+    assert(sim_bus->GetHoldingRegister(8U, 42U) == 0U);
 
-  const auto ab_resp =
-      DoLocalHttp(hv_srv->bound_port(), "POST", "/api/v1/domain/abort", R"({"reason":"emergency"})");
-  assert(ab_resp.status == 200);
+    sreq.set_verb(muon::v1::SAFETY_PREEMPTION_ABORT);
+    sreq.set_reason("emergency");
+    const auto ares = hv_rpc.call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
+        "hv", "SafetyCommand", sreq, DefaultRpcOpts());
+    assert(ares.status.ok && ares.reply.accepted());
+  }
 
-  // 2. Pose Domain Server over MbusdServer + Gen1PoseModbusAdapter (guarded tare + SSE + metrics)
+  // 2. Pose Domain Server over MbusdServer + Gen1PoseModbusAdapter (guarded tare + StateBus LVC)
   muon::domains::DomainAdaptersBinding pose_bind{};
   pose_bind.pose_modbus = std::make_shared<muon::domains::Gen1PoseModbusAdapter>(
       std::shared_ptr<muon::hal::IModbusClient>(muon::hal::MakeModbusClient(mux_uri, 500)), 7U);
 
   muon::domains::DomainServerConfig pose_cfg{};
   pose_cfg.domain_instance = "pose";
+  pose_cfg.rpc_endpoint = "ipc://" + tmp_dir + "/pose_rpc.ipc";
+  pose_cfg.state_endpoint = "ipc://" + tmp_dir + "/pose_state.ipc";
   pose_cfg.require_lease_for_commands = false;
-  auto pose_srv = muon::domains::MakeLibhvDomainServer(pose_cfg, pose_bind);
+  auto pose_srv = muon::domains::MakeBackboneDomainServer(pose_cfg, pose_bind);
   assert(pose_srv->Start(err));
   assert(pose_srv->TickOnce(0.1, err));
 
+  muon::bb::RpcClient pose_rpc(cli_ctx, pose_srv->rpc_endpoint());
+
   // Tare rejected without active maintenance bypass!
-  const auto tare_rej = DoLocalHttp(
-      pose_srv->bound_port(), "POST", "/api/v1/domain/command", R"({"command":"tare"})");
-  assert(tare_rej.status == 409);
-  assert(Json::parse(tare_rej.body)["error_code"] == "MAINTENANCE_BYPASS_REQUIRED");
-
-  // Activate TTL maintenance bypass, then Tare succeeds and writes 0xB588 unlock to unit 7!
-  const auto bp_ok = DoLocalHttp(
-      pose_srv->bound_port(), "POST", "/api/v1/domain/bypass",
-      R"({"ttl_seconds":120,"reason":"re-leveling frame"})");
-  assert(bp_ok.status == 200);
-  assert(Json::parse(bp_ok.body)["active"] == true);
-
-  const auto tare_ok = DoLocalHttp(
-      pose_srv->bound_port(), "POST", "/api/v1/domain/command", R"({"command":"tare"})");
-  assert(tare_ok.status == 200);
-  assert(sim_bus->GetHoldingRegister(7U, 0x69U) == 0xB588U);
-
-  // Verify OpenMetrics /metrics endpoint
-  const auto metrics_resp = DoLocalHttp(pose_srv->bound_port(), "GET", "/metrics");
-  assert(metrics_resp.status == 200);
-  assert(metrics_resp.body.find("muon_domain_health_state") != std::string::npos);
-  assert(metrics_resp.body.find("# EOF\n") != std::string::npos);
-
-  // Verify CloudEvents 1.0 SSE stream /api/v1/domain/events
   {
-    const int sse_fd = ConnectLoopback(pose_srv->bound_port());
-    const std::string sse_req =
-        "GET /api/v1/domain/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n";
-    assert(::send(sse_fd, sse_req.data(), sse_req.size(), MSG_NOSIGNAL) ==
-           static_cast<ssize_t>(sse_req.size()));
-
-    std::string sse_str;
-    const auto sse_deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
-    while (sse_str.find("\"specversion\":\"1.0\"") == std::string::npos &&
-           std::chrono::steady_clock::now() < sse_deadline) {
-      pollfd pfd{};
-      pfd.fd = sse_fd;
-      pfd.events = POLLIN;
-      if (::poll(&pfd, 1, 200) <= 0) continue;
-      char sse_buf[4096]{};
-      const ssize_t n = ::recv(sse_fd, sse_buf, sizeof(sse_buf) - 1U, 0);
-      if (n <= 0) break;
-      sse_str.append(sse_buf, static_cast<std::size_t>(n));
-    }
-    assert(sse_str.find("text/event-stream") != std::string::npos);
-    assert(sse_str.find("\"specversion\":\"1.0\"") != std::string::npos);
-    ::close(sse_fd);
+    muon::v1::CommandRequest treq;
+    treq.set_command("tare");
+    const auto tres = pose_rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+        "pose", "Tare", treq, DefaultRpcOpts());
+    assert(!tres.status.ok && tres.status.status == 409);
+    assert(tres.status.error_code == "MAINTENANCE_BYPASS_REQUIRED");
   }
 
-  // Verify Pose domain replay preserves historical observed_at.utc_ns across status GETs (P1-1)!
+  // Activate TTL maintenance bypass, then Tare succeeds and writes 0xB588 unlock to unit 7!
+  {
+    muon::v1::CommandRequest breq;
+    breq.set_command("set_bypass");
+    breq.set_json_params(R"({"ttl_seconds":120,"reason":"re-leveling frame"})");
+    const auto bres = pose_rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+        "pose", "SetBypass", breq, DefaultRpcOpts());
+    assert(bres.status.ok && bres.reply.accepted());
+    assert(Json::parse(bres.reply.action_summary())["active"] == true);
+
+    muon::v1::CommandRequest treq;
+    treq.set_command("tare");
+    const auto tres = pose_rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+        "pose", "Tare", treq, DefaultRpcOpts());
+    assert(tres.status.ok && tres.reply.accepted());
+    assert(sim_bus->GetHoldingRegister(7U, 0x69U) == 0xB588U);
+  }
+
+  // Verify StateBus XPUB LVC replays PoseStatus immediately on subscription!
+  {
+    std::atomic<bool> got_pose_lvc{false};
+    muon::bb::StateSubscriber sub(cli_ctx, pose_srv->state_endpoint());
+    sub.subscribe("domains/pose/status");
+    sub.set_handler([&](std::string_view topic, std::string_view payload) {
+      if (topic == "domains/pose/status") {
+        muon::v1::PoseStatus ps;
+        if (muon::bb::StateSubscriber::parse_proto(payload, ps) && ps.identity().domain() == "pose") {
+          got_pose_lvc.store(true, std::memory_order_release);
+        }
+      }
+    });
+    sub.start();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    while (!got_pose_lvc.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    sub.stop();
+    assert(got_pose_lvc.load());
+  }
+
+  // Verify Pose domain replay preserves historical observed_at.utc_ns across status & bypass!
   {
     muon::hal::HistoricalStationFrame hf{};
     hf.event_time_utc_ns = 1781409600000000000ULL;
@@ -560,57 +564,48 @@ void TestFrDom007LibhvServerAndModbusE2e() {
     rp_bind.trace_cursor = cursor;
     muon::domains::DomainServerConfig rp_cfg{};
     rp_cfg.domain_instance = "pose";
-    auto rp_srv = muon::domains::MakeLibhvDomainServer(rp_cfg, rp_bind);
+    rp_cfg.rpc_endpoint = "ipc://" + tmp_dir + "/pose_rp_rpc.ipc";
+    rp_cfg.state_endpoint = "ipc://" + tmp_dir + "/pose_rp_state.ipc";
+    auto rp_srv = muon::domains::MakeBackboneDomainServer(rp_cfg, rp_bind);
     assert(rp_srv->Start(err));
     assert(rp_srv->TickOnce(0.1, err));
-    const auto r1 = DoLocalHttp(rp_srv->bound_port(), "GET", "/api/v1/domain/status");
-    assert(r1.status == 200);
-    const Json pj = Json::parse(r1.body);
-    assert(pj["attitude"]["observed_at"]["utc_ns"].get<std::uint64_t>() == 1781409600000000000ULL);
-    assert(pj["attitude"]["tilt_shifted"].get<bool>() == false);
-    assert(pj["identity"]["core_git_sha"].get<std::string>() != "0000000");
-    assert(!pj["identity"]["core_git_sha"].get<std::string>().empty());
+
+    muon::bb::RpcClient rp_rpc(cli_ctx, rp_srv->rpc_endpoint());
+    muon::v1::CommandRequest qreq;
+    qreq.set_command("GetStatus");
+    const auto r1 = rp_rpc.call<muon::v1::CommandRequest, muon::v1::PoseStatus>(
+        "pose", "GetStatus", qreq, DefaultRpcOpts());
+    assert(r1.status.ok);
+    assert(r1.reply.attitude().observed_at().utc_ns() == 1781409600000000000ULL);
+    assert(!r1.reply.attitude().tilt_shifted());
+    assert(r1.reply.identity().git_sha() != "0000000");
+    assert(!r1.reply.identity().git_sha().empty());
 
     // Activating bypass on Pose MUST NOT overwrite observed_at.utc_ns with wall clock!
-    const auto bp_r = DoLocalHttp(rp_srv->bound_port(), "POST", "/api/v1/domain/bypass",
-                                  R"({"ttl_seconds":30,"reason":"pose bypass check"})");
-    assert(bp_r.status == 200);
-    const auto r2 = DoLocalHttp(rp_srv->bound_port(), "GET", "/api/v1/domain/status");
-    assert(r2.status == 200);
-    const Json pj2 = Json::parse(r2.body);
-    assert(pj2["attitude"]["observed_at"]["utc_ns"].get<std::uint64_t>() ==
-           1781409600000000000ULL);
-    assert(pj2["attitude"]["tare_locked"].get<bool>() == false);
+    muon::v1::CommandRequest breq;
+    breq.set_command("set_bypass");
+    breq.set_json_params(R"({"ttl_seconds":30,"reason":"pose bypass check"})");
+    const auto bp_r = rp_rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+        "pose", "SetBypass", breq, DefaultRpcOpts());
+    assert(bp_r.status.ok && bp_r.reply.accepted());
+
+    const auto r2 = rp_rpc.call<muon::v1::CommandRequest, muon::v1::PoseStatus>(
+        "pose", "GetStatus", qreq, DefaultRpcOpts());
+    assert(r2.status.ok);
+    assert(r2.reply.attitude().observed_at().utc_ns() == 1781409600000000000ULL);
+    assert(!r2.reply.attitude().tare_locked());
     rp_srv->Stop();
   }
 
-  // Verify P1-8 auth guard: non-loopback refused without token; 401 without Bearer; 200 with Bearer.
+  // Verify malformed JSON parameter type returns 400 cleanly; keep all Gen-1 RMW & scaling checks.
   {
-    muon::domains::DomainServerConfig bad_cfg{};
-    bad_cfg.domain_instance = "lv";
-    bad_cfg.bind_host = "0.0.0.0";
-    bad_cfg.bind_port = 0U;
-    auto bad_srv = muon::domains::MakeLibhvDomainServer(bad_cfg);
-    std::string bind_err;
-    assert(!bad_srv->Start(bind_err));
-    assert(bind_err.find("auth_token") != std::string::npos);
-
-    // Empty bind_host maps to INADDR_ANY in libhv and must also be refused without auth_token.
-    muon::domains::DomainServerConfig empty_host_cfg{};
-    empty_host_cfg.domain_instance = "lv";
-    empty_host_cfg.bind_host = "";
-    empty_host_cfg.bind_port = 0U;
-    auto empty_srv = muon::domains::MakeLibhvDomainServer(empty_host_cfg);
-    bind_err.clear();
-    assert(!empty_srv->Start(bind_err));
-    assert(bind_err.find("auth_token") != std::string::npos);
-
-    // Malformed JSON parameter type must return HTTP 400 cleanly (never crash domaind).
-    const auto bad_type = DoLocalHttp(
-        hv_srv->bound_port(), "POST", "/api/v1/domain/command",
-        R"({"command":"set_channel","parameters":{"channel_id":"mesh_top","setpoint_v":"bad"}})",
-        lease_a);
-    assert(bad_type.status == 400);
+    muon::v1::CommandRequest bad_cmd;
+    bad_cmd.set_command("set_channel");
+    bad_cmd.set_lease_token(lease_a);
+    bad_cmd.set_json_params(R"({"channel_id":"mesh_top","setpoint_v":"bad"})");
+    const auto bad_type = hv_rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+        "hv", "Command", bad_cmd, DefaultRpcOpts());
+    assert(!bad_type.status.ok && bad_type.status.status == 400);
 
     // TryDecodeFloatAbcd rejects NaN/Inf; HV read-modify-write preserves polarity, ramp time,
     // unknown vendor regs, uses mode-4 current limit, and clears HW switch bit on emergency cut.
@@ -648,7 +643,7 @@ void TestFrDom007LibhvServerAndModbusE2e() {
     assert(sim_bus->GetHoldingRegister(8U, 41U) == 0U);    // SW switch cleared!
 
     // Read-only commissioning mode polls telemetry, adopts hardware state, never writes outputs,
-    // and rejects mutating commands with HTTP 409 READ_ONLY_MODE.
+    // and rejects mutating commands with 409 READ_ONLY_MODE.
     {
       sim_bus->SetHoldingRegisters(
           8U, 40U, {1U, 1U, 8800U, 500U, 20U, 300U, 10U, 0U, 0U, 20000U, 4U, 0U, 30000U, 0U});
@@ -657,15 +652,21 @@ void TestFrDom007LibhvServerAndModbusE2e() {
           std::shared_ptr<muon::hal::IModbusClient>(muon::hal::MakeModbusClient(mux_uri, 500)), 8U);
       muon::domains::DomainServerConfig ro_cfg{};
       ro_cfg.domain_instance = "hv";
+      ro_cfg.rpc_endpoint = "ipc://" + tmp_dir + "/hv_ro_rpc.ipc";
+      ro_cfg.state_endpoint = "ipc://" + tmp_dir + "/hv_ro_state.ipc";
       ro_cfg.read_only = true;
-      auto ro_srv = muon::domains::MakeLibhvDomainServer(ro_cfg, ro_bind);
+      auto ro_srv = muon::domains::MakeBackboneDomainServer(ro_cfg, ro_bind);
       assert(ro_srv->Start(err));
       assert(ro_srv->TickOnce(0.1, err));
-      const auto ro_st = DoLocalHttp(ro_srv->bound_port(), "GET", "/api/v1/domain/status");
-      assert(ro_st.status == 200);
-      const Json ro_j = Json::parse(ro_st.body);
-      assert(std::abs(ro_j["channels"][0]["setpoint_v"].get<double>() - 880.0) < 0.1);
-      // Real Gen-1 HV analog readback offset (~2.1 V at 880 V plateau) must settle as "on".
+
+      muon::bb::RpcClient ro_rpc(cli_ctx, ro_srv->rpc_endpoint());
+      muon::v1::CommandRequest qreq;
+      qreq.set_command("GetStatus");
+      const auto ro_st = ro_rpc.call<muon::v1::CommandRequest, muon::v1::HvStatus>(
+          "hv", "GetStatus", qreq, DefaultRpcOpts());
+      assert(ro_st.status.ok);
+      assert(std::abs(ro_st.reply.channels(0).setpoint_v() - 880.0) < 0.1);
+
       muon::domains::HvController hv_plateau;
       muon::domains::HvPlantOutputs plateau_cfg{};
       plateau_cfg.power_enable = {true, true, true, true};
@@ -681,9 +682,14 @@ void TestFrDom007LibhvServerAndModbusE2e() {
         assert(ch.state == "on");
       }
       assert(hv_plateau.state_summary() == "on");
-      const auto ro_cmd = DoLocalHttp(ro_srv->bound_port(), "POST", "/api/v1/domain/abort", "{}");
-      assert(ro_cmd.status == 409);
-      assert(Json::parse(ro_cmd.body)["error_code"] == "READ_ONLY_MODE");
+
+      muon::v1::SafetyCommandRequest abreq;
+      abreq.set_verb(muon::v1::SAFETY_PREEMPTION_ABORT);
+      abreq.set_reason("read_only_guard_check");
+      const auto ro_cmd = ro_rpc.call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
+          "hv", "SafetyCommand", abreq, DefaultRpcOpts());
+      assert(!ro_cmd.status.ok && ro_cmd.status.status == 409);
+      assert(ro_cmd.status.error_code == "READ_ONLY_MODE");
       assert(sim_bus->GetHoldingRegister(8U, 42U) == 8800U);  // hardware untouched!
       ro_srv->Stop();
     }
@@ -693,7 +699,6 @@ void TestFrDom007LibhvServerAndModbusE2e() {
     {
       muon::domains::Gen1GasModbusAdapter::SeedSimRegisters(
           *sim_bus, 4U, *sim_bus, 10U, 15.0, 15.0, 9.45, 1000.0, 0.0, true, true);
-      // Force AI2 = 0.0 uA (disconnected pressure loop, matching live shentie-device-3)
       sim_bus->SetInputRegisters(10U, 2U, {0U, 0U});
       muon::domains::Gen1GasModbusAdapter gas_ad(
           std::shared_ptr<muon::hal::IModbusClient>(muon::hal::MakeModbusClient(mux_uri, 500)), 4U,
@@ -715,7 +720,7 @@ void TestFrDom007LibhvServerAndModbusE2e() {
       assert(!gctrl.alarms().empty() && gctrl.alarms()[0].code == "GAS_PRESSURE_SENSOR_FAULT");
     }
 
-    // Live HV local env interlock via direct hv_local_env_modbus adapter (Claude P0-2).
+    // Live HV local env interlock via direct hv_local_env_modbus adapter.
     {
       muon::domains::Gen1EnvModbusAdapter::SeedSimTh10sbRegisters(*sim_bus, 5U, 70.0, 40.0);
       muon::domains::DomainAdaptersBinding hv_env_bind{};
@@ -726,37 +731,52 @@ void TestFrDom007LibhvServerAndModbusE2e() {
           "th10sb");
       muon::domains::DomainServerConfig hv_env_cfg{};
       hv_env_cfg.domain_instance = "hv";
-      auto hv_env_srv = muon::domains::MakeLibhvDomainServer(hv_env_cfg, hv_env_bind);
+      hv_env_cfg.rpc_endpoint = "ipc://" + tmp_dir + "/hv_env_rpc.ipc";
+      hv_env_cfg.state_endpoint = "ipc://" + tmp_dir + "/hv_env_state.ipc";
+      auto hv_env_srv = muon::domains::MakeBackboneDomainServer(hv_env_cfg, hv_env_bind);
       assert(hv_env_srv->Start(err));
       assert(hv_env_srv->TickOnce(0.1, err));
-      const auto hst = DoLocalHttp(hv_env_srv->bound_port(), "GET", "/api/v1/domain/status");
-      assert(hst.status == 200);
-      const Json hj = Json::parse(hst.body);
-      assert(hj["local_env_interlocked"].get<bool>() == true);
-      assert(hj["local_env_interlock_reason"].get<std::string>() == "local_extreme_overtemp");
+
+      muon::bb::RpcClient hv_env_rpc(cli_ctx, hv_env_srv->rpc_endpoint());
+      muon::v1::CommandRequest qreq;
+      qreq.set_command("GetStatus");
+      const auto hst = hv_env_rpc.call<muon::v1::CommandRequest, muon::v1::HvStatus>(
+          "hv", "GetStatus", qreq, DefaultRpcOpts());
+      assert(hst.status.ok);
+      assert(hst.reply.health() == muon::v1::HEALTH_FAULT);
+      bool saw_extreme_overtemp = false;
+      for (const auto& al : hst.reply.alarms()) {
+        if (al.code() == "HV_LOCAL_EXTREME_OVERTEMP" || al.code() == "HV_LOCAL_ENV_INTERLOCK") {
+          saw_extreme_overtemp = true;
+        }
+      }
+      assert(saw_extreme_overtemp);
       hv_env_srv->Stop();
     }
-
-    muon::domains::DomainServerConfig auth_cfg{};
-    auth_cfg.domain_instance = "lv";
-    auth_cfg.bind_host = "127.0.0.1";
-    auth_cfg.bind_port = 0U;
-    auth_cfg.auth_token = "shentie-secret-token";
-    auto auth_srv = muon::domains::MakeLibhvDomainServer(auth_cfg);
-    assert(auth_srv->Start(err));
-    // GET remains readable for telemetry/status; mutating POSTs require Bearer token.
-    const auto g = DoLocalHttp(auth_srv->bound_port(), "GET", "/api/v1/domain/status");
-    assert(g.status == 200);
-    const auto p_noauth = DoLocalHttp(auth_srv->bound_port(), "POST", "/api/v1/domain/safe_standby",
-                                      R"({"reason":"unauth test"})");
-    assert(p_noauth.status == 401);
-    const auto p_ok = DoLocalHttp(auth_srv->bound_port(), "POST", "/api/v1/domain/safe_standby",
-                                  R"({"reason":"auth test"})", "", "shentie-secret-token");
-    assert(p_ok.status == 200);
-    auth_srv->Stop();
   }
 
-  // Verify Gen1VibrationModbusAdapter applies 0.01 mm/s velocity scaling (P1-5).
+  // Consolidated StationDomainBundle over pure inproc:// BackboneContext(0)!
+  {
+    muon::bb::BackboneContext inproc_ctx(0);
+    muon::domains::StationDomainBundle bundle(&inproc_ctx);
+    assert(bundle.StartAll("shentie-device-3", false, nullptr, nullptr, nullptr, &err,
+                           "inproc://test/domains/rpc", "inproc://test/domains/state", false,
+                           true));
+    assert(bundle.DomainInstances().size() == 8U);
+    muon::bb::RpcClient bundle_rpc(inproc_ctx, bundle.rpc_endpoint());
+    muon::v1::CommandRequest qreq;
+    qreq.set_command("GetStatus");
+    const auto gas_st = bundle_rpc.call<muon::v1::CommandRequest, muon::v1::GasStatus>(
+        "gas", "GetStatus", qreq, DefaultRpcOpts());
+    assert(gas_st.status.ok && gas_st.reply.identity().domain() == "gas");
+    const auto env_ext_st = bundle_rpc.call<muon::v1::CommandRequest, muon::v1::EnvStatus>(
+        "env/external", "GetStatus", qreq, DefaultRpcOpts());
+    assert(env_ext_st.status.ok && env_ext_st.reply.zone() == "external");
+    bundle.StopAll();
+    inproc_ctx.shutdown();
+  }
+
+  // Verify Gen1VibrationModbusAdapter applies 0.01 mm/s velocity scaling.
   {
     muon::hal::VibrationSnapshot vs{};
     vs.accel_g = {0.01, 0.02, 0.98};
@@ -774,7 +794,9 @@ void TestFrDom007LibhvServerAndModbusE2e() {
 
   pose_srv->Stop();
   hv_srv->Stop();
+  cli_ctx.shutdown();
   mbusd.Stop();
+  std::filesystem::remove_all(tmp_dir);
 }
 
 }  // namespace
@@ -786,7 +808,7 @@ int main() {
   TestFrDom004EnvInternalVsExternal();
   TestFrDom005VibrationShockLatch();
   TestFrDom006PoseGuardedTare();
-  TestFrDom007LibhvServerAndModbusE2e();
-  std::cout << "All domain controllers & HTTP/Modbus E2E tests passed.\n";
+  TestFrDom007BackboneServerAndModbusE2e();
+  std::cout << "All domain controllers & Backbone/Modbus E2E tests passed.\n";
   return 0;
 }

@@ -5,10 +5,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
+
+#include "muon/backbone/backbone.hh"
+
+struct sqlite3;
 
 namespace muon::telem_tap {
 
@@ -32,44 +38,35 @@ struct TelemetryPoint {
   std::map<std::string, FieldValue> fields;
 };
 
-struct DomainPollTarget {
-  std::string domain;
-  std::string instance_id;
-  std::string base_url;
-  std::string status_path{"/api/v1/status"};
-};
-
 struct TelemTapConfig {
   std::string station_id{"station-01"};
 
-  // Optional non-blocking ZMQ_SUB tap endpoint (e.g. ipc:///tmp/raw_tap.ipc).
-  std::string zmq_sub_endpoint;
-  std::string zmq_subscribe_prefix;
-  int zmq_rcvhwm{256};
-  std::size_t max_zmq_batch_per_tick{512};
+  // Multiple Backbone XPUB StatePublisher endpoints (DAQ, pipeline, domains, regime, coordinator).
+  std::vector<std::string> state_endpoints;
+  // Topic prefixes to subscribe (empty = default v3 set: daq/, pipeline/, domains/, regime/, etc.).
+  std::vector<std::string> state_prefixes;
+  int subscriber_rcvhwm{512};
+  // Optional shared BackboneContext (for inproc:// embedding).
+  muon::bb::BackboneContext* shared_context{nullptr};
 
-  // Optional convenience HTTP endpoints + generic domain poll list.
-  std::string instrumentd_url;
-  std::string dqm_url;
-  std::string regimed_url;
-  std::vector<DomainPollTarget> domain_targets;
-  int http_timeout_ms{150};
-
-  // Non-blocking downstream sinks (spool file and/or AF_UNIX stream socket).
+  // Non-blocking downstream sinks (rotating file spool, bounded SQLite WAL spool, AF_UNIX socket).
   OutputFormat format{OutputFormat::kJsonl};
   std::string spool_path;
   std::size_t max_spool_bytes{16ULL * 1024ULL * 1024ULL};
+  std::string sqlite_spool_path;
+  std::size_t max_sqlite_spool_rows{100000ULL};
   std::string unix_socket_path;
-  int unix_sndbuf_bytes{0};  // 0 = OS default; >0 sets SO_SNDBUF (useful for tight bounds/tests)
+  int unix_sndbuf_bytes{0};
 };
 
 struct TelemTapCounters {
   std::uint64_t records_emitted{0};
   std::uint64_t records_dropped_backpressure{0};
-  std::uint64_t http_polls_ok{0};
-  std::uint64_t http_polls_failed{0};
-  std::uint64_t zmq_frames_received{0};
-  std::uint64_t zmq_bytes_received{0};
+  std::uint64_t state_messages_received{0};
+  std::uint64_t state_bytes_received{0};
+  std::uint64_t proto_decode_errors{0};
+  std::uint64_t sqlite_rows_written{0};
+  std::uint64_t sqlite_rows_evicted{0};
   std::uint64_t spool_rotations{0};
 };
 
@@ -81,6 +78,13 @@ bool ProjectDomainStatusJson(const std::string& station_id,
                              std::uint64_t ingested_at_utc_ns,
                              TelemetryPoint& out,
                              std::string& error_out);
+
+bool ProjectStateBusMessage(const std::string& station_id,
+                            std::string_view topic,
+                            std::string_view payload,
+                            std::uint64_t ingested_at_utc_ns,
+                            std::vector<TelemetryPoint>& out_points,
+                            std::string& error_out);
 
 std::string FormatInfluxLineProtocol(const TelemetryPoint& pt);
 std::string FormatJsonlRecord(const TelemetryPoint& pt);
@@ -96,7 +100,7 @@ class TelemTap {
   bool Start(std::string& error_out);
   void Stop();
 
-  // Executes one non-blocking ZMQ drain + HTTP status poll cycle and emits projected points.
+  // Periodic maintenance hook (optional WAL checkpoint / Unix socket reconnect).
   void PollOnce();
 
   // Directly projects and emits a single TelemetryPoint to configured non-blocking sinks.
@@ -108,33 +112,34 @@ class TelemTap {
   static std::uint64_t NowMonoNs() noexcept;
 
  private:
-  void DrainZmqSubNonBlocking(std::uint64_t now_utc_ns, std::uint64_t now_mono_ns);
-  void PollHttpTargets(std::uint64_t now_utc_ns);
+  void OnStateMessage(std::string_view topic, std::string_view payload);
   bool WriteRawLineNonBlocking(const std::string& line_with_nl);
   bool WriteToSpoolLocked(const std::string& line_with_nl);
+  bool WriteToSqliteLocked(const TelemetryPoint& pt, const std::string& json_line);
   bool WriteToUnixSocketLocked(const std::string& line_with_nl);
   bool EnsureUnixSocketConnectedLocked();
+  void CloseSinksLocked() noexcept;
 
   TelemTapConfig cfg_;
-  std::vector<DomainPollTarget> resolved_targets_;
-
-  void* zmq_ctx_{nullptr};
-  void* zmq_sub_{nullptr};
-  std::uint64_t last_zmq_rate_mono_ns_{0};
-  std::uint64_t window_zmq_frames_{0};
-  std::uint64_t window_zmq_bytes_{0};
+  std::unique_ptr<muon::bb::BackboneContext> owned_ctx_;
+  muon::bb::BackboneContext* ctx_{nullptr};
+  std::vector<std::unique_ptr<muon::bb::StateSubscriber>> subs_;
+  std::atomic<bool> running_{false};
 
   std::mutex sink_mu_;
   int spool_fd_{-1};
   std::size_t spool_bytes_written_{0};
+  ::sqlite3* sqlite_db_{nullptr};
+  std::size_t sqlite_row_count_{0};
   int unix_fd_{-1};
 
   std::atomic<std::uint64_t> records_emitted_{0};
   std::atomic<std::uint64_t> records_dropped_backpressure_{0};
-  std::atomic<std::uint64_t> http_polls_ok_{0};
-  std::atomic<std::uint64_t> http_polls_failed_{0};
-  std::atomic<std::uint64_t> zmq_frames_received_{0};
-  std::atomic<std::uint64_t> zmq_bytes_received_{0};
+  std::atomic<std::uint64_t> state_messages_received_{0};
+  std::atomic<std::uint64_t> state_bytes_received_{0};
+  std::atomic<std::uint64_t> proto_decode_errors_{0};
+  std::atomic<std::uint64_t> sqlite_rows_written_{0};
+  std::atomic<std::uint64_t> sqlite_rows_evicted_{0};
   std::atomic<std::uint64_t> spool_rotations_{0};
 };
 

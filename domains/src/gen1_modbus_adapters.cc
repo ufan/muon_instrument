@@ -81,7 +81,8 @@ std::shared_ptr<hal::IModbusClient> MakeClientForDeviceBinding(
   if (bus == nullptr) {
     return nullptr;
   }
-  auto up = hal::MakeModbusClient(bus->EffectiveClientUri(), bus->timeout_ms, std::move(sim_bus));
+  const std::string uri = sim_bus ? ("sim://" + binding.bus_id) : bus->EffectiveClientUri();
+  auto up = hal::MakeModbusClient(uri, bus->timeout_ms, std::move(sim_bus));
   return std::shared_ptr<hal::IModbusClient>(std::move(up));
 }
 

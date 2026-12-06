@@ -1,0 +1,45 @@
+contract_version: 3
+transport: Muon::Backbone (Protobuf + ZeroMQ + Standalone Asio; ADR-019)
+proto_package: muon.v1
+rpc_services:
+  station:
+    methods:
+      - GetStatus
+      - GetOverview
+      - StartCampaign
+      - StopCampaign
+      - SetMode
+      - SafetyAck
+      - SafetyBypass
+      - AcquireLease
+      - ManageLease
+      - SafetyPreempt
+      - SafetyCommand
+  regime:
+    methods:
+      - GetStatus
+      - IngestObservations
+      - GetBackfill
+  hv:
+    methods: [GetStatus, SetChannel, SafetyCommand, Command, ManageLease, SetBypass]
+  lv:
+    methods: [GetStatus, SetRail, SafetyCommand, Command, ManageLease, SetBypass]
+  gas:
+    methods: [GetStatus, Command, SetMode, Manage, SafetyCommand, ManageLease, SetBypass]
+  env:
+    methods: [GetStatus, Command, ManageLease, SetBypass]
+  vibration:
+    methods: [GetStatus, AckShock, Command, SafetyCommand, ManageLease, SetBypass]
+  pose:
+    methods: [GetStatus, Tare, Command, SafetyCommand, ManageLease, SetBypass]
+state_topics:
+  coordinator/status: muon.v1.CoordinatorStatus
+  station/overview: muon.v1.StationOverview
+  station/context: muon.v1.ContextState
+  regime/status: muon.v1.RegimeStatus
+  domains/hv/status: muon.v1.HvStatus
+  domains/lv/status: muon.v1.LvStatus
+  domains/gas/status: muon.v1.GasStatus
+  domains/env/status: muon.v1.EnvStatus
+  domains/vibration/status: muon.v1.VibrationStatus
+  domains/pose/status: muon.v1.PoseStatus

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "muon/backbone/backbone.hh"
 #include "muon/domains/controllers.hh"
 #include "muon/domains/domain_common.hh"
 #include "muon/domains/gen1_modbus_adapters.hh"
@@ -10,6 +11,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,24 +23,38 @@ struct DomainServerConfig {
   //         "vibration/internal", "vibration/external", "pose"
   std::string domain_instance{"lv"};
   std::string target_id{"shentie-device-3"};
-  std::string bind_host{"127.0.0.1"};
-  std::uint16_t bind_port{0};  // 0 = ephemeral port
+
+  // Backbone endpoints (used when standalone; ignored if external endpoint/publisher attached).
+  std::string rpc_endpoint{"ipc:///tmp/muon_domain_lv_rpc.ipc"};
+  std::string state_endpoint{"ipc:///tmp/muon_domain_lv_state.ipc"};
+  // Optional StateBus topic override (defaults to "domains/<domain_instance>/status").
+  std::string state_topic{};
+  // When true and domain_instance has a zone suffix (e.g. "env/internal"), also publish alias
+  // "domains/env/status" / "domains/vibration/status" for Gateway compatibility.
+  bool publish_base_topic_alias{false};
+
+  // Shared Backbone objects for consolidated in-process hosting (inproc:// / shared IPC).
+  // When non-null, server registers onto shared_endpoint / shared_state_pub without owning them.
+  muon::bb::BackboneContext* shared_context{nullptr};
+  muon::bb::ServiceEndpoint* shared_rpc_endpoint{nullptr};
+  muon::bb::StatePublisher* shared_state_pub{nullptr};
+
   bool require_lease_for_commands{false};
   bool enable_background_loop{false};
   int background_tick_ms{200};
-  // Optional pose nominal mounting angles (if both omitted, PoseController auto-latches from
-  // first stable window).
+
+  // Optional pose nominal mounting angles (if both omitted, PoseController auto-latches).
   std::optional<double> pose_ref_roll_deg;
   std::optional<double> pose_ref_pitch_deg;
   double pose_tilt_warn_deg{0.5};
-  // Optional Bearer / X-Muon-Auth-Token required for all mutating POST routes (P1-8).
-  // Mandatory when bind_host is non-loopback.
-  std::string auth_token{};
-  // Optional env/internal domain service URL for HV autonomous local environmental interlock
-  // when HV does not have a direct local env Modbus binding (Claude P0-2).
-  std::string local_env_url{};
-  // Observe-only / shadow commissioning mode: polls hardware telemetry but NEVER writes
-  // Modbus actuator outputs and rejects mutating actuator commands with HTTP 409.
+
+  // Optional env/internal Backbone RPC endpoint for HV autonomous local environmental interlock
+  // when HV does not have a direct local env Modbus binding.
+  std::string local_env_rpc_endpoint{};
+  std::string local_env_rpc_service{"env/internal"};
+
+  // Observe-only / shadow commissioning mode: polls hardware telemetry, adopts state, never
+  // writes Modbus actuator outputs, and rejects mutating commands with error_code=READ_ONLY_MODE.
   bool read_only{false};
 };
 
@@ -56,7 +72,8 @@ struct DomainAdaptersBinding {
 [[nodiscard]] DomainAdaptersBinding BuildModbusAdaptersFromDeviceMap(
     const hal::DeviceMap& map,
     std::string_view domain_instance,
-    std::shared_ptr<hal::SimModbusBus> sim_bus = nullptr);
+    std::shared_ptr<hal::SimModbusBus> sim_bus = nullptr,
+    const std::map<std::string, std::shared_ptr<hal::SimModbusBus>>* sim_buses_by_id = nullptr);
 
 class IDomainServer {
  public:
@@ -65,11 +82,12 @@ class IDomainServer {
   virtual bool Start(std::string& error_out) = 0;
   virtual void Stop() = 0;
 
-  [[nodiscard]] virtual std::uint16_t bound_port() const noexcept = 0;
-  [[nodiscard]] virtual std::string base_url() const = 0;
+  [[nodiscard]] virtual const std::string& rpc_endpoint() const noexcept = 0;
+  [[nodiscard]] virtual const std::string& state_endpoint() const noexcept = 0;
   [[nodiscard]] virtual const std::string& domain_instance() const noexcept = 0;
 
-  // Deterministic step hook for tests (polls bound adapter/trace if present, steps controller).
+  // Deterministic step hook for tests (polls bound adapter/trace if present, steps controller,
+  // publishes latest proto status to StatePublisher).
   virtual bool TickOnce(double dt_s, std::string& error_out) = 0;
   bool TickOnce(double dt_s) {
     std::string ignored;
@@ -77,14 +95,15 @@ class IDomainServer {
   }
 };
 
-[[nodiscard]] std::unique_ptr<IDomainServer> MakeLibhvDomainServer(
+[[nodiscard]] std::unique_ptr<IDomainServer> MakeBackboneDomainServer(
     DomainServerConfig config,
     DomainAdaptersBinding adapters = {});
 
-// In-process multi-port bundle hosting all 8 slow-control/sensor domains on loopback ports.
+// Consolidated in-process host running slow-control/sensor domains on a single shared
+// BackboneContext (supports io_threads=0 inproc:// or ipc:// / tcp:// endpoints).
 class StationDomainBundle {
  public:
-  StationDomainBundle() = default;
+  explicit StationDomainBundle(muon::bb::BackboneContext* external_ctx = nullptr);
   ~StationDomainBundle();
 
   StationDomainBundle(const StationDomainBundle&) = delete;
@@ -95,16 +114,28 @@ class StationDomainBundle {
                 const hal::DeviceMap* device_map = nullptr,
                 std::shared_ptr<hal::SimModbusBus> sim_bus = nullptr,
                 std::shared_ptr<hal::TraceReplayCursor> trace_cursor = nullptr,
-                std::string* error_out = nullptr);
+                std::string* error_out = nullptr,
+                const std::string& rpc_endpoint = "inproc://muon/station/domains/rpc",
+                const std::string& state_endpoint = "inproc://muon/station/domains/state",
+                bool enable_background_loop = false,
+                bool sim_only = false);
 
   void StopAll();
   void TickAll(double dt_s);
 
   [[nodiscard]] IDomainServer* GetServer(std::string_view domain_instance) const;
-  [[nodiscard]] std::string BaseUrlFor(std::string_view domain_instance) const;
+  [[nodiscard]] const std::string& rpc_endpoint() const noexcept { return rpc_endpoint_; }
+  [[nodiscard]] const std::string& state_endpoint() const noexcept { return state_endpoint_; }
   [[nodiscard]] std::vector<std::string> DomainInstances() const;
 
  private:
+  muon::bb::BackboneContext* external_ctx_{nullptr};
+  std::unique_ptr<muon::bb::BackboneContext> owned_ctx_;
+  std::unique_ptr<muon::bb::NodeHost> node_host_;
+  muon::bb::ServiceEndpoint* endpoint_{nullptr};
+  std::unique_ptr<muon::bb::StatePublisher> state_pub_;
+  std::string rpc_endpoint_;
+  std::string state_endpoint_;
   std::map<std::string, std::unique_ptr<IDomainServer>> servers_;
 };
 

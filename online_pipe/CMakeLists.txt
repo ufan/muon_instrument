@@ -1,0 +1,99 @@
+cmake_minimum_required(VERSION 3.20)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  project(muon_online_pipe VERSION 0.3.0 LANGUAGES CXX)
+
+  set(CMAKE_CXX_STANDARD 17)
+  set(CMAKE_CXX_STANDARD_REQUIRED ON)
+  set(CMAKE_CXX_EXTENSIONS OFF)
+
+  list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../../platform/cmake")
+  include(MuonCMake)
+  include(CTest)
+endif()
+
+option(MUON_ONLINE_PIPE_BUILD_TESTS "Build online pipeline unit and integration tests" ON)
+
+if(NOT TARGET Muon::ContractsProto OR NOT TARGET Muon::WireFx3)
+  find_package(MuonContracts CONFIG REQUIRED COMPONENTS WireFx3 ContractsProto)
+endif()
+if(NOT TARGET Muon::Backbone)
+  find_package(MuonBackbone CONFIG REQUIRED)
+endif()
+if(NOT TARGET Muon::Core)
+  find_package(MuonCore CONFIG REQUIRED COMPONENTS Edm Conditions Pipeline Preprocess Recon Calibration Monitoring Io Core)
+endif()
+
+muon_provide_threads()
+muon_provide_nlohmann_json()
+muon_provide_cli11()
+
+# ADR-019: online pipeline must NEVER link libhv or libusb directly.
+if(TARGET PkgConfig::LIBUSB)
+  message(FATAL_ERROR "DAG purity violation: instrument/online_pipe must not depend on libusb")
+endif()
+if(TARGET Muon::LibHv OR TARGET hv_static)
+  message(FATAL_ERROR "DAG purity violation: instrument/online_pipe must not depend on libhv")
+endif()
+
+add_library(muon_online_pipe_lib STATIC
+  src/frame_proto.cc
+  src/backbone_slab_source.cc
+  src/backbone_telemetry_sink.cc
+  src/backbone_tap_bridge.cc
+  src/backbone_track_sink.cc
+  src/online_pipe_app.cc
+)
+add_library(Muon::OnlinePipe ALIAS muon_online_pipe_lib)
+
+target_include_directories(muon_online_pipe_lib
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+)
+
+target_link_libraries(muon_online_pipe_lib
+  PUBLIC
+    Muon::Core
+    Muon::Backbone
+    Muon::ContractsProto
+    Muon::WireFx3
+    nlohmann_json::nlohmann_json
+    Threads::Threads
+)
+
+muon_apply_compile_options(muon_online_pipe_lib PEDANTIC)
+
+add_executable(muon_online_pipe apps/muon_online_pipe_main.cc)
+target_link_libraries(muon_online_pipe
+  PRIVATE
+    Muon::OnlinePipe
+    CLI11::CLI11
+)
+muon_apply_compile_options(muon_online_pipe PEDANTIC)
+
+if(BUILD_TESTING AND MUON_ONLINE_PIPE_BUILD_TESTS)
+  if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    enable_testing()
+  endif()
+
+  set(_online_tests
+    online_pipe_test
+    online_tap_e2e_test
+  )
+  foreach(_t IN LISTS _online_tests)
+    add_executable(${_t} tests/${_t}.cc)
+    target_link_libraries(${_t} PRIVATE Muon::OnlinePipe Muon::WireFx3)
+    target_compile_definitions(${_t} PRIVATE
+      MUON_WORKSPACE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/../.."
+      MUON_STAGE_ROOT="${MuonCore_DIR}/../../.."
+    )
+    muon_apply_compile_options(${_t} PEDANTIC)
+  endforeach()
+
+  add_test(NAME online_pipe_test COMMAND online_pipe_test)
+  add_test(NAME online_tap_e2e_test COMMAND online_tap_e2e_test)
+
+  add_executable(online_tap_probe tests/online_tap_probe.cc)
+  target_link_libraries(online_tap_probe PRIVATE Muon::Backbone Muon::ContractsProto CLI11::CLI11 Threads::Threads)
+  muon_apply_compile_options(online_tap_probe PEDANTIC)
+endif()

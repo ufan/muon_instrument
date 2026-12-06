@@ -1,157 +1,125 @@
-#include <algorithm>
-#include <chrono>
-#include <csignal>
-#include <cstdint>
-#include <iostream>
-#include <memory>
-#include <string>
-#include <string_view>
-#include <vector>
+#include <CLI/CLI.hpp>
 
 #include <asio/io_context.hpp>
 #include <asio/signal_set.hpp>
 #include <asio/steady_timer.hpp>
 
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wpedantic"
-#pragma GCC diagnostic ignored "-Wshadow"
-#endif
-#include <json.hpp>
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
+#include <algorithm>
+#include <chrono>
+#include <csignal>
+#include <cstdint>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
 
-#include "muon/instrument/http_client.hh"
+#include <nlohmann/json.hpp>
+
+#include "muon/backbone/backbone.hh"
 #include "muon/regime/regime_engine.hh"
 #include "muon/regime/regime_server.hh"
 #include "muon/regime/regime_store.hh"
+#include "muon/v1/domains.pb.h"
+#include "muon/v1/telemetry.pb.h"
 
 namespace {
 
 using Json = nlohmann::json;
 
-bool HttpGetJsonBody(const std::string& url,
-                     const std::string& default_path,
-                     int timeout_ms,
-                     const std::string& auth_token,
-                     std::string& body_out) {
-  const std::string prefix = "http://";
-  if (url.rfind(prefix, 0) != 0) return false;
-  const std::string rest = url.substr(prefix.size());
-  const std::size_t slash = rest.find('/');
-  const std::string base =
-      (slash == std::string::npos) ? url : (prefix + rest.substr(0, slash));
-  const std::string path =
-      (slash == std::string::npos || rest.substr(slash) == "/") ? default_path : rest.substr(slash);
-
-  const auto r = muon::instrument::HttpRequestSync(base, "GET", path, "", {}, timeout_ms,
-                                                   timeout_ms, auth_token, "muon_regimed");
-  if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
-    return false;
-  }
-  body_out = r.body;
-  return true;
+muon::regime::SignalObservation VibProtoToObservation(const muon::v1::VibrationStatus& vs,
+                                                      std::string default_src,
+                                                      std::uint64_t now_utc_ns) {
+  muon::regime::SignalObservation obs{};
+  const auto& s = vs.sample();
+  obs.source_id = !s.instance_id().empty() ? s.instance_id()
+                  : !vs.identity().instance_id().empty() ? vs.identity().instance_id()
+                                                         : std::move(default_src);
+  obs.origin_tier = muon::regime::OriginTier::kExternalSensor;
+  obs.event_time_utc_ns =
+      (s.observed_at().utc_ns() != 0ULL) ? s.observed_at().utc_ns() : now_utc_ns;
+  obs.ingested_at_utc_ns = now_utc_ns;
+  const Json payload = {
+      {"zone", s.zone()},
+      {"vel_norm_mm_s", s.vel_norm_mm_s()},
+      {"peak_g", s.peak_g()},
+      {"dynamic_rms_g", s.dynamic_rms_g()},
+      {"shock_detected", s.shock_detected()},
+      {"dom_freq_hz", {{"x", s.dom_freq_hz().x()}, {"y", s.dom_freq_hz().y()}, {"z", s.dom_freq_hz().z()}}},
+  };
+  obs.payload_json = payload.dump();
+  return obs;
 }
 
-std::uint64_t ExtractSourceUtcNs(const std::string& body, std::uint64_t fallback_utc_ns) {
-  try {
-    const Json j = Json::parse(body);
-    if (j.contains("observed_at") && j["observed_at"].is_object() &&
-        j["observed_at"].contains("utc_ns") && j["observed_at"]["utc_ns"].is_number_integer()) {
-      const auto v = j["observed_at"]["utc_ns"].get<std::int64_t>();
-      if (v > 0) return static_cast<std::uint64_t>(v);
+muon::regime::SignalObservation PipeProtoToObservation(const muon::v1::PipelineMetricsSnapshot& snap,
+                                                       std::uint64_t now_utc_ns) {
+  muon::regime::SignalObservation obs{};
+  obs.source_id = snap.pipeline_name().empty() ? std::string{"muon_online_pipe"}
+                                               : snap.pipeline_name();
+  obs.origin_tier = muon::regime::OriginTier::kMuonIntrinsic;
+  obs.event_time_utc_ns =
+      (snap.observed_at().utc_ns() != 0ULL) ? snap.observed_at().utc_ns() : now_utc_ns;
+  obs.ingested_at_utc_ns = now_utc_ns;
+  double coherent_rate_hz = 0.0;
+  std::uint64_t coherent_count = 0U;
+  for (const auto& st : snap.stages()) {
+    auto it = st.custom_gauges().find("coherent_burst_rate_hz");
+    if (it != st.custom_gauges().end()) {
+      coherent_rate_hz = std::max(coherent_rate_hz, it->second);
     }
-    if (j.contains("sample") && j["sample"].is_object() &&
-        j["sample"].contains("observed_at") && j["sample"]["observed_at"].is_object() &&
-        j["sample"]["observed_at"].contains("utc_ns") &&
-        j["sample"]["observed_at"]["utc_ns"].is_number_integer()) {
-      const auto v = j["sample"]["observed_at"]["utc_ns"].get<std::int64_t>();
-      if (v > 0) return static_cast<std::uint64_t>(v);
+    auto cit = st.custom_gauges().find("coherent_burst_count");
+    if (cit != st.custom_gauges().end() && cit->second > 0.0) {
+      coherent_count = std::max<std::uint64_t>(
+          coherent_count, static_cast<std::uint64_t>(cit->second));
     }
-    if (j.contains("event_time_utc_ns") && j["event_time_utc_ns"].is_number_integer()) {
-      const auto v = j["event_time_utc_ns"].get<std::int64_t>();
-      if (v > 0) return static_cast<std::uint64_t>(v);
-    }
-  } catch (...) {
   }
-  return fallback_utc_ns;
-}
-
-void PrintUsage() {
-  std::cerr
-      << "Usage: muon_regimed [options]\n"
-      << "  --db-dir <dir>         SQLite regime.db directory (default: /tmp/muon_regimed)\n"
-      << "  --http-host <host>     HTTP bind host (default: 127.0.0.1)\n"
-      << "  --http-port <port>     HTTP bind port (default: 8083)\n"
-      << "  --dqm-url <url>        Optional upstream muon_dqm URL\n"
-      << "  --vib-ext-url <url>    Optional upstream vibration/external URL\n"
-      << "  --vib-int-url <url>    Optional upstream vibration/internal URL\n"
-      << "  --campaign-id <id>     Campaign identifier (default: default)\n"
-      << "  --instance-id <id>     Service instance identifier (default: muon-regime-01)\n"
-      << "  --poll-ms <ms>         Upstream poll period in milliseconds (default: 1000)\n"
-      << "  --auth-token <token>   Bearer token for mutating POSTs (or MUON_AUTH_TOKEN)\n"
-      << "  --help                 Show this message\n";
+  const Json payload = {
+      {"run_id", snap.run_id()},
+      {"total_frames", snap.total_frames()},
+      {"event_rate_hz", snap.event_rate_hz()},
+      {"track_rate_hz", snap.track_rate_hz()},
+      {"coherent_burst_rate_hz", coherent_rate_hz},
+      {"coherent_burst_count", coherent_count},
+  };
+  obs.payload_json = payload.dump();
+  return obs;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
   std::string db_dir = "/tmp/muon_regimed";
-  std::string dqm_url;
-  std::string vib_ext_url;
-  std::string vib_int_url;
-  std::uint32_t poll_ms = 1000U;
+  std::string rpc_ep = "ipc:///tmp/muon_regime_rpc.ipc";
+  std::string state_ep = "ipc:///tmp/muon_regime_state.ipc";
+  std::string pipe_rpc_ep;
+  std::string vib_ext_rpc_ep;
+  std::string vib_int_rpc_ep;
+  std::vector<std::string> state_sub_eps;
+  std::uint32_t poll_ms = 500U;
 
   muon::regime::RegimeEngineConfig eng_cfg{};
   muon::regime::RegimeServerConfig srv_cfg{};
-  srv_cfg.auth_token = muon::instrument::ReadDefaultAuthTokenFromEnv();
 
-  for (int i = 1; i < argc; ++i) {
-    const std::string_view arg = argv[i];
-    auto next = [&](std::string& dst) -> bool {
-      if (i + 1 >= argc) {
-        std::cerr << "missing argument for " << arg << "\n";
-        return false;
-      }
-      dst = argv[++i];
-      return true;
-    };
+  CLI::App app{"muon_regimed - Operational Context & TBM Ring Backfill Service (Backbone)"};
+  app.add_option("--db-dir", db_dir, "SQLite WAL directory for regime.db");
+  app.add_option("--rpc-endpoint", rpc_ep, "Backbone RPC bind endpoint");
+  app.add_option("--state-endpoint", state_ep, "Backbone StateBus XPUB endpoint");
+  app.add_option("--pipe-rpc", pipe_rpc_ep, "Optional muon_online_pipe RPC endpoint to poll");
+  app.add_option("--vib-ext-rpc", vib_ext_rpc_ep, "Optional external vibration domain RPC endpoint");
+  app.add_option("--vib-int-rpc", vib_int_rpc_ep, "Optional internal vibration domain RPC endpoint");
+  app.add_option("--state-sub", state_sub_eps,
+                 "Optional StateBus XPUB endpoint(s) to subscribe (repeatable)");
+  app.add_option("--campaign-id", eng_cfg.campaign_id, "Active campaign ID");
+  app.add_option("--instance-id", eng_cfg.instance_id, "Service instance ID");
+  app.add_option("--poll-ms", poll_ms, "Standalone Asio polling/holdover interval (ms)");
 
-    if (arg == "--db-dir") {
-      if (!next(db_dir)) return 2;
-    } else if (arg == "--http-host") {
-      if (!next(srv_cfg.bind_host)) return 2;
-    } else if (arg == "--http-port") {
-      std::string p;
-      if (!next(p)) return 2;
-      srv_cfg.bind_port = static_cast<std::uint16_t>(std::stoi(p));
-    } else if (arg == "--dqm-url") {
-      if (!next(dqm_url)) return 2;
-    } else if (arg == "--vib-ext-url") {
-      if (!next(vib_ext_url)) return 2;
-    } else if (arg == "--vib-int-url") {
-      if (!next(vib_int_url)) return 2;
-    } else if (arg == "--campaign-id") {
-      if (!next(eng_cfg.campaign_id)) return 2;
-    } else if (arg == "--instance-id") {
-      if (!next(eng_cfg.instance_id)) return 2;
-      srv_cfg.instance_id = eng_cfg.instance_id;
-    } else if (arg == "--poll-ms") {
-      std::string ms;
-      if (!next(ms)) return 2;
-      poll_ms = static_cast<std::uint32_t>(std::max(50, std::stoi(ms)));
-    } else if (arg == "--auth-token") {
-      if (!next(srv_cfg.auth_token)) return 2;
-    } else if (arg == "--help" || arg == "-h") {
-      PrintUsage();
-      return 0;
-    } else {
-      std::cerr << "unknown option: " << arg << "\n";
-      PrintUsage();
-      return 2;
-    }
-  }
+  CLI11_PARSE(app, argc, argv);
+
+  poll_ms = std::max<std::uint32_t>(50U, poll_ms);
+  srv_cfg.rpc_endpoint = rpc_ep;
+  srv_cfg.state_endpoint = state_ep;
+  srv_cfg.instance_id = eng_cfg.instance_id;
 
   muon::regime::RegimeStore store;
   std::string db_err;
@@ -172,7 +140,7 @@ int main(int argc, char** argv) {
   };
   cb.get_openmetrics = [&engine]() { return engine.RenderOpenMetrics(); };
 
-  auto server = muon::regime::MakeLibhvRegimeServer(srv_cfg, std::move(cb));
+  auto server = muon::regime::MakeBackboneRegimeServer(srv_cfg, std::move(cb));
   engine.AttachServer(server.get());
 
   std::string srv_err;
@@ -181,9 +149,54 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  std::cout << "muon_regimed listening on http://" << srv_cfg.bind_host << ":"
-            << server->bound_port() << " (db=" << store.db_path()
-            << ", campaign=" << eng_cfg.campaign_id << ")" << std::endl;
+  muon::bb::BackboneContext cli_ctx(1);
+  std::unique_ptr<muon::bb::RpcClient> vib_ext_cli;
+  std::unique_ptr<muon::bb::RpcClient> vib_int_cli;
+  std::unique_ptr<muon::bb::RpcClient> pipe_cli;
+  if (!vib_ext_rpc_ep.empty()) {
+    vib_ext_cli = std::make_unique<muon::bb::RpcClient>(cli_ctx, vib_ext_rpc_ep);
+  }
+  if (!vib_int_rpc_ep.empty()) {
+    vib_int_cli = std::make_unique<muon::bb::RpcClient>(cli_ctx, vib_int_rpc_ep);
+  }
+  if (!pipe_rpc_ep.empty()) {
+    pipe_cli = std::make_unique<muon::bb::RpcClient>(cli_ctx, pipe_rpc_ep);
+  }
+
+  std::mutex sub_buf_mu;
+  std::vector<muon::regime::SignalObservation> sub_buffer;
+  std::vector<std::unique_ptr<muon::bb::StateSubscriber>> subs;
+  for (const auto& sep : state_sub_eps) {
+    if (sep.empty()) continue;
+    auto sub = std::make_unique<muon::bb::StateSubscriber>(cli_ctx, sep);
+    sub->subscribe("domains/vibration/");
+    sub->subscribe("pipeline/metrics");
+    sub->set_handler([&](std::string_view topic, std::string_view payload) {
+      const std::uint64_t now_utc = muon::regime::RegimeEngine::NowUtcNs();
+      if (topic.rfind("domains/vibration/", 0U) == 0U) {
+        muon::v1::VibrationStatus vs;
+        if (muon::bb::StateSubscriber::parse_proto(payload, vs)) {
+          auto obs = VibProtoToObservation(vs, std::string(topic), now_utc);
+          std::lock_guard<std::mutex> lk(sub_buf_mu);
+          sub_buffer.push_back(std::move(obs));
+        }
+      } else if (topic == "pipeline/metrics") {
+        muon::v1::PipelineMetricsSnapshot snap;
+        if (muon::bb::StateSubscriber::parse_proto(payload, snap)) {
+          auto obs = PipeProtoToObservation(snap, now_utc);
+          std::lock_guard<std::mutex> lk(sub_buf_mu);
+          sub_buffer.push_back(std::move(obs));
+        }
+      }
+    });
+    sub->start();
+    subs.push_back(std::move(sub));
+  }
+
+  std::cout << "muon_regimed rpc=" << server->rpc_endpoint()
+            << " state=" << server->state_endpoint()
+            << " db=" << store.db_path()
+            << " campaign=" << eng_cfg.campaign_id << std::endl;
 
   // Strictly Standalone Asio steady_timer (CLOCK_MONOTONIC) for upstream polling & holdover ticks!
   asio::io_context io_ctx;
@@ -198,40 +211,42 @@ int main(int argc, char** argv) {
       const std::uint64_t now_mono = muon::regime::RegimeEngine::NowMonoNs();
 
       std::vector<muon::regime::SignalObservation> polled;
-      std::string body;
-      if (!vib_ext_url.empty() &&
-          HttpGetJsonBody(vib_ext_url, "/api/v1/domain/status", 250, srv_cfg.auth_token, body)) {
-        muon::regime::SignalObservation obs{};
-        obs.source_id = "vibration/external";
-        obs.origin_tier = muon::regime::OriginTier::kExternalSensor;
-        obs.event_time_utc_ns = ExtractSourceUtcNs(body, now_utc);
-        obs.ingested_at_utc_ns = now_utc;
-        obs.payload_json = std::move(body);
-        polled.push_back(std::move(obs));
+      {
+        std::lock_guard<std::mutex> lk(sub_buf_mu);
+        polled.swap(sub_buffer);
       }
-      if (!vib_int_url.empty() &&
-          HttpGetJsonBody(vib_int_url, "/api/v1/domain/status", 250, srv_cfg.auth_token, body)) {
-        muon::regime::SignalObservation obs{};
-        obs.source_id = "vibration/internal";
-        obs.origin_tier = muon::regime::OriginTier::kExternalSensor;
-        obs.event_time_utc_ns = ExtractSourceUtcNs(body, now_utc);
-        obs.ingested_at_utc_ns = now_utc;
-        obs.payload_json = std::move(body);
-        polled.push_back(std::move(obs));
+
+      muon::v1::CommandRequest req;
+      req.set_command("GetStatus");
+      muon::bb::RpcCallOptions ropts{};
+      ropts.timeout = std::chrono::milliseconds(250);
+
+      if (vib_ext_cli) {
+        const auto res = vib_ext_cli->call<muon::v1::CommandRequest, muon::v1::VibrationStatus>(
+            "vibration/external", "GetStatus", req, ropts);
+        if (res.status.ok) {
+          polled.push_back(VibProtoToObservation(res.reply, "vibration/external", now_utc));
+        }
       }
-      if (!dqm_url.empty() &&
-          HttpGetJsonBody(dqm_url, "/api/v1/dqm/status", 250, srv_cfg.auth_token, body)) {
-        muon::regime::SignalObservation obs{};
-        obs.source_id = "muon_dqm";
-        obs.origin_tier = muon::regime::OriginTier::kMuonIntrinsic;
-        obs.event_time_utc_ns = ExtractSourceUtcNs(body, now_utc);
-        obs.ingested_at_utc_ns = now_utc;
-        obs.payload_json = std::move(body);
-        polled.push_back(std::move(obs));
+      if (vib_int_cli) {
+        const auto res = vib_int_cli->call<muon::v1::CommandRequest, muon::v1::VibrationStatus>(
+            "vibration/internal", "GetStatus", req, ropts);
+        if (res.status.ok) {
+          polled.push_back(VibProtoToObservation(res.reply, "vibration/internal", now_utc));
+        }
+      }
+      if (pipe_cli) {
+        const auto res =
+            pipe_cli->call<muon::v1::CommandRequest, muon::v1::PipelineMetricsSnapshot>(
+                "pipeline", "GetStatus", req, ropts);
+        if (res.status.ok) {
+          polled.push_back(PipeProtoToObservation(res.reply, now_utc));
+        }
       }
 
       if (!polled.empty()) {
         engine.IngestObservations(polled);
+        server->PublishCurrentStatus();
       } else {
         engine.Tick(now_utc, now_mono);
       }
@@ -248,6 +263,13 @@ int main(int argc, char** argv) {
 
   io_ctx.run();
 
+  for (auto& s : subs) {
+    if (s) s->stop();
+  }
+  if (vib_ext_cli) vib_ext_cli->stop();
+  if (vib_int_cli) vib_int_cli->stop();
+  if (pipe_cli) pipe_cli->stop();
+  cli_ctx.shutdown();
   server->Stop();
   store.Close();
   return 0;

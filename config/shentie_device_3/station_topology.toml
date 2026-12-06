@@ -1,4 +1,4 @@
-# Per-machine station domain service topology for shentie-device-3 (ADR-018).
+# Per-machine station domain service topology for shentie-device-3 (ADR-018, ADR-019 v3 Backbone).
 # Safety-critical physical domains (daq, hv, gas, env/internal) are "required" so staleness
 # or dropout triggers SafetySupervisor interlocks rather than silently running unprotected.
 
@@ -27,44 +27,55 @@ domain_read_timeout_ms = 1500
 
 [domains.daq]
 presence = "required"
-url = "http://127.0.0.1:8080"
+rpc_endpoint = "ipc:///tmp/muon_daq_rpc.ipc"
+state_endpoint = "ipc:///tmp/muon_daq_state.ipc"
 
 [domains.dqm]
 presence = "optional"
-url = "http://127.0.0.1:8081"
+rpc_endpoint = "ipc:///tmp/muon_pipe_rpc.ipc"
+state_endpoint = "ipc:///tmp/muon_pipe_state.ipc"
 
 [domains.regimed]
 presence = "optional"
-url = "http://127.0.0.1:8083"
+rpc_endpoint = "ipc:///tmp/muon_regime_rpc.ipc"
+state_endpoint = "ipc:///tmp/muon_regime_state.ipc"
 
 [domains.lv]
 presence = "optional"
-url = "http://127.0.0.1:18090"
+rpc_endpoint = "ipc:///tmp/muon_domain_lv_rpc.ipc"
+state_endpoint = "ipc:///tmp/muon_domain_lv_state.ipc"
 
 [domains.hv]
 presence = "required"
-url = "http://127.0.0.1:18091"
+rpc_endpoint = "ipc:///tmp/muon_domain_hv_rpc.ipc"
+state_endpoint = "ipc:///tmp/muon_domain_hv_state.ipc"
 
 [domains.gas]
 presence = "required"
-url = "http://127.0.0.1:18092"
+rpc_endpoint = "ipc:///tmp/muon_domain_gas_rpc.ipc"
+state_endpoint = "ipc:///tmp/muon_domain_gas_state.ipc"
 
 [domains."env/internal"]
 presence = "required"
-url = "http://127.0.0.1:18093"
+rpc_endpoint = "ipc:///tmp/muon_domain_env_internal_rpc.ipc"
+state_endpoint = "ipc:///tmp/muon_domain_env_internal_state.ipc"
 
 [domains."env/external"]
 presence = "optional"
-url = "http://127.0.0.1:18094"
+rpc_endpoint = "ipc:///tmp/muon_domain_env_external_rpc.ipc"
+state_endpoint = "ipc:///tmp/muon_domain_env_external_state.ipc"
 
 [domains."vibration/internal"]
 presence = "optional"
-url = "http://127.0.0.1:18095"
+rpc_endpoint = "ipc:///tmp/muon_domain_vibration_internal_rpc.ipc"
+state_endpoint = "ipc:///tmp/muon_domain_vibration_internal_state.ipc"
 
 [domains."vibration/external"]
 presence = "optional"
-url = "http://127.0.0.1:18096"
+rpc_endpoint = "ipc:///tmp/muon_domain_vibration_external_rpc.ipc"
+state_endpoint = "ipc:///tmp/muon_domain_vibration_external_state.ipc"
 
 [domains.pose]
 presence = "optional"
-url = "http://127.0.0.1:18097"
+rpc_endpoint = "ipc:///tmp/muon_domain_pose_rpc.ipc"
+state_endpoint = "ipc:///tmp/muon_domain_pose_state.ipc"

@@ -1,7 +1,9 @@
 #include "muon/domains/domain_server.hh"
 #include "muon/hal/device_map.hh"
+#include "muon/hal/modbus_client.hh"
 #include "muon/hal/trace_replay.hh"
-#include "muon/instrument/http_client.hh"
+
+#include <CLI/CLI.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -9,6 +11,7 @@
 #include <cstdint>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -17,87 +20,112 @@ namespace {
 
 std::atomic<bool> g_stop_requested{false};
 
-void OnSignal(int /*sig*/) {
-  g_stop_requested.store(true);
+void OnSignal(int /*sig*/) { g_stop_requested.store(true); }
+
+std::string DefaultSanitizedDomainName(const std::string& domain) {
+  std::string out = domain;
+  for (char& ch : out) {
+    if (ch == '/') ch = '_';
+  }
+  return out;
 }
 
-void PrintUsage(const char* argv0) {
-  std::cerr
-      << "Usage:\n"
-      << "  " << argv0 << " --domain <lv|hv|gas|env/internal|env/external|"
-      << "vibration/internal|vibration/external|pose>\n"
-      << "         [--host <127.0.0.1>] [--port <0>] [--device-map <device_map.toml>]\n"
-      << "         [--replay-csv <trace.csv>] [--speedup <60.0>] [--tick-ms <200>]\n"
-      << "         [--replay-clock <recorded|rebased>] [--replay-rebase-origin-ns <ns>]\n"
-      << "         [--velocity-scale <0.01>] [--auth-token <token>] [--local-env-url <url>] [--no-lease] [--read-only]\n";
+std::uint8_t DefaultUnitIdForDomain(const std::string& domain) noexcept {
+  if (domain == "lv") return 1U;
+  if (domain == "hv") return 8U;
+  if (domain == "gas") return 4U;
+  if (domain == "env/external") return 6U;
+  if (domain == "env/internal" || domain == "env") return 5U;
+  if (domain == "vibration/external") return 9U;
+  if (domain == "vibration/internal" || domain == "vibration") return 8U;
+  if (domain == "pose") return 7U;
+  return 1U;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
   muon::domains::DomainServerConfig cfg{};
+  cfg.domain_instance = "lv";
   cfg.enable_background_loop = true;
-  cfg.auth_token = muon::instrument::ReadDefaultAuthTokenFromEnv();
+  cfg.rpc_endpoint.clear();
+  cfg.state_endpoint.clear();
 
+  std::string mode = "auto";  // auto | sim | gen1 | replay
   std::string device_map_path;
   std::string replay_csv_path;
+  std::string modbus_host;
+  std::uint16_t modbus_port = 15502U;
+  std::uint16_t unit_id_override = 0U;
   double speedup = 1.0;
-  muon::hal::ReplayClockMode replay_clock_mode = muon::hal::ReplayClockMode::kRecorded;
+  std::string replay_clock_str = "recorded";
   std::uint64_t replay_rebase_origin_ns = 0ULL;
   std::optional<double> velocity_scale_override;
+  bool no_lease = false;
 
-  for (int i = 1; i < argc; ++i) {
-    const std::string arg = argv[i];
-    if (arg == "--domain" && i + 1 < argc) {
-      cfg.domain_instance = argv[++i];
-    } else if (arg == "--target-id" && i + 1 < argc) {
-      cfg.target_id = argv[++i];
-    } else if (arg == "--host" && i + 1 < argc) {
-      cfg.bind_host = argv[++i];
-    } else if (arg == "--port" && i + 1 < argc) {
-      cfg.bind_port = static_cast<std::uint16_t>(std::stoi(argv[++i]));
-    } else if (arg == "--device-map" && i + 1 < argc) {
-      device_map_path = argv[++i];
-    } else if (arg == "--replay-csv" && i + 1 < argc) {
-      replay_csv_path = argv[++i];
-    } else if (arg == "--speedup" && i + 1 < argc) {
-      speedup = std::stod(argv[++i]);
-    } else if (arg == "--replay-clock" && i + 1 < argc) {
-      const std::string mode = argv[++i];
-      if (mode == "rebased") {
-        replay_clock_mode = muon::hal::ReplayClockMode::kRebased;
-      } else if (mode == "recorded") {
-        replay_clock_mode = muon::hal::ReplayClockMode::kRecorded;
-      } else {
-        std::cerr << "Invalid --replay-clock (expected recorded|rebased): " << mode << "\n";
-        return 2;
-      }
-    } else if (arg == "--replay-rebase-origin-ns" && i + 1 < argc) {
-      replay_rebase_origin_ns = std::stoull(argv[++i]);
-    } else if (arg == "--velocity-scale" && i + 1 < argc) {
-      velocity_scale_override = std::stod(argv[++i]);
-    } else if (arg == "--tick-ms" && i + 1 < argc) {
-      cfg.background_tick_ms = std::stoi(argv[++i]);
-    } else if (arg == "--auth-token" && i + 1 < argc) {
-      cfg.auth_token = argv[++i];
-    } else if (arg == "--local-env-url" && i + 1 < argc) {
-      cfg.local_env_url = argv[++i];
-    } else if (arg == "--no-lease") {
-      cfg.require_lease_for_commands = false;
-    } else if (arg == "--read-only") {
-      cfg.read_only = true;
-    } else if (arg == "--help" || arg == "-h") {
-      PrintUsage(argv[0]);
-      return 0;
-    } else {
-      std::cerr << "Unknown argument: " << arg << "\n";
-      PrintUsage(argv[0]);
-      return 2;
-    }
+  CLI::App app{"muon_domaind - Muon Slow-Control & Sensor Domain Daemon (Backbone)"};
+  app.add_option("--domain", cfg.domain_instance,
+                 "Domain instance: lv | hv | gas | env/internal | env/external | "
+                 "vibration/internal | vibration/external | pose")
+      ->required();
+  app.add_option("--mode", mode, "Driver mode: auto | sim | gen1 | replay");
+  app.add_option("--target-id", cfg.target_id, "Instrument/machine target ID");
+  app.add_option("--rpc-endpoint", cfg.rpc_endpoint, "Backbone RPC bind URI");
+  app.add_option("--state-endpoint", cfg.state_endpoint, "Backbone StateBus XPUB URI");
+  app.add_option("--device-map", device_map_path, "Station Modbus device_map.toml path");
+  app.add_option("--modbus-host", modbus_host, "Direct Modbus-TCP / mbusd host (when no device-map)");
+  app.add_option("--modbus-port", modbus_port, "Direct Modbus-TCP / mbusd port");
+  app.add_option("--unit-id", unit_id_override, "Override Modbus unit/slave ID");
+  app.add_option("--replay-csv", replay_csv_path, "Historical CSV trace replay file");
+  app.add_option("--speedup", speedup, "Replay playback speedup multiplier");
+  app.add_option("--replay-clock", replay_clock_str, "Replay clock mode: recorded | rebased");
+  app.add_option("--replay-rebase-origin-ns", replay_rebase_origin_ns,
+                 "Replay rebase UTC origin nanoseconds");
+  app.add_option("--velocity-scale", velocity_scale_override,
+                 "Override vibration velocity LSB scale (mm/s)");
+  app.add_option("--tick-ms", cfg.background_tick_ms, "Background polling period (ms)");
+  app.add_option("--local-env-rpc", cfg.local_env_rpc_endpoint,
+                 "Backbone RPC endpoint for env/internal (used by hv local env interlock)");
+  app.add_flag("--require-lease", cfg.require_lease_for_commands,
+               "Require ControlLease token for mutating RPC commands");
+  app.add_flag("--no-lease", no_lease, "Disable ControlLease check for mutating commands");
+  app.add_flag("--read-only", cfg.read_only,
+               "Commissioning observe-only mode (forbids Modbus actuator writes)");
+
+  CLI11_PARSE(app, argc, argv);
+
+  if (no_lease) {
+    cfg.require_lease_for_commands = false;
+  }
+  const std::string sanitized = DefaultSanitizedDomainName(cfg.domain_instance);
+  if (cfg.rpc_endpoint.empty()) {
+    cfg.rpc_endpoint = "ipc:///tmp/muon_domain_" + sanitized + "_rpc.ipc";
+  }
+  if (cfg.state_endpoint.empty()) {
+    cfg.state_endpoint = "ipc:///tmp/muon_domain_" + sanitized + "_state.ipc";
+  }
+  cfg.publish_base_topic_alias =
+      (cfg.domain_instance == "env/internal" || cfg.domain_instance == "vibration/internal");
+
+  if (mode == "auto") {
+    if (!replay_csv_path.empty()) mode = "replay";
+    else if (!device_map_path.empty() || !modbus_host.empty()) mode = "gen1";
+    else mode = "sim";
+  }
+
+  muon::hal::ReplayClockMode replay_clock_mode = muon::hal::ReplayClockMode::kRecorded;
+  if (replay_clock_str == "rebased") {
+    replay_clock_mode = muon::hal::ReplayClockMode::kRebased;
+  } else if (replay_clock_str != "recorded") {
+    std::cerr << "Invalid --replay-clock (expected recorded|rebased): " << replay_clock_str
+              << "\n";
+    return 2;
   }
 
   muon::domains::DomainAdaptersBinding adapters{};
   muon::hal::TraceLoadOptions trace_opts{};
+  double resolved_vel_scale = 0.01;
+
   if (!device_map_path.empty()) {
     muon::hal::DeviceMap dmap{};
     std::string err;
@@ -106,13 +134,12 @@ int main(int argc, char** argv) {
       return 1;
     }
     cfg.target_id = dmap.machine_id;
-    // When --replay-csv is active, trace_cursor is the plant source; device_map provides
-    // machine_id and per-device scaling/mounting parameters without opening live Modbus buses.
-    if (replay_csv_path.empty()) {
+    if (mode == "gen1" && modbus_host.empty()) {
       adapters = muon::domains::BuildModbusAdaptersFromDeviceMap(dmap, cfg.domain_instance);
     }
     const auto devs = dmap.DevicesForDomain(cfg.domain_instance);
     if (!devs.empty()) {
+      resolved_vel_scale = devs.front().velocity_scale;
       trace_opts.velocity_scale = devs.front().velocity_scale;
       if (cfg.domain_instance == "pose") {
         trace_opts.pose_axis_map = devs.front().pose_axis_map;
@@ -124,10 +151,41 @@ int main(int argc, char** argv) {
     }
   }
   if (velocity_scale_override.has_value()) {
+    resolved_vel_scale = *velocity_scale_override;
     trace_opts.velocity_scale = *velocity_scale_override;
   }
 
-  if (!replay_csv_path.empty()) {
+  if (mode == "gen1" && !modbus_host.empty()) {
+    const std::string uri = "tcp://" + modbus_host + ":" + std::to_string(modbus_port);
+    const std::uint8_t uid =
+        unit_id_override != 0U ? static_cast<std::uint8_t>(unit_id_override)
+                               : DefaultUnitIdForDomain(cfg.domain_instance);
+    std::shared_ptr<muon::hal::IModbusClient> cli(muon::hal::MakeModbusClient(uri, 500));
+    if (cfg.domain_instance == "lv") {
+      adapters.lv_modbus = std::make_shared<muon::domains::Gen1LvModbusAdapter>(cli, uid);
+    } else if (cfg.domain_instance == "hv") {
+      adapters.hv_modbus = std::make_shared<muon::domains::Gen1HvModbusAdapter>(cli, uid);
+    } else if (cfg.domain_instance == "gas") {
+      adapters.gas_modbus = std::make_shared<muon::domains::Gen1GasModbusAdapter>(cli, uid, cli, 10U);
+    } else if (cfg.domain_instance == "env/internal" || cfg.domain_instance == "env/external" ||
+               cfg.domain_instance == "env") {
+      adapters.env_modbus =
+          std::make_shared<muon::domains::Gen1EnvModbusAdapter>(cli, uid, "gen1_env_float100");
+    } else if (cfg.domain_instance == "vibration/internal" ||
+               cfg.domain_instance == "vibration/external" ||
+               cfg.domain_instance == "vibration") {
+      adapters.vib_modbus =
+          std::make_shared<muon::domains::Gen1VibrationModbusAdapter>(cli, uid, resolved_vel_scale);
+    } else if (cfg.domain_instance == "pose") {
+      adapters.pose_modbus = std::make_shared<muon::domains::Gen1PoseModbusAdapter>(cli, uid);
+    }
+  }
+
+  if (mode == "replay" || !replay_csv_path.empty()) {
+    if (replay_csv_path.empty()) {
+      std::cerr << "--mode replay requires --replay-csv <path>\n";
+      return 2;
+    }
     std::vector<muon::hal::HistoricalStationFrame> frames;
     std::string err;
     if (!muon::hal::LoadShentieCsvTrace(replay_csv_path, frames, err, trace_opts)) {
@@ -142,15 +200,16 @@ int main(int argc, char** argv) {
   std::signal(SIGINT, OnSignal);
   std::signal(SIGTERM, OnSignal);
 
-  auto server = muon::domains::MakeLibhvDomainServer(cfg, std::move(adapters));
+  auto server = muon::domains::MakeBackboneDomainServer(cfg, std::move(adapters));
   std::string start_err;
   if (!server->Start(start_err)) {
     std::cerr << "muon_domaind start failed: " << start_err << "\n";
     return 1;
   }
 
-  std::cout << "muon_domaind [" << server->domain_instance() << "] listening at "
-            << server->base_url() << std::endl;
+  std::cout << "muon_domaind [" << server->domain_instance() << "] mode=" << mode
+            << " rpc=" << server->rpc_endpoint()
+            << " state=" << server->state_endpoint() << std::endl;
 
   while (!g_stop_requested.load()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));

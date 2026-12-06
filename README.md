@@ -1,13 +1,13 @@
 # muon_instrument
 
-Instrument-level campaign coordinator (`muon_instrumentd`) for portable Micromegas muography stations, implementing `ADR-015` and `ADR-017`.
+Consolidated v3 instrument station host (`muon_stationd`), campaign coordinator (`muon_instrumentd`), slow-control domain services (`hal/`, `domains/`), context fusion (`regime/`), online reconstruction pipeline (`online_pipe/`), telemetry projector (`telem_tap/`), and operator CLI (`muonctl`), implementing `ADR-015`–`ADR-019`.
 
-## Responsibilities
+## Architecture (Platform v3)
 
-- Orchestrates autonomous 7×24 and lab campaigns across domain services (`muon_daqd`, `muon_dqm`, `muon_calib`, and future HV/gas/IMU/TBM PLC services) strictly over contract interfaces (`IDaqServiceClient`, `IDqmServiceClient`, `ICalibrationRunner`).
-- Executes a 2-region orthogonal `HFSM2 v2.12.1` statechart (`Lifecycle` × `Regime`) on a **Standalone `Asio v1.39.0`** monotonic event loop (`asio::io_context` + `asio::strand` + `asio::steady_timer`).
-- Manages startup and periodic interleaved `0x0F` pedestal baselines (deferred to `QUIET` during TBM microphonics), `15–30 s` `0x0B` canary verification with automatic rollback to last-known-good `TriggerThresholdConfig`, bounded hot-strip mask overlays, and explicit `autonomous ↔ manual` DAQ control-lease handoff with configurable monotonic auto-revert.
-- Keeps `libhv` strictly isolated behind the replaceable `IInstrumentServer` outer adapter (`ADR-016`), enabling drop-in `Protobuf/gRPC` transport on server deployments (`ADR-003`) without modifying coordinator logic.
+- **Zero vendored `third_party/` & zero HTTP/`libhv`**: consumes shared dependencies via `platform/cmake/MuonCMake.cmake` and talks strictly over `Muon::Backbone` (`Protobuf + ZeroMQ + Standalone Asio` over `inproc://`, `ipc://`, or `tcp://`). Outer HTTP/WS/SSE lives exclusively in `gateway/`.
+- **Consolidated `muon_stationd`**: hosts `lv`, `hv`, `gas`, `env/*`, `vibration/*`, `pose` + `RegimeEngine` + `InstrumentCoordinator` over one shared `BackboneContext` (`io_threads=0` in pure `inproc://` mode; `io_threads=1` when `--ipc-dir` is enabled), talking to external `muon_daqd` and `muon_online_pipe` over Backbone RPC/StateBus.
+- **`online_pipe/` (`muon_online_pipe`)**: subscribes to `muon_daqd` `SlabStore` channels, executes `Muon::Core` `oneTBB` pipelines, and exposes dynamic `XPUB` `NodeTap` (`tap/pipeline/<stage>`) + `pipeline/metrics` + `ConfigureTap` RPC.
+- **Safety & Determinism**: 3-region orthogonal `HFSM2` statechart (`SafetySupervisor` × `CampaignLifecycle` × `OperationalContext`), monotonic `asio::steady_timer` only, single-writer SQLite WAL `ConditionsBridge` + `ExtrinsicsSynthesizer`.
 
 ## Build & Verify
 
@@ -16,5 +16,3 @@ cmake --preset dev
 cmake --build --preset dev -j
 ctest --preset dev --output-on-failure
 ```
-
-Dependency rule (`ADR-015`): depends on `muon_contracts` (system contracts) only; communicates with `core` domain services strictly over runtime service contracts and CLI boundaries.

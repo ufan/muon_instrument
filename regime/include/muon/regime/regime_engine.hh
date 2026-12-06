@@ -8,7 +8,6 @@
 #include <string>
 #include <vector>
 
-#include "muon/regime/regime_server.hh"
 #include "muon/regime/regime_store.hh"
 #include "muon/regime/regime_types.hh"
 

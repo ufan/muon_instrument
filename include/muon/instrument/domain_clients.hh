@@ -9,10 +9,13 @@
 #include "muon/instrument/campaign_state_machine.hh"
 #include "muon/instrument/conditions_bridge.hh"
 
+namespace muon::bb {
+class BackboneContext;
+}  // namespace muon::bb
+
 namespace muon::instrument {
 
-// Pure C++17 transport-agnostic DTO interfaces for domain services (ADR-015, ADR-017, ADR-018).
-// Zero HTTP, libhv, or gRPC types appear in this header.
+// Pure C++17 transport-agnostic DTO interfaces for domain services (ADR-015, ADR-017, ADR-018, ADR-019).
 
 struct DaqStatusDto {
   bool ok{false};
@@ -379,43 +382,58 @@ class ICalibrationRunner {
   virtual BuildThresholdsResult BuildThresholds(const BuildThresholdsRequest& req) = 0;
 };
 
-// Concrete edge HTTP/1.1 + subprocess factory functions (implemented in http_domain_clients.cc).
-std::unique_ptr<IDaqServiceClient> MakeHttpDaqServiceClient(std::string base_url,
-                                                            int connect_timeout_ms = 3000,
-                                                            int read_timeout_ms = 10000,
-                                                            std::string auth_token = {});
-std::unique_ptr<IDqmServiceClient> MakeHttpDqmServiceClient(std::string base_url,
-                                                            int connect_timeout_ms = 3000,
-                                                            int read_timeout_ms = 5000,
-                                                            std::string auth_token = {});
-std::unique_ptr<IContextServiceClient> MakeHttpContextServiceClient(std::string base_url,
-                                                                    int connect_timeout_ms = 2000,
-                                                                    int read_timeout_ms = 4000,
-                                                                    std::string auth_token = {});
-std::unique_ptr<ILvDomainClient> MakeHttpLvDomainClient(std::string base_url,
-                                                        int connect_timeout_ms = 2000,
-                                                        int read_timeout_ms = 4000,
-                                                        std::string auth_token = {});
-std::unique_ptr<IHvDomainClient> MakeHttpHvDomainClient(std::string base_url,
-                                                        int connect_timeout_ms = 2000,
-                                                        int read_timeout_ms = 4000,
-                                                        std::string auth_token = {});
-std::unique_ptr<IGasDomainClient> MakeHttpGasDomainClient(std::string base_url,
-                                                          int connect_timeout_ms = 2000,
-                                                          int read_timeout_ms = 4000,
-                                                          std::string auth_token = {});
-std::unique_ptr<IEnvDomainClient> MakeHttpEnvDomainClient(std::string base_url,
-                                                          int connect_timeout_ms = 2000,
-                                                          int read_timeout_ms = 4000,
-                                                          std::string auth_token = {});
-std::unique_ptr<IVibrationDomainClient> MakeHttpVibrationDomainClient(std::string base_url,
-                                                                      int connect_timeout_ms = 2000,
-                                                                      int read_timeout_ms = 4000,
-                                                                      std::string auth_token = {});
-std::unique_ptr<IPoseDomainClient> MakeHttpPoseDomainClient(std::string base_url,
-                                                            int connect_timeout_ms = 2000,
-                                                            int read_timeout_ms = 4000,
-                                                            std::string auth_token = {});
+// Concrete Muon::Backbone RPC/StateBus + subprocess factory functions (implemented in backbone_domain_clients.cc).
+std::unique_ptr<IDaqServiceClient> MakeBackboneDaqServiceClient(
+    muon::bb::BackboneContext& ctx,
+    std::string rpc_endpoint,
+    int timeout_ms = 3000,
+    std::string state_endpoint = {});
+std::unique_ptr<IDqmServiceClient> MakeBackboneDqmServiceClient(
+    muon::bb::BackboneContext& ctx,
+    std::string rpc_endpoint,
+    int timeout_ms = 2000,
+    std::string state_endpoint = {});
+std::unique_ptr<IContextServiceClient> MakeBackboneContextServiceClient(
+    muon::bb::BackboneContext& ctx,
+    std::string rpc_endpoint,
+    int timeout_ms = 2000,
+    std::string state_endpoint = {});
+std::unique_ptr<ILvDomainClient> MakeBackboneLvDomainClient(
+    muon::bb::BackboneContext& ctx,
+    std::string rpc_endpoint,
+    int timeout_ms = 2000,
+    std::string service_name = "lv",
+    std::string state_endpoint = {});
+std::unique_ptr<IHvDomainClient> MakeBackboneHvDomainClient(
+    muon::bb::BackboneContext& ctx,
+    std::string rpc_endpoint,
+    int timeout_ms = 2000,
+    std::string service_name = "hv",
+    std::string state_endpoint = {});
+std::unique_ptr<IGasDomainClient> MakeBackboneGasDomainClient(
+    muon::bb::BackboneContext& ctx,
+    std::string rpc_endpoint,
+    int timeout_ms = 2000,
+    std::string service_name = "gas",
+    std::string state_endpoint = {});
+std::unique_ptr<IEnvDomainClient> MakeBackboneEnvDomainClient(
+    muon::bb::BackboneContext& ctx,
+    std::string rpc_endpoint,
+    int timeout_ms = 2000,
+    std::string service_name = "env/internal",
+    std::string state_endpoint = {});
+std::unique_ptr<IVibrationDomainClient> MakeBackboneVibrationDomainClient(
+    muon::bb::BackboneContext& ctx,
+    std::string rpc_endpoint,
+    int timeout_ms = 2000,
+    std::string service_name = "vibration/internal",
+    std::string state_endpoint = {});
+std::unique_ptr<IPoseDomainClient> MakeBackbonePoseDomainClient(
+    muon::bb::BackboneContext& ctx,
+    std::string rpc_endpoint,
+    int timeout_ms = 2000,
+    std::string service_name = "pose",
+    std::string state_endpoint = {});
 std::unique_ptr<ICalibrationRunner> MakeSubprocessCalibrationRunner(std::string calib_binary_path);
 
 }  // namespace muon::instrument

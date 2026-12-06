@@ -51,6 +51,15 @@ bool ParseSlotNode(const toml::node* node,
   if (const auto* u = (*tbl)["url"].as_string()) {
     slot.url = u->get();
   }
+  if (const auto* re = (*tbl)["rpc_endpoint"].as_string()) {
+    slot.rpc_endpoint = re->get();
+    if (slot.url.empty()) {
+      slot.url = re->get();
+    }
+  }
+  if (const auto* se = (*tbl)["state_endpoint"].as_string()) {
+    slot.state_endpoint = se->get();
+  }
   if (const auto* f = (*tbl)["max_age_s"].as_floating_point()) {
     slot.max_age_s = f->get();
   } else if (const auto* i = (*tbl)["max_age_s"].as_integer()) {

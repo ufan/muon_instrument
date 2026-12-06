@@ -1,14 +1,14 @@
-#include "muon/instrument/http_client.hh"
+#include "muon/backbone/backbone.hh"
 #include "muon/regime/regime_engine.hh"
 #include "muon/regime/regime_server.hh"
 #include "muon/regime/regime_store.hh"
 #include "muon/regime/regime_types.hh"
+#include "muon/v1/common.pb.h"
+#include "muon/v1/instrument.pb.h"
 
-#include <arpa/inet.h>
-#include <poll.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -20,15 +20,7 @@
 #include <thread>
 #include <vector>
 
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wpedantic"
-#pragma GCC diagnostic ignored "-Wshadow"
-#endif
-#include <json.hpp>
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
+#include <nlohmann/json.hpp>
 
 #define EXPECT_TRUE(cond)                                                              \
   do {                                                                                 \
@@ -43,44 +35,10 @@ namespace {
 using namespace muon::regime;
 using Json = nlohmann::json;
 
-struct RawHttpReply {
-  int status_code{0};
-  std::string headers;
-  std::string body;
-};
-
-int ConnectLoopback(std::uint16_t port) {
-  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0) return -1;
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(port);
-  ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-    ::close(fd);
-    return -1;
-  }
-  return fd;
-}
-
-RawHttpReply HttpRequest(std::uint16_t port,
-                         const std::string& method,
-                         const std::string& path,
-                         const std::string& body = "",
-                         const std::string& auth_token = "") {
-  const auto r = muon::instrument::HttpRequestSync(
-      "http://127.0.0.1:" + std::to_string(port), method, path, body, {}, 2000, 4000, auth_token,
-      "regime_engine_test");
-  EXPECT_TRUE(r.error.empty());
-  RawHttpReply out{};
-  out.status_code = r.status_code;
-  std::ostringstream hdrs;
-  for (const auto& [k, v] : r.headers) {
-    hdrs << k << ": " << v << "\r\n";
-  }
-  out.headers = hdrs.str();
-  out.body = r.body;
-  return out;
+muon::bb::RpcCallOptions DefaultRpcOpts() {
+  muon::bb::RpcCallOptions opts;
+  opts.timeout = std::chrono::milliseconds(1500);
+  return opts;
 }
 
 void TestPriorityFusionAndSafetyMax() {
@@ -294,9 +252,12 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
   cfg.max_live_lag_ns = 30ULL * 1000000000ULL;
   RegimeEngine engine(cfg, &store);
 
+  const std::string& dir = db_dir;
+  const std::string rpc_ep = "ipc://" + dir + "/regime_rpc.ipc";
+  const std::string state_ep = "ipc://" + dir + "/regime_state.ipc";
   RegimeServerConfig srv_cfg{};
-  srv_cfg.bind_host = "127.0.0.1";
-  srv_cfg.bind_port = static_cast<std::uint16_t>(18910 + (::getpid() % 300));
+  srv_cfg.rpc_endpoint = rpc_ep;
+  srv_cfg.state_endpoint = state_ep;
   srv_cfg.instance_id = cfg.instance_id;
 
   RegimeServerCallbacks cb{};
@@ -309,35 +270,46 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
   };
   cb.get_openmetrics = [&engine]() { return engine.RenderOpenMetrics(); };
 
-  auto server = MakeLibhvRegimeServer(srv_cfg, std::move(cb));
+  auto server = MakeBackboneRegimeServer(srv_cfg, std::move(cb));
   engine.AttachServer(server.get());
   EXPECT_TRUE(server->Start(err));
-  const std::uint16_t port = server->bound_port();
 
-  // Open SSE connection on /api/v1/regime/events to capture CloudEvents 1.0 stream!
-  const int sse_fd = ConnectLoopback(port);
-  EXPECT_TRUE(sse_fd >= 0);
-  std::string sse_raw;
-  {
-    const std::string sse_req =
-        "GET /api/v1/regime/events HTTP/1.1\r\n"
-        "Host: 127.0.0.1:" +
-        std::to_string(port) + "\r\nAccept: text/event-stream\r\n\r\n";
-    EXPECT_TRUE(::send(sse_fd, sse_req.data(), sse_req.size(), MSG_NOSIGNAL) ==
-                static_cast<ssize_t>(sse_req.size()));
+  muon::bb::BackboneContext cli_ctx(1);
+  muon::bb::RpcClient rpc(cli_ctx, rpc_ep);
 
-    // Wait for initial SSE status event so subscriber registration is guaranteed complete.
-    char init_buf[4096];
-    const auto init_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
-    while (std::chrono::steady_clock::now() < init_deadline) {
-      pollfd pfd{sse_fd, POLLIN, 0};
-      if (::poll(&pfd, 1, 100) <= 0) continue;
-      const ssize_t n = ::recv(sse_fd, init_buf, sizeof(init_buf), 0);
-      if (n <= 0) break;
-      sse_raw.append(init_buf, static_cast<std::size_t>(n));
-      if (sse_raw.find("muon.regime.status") != std::string::npos) break;
+  // Subscribe on StateBus XPUB to capture LVC replay + live RegimeStatus / telemetry events!
+  std::atomic<int> regime_status_msgs{0};
+  std::atomic<int> regime_event_msgs{0};
+  std::atomic<bool> saw_backfill_event{false};
+  std::atomic<bool> saw_transition_event{false};
+  muon::bb::StateSubscriber sub(cli_ctx, state_ep);
+  sub.subscribe("regime/status");
+  sub.subscribe("station/context");
+  sub.subscribe("telemetry/regime_events");
+  sub.set_handler([&](std::string_view topic, std::string_view payload) {
+    if (topic == "regime/status") {
+      muon::v1::RegimeStatus rs;
+      if (muon::bb::StateSubscriber::parse_proto(payload, rs) &&
+          rs.identity().domain() == "regime") {
+        regime_status_msgs.fetch_add(1, std::memory_order_relaxed);
+      }
+    } else if (topic == "telemetry/regime_events") {
+      regime_event_msgs.fetch_add(1, std::memory_order_relaxed);
+      if (payload.find("muon.regime.backfill_reconciled") != std::string::npos) {
+        saw_backfill_event.store(true, std::memory_order_relaxed);
+      }
+      if (payload.find("muon.regime.context_transition") != std::string::npos) {
+        saw_transition_event.store(true, std::memory_order_relaxed);
+      }
     }
-    EXPECT_TRUE(sse_raw.find("muon.regime.status") != std::string::npos);
+  });
+  sub.start();
+  {
+    const auto d = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    while (regime_status_msgs.load() == 0 && std::chrono::steady_clock::now() < d) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    EXPECT_TRUE(regime_status_msgs.load() >= 1);
   }
 
   // Establish live ContextState at t_now: quiet / stationary ("拼装", ring 1390).
@@ -355,10 +327,21 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
              {"chainage_m", 2085.0},
          }},
     };
-    const auto post_live =
-        HttpRequest(port, "POST", "/api/v1/regime/observations", live_obs.dump());
-    EXPECT_TRUE(post_live.status_code == 200);
-    const Json rj = Json::parse(post_live.body);
+    muon::v1::CommandRequest req;
+    req.set_command("IngestObservations");
+    req.set_json_params(live_obs.dump());
+    const auto post_live = rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+        "regime", "IngestObservations", req, DefaultRpcOpts());
+    if (!post_live.status.ok || !post_live.reply.accepted()) {
+      std::cerr << "post_live failed: ok=" << post_live.status.ok
+                << " st=" << post_live.status.status
+                << " code=" << post_live.status.error_code
+                << " detail=" << post_live.status.detail
+                << " accepted=" << post_live.reply.accepted()
+                << " msg=" << post_live.reply.message() << "\n";
+    }
+    EXPECT_TRUE(post_live.status.ok && post_live.reply.accepted());
+    const Json rj = Json::parse(post_live.reply.action_summary());
     EXPECT_TRUE(rj.value("accepted", false));
     EXPECT_TRUE(rj.value("live_count", 0) == 1);
     EXPECT_TRUE(rj["state"]["noise_level"] == "quiet");
@@ -369,7 +352,7 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
 
   const ContextState before_backfill = engine.CurrentState();
 
-  // Now POST a 24-hour delayed TBM daily log batch (ingested_at - event_time = 86400s) for ring 1368!
+  // Now ingest a 24-hour delayed TBM daily log batch (ingested_at - event_time = 86400s) for ring 1368!
   const std::uint64_t kDayNs = 86400ULL * 1000000000ULL;
   const std::uint64_t t_hist_start = t_now - kDayNs;
   const std::uint64_t t_hist_mid = t_hist_start + 1800ULL * 1000000000ULL;
@@ -405,10 +388,13 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
              },
          })},
     };
-    const auto post_bf =
-        HttpRequest(port, "POST", "/api/v1/regime/observations", batch_body.dump());
-    EXPECT_TRUE(post_bf.status_code == 200);
-    const Json bf_reply = Json::parse(post_bf.body);
+    muon::v1::CommandRequest req;
+    req.set_command("IngestObservations");
+    req.set_json_params(batch_body.dump());
+    const auto post_bf = rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+        "regime", "IngestObservations", req, DefaultRpcOpts());
+    EXPECT_TRUE(post_bf.status.ok && post_bf.reply.accepted());
+    const Json bf_reply = Json::parse(post_bf.reply.action_summary());
     EXPECT_TRUE(bf_reply.value("accepted", false));
     EXPECT_TRUE(bf_reply.value("live_count", 99) == 0);
     EXPECT_TRUE(bf_reply.value("backfill_count", 0) == 2);
@@ -423,15 +409,17 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
   EXPECT_TRUE(after_backfill.regime_label == "tbm_ring_build");
   EXPECT_TRUE(after_backfill.has_ring_no && after_backfill.ring_no == 1390);
 
-  // Verify GET /api/v1/regime/status matches context.schema.json contract!
+  // Verify regime/GetStatus RPC returns proto matching context contract!
   {
-    const auto st_http = HttpRequest(port, "GET", "/api/v1/regime/status");
-    EXPECT_TRUE(st_http.status_code == 200);
-    const Json sj = Json::parse(st_http.body);
-    EXPECT_TRUE(sj["state"]["noise_level"] == "quiet");
-    EXPECT_TRUE(sj["state"]["regime_label"] == "tbm_ring_build");
-    EXPECT_TRUE(sj["state"]["ring_no"] == 1390);
-    EXPECT_TRUE(sj["state"]["observed_at"]["utc_ns"].get<std::uint64_t>() == t_now);
+    muon::v1::CommandRequest qreq;
+    qreq.set_command("GetStatus");
+    const auto st_res = rpc.call<muon::v1::CommandRequest, muon::v1::RegimeStatus>(
+        "regime", "GetStatus", qreq, DefaultRpcOpts());
+    EXPECT_TRUE(st_res.status.ok);
+    EXPECT_TRUE(st_res.reply.state().noise_level() == muon::v1::NOISE_LEVEL_QUIET);
+    EXPECT_TRUE(st_res.reply.state().regime_label() == "tbm_ring_build");
+    EXPECT_TRUE(st_res.reply.state().ring_no() == 1390);
+    EXPECT_TRUE(st_res.reply.state().observed_at().utc_ns() == t_now);
   }
 
   // Verify revision = 2 ContextInterval and TbmRingInterval (ring_no=1368, chainage_m=2052.0)
@@ -462,12 +450,16 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
     EXPECT_TRUE(rev2_rings[0].end_utc_ns == t_hist_end);
   }
 
-  // Verify GET /api/v1/regime/backfill?since_id=0 exposes reconciled items and monotonic cursor!
+  // Verify regime/GetBackfill since_id=0 exposes reconciled items and monotonic cursor!
   std::uint64_t cursor_next = 0;
   {
-    const auto bf_http = HttpRequest(port, "GET", "/api/v1/regime/backfill?since_id=0");
-    EXPECT_TRUE(bf_http.status_code == 200);
-    const Json bfj = Json::parse(bf_http.body);
+    muon::v1::CommandRequest breq;
+    breq.set_command("GetBackfill");
+    breq.set_json_params(R"({"since_id":0,"limit":500})");
+    const auto bf_res = rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+        "regime", "GetBackfill", breq, DefaultRpcOpts());
+    EXPECT_TRUE(bf_res.status.ok && bf_res.reply.accepted());
+    const Json bfj = Json::parse(bf_res.reply.action_summary());
     cursor_next = bfj["next_id"].get<std::uint64_t>();
     EXPECT_TRUE(cursor_next >= 3U);
     EXPECT_TRUE(bfj["context_intervals"].size() == 2U);
@@ -475,41 +467,27 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
     EXPECT_TRUE(bfj["tbm_ring_intervals"][0]["ring_no"] == 1368);
     EXPECT_TRUE(bfj["tbm_ring_intervals"][0]["revision"] == 2);
 
-    // Subsequent poll at cursor_next returns empty incremental delta.
-    const auto bf_http2 = HttpRequest(
-        port, "GET", "/api/v1/regime/backfill?since_id=" + std::to_string(cursor_next));
-    EXPECT_TRUE(bf_http2.status_code == 200);
-    const Json bfj2 = Json::parse(bf_http2.body);
+    breq.set_json_params(Json{{"since_id", cursor_next}, {"limit", 500}}.dump());
+    const auto bf_res2 = rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+        "regime", "GetBackfill", breq, DefaultRpcOpts());
+    EXPECT_TRUE(bf_res2.status.ok);
+    const Json bfj2 = Json::parse(bf_res2.reply.action_summary());
     EXPECT_TRUE(bfj2["items"].empty());
   }
 
-  // Verify GET /metrics returns OpenMetrics 1.0 media type & counters!
+  // Verify OpenMetrics counters & StateBus event emission!
   {
-    const auto m_http = HttpRequest(port, "GET", "/metrics");
-    EXPECT_TRUE(m_http.status_code == 200);
-    EXPECT_TRUE(m_http.headers.find("application/openmetrics-text; version=1.0.0; charset=utf-8") !=
-                std::string::npos);
-    EXPECT_TRUE(m_http.body.find("muon_regime_backfill_observations_total 2") != std::string::npos);
-    EXPECT_TRUE(m_http.body.find("# EOF\n") != std::string::npos);
-  }
+    const std::string om = engine.RenderOpenMetrics();
+    EXPECT_TRUE(om.find("muon_regime_backfill_observations_total 2") != std::string::npos);
+    EXPECT_TRUE(om.find("# EOF\n") != std::string::npos);
 
-  // Verify SSE stream received CloudEvents 1.0 status + transition + backfill_reconciled!
-  {
-    char buf[4096];
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
-    while (std::chrono::steady_clock::now() < deadline) {
-      pollfd pfd{sse_fd, POLLIN, 0};
-      if (::poll(&pfd, 1, 100) <= 0) break;
-      const ssize_t n = ::recv(sse_fd, buf, sizeof(buf), 0);
-      if (n <= 0) break;
-      sse_raw.append(buf, static_cast<std::size_t>(n));
-      if (sse_raw.find("muon.regime.backfill_reconciled") != std::string::npos) break;
+    const auto ed = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    while (!(saw_transition_event.load() && saw_backfill_event.load()) &&
+           std::chrono::steady_clock::now() < ed) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
     }
-    ::close(sse_fd);
-    EXPECT_TRUE(sse_raw.find("\"specversion\":\"1.0\"") != std::string::npos);
-    EXPECT_TRUE(sse_raw.find("muon.regime.status") != std::string::npos);
-    EXPECT_TRUE(sse_raw.find("muon.regime.context_transition") != std::string::npos);
-    EXPECT_TRUE(sse_raw.find("muon.regime.backfill_reconciled") != std::string::npos);
+    EXPECT_TRUE(saw_transition_event.load());
+    EXPECT_TRUE(saw_backfill_event.load());
   }
 
   // Also test PruneObservationsOlderThan on RegimeStore.
@@ -519,40 +497,47 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
     EXPECT_TRUE(pruned == 3ULL);
   }
 
+  sub.stop();
+  rpc.stop();
+  cli_ctx.shutdown();
   server->Stop();
   store.Close();
 
-  // Verify P1-8 auth guard on LibhvRegimeServer.
+  // Also verify shared inproc:// BackboneContext(0) mode for consolidated stationd hosting!
   {
-    RegimeServerConfig bad_cfg = srv_cfg;
-    bad_cfg.bind_host = "0.0.0.0";
-    bad_cfg.auth_token.clear();
-    auto bad_srv = MakeLibhvRegimeServer(bad_cfg, RegimeServerCallbacks{});
-    std::string bind_err;
-    EXPECT_TRUE(!bad_srv->Start(bind_err));
+    muon::bb::BackboneContext inproc_ctx(0);
+    muon::bb::NodeHost host(inproc_ctx);
+    auto& ep = host.add_endpoint("regime", "inproc://test/regime/rpc");
+    muon::bb::StatePublisher pub(inproc_ctx, "inproc://test/regime/state");
 
-    RegimeServerConfig auth_cfg = srv_cfg;
-    auth_cfg.bind_host = "127.0.0.1";
-    auth_cfg.bind_port = 0U;
-    auth_cfg.auth_token = "regime-tok-123";
-    RegimeServerCallbacks acb{};
-    acb.get_status = [&engine]() { return engine.SnapshotStatus(); };
-    acb.ingest_observations = [&engine](const std::vector<SignalObservation>& b) {
-      return engine.IngestObservations(b);
-    };
-    auto auth_srv = MakeLibhvRegimeServer(auth_cfg, std::move(acb));
-    EXPECT_TRUE(auth_srv->Start(err));
-    const std::string obs_json =
-        R"({"source_id":"tbm_plc","origin_tier":"official_log","event_time_utc_ns":1700000000000000000,"payload":{"SHIELD_STATE":"停止"}})";
-    EXPECT_TRUE(HttpRequest(auth_srv->bound_port(), "POST", "/api/v1/regime/observations", obs_json)
-                    .status_code == 401);
-    EXPECT_TRUE(HttpRequest(auth_srv->bound_port(), "POST", "/api/v1/regime/observations", obs_json,
-                            "regime-tok-123")
-                    .status_code == 200);
-    auth_srv->Stop();
+    RegimeServerConfig icfg{};
+    icfg.shared_context = &inproc_ctx;
+    icfg.shared_rpc_endpoint = &ep;
+    icfg.shared_state_pub = &pub;
+    icfg.rpc_endpoint = "inproc://test/regime/rpc";
+    icfg.state_endpoint = "inproc://test/regime/state";
+    RegimeServerCallbacks icb{};
+    icb.get_status = [&engine]() { return engine.SnapshotStatus(); };
+    auto isrv = MakeBackboneRegimeServer(icfg, std::move(icb));
+    EXPECT_TRUE(isrv->Start(err));
+    pub.start();
+    host.start_all();
+
+    muon::bb::RpcClient irpc(inproc_ctx, "inproc://test/regime/rpc");
+    muon::v1::CommandRequest qreq;
+    qreq.set_command("GetStatus");
+    const auto ires = irpc.call<muon::v1::CommandRequest, muon::v1::RegimeStatus>(
+        "regime", "GetStatus", qreq, DefaultRpcOpts());
+    EXPECT_TRUE(ires.status.ok && ires.reply.identity().domain() == "regime");
+
+    irpc.stop();
+    isrv->Stop();
+    host.stop_all();
+    pub.stop();
+    inproc_ctx.shutdown();
   }
 
-  std::cout << "  [PASS] Test 3 & 4: 24h backfill isolation + LibhvRegimeServer HTTP/SSE/OpenMetrics/Auth E2E\n";
+  std::cout << "  [PASS] Test 3 & 4: 24h backfill isolation + BackboneRegimeServer RPC/StateBus E2E\n";
 }
 
 }  // namespace

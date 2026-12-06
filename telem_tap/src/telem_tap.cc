@@ -1,34 +1,30 @@
 #include "muon/telem_tap/telem_tap.hh"
-#include "muon/instrument/http_client.hh"
 
+#include <errno.h>
 #include <fcntl.h>
+#include <sqlite3.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/types.h>
 #include <sys/un.h>
-#include <time.h>
 #include <unistd.h>
-#include <zmq.h>
 
 #include <algorithm>
-#include <cerrno>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <iomanip>
 #include <sstream>
 #include <utility>
 
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wpedantic"
-#pragma GCC diagnostic ignored "-Wshadow"
-#endif
-#include <json.hpp>
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
+#include <nlohmann/json.hpp>
+
+#include "muon/v1/common.pb.h"
+#include "muon/v1/domains.pb.h"
+#include "muon/v1/instrument.pb.h"
+#include "muon/v1/telemetry.pb.h"
 
 namespace muon::telem_tap {
 
@@ -36,159 +32,182 @@ namespace {
 
 using Json = nlohmann::json;
 
-std::string EscapeLpTagOrKey(const std::string& s) {
+bool IsInprocEndpoint(std::string_view ep) noexcept {
+  return ep.rfind("inproc://", 0U) == 0U;
+}
+
+std::string SanitizeName(std::string_view s) {
   std::string out;
   out.reserve(s.size());
-  for (char c : s) {
-    if (c == ',' || c == '=' || c == ' ') {
-      out.push_back('\\');
-      out.push_back(c);
-    } else if (c == '\n' || c == '\r') {
+  for (char ch : s) {
+    const unsigned char u = static_cast<unsigned char>(ch);
+    if (std::isalnum(u) != 0 || ch == '_') {
+      out.push_back(ch);
+    } else if (ch == '-' || ch == '/' || ch == '.') {
       out.push_back('_');
-    } else {
-      out.push_back(c);
     }
   }
   return out.empty() ? std::string("unknown") : out;
 }
 
-std::string EscapeLpFieldString(const std::string& s) {
+std::string EscapeLpTag(std::string_view s) {
   std::string out;
-  out.push_back('"');
-  for (char c : s) {
-    if (c == '"' || c == '\\') {
+  out.reserve(s.size());
+  for (char ch : s) {
+    if (ch == ',' || ch == '=' || ch == ' ') {
       out.push_back('\\');
-      out.push_back(c);
-    } else if (c == '\n') {
-      out.append("\\n");
-    } else if (c == '\r') {
-      out.append("\\r");
+    }
+    if (ch == '\n' || ch == '\r') {
+      out.push_back(' ');
     } else {
-      out.push_back(c);
+      out.push_back(ch);
     }
   }
-  out.push_back('"');
+  return out.empty() ? std::string("none") : out;
+}
+
+std::string EscapeLpString(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 2U);
+  for (char ch : s) {
+    if (ch == '"' || ch == '\\') {
+      out.push_back('\\');
+    }
+    if (ch == '\n' || ch == '\r') {
+      out.push_back(' ');
+    } else {
+      out.push_back(ch);
+    }
+  }
   return out;
 }
 
-bool TryReadPositiveUint64(const Json& obj, const char* key, std::uint64_t& out) {
-  if (!obj.is_object() || !obj.contains(key)) return false;
-  const auto& v = obj[key];
-  if (!v.is_number_integer()) return false;
-  const auto i = v.get<std::int64_t>();
-  if (i <= 0) return false;
-  out = static_cast<std::uint64_t>(i);
-  return true;
-}
-
-bool ExtractSourceEventTimeUtcNs(const Json& root, std::uint64_t& utc_ns_out) {
-  if (TryReadPositiveUint64(root, "event_time_utc_ns", utc_ns_out)) return true;
-  if (TryReadPositiveUint64(root, "observed_utc_ns", utc_ns_out)) return true;
-  if (root.contains("observed_at") &&
-      TryReadPositiveUint64(root["observed_at"], "utc_ns", utc_ns_out)) {
-    return true;
+void FlattenJsonObject(const Json& obj,
+                       const std::string& prefix,
+                       std::map<std::string, FieldValue>& fields) {
+  if (!obj.is_object()) {
+    return;
   }
-  if (root.contains("state") && root["state"].is_object()) {
-    const auto& st = root["state"];
-    if (st.contains("observed_at") &&
-        TryReadPositiveUint64(st["observed_at"], "utc_ns", utc_ns_out)) {
-      return true;
-    }
-    if (TryReadPositiveUint64(st, "observed_utc_ns", utc_ns_out)) return true;
-  }
-  if (root.contains("sample") && root["sample"].is_object()) {
-    const auto& smp = root["sample"];
-    if (smp.contains("observed_at") &&
-        TryReadPositiveUint64(smp["observed_at"], "utc_ns", utc_ns_out)) {
-      return true;
-    }
-    if (TryReadPositiveUint64(smp, "observed_utc_ns", utc_ns_out)) return true;
-  }
-  if (root.contains("telemetry") && root["telemetry"].is_object()) {
-    const auto& tel = root["telemetry"];
-    if (tel.contains("observed_at") &&
-        TryReadPositiveUint64(tel["observed_at"], "utc_ns", utc_ns_out)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-void FlattenJsonObjectFields(const Json& obj,
-                             const std::string& prefix,
-                             int depth,
-                             std::map<std::string, FieldValue>& fields_out) {
-  if (!obj.is_object() || depth > 3) return;
-
   for (auto it = obj.begin(); it != obj.end(); ++it) {
-    const std::string& k = it.key();
-    // Skip timestamp/identity metadata objects already captured at envelope level.
-    if (k == "observed_at" || k == "identity" || k == "service" || k == "boot_id") {
-      continue;
-    }
-    const std::string full_key = prefix.empty() ? k : (prefix + "_" + k);
-    const Json& v = it.value();
-
-    if (v.is_boolean()) {
-      fields_out[full_key] = v.get<bool>();
+    const std::string key =
+        prefix.empty() ? SanitizeName(it.key()) : (prefix + "_" + SanitizeName(it.key()));
+    const auto& v = it.value();
+    if (v.is_object()) {
+      FlattenJsonObject(v, key, fields);
+    } else if (v.is_boolean()) {
+      fields[key] = v.get<bool>();
     } else if (v.is_number_integer()) {
-      fields_out[full_key] = v.get<std::int64_t>();
+      fields[key] = static_cast<std::int64_t>(v.get<std::int64_t>());
+    } else if (v.is_number_unsigned()) {
+      fields[key] = static_cast<std::int64_t>(v.get<std::uint64_t>());
     } else if (v.is_number_float()) {
-      const double d = v.get<double>();
-      if (std::isfinite(d)) {
-        fields_out[full_key] = d;
+      const double dv = v.get<double>();
+      if (std::isfinite(dv)) {
+        fields[key] = dv;
       }
     } else if (v.is_string()) {
-      // Preserve compact discrete status strings (health, noise_level, mode, lifecycle, etc.).
-      const std::string s = v.get<std::string>();
-      if (!s.empty() && s.size() <= 64U) {
-        fields_out[full_key] = s;
-      }
-    } else if (v.is_object()) {
-      FlattenJsonObjectFields(v, full_key, depth + 1, fields_out);
+      fields[key] = v.get<std::string>();
     }
   }
 }
 
-bool EnsureParentDirectory(const std::string& file_path, std::string& err) {
-  const std::size_t slash = file_path.rfind('/');
-  if (slash == std::string::npos || slash == 0U) return true;
-  const std::string dir = file_path.substr(0, slash);
-  std::string accum;
-  for (std::size_t i = 0; i < dir.size(); ++i) {
-    accum.push_back(dir[i]);
-    if (dir[i] == '/' && accum.size() > 1U) {
-      if (::mkdir(accum.c_str(), 0755) != 0 && errno != EEXIST) {
-        err = "mkdir failed for " + accum + ": " + std::strerror(errno);
-        return false;
+std::uint64_t ExtractSourceUtcNsFromJson(const Json& j, bool& has_src) {
+  has_src = false;
+  auto try_ts = [&](const Json& obj) -> std::uint64_t {
+    if (obj.is_object() && obj.contains("utc_ns") &&
+        (obj["utc_ns"].is_number_unsigned() || obj["utc_ns"].is_number_integer())) {
+      const auto v = obj["utc_ns"].get<std::uint64_t>();
+      if (v > 0ULL) {
+        has_src = true;
+        return v;
       }
     }
+    return 0ULL;
+  };
+  if (j.contains("observed_at")) {
+    const auto v = try_ts(j["observed_at"]);
+    if (has_src) return v;
   }
-  if (::mkdir(dir.c_str(), 0755) != 0 && errno != EEXIST) {
-    err = "mkdir failed for " + dir + ": " + std::strerror(errno);
-    return false;
+  if (j.contains("sample") && j["sample"].is_object() && j["sample"].contains("observed_at")) {
+    const auto v = try_ts(j["sample"]["observed_at"]);
+    if (has_src) return v;
   }
-  return true;
+  if (j.contains("state") && j["state"].is_object() && j["state"].contains("observed_at")) {
+    const auto v = try_ts(j["state"]["observed_at"]);
+    if (has_src) return v;
+  }
+  if (j.contains("attitude") && j["attitude"].is_object() && j["attitude"].contains("observed_at")) {
+    const auto v = try_ts(j["attitude"]["observed_at"]);
+    if (has_src) return v;
+  }
+  if (j.contains("event_time_utc_ns") &&
+      (j["event_time_utc_ns"].is_number_unsigned() ||
+       j["event_time_utc_ns"].is_number_integer())) {
+    const auto v = j["event_time_utc_ns"].get<std::uint64_t>();
+    if (v > 0ULL) {
+      has_src = true;
+      return v;
+    }
+  }
+  return 0ULL;
 }
 
-bool HttpGetBounded(const std::string& base_url,
-                    const std::string& status_path,
-                    int timeout_ms,
-                    std::string& body_out) {
-  const auto r = muon::instrument::HttpRequestSync(base_url, "GET", status_path, "", {}, timeout_ms,
-                                                   timeout_ms, "", "muon_telem_tap");
-  if (!r.error.empty() || r.status_code < 200 || r.status_code >= 300) {
-    return false;
+void ApplyProtoTimestamp(const muon::v1::Timestamp& ts,
+                         std::uint64_t ingested_utc_ns,
+                         TelemetryPoint& pt) {
+  pt.ingested_at_utc_ns = ingested_utc_ns;
+  if (ts.utc_ns() > 0ULL) {
+    pt.event_time_utc_ns = ts.utc_ns();
+    pt.has_source_event_time = true;
+  } else {
+    pt.event_time_utc_ns = ingested_utc_ns;
+    pt.has_source_event_time = false;
   }
-  body_out = r.body;
-  return true;
+}
+
+std::string HealthLabel(muon::v1::Health h) {
+  switch (h) {
+    case muon::v1::HEALTH_OK:
+      return "ok";
+    case muon::v1::HEALTH_DEGRADED:
+      return "degraded";
+    case muon::v1::HEALTH_FAULT:
+      return "fault";
+    default:
+      return "unspecified";
+  }
+}
+
+TelemetryPoint MakeBasePoint(const std::string& station_id,
+                             const std::string& domain,
+                             const std::string& instance_id,
+                             const std::string& measurement,
+                             std::uint64_t ingested_utc_ns) {
+  TelemetryPoint pt{};
+  pt.measurement = measurement;
+  pt.station_id = station_id;
+  pt.domain = domain;
+  pt.instance_id = instance_id.empty() ? domain : instance_id;
+  pt.ingested_at_utc_ns = ingested_utc_ns;
+  pt.event_time_utc_ns = ingested_utc_ns;
+  return pt;
 }
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
-// Projection & Formatting Functions
-// ---------------------------------------------------------------------------
+std::uint64_t TelemTap::NowUtcNs() noexcept {
+  return static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+}
+
+std::uint64_t TelemTap::NowMonoNs() noexcept {
+  return static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
 
 bool ProjectDomainStatusJson(const std::string& station_id,
                              const std::string& domain,
@@ -197,464 +216,638 @@ bool ProjectDomainStatusJson(const std::string& station_id,
                              std::uint64_t ingested_at_utc_ns,
                              TelemetryPoint& out,
                              std::string& error_out) {
-  out = TelemetryPoint{};
-  Json root;
+  Json j;
   try {
-    root = Json::parse(raw_json);
-  } catch (const std::exception& e) {
-    error_out = std::string("invalid telemetry JSON: ") + e.what();
-    return false;
-  }
-  if (!root.is_object()) {
-    error_out = "telemetry JSON root must be an object";
+    j = Json::parse(raw_json);
+    if (!j.is_object()) {
+      error_out = "telemetry JSON root must be an object";
+      return false;
+    }
+  } catch (const std::exception& ex) {
+    error_out = ex.what();
     return false;
   }
 
-  out.measurement = "muon_" + domain;
+  out = TelemetryPoint{};
   out.station_id = station_id.empty() ? "station-01" : station_id;
   out.domain = domain.empty() ? "unknown" : domain;
-  out.instance_id = instance_id;
+  out.instance_id = instance_id.empty() ? out.domain : instance_id;
+  out.measurement = "muon_" + SanitizeName(out.domain);
+  out.ingested_at_utc_ns = ingested_at_utc_ns;
 
-  if (out.instance_id.empty()) {
-    if (root.contains("identity") && root["identity"].is_object()) {
-      out.instance_id = root["identity"].value("instance_id", std::string{"default"});
-    } else if (root.contains("service") && root["service"].is_object()) {
-      out.instance_id = root["service"].value("instance_id", std::string{"default"});
-    } else {
-      out.instance_id = "default";
-    }
-  }
+  bool has_src = false;
+  const std::uint64_t src_ns = ExtractSourceUtcNsFromJson(j, has_src);
+  out.has_source_event_time = has_src;
+  out.event_time_utc_ns = has_src ? src_ns : ingested_at_utc_ns;
 
-  const std::uint64_t fallback_ingested =
-      ingested_at_utc_ns > 0ULL ? ingested_at_utc_ns : TelemTap::NowUtcNs();
-  out.ingested_at_utc_ns = fallback_ingested;
-
-  // Strictly preserve source event_time_utc_ns whenever present!
-  std::uint64_t src_utc_ns = 0;
-  if (ExtractSourceEventTimeUtcNs(root, src_utc_ns)) {
-    out.event_time_utc_ns = src_utc_ns;
-    out.has_source_event_time = true;
-  } else {
-    out.event_time_utc_ns = fallback_ingested;
-    out.has_source_event_time = false;
-  }
-
-  if (root.contains("campaign_id") && root["campaign_id"].is_string()) {
-    const std::string cid = root["campaign_id"].get<std::string>();
-    if (!cid.empty()) {
-      out.tags["campaign_id"] = cid;
-    }
-  }
-
-  FlattenJsonObjectFields(root, "", 0, out.fields);
+  FlattenJsonObject(j, "", out.fields);
   if (out.fields.empty()) {
-    out.fields["alive"] = std::int64_t{1};
+    out.fields["alive"] = true;
   }
+  return true;
+}
+
+bool ProjectStateBusMessage(const std::string& station_id,
+                            std::string_view topic,
+                            std::string_view payload,
+                            std::uint64_t ingested_at_utc_ns,
+                            std::vector<TelemetryPoint>& out_points,
+                            std::string& error_out) {
+  out_points.clear();
+  const std::string t(topic);
+
+  auto check_parse = [&](bool ok, const char* msg_name) {
+    if (!ok) {
+      error_out = std::string("failed to parse ") + msg_name + " on topic " + t;
+    }
+    return ok;
+  };
+
+  if (t == "daq/status") {
+    muon::v1::DaqStatus st;
+    if (!check_parse(st.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
+                     "DaqStatus")) {
+      return false;
+    }
+    TelemetryPoint pt = MakeBasePoint(station_id, "daq", st.identity().instance_id(), "muon_daq",
+                                      ingested_at_utc_ns);
+    ApplyProtoTimestamp(st.observed_at(), ingested_at_utc_ns, pt);
+    pt.fields["health"] = HealthLabel(st.health());
+    pt.fields["state"] = static_cast<std::int64_t>(st.state());
+    pt.fields["mode"] = static_cast<std::int64_t>(st.mode());
+    pt.fields["valid_frames"] = static_cast<std::int64_t>(st.valid_frames());
+    pt.fields["dropped_frames"] = static_cast<std::int64_t>(st.dropped_frames());
+    pt.fields["crc_errors"] = static_cast<std::int64_t>(st.crc_errors());
+    pt.fields["total_bytes"] = static_cast<std::int64_t>(st.total_bytes());
+    pt.fields["threshold_epoch_id"] = static_cast<std::int64_t>(st.threshold_epoch_id());
+    if (!st.run_id().empty()) pt.fields["run_id"] = st.run_id();
+    out_points.push_back(std::move(pt));
+    return true;
+  }
+
+  if (t == "pipeline/metrics") {
+    muon::v1::PipelineMetricsSnapshot snap;
+    if (!check_parse(snap.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
+                     "PipelineMetricsSnapshot")) {
+      return false;
+    }
+    TelemetryPoint pt = MakeBasePoint(station_id, "pipeline", snap.pipeline_name(),
+                                      "muon_pipeline", ingested_at_utc_ns);
+    ApplyProtoTimestamp(snap.observed_at(), ingested_at_utc_ns, pt);
+    pt.fields["total_frames"] = static_cast<std::int64_t>(snap.total_frames());
+    pt.fields["total_events"] = static_cast<std::int64_t>(snap.total_events());
+    pt.fields["total_tracks"] = static_cast<std::int64_t>(snap.total_tracks());
+    pt.fields["event_rate_hz"] = snap.event_rate_hz();
+    pt.fields["track_rate_hz"] = snap.track_rate_hz();
+    if (!snap.run_id().empty()) pt.fields["run_id"] = snap.run_id();
+    out_points.push_back(std::move(pt));
+    return true;
+  }
+
+  if (t == "domains/hv/status") {
+    muon::v1::HvStatus hv;
+    if (!check_parse(hv.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
+                     "HvStatus")) {
+      return false;
+    }
+    TelemetryPoint pt = MakeBasePoint(station_id, "hv", hv.identity().instance_id(), "muon_hv",
+                                      ingested_at_utc_ns);
+    ApplyProtoTimestamp(hv.observed_at(), ingested_at_utc_ns, pt);
+    pt.fields["health"] = HealthLabel(hv.health());
+    for (const auto& ch : hv.channels()) {
+      const std::string p = SanitizeName(ch.channel_id());
+      pt.fields[p + "_voltage_v"] = ch.voltage_v();
+      pt.fields[p + "_setpoint_v"] = ch.setpoint_v();
+      pt.fields[p + "_current_na"] = ch.current_na();
+      pt.fields[p + "_tripped"] = ch.tripped();
+    }
+    out_points.push_back(std::move(pt));
+    return true;
+  }
+
+  if (t == "domains/lv/status") {
+    muon::v1::LvStatus lv;
+    if (!check_parse(lv.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
+                     "LvStatus")) {
+      return false;
+    }
+    TelemetryPoint pt = MakeBasePoint(station_id, "lv", lv.identity().instance_id(), "muon_lv",
+                                      ingested_at_utc_ns);
+    ApplyProtoTimestamp(lv.observed_at(), ingested_at_utc_ns, pt);
+    pt.fields["health"] = HealthLabel(lv.health());
+    for (const auto& rl : lv.rails()) {
+      const std::string p = SanitizeName(rl.rail_id());
+      pt.fields[p + "_enabled"] = rl.enabled();
+      pt.fields[p + "_voltage_v"] = rl.voltage_v();
+      pt.fields[p + "_current_a"] = rl.current_a();
+    }
+    out_points.push_back(std::move(pt));
+    return true;
+  }
+
+  if (t == "domains/gas/status") {
+    muon::v1::GasStatus gas;
+    if (!check_parse(gas.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
+                     "GasStatus")) {
+      return false;
+    }
+    TelemetryPoint pt = MakeBasePoint(station_id, "gas", gas.identity().instance_id(), "muon_gas",
+                                      ingested_at_utc_ns);
+    ApplyProtoTimestamp(gas.observed_at(), ingested_at_utc_ns, pt);
+    pt.fields["health"] = HealthLabel(gas.health());
+    pt.fields["flow_in_sccm"] = gas.flow_in_sccm();
+    pt.fields["flow_set_sccm"] = gas.flow_set_sccm();
+    pt.fields["flow_out_sccm"] = gas.flow_out_sccm();
+    pt.fields["box_pressure_kpa"] = gas.box_pressure_kpa();
+    pt.fields["mfc_open"] = gas.mfc_open();
+    pt.fields["outlet_valve_open"] = gas.outlet_valve_open();
+    out_points.push_back(std::move(pt));
+    return true;
+  }
+
+  if (t.rfind("domains/env/", 0U) == 0U) {
+    muon::v1::EnvStatus env;
+    if (!check_parse(env.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
+                     "EnvStatus")) {
+      return false;
+    }
+    TelemetryPoint pt = MakeBasePoint(station_id, "env", env.identity().instance_id(), "muon_env",
+                                      ingested_at_utc_ns);
+    ApplyProtoTimestamp(env.observed_at(), ingested_at_utc_ns, pt);
+    pt.tags["zone"] = env.zone();
+    pt.fields["health"] = HealthLabel(env.health());
+    pt.fields["temperature_c"] = env.temperature_c();
+    pt.fields["humidity_rh"] = env.humidity_rh();
+    pt.fields["dewpoint_c"] = env.dewpoint_c();
+    pt.fields["pressure_kpa"] = env.pressure_kpa();
+    out_points.push_back(std::move(pt));
+    return true;
+  }
+
+  if (t.rfind("domains/vibration/", 0U) == 0U) {
+    muon::v1::VibrationStatus vib;
+    if (!check_parse(vib.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
+                     "VibrationStatus")) {
+      return false;
+    }
+    const auto& s = vib.sample();
+    TelemetryPoint pt = MakeBasePoint(station_id, "vibration", vib.identity().instance_id(),
+                                      "muon_vibration", ingested_at_utc_ns);
+    ApplyProtoTimestamp(s.observed_at(), ingested_at_utc_ns, pt);
+    pt.tags["zone"] = s.zone();
+    pt.fields["health"] = HealthLabel(vib.health());
+    pt.fields["sample_vel_norm_mm_s"] = s.vel_norm_mm_s();
+    pt.fields["sample_peak_g"] = s.peak_g();
+    pt.fields["sample_dynamic_rms_g"] = s.dynamic_rms_g();
+    pt.fields["sample_dom_freq_hz_z"] = s.dom_freq_hz().z();
+    pt.fields["sample_shock_detected"] = s.shock_detected();
+    out_points.push_back(std::move(pt));
+    return true;
+  }
+
+  if (t == "domains/pose/status") {
+    muon::v1::PoseStatus pose;
+    if (!check_parse(pose.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
+                     "PoseStatus")) {
+      return false;
+    }
+    const auto& a = pose.attitude();
+    TelemetryPoint pt = MakeBasePoint(station_id, "pose", pose.identity().instance_id(),
+                                      "muon_pose", ingested_at_utc_ns);
+    ApplyProtoTimestamp(a.observed_at(), ingested_at_utc_ns, pt);
+    pt.fields["health"] = HealthLabel(pose.health());
+    pt.fields["attitude_roll_deg"] = a.roll_deg();
+    pt.fields["attitude_pitch_deg"] = a.pitch_deg();
+    pt.fields["attitude_yaw_deg"] = a.yaw_deg();
+    pt.fields["attitude_tare_locked"] = a.tare_locked();
+    pt.fields["attitude_tilt_shifted"] = a.tilt_shifted();
+    out_points.push_back(std::move(pt));
+    return true;
+  }
+
+  if (t == "regime/status") {
+    muon::v1::RegimeStatus reg;
+    if (!check_parse(reg.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
+                     "RegimeStatus")) {
+      return false;
+    }
+    const auto& cs = reg.state();
+    TelemetryPoint pt = MakeBasePoint(station_id, "regime", reg.identity().instance_id(),
+                                      "muon_regime", ingested_at_utc_ns);
+    ApplyProtoTimestamp(cs.observed_at(), ingested_at_utc_ns, pt);
+    pt.fields["health"] = HealthLabel(reg.health());
+    pt.fields["state_regime_label"] = cs.regime_label();
+    pt.fields["state_confidence"] = cs.confidence();
+    pt.fields["state_disagreement_active"] = cs.disagreement_active();
+    pt.fields["state_ring_no"] = static_cast<std::int64_t>(cs.ring_no());
+    pt.fields["state_chainage_m"] = cs.chainage_m();
+    out_points.push_back(std::move(pt));
+    return true;
+  }
+
+  if (t == "coordinator/status") {
+    muon::v1::CoordinatorStatus coord;
+    if (!check_parse(coord.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
+                     "CoordinatorStatus")) {
+      return false;
+    }
+    TelemetryPoint pt = MakeBasePoint(station_id, "coordinator", coord.identity().instance_id(),
+                                      "muon_coordinator", ingested_at_utc_ns);
+    ApplyProtoTimestamp(coord.observed_at(), ingested_at_utc_ns, pt);
+    pt.fields["health"] = HealthLabel(coord.health());
+    pt.fields["safety_state"] = coord.safety_state();
+    pt.fields["lifecycle_state"] = coord.lifecycle_state();
+    pt.fields["context_state"] = coord.context_state();
+    pt.fields["threshold_epoch_id"] = static_cast<std::int64_t>(coord.threshold_epoch_id());
+    pt.fields["geometry_epoch_id"] = static_cast<std::int64_t>(coord.geometry_epoch_id());
+    out_points.push_back(std::move(pt));
+    return true;
+  }
+
+  if (t == "telemetry/metrics") {
+    muon::v1::MetricBatch mb;
+    if (!check_parse(mb.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
+                     "MetricBatch")) {
+      return false;
+    }
+    TelemetryPoint pt = MakeBasePoint(station_id, "metrics", mb.source_id(), "muon_metrics",
+                                      ingested_at_utc_ns);
+    ApplyProtoTimestamp(mb.observed_at(), ingested_at_utc_ns, pt);
+    for (const auto& s : mb.samples()) {
+      const std::string fname = SanitizeName(s.scope()) + "_" + SanitizeName(s.name());
+      if (std::isfinite(s.value())) {
+        pt.fields[fname] = s.value();
+      }
+    }
+    if (pt.fields.empty()) pt.fields["alive"] = true;
+    out_points.push_back(std::move(pt));
+    return true;
+  }
+
+  // Fallback for JSON telemetry payloads (e.g. CloudEvents / custom metrics).
+  if (!payload.empty() && (payload.front() == '{' || payload.front() == ' ')) {
+    TelemetryPoint pt{};
+    if (ProjectDomainStatusJson(station_id, SanitizeName(t), t, std::string(payload),
+                                ingested_at_utc_ns, pt, error_out)) {
+      out_points.push_back(std::move(pt));
+      return true;
+    }
+  }
+
   return true;
 }
 
 std::string FormatInfluxLineProtocol(const TelemetryPoint& pt) {
   std::ostringstream oss;
-  oss << EscapeLpTagOrKey(pt.measurement)
-      << ",station=" << EscapeLpTagOrKey(pt.station_id)
-      << ",domain=" << EscapeLpTagOrKey(pt.domain)
-      << ",instance=" << EscapeLpTagOrKey(pt.instance_id);
+  oss << SanitizeName(pt.measurement) << ",station=" << EscapeLpTag(pt.station_id)
+      << ",domain=" << EscapeLpTag(pt.domain) << ",instance=" << EscapeLpTag(pt.instance_id);
+  for (const auto& kv : pt.tags) {
+    oss << "," << SanitizeName(kv.first) << "=" << EscapeLpTag(kv.second);
+  }
+  oss << " ";
 
-  for (const auto& [tk, tv] : pt.tags) {
-    if (!tk.empty() && !tv.empty()) {
-      oss << ',' << EscapeLpTagOrKey(tk) << '=' << EscapeLpTagOrKey(tv);
+  bool first = true;
+  for (const auto& kv : pt.fields) {
+    if (!first) oss << ",";
+    first = false;
+    oss << SanitizeName(kv.first) << "=";
+    if (std::holds_alternative<std::int64_t>(kv.second)) {
+      oss << std::get<std::int64_t>(kv.second) << "i";
+    } else if (std::holds_alternative<double>(kv.second)) {
+      std::ostringstream num;
+      num << std::setprecision(12) << std::get<double>(kv.second);
+      oss << num.str();
+    } else if (std::holds_alternative<bool>(kv.second)) {
+      oss << (std::get<bool>(kv.second) ? "true" : "false");
+    } else {
+      oss << "\"" << EscapeLpString(std::get<std::string>(kv.second)) << "\"";
     }
   }
-
-  oss << ' ';
-  bool first_field = true;
-  if (pt.fields.empty()) {
-    oss << "alive=1i";
-  } else {
-    for (const auto& [fk, fv] : pt.fields) {
-      if (fk.empty()) continue;
-      if (!first_field) oss << ',';
-      first_field = false;
-      oss << EscapeLpTagOrKey(fk) << '=';
-      std::visit(
-          [&oss](const auto& val) {
-            using T = std::decay_t<decltype(val)>;
-            if constexpr (std::is_same_v<T, std::int64_t>) {
-              oss << val << 'i';
-            } else if constexpr (std::is_same_v<T, double>) {
-              if (std::isfinite(val)) {
-                oss << std::setprecision(12) << val;
-              } else {
-                oss << "0.0";
-              }
-            } else if constexpr (std::is_same_v<T, bool>) {
-              oss << (val ? "true" : "false");
-            } else if constexpr (std::is_same_v<T, std::string>) {
-              oss << EscapeLpFieldString(val);
-            }
-          },
-          fv);
-    }
+  if (first) {
+    oss << "alive=true";
   }
-
-  oss << ' ' << pt.event_time_utc_ns;
+  oss << " " << pt.event_time_utc_ns;
   return oss.str();
 }
 
 std::string FormatJsonlRecord(const TelemetryPoint& pt) {
-  Json tags_j = Json::object();
-  for (const auto& [tk, tv] : pt.tags) {
-    tags_j[tk] = tv;
-  }
-
   Json fields_j = Json::object();
-  for (const auto& [fk, fv] : pt.fields) {
-    std::visit(
-        [&fields_j, &fk](const auto& val) {
-          using T = std::decay_t<decltype(val)>;
-          if constexpr (std::is_same_v<T, double>) {
-            if (std::isfinite(val)) {
-              fields_j[fk] = val;
-            }
-          } else {
-            fields_j[fk] = val;
-          }
-        },
-        fv);
+  for (const auto& kv : pt.fields) {
+    if (std::holds_alternative<std::int64_t>(kv.second)) {
+      fields_j[kv.first] = std::get<std::int64_t>(kv.second);
+    } else if (std::holds_alternative<double>(kv.second)) {
+      fields_j[kv.first] = std::get<double>(kv.second);
+    } else if (std::holds_alternative<bool>(kv.second)) {
+      fields_j[kv.first] = std::get<bool>(kv.second);
+    } else {
+      fields_j[kv.first] = std::get<std::string>(kv.second);
+    }
   }
-
-  const Json rec = {
+  Json j = {
       {"measurement", pt.measurement},
       {"station", pt.station_id},
       {"domain", pt.domain},
       {"instance", pt.instance_id},
       {"event_time_utc_ns", pt.event_time_utc_ns},
       {"ingested_at_utc_ns", pt.ingested_at_utc_ns},
-      {"time_source", pt.has_source_event_time ? "source_event_time" : "scrape_fallback"},
-      {"tags", std::move(tags_j)},
+      {"time_source", pt.has_source_event_time ? "source_event_time" : "ingested_at_utc_ns"},
+      {"tags", pt.tags},
       {"fields", std::move(fields_j)},
   };
-  return rec.dump();
+  return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
-// ---------------------------------------------------------------------------
-// TelemTap
-// ---------------------------------------------------------------------------
-
-std::uint64_t TelemTap::NowUtcNs() noexcept {
-  timespec ts{};
-  ::clock_gettime(CLOCK_REALTIME, &ts);
-  if (ts.tv_sec < 0) return 0;
-  return static_cast<std::uint64_t>(ts.tv_sec) * 1000000000ULL +
-         static_cast<std::uint64_t>(ts.tv_nsec);
-}
-
-std::uint64_t TelemTap::NowMonoNs() noexcept {
-  timespec ts{};
-  ::clock_gettime(CLOCK_MONOTONIC, &ts);
-  if (ts.tv_sec < 0) return 0;
-  return static_cast<std::uint64_t>(ts.tv_sec) * 1000000000ULL +
-         static_cast<std::uint64_t>(ts.tv_nsec);
-}
-
-TelemTap::TelemTap(TelemTapConfig config) : cfg_(std::move(config)) {
-  if (!cfg_.instrumentd_url.empty()) {
-    resolved_targets_.push_back(
-        DomainPollTarget{"instrument", "muon-instrument", cfg_.instrumentd_url,
-                         "/api/v1/instrument/status"});
-  }
-  if (!cfg_.dqm_url.empty()) {
-    resolved_targets_.push_back(
-        DomainPollTarget{"dqm", "muon-dqm", cfg_.dqm_url, "/api/v1/dqm/status"});
-  }
-  if (!cfg_.regimed_url.empty()) {
-    resolved_targets_.push_back(
-        DomainPollTarget{"regime", "muon-regime", cfg_.regimed_url, "/api/v1/regime/status"});
-  }
-  for (const auto& t : cfg_.domain_targets) {
-    resolved_targets_.push_back(t);
-  }
-}
+TelemTap::TelemTap(TelemTapConfig config) : cfg_(std::move(config)) {}
 
 TelemTap::~TelemTap() { Stop(); }
 
 bool TelemTap::Start(std::string& error_out) {
-  Stop();
-
-  if (!cfg_.zmq_sub_endpoint.empty()) {
-    zmq_ctx_ = ::zmq_ctx_new();
-    if (zmq_ctx_ == nullptr) {
-      error_out = "zmq_ctx_new() failed";
-      return false;
-    }
-    zmq_sub_ = ::zmq_socket(zmq_ctx_, ZMQ_SUB);
-    if (zmq_sub_ == nullptr) {
-      error_out = "zmq_socket(ZMQ_SUB) failed";
-      ::zmq_ctx_term(zmq_ctx_);
-      zmq_ctx_ = nullptr;
-      return false;
-    }
-    const int linger = 0;
-    const int rcvhwm = std::max(1, cfg_.zmq_rcvhwm);
-    ::zmq_setsockopt(zmq_sub_, ZMQ_LINGER, &linger, sizeof(linger));
-    ::zmq_setsockopt(zmq_sub_, ZMQ_RCVHWM, &rcvhwm, sizeof(rcvhwm));
-    ::zmq_setsockopt(zmq_sub_,
-                     ZMQ_SUBSCRIBE,
-                     cfg_.zmq_subscribe_prefix.data(),
-                     cfg_.zmq_subscribe_prefix.size());
-    if (::zmq_connect(zmq_sub_, cfg_.zmq_sub_endpoint.c_str()) != 0) {
-      error_out = "zmq_connect(" + cfg_.zmq_sub_endpoint + ") failed: " + ::zmq_strerror(errno);
-      Stop();
-      return false;
-    }
-    last_zmq_rate_mono_ns_ = NowMonoNs();
+  if (running_.load(std::memory_order_acquire)) {
+    return true;
   }
 
-  std::lock_guard<std::mutex> lk(sink_mu_);
-  if (!cfg_.spool_path.empty()) {
-    if (!EnsureParentDirectory(cfg_.spool_path, error_out)) {
+  if (!cfg_.sqlite_spool_path.empty()) {
+    std::lock_guard<std::mutex> lk(sink_mu_);
+    std::error_code fs_ec;
+    const auto parent = std::filesystem::path(cfg_.sqlite_spool_path).parent_path();
+    if (!parent.empty()) {
+      std::filesystem::create_directories(parent, fs_ec);
+    }
+    if (::sqlite3_open(cfg_.sqlite_spool_path.c_str(), &sqlite_db_) != SQLITE_OK) {
+      error_out = sqlite_db_ ? ::sqlite3_errmsg(sqlite_db_) : "sqlite3_open failed";
+      CloseSinksLocked();
       return false;
     }
-    spool_fd_ = ::open(cfg_.spool_path.c_str(),
-                       O_WRONLY | O_CREAT | O_APPEND | O_NONBLOCK | O_CLOEXEC,
-                       0644);
-    if (spool_fd_ < 0) {
-      error_out = "failed to open spool file " + cfg_.spool_path + ": " + std::strerror(errno);
+    const char* ddl =
+        "PRAGMA journal_mode=WAL;"
+        "PRAGMA synchronous=NORMAL;"
+        "CREATE TABLE IF NOT EXISTS telem_spool ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "event_time_utc_ns INTEGER NOT NULL,"
+        "ingested_at_utc_ns INTEGER NOT NULL,"
+        "measurement TEXT NOT NULL,"
+        "domain TEXT NOT NULL,"
+        "instance_id TEXT NOT NULL,"
+        "json_line TEXT NOT NULL"
+        ");"
+        "CREATE INDEX IF NOT EXISTS idx_telem_spool_ts ON telem_spool(event_time_utc_ns);";
+    char* errmsg = nullptr;
+    if (::sqlite3_exec(sqlite_db_, ddl, nullptr, nullptr, &errmsg) != SQLITE_OK) {
+      error_out = errmsg ? errmsg : "sqlite DDL failed";
+      ::sqlite3_free(errmsg);
+      CloseSinksLocked();
       return false;
     }
-    struct stat st {};
-    if (::fstat(spool_fd_, &st) == 0 && st.st_size > 0) {
-      spool_bytes_written_ = static_cast<std::size_t>(st.st_size);
+    sqlite3_stmt* cnt_stmt = nullptr;
+    if (::sqlite3_prepare_v2(sqlite_db_, "SELECT COUNT(*) FROM telem_spool;", -1, &cnt_stmt,
+                             nullptr) == SQLITE_OK) {
+      if (::sqlite3_step(cnt_stmt) == SQLITE_ROW) {
+        sqlite_row_count_ = static_cast<std::size_t>(::sqlite3_column_int64(cnt_stmt, 0));
+      }
+      ::sqlite3_finalize(cnt_stmt);
+    }
+  }
+
+  if (!cfg_.state_endpoints.empty()) {
+    if (cfg_.shared_context != nullptr) {
+      ctx_ = cfg_.shared_context;
     } else {
-      spool_bytes_written_ = 0;
+      bool all_inproc = true;
+      for (const auto& ep : cfg_.state_endpoints) {
+        if (!IsInprocEndpoint(ep)) {
+          all_inproc = false;
+          break;
+        }
+      }
+      owned_ctx_ = std::make_unique<muon::bb::BackboneContext>(all_inproc ? 0 : 1);
+      ctx_ = owned_ctx_.get();
+    }
+
+    std::vector<std::string> prefixes = cfg_.state_prefixes;
+    if (prefixes.empty()) {
+      prefixes = {"daq/", "pipeline/", "domains/", "regime/", "coordinator/", "station/", "telemetry/"};
+    }
+
+    for (const auto& ep : cfg_.state_endpoints) {
+      if (ep.empty()) continue;
+      muon::bb::StateSubscriberOptions sopts{};
+      sopts.rcvhwm = cfg_.subscriber_rcvhwm;
+      auto sub = std::make_unique<muon::bb::StateSubscriber>(*ctx_, ep, sopts);
+      for (const auto& pfx : prefixes) {
+        sub->subscribe(pfx);
+      }
+      sub->set_handler([this](std::string_view topic, std::string_view payload) {
+        OnStateMessage(topic, payload);
+      });
+      sub->start();
+      subs_.push_back(std::move(sub));
     }
   }
 
   if (!cfg_.unix_socket_path.empty()) {
-    // Non-blocking best-effort initial connect; if downstream Fluent Bit is down,
-    // Start() still succeeds so telemetry tap never blocks startup!
-    EnsureUnixSocketConnectedLocked();
+    std::lock_guard<std::mutex> lk(sink_mu_);
+    (void)EnsureUnixSocketConnectedLocked();
   }
 
+  running_.store(true, std::memory_order_release);
   return true;
 }
 
 void TelemTap::Stop() {
-  {
-    std::lock_guard<std::mutex> lk(sink_mu_);
-    if (spool_fd_ >= 0) {
-      ::close(spool_fd_);
-      spool_fd_ = -1;
-    }
-    if (unix_fd_ >= 0) {
-      ::close(unix_fd_);
-      unix_fd_ = -1;
-    }
+  running_.store(false, std::memory_order_release);
+  for (auto& s : subs_) {
+    if (s) s->stop();
   }
-  if (zmq_sub_ != nullptr) {
-    ::zmq_close(zmq_sub_);
-    zmq_sub_ = nullptr;
+  subs_.clear();
+  if (owned_ctx_) {
+    owned_ctx_->shutdown();
+    owned_ctx_.reset();
   }
-  if (zmq_ctx_ != nullptr) {
-    ::zmq_ctx_term(zmq_ctx_);
-    zmq_ctx_ = nullptr;
+  ctx_ = nullptr;
+  std::lock_guard<std::mutex> lk(sink_mu_);
+  CloseSinksLocked();
+}
+
+void TelemTap::CloseSinksLocked() noexcept {
+  if (spool_fd_ >= 0) {
+    ::close(spool_fd_);
+    spool_fd_ = -1;
+  }
+  if (sqlite_db_ != nullptr) {
+    ::sqlite3_close(sqlite_db_);
+    sqlite_db_ = nullptr;
+  }
+  if (unix_fd_ >= 0) {
+    ::close(unix_fd_);
+    unix_fd_ = -1;
+  }
+}
+
+void TelemTap::OnStateMessage(std::string_view topic, std::string_view payload) {
+  state_messages_received_.fetch_add(1U, std::memory_order_relaxed);
+  state_bytes_received_.fetch_add(payload.size(), std::memory_order_relaxed);
+
+  std::vector<TelemetryPoint> pts;
+  std::string err;
+  if (!ProjectStateBusMessage(cfg_.station_id, topic, payload, NowUtcNs(), pts, err)) {
+    proto_decode_errors_.fetch_add(1U, std::memory_order_relaxed);
+    return;
+  }
+  for (const auto& pt : pts) {
+    (void)EmitPoint(pt);
   }
 }
 
 void TelemTap::PollOnce() {
-  const std::uint64_t now_utc = NowUtcNs();
-  const std::uint64_t now_mono = NowMonoNs();
-  if (zmq_sub_ != nullptr) {
-    DrainZmqSubNonBlocking(now_utc, now_mono);
-  }
-  if (!resolved_targets_.empty()) {
-    PollHttpTargets(now_utc);
-  }
-}
-
-void TelemTap::DrainZmqSubNonBlocking(std::uint64_t now_utc_ns, std::uint64_t now_mono_ns) {
-  const std::size_t max_msgs = std::max<std::size_t>(1U, cfg_.max_zmq_batch_per_tick);
-  for (std::size_t i = 0; i < max_msgs; ++i) {
-    zmq_pollitem_t item{};
-    item.socket = zmq_sub_;
-    item.events = ZMQ_POLLIN;
-    if (::zmq_poll(&item, 1, 0) <= 0 || (item.revents & ZMQ_POLLIN) == 0) {
-      break;
-    }
-
-    zmq_msg_t msg;
-    ::zmq_msg_init(&msg);
-    const int n = ::zmq_msg_recv(&msg, zmq_sub_, ZMQ_DONTWAIT);
-    if (n < 0) {
-      ::zmq_msg_close(&msg);
-      break;
-    }
-
-    const std::size_t sz = ::zmq_msg_size(&msg);
-    zmq_frames_received_.fetch_add(1U, std::memory_order_relaxed);
-    zmq_bytes_received_.fetch_add(sz, std::memory_order_relaxed);
-    ++window_zmq_frames_;
-    window_zmq_bytes_ += sz;
-
-    // If the ZMQ message is a JSON frame summary (e.g. preprocess telemetry), project it
-    // preserving its exact event_time_utc_ns!
-    const auto* raw_ptr = static_cast<const char*>(::zmq_msg_data(&msg));
-    if (sz >= 2U && raw_ptr != nullptr && raw_ptr[0] == '{') {
-      const std::string json_str(raw_ptr, sz);
-      TelemetryPoint zpt{};
-      std::string ignored_err;
-      if (ProjectDomainStatusJson(
-              cfg_.station_id, "zmq_stream", "zmq-sub", json_str, now_utc_ns, zpt, ignored_err)) {
-        EmitPoint(zpt);
-      }
-    }
-    ::zmq_msg_close(&msg);
-  }
-
-  if (last_zmq_rate_mono_ns_ == 0ULL) {
-    last_zmq_rate_mono_ns_ = now_mono_ns;
-    return;
-  }
-  const std::uint64_t dt_ns =
-      (now_mono_ns > last_zmq_rate_mono_ns_) ? (now_mono_ns - last_zmq_rate_mono_ns_) : 0ULL;
-  if (dt_ns > 0ULL && window_zmq_frames_ > 0ULL) {
-    const double dt_s = static_cast<double>(dt_ns) * 1e-9;
-    TelemetryPoint rate_pt{};
-    rate_pt.measurement = "muon_zmq_tap";
-    rate_pt.station_id = cfg_.station_id;
-    rate_pt.domain = "daq_tap";
-    rate_pt.instance_id = "zmq-sub";
-    rate_pt.event_time_utc_ns = now_utc_ns;
-    rate_pt.ingested_at_utc_ns = now_utc_ns;
-    rate_pt.has_source_event_time = true;
-    rate_pt.fields["frames_total"] =
-        static_cast<std::int64_t>(zmq_frames_received_.load(std::memory_order_relaxed));
-    rate_pt.fields["bytes_total"] =
-        static_cast<std::int64_t>(zmq_bytes_received_.load(std::memory_order_relaxed));
-    rate_pt.fields["frame_rate_hz"] = static_cast<double>(window_zmq_frames_) / dt_s;
-    rate_pt.fields["throughput_bytes_per_s"] = static_cast<double>(window_zmq_bytes_) / dt_s;
-    EmitPoint(rate_pt);
-
-    window_zmq_frames_ = 0;
-    window_zmq_bytes_ = 0;
-    last_zmq_rate_mono_ns_ = now_mono_ns;
-  }
-}
-
-void TelemTap::PollHttpTargets(std::uint64_t now_utc_ns) {
-  const int timeout_ms = std::max(10, cfg_.http_timeout_ms);
-  for (const auto& target : resolved_targets_) {
-    std::string body;
-    if (!HttpGetBounded(target.base_url, target.status_path, timeout_ms, body)) {
-      http_polls_failed_.fetch_add(1U, std::memory_order_relaxed);
-      continue;
-    }
-    http_polls_ok_.fetch_add(1U, std::memory_order_relaxed);
-
-    TelemetryPoint pt{};
-    std::string err;
-    if (ProjectDomainStatusJson(
-            cfg_.station_id, target.domain, target.instance_id, body, now_utc_ns, pt, err)) {
-      EmitPoint(pt);
-    }
+  std::lock_guard<std::mutex> lk(sink_mu_);
+  if (!cfg_.unix_socket_path.empty() && unix_fd_ < 0) {
+    (void)EnsureUnixSocketConnectedLocked();
   }
 }
 
 bool TelemTap::EmitPoint(const TelemetryPoint& pt) {
-  bool all_ok = true;
+  bool ok = true;
   if (cfg_.format == OutputFormat::kInfluxLineProtocol || cfg_.format == OutputFormat::kBoth) {
-    std::string lp = FormatInfluxLineProtocol(pt);
-    lp.push_back('\n');
-    if (!WriteRawLineNonBlocking(lp)) {
-      all_ok = false;
-    }
+    ok = WriteRawLineNonBlocking(FormatInfluxLineProtocol(pt) + "\n") && ok;
   }
+  const std::string json_line = FormatJsonlRecord(pt);
   if (cfg_.format == OutputFormat::kJsonl || cfg_.format == OutputFormat::kBoth) {
-    std::string jl = FormatJsonlRecord(pt);
-    jl.push_back('\n');
-    if (!WriteRawLineNonBlocking(jl)) {
-      all_ok = false;
-    }
+    ok = WriteRawLineNonBlocking(json_line + "\n") && ok;
   }
-  return all_ok;
+  if (!cfg_.sqlite_spool_path.empty()) {
+    std::lock_guard<std::mutex> lk(sink_mu_);
+    (void)WriteToSqliteLocked(pt, json_line);
+  }
+  return ok;
 }
 
 bool TelemTap::WriteRawLineNonBlocking(const std::string& line_with_nl) {
   std::lock_guard<std::mutex> lk(sink_mu_);
-  const bool want_spool = !cfg_.spool_path.empty();
-  const bool want_unix = !cfg_.unix_socket_path.empty();
+  bool any_written = false;
+  bool any_dropped = false;
 
-  if (!want_spool && !want_unix) {
-    records_emitted_.fetch_add(1U, std::memory_order_relaxed);
-    return true;
+  if (!cfg_.spool_path.empty()) {
+    if (WriteToSpoolLocked(line_with_nl)) any_written = true;
+    else any_dropped = true;
+  }
+  if (!cfg_.unix_socket_path.empty()) {
+    if (WriteToUnixSocketLocked(line_with_nl)) any_written = true;
+    else any_dropped = true;
   }
 
-  bool spool_ok = true;
-  if (want_spool) {
-    spool_ok = WriteToSpoolLocked(line_with_nl);
+  if (cfg_.spool_path.empty() && cfg_.unix_socket_path.empty() &&
+      !cfg_.sqlite_spool_path.empty()) {
+    any_written = true;
   }
 
-  bool unix_ok = true;
-  if (want_unix) {
-    unix_ok = WriteToUnixSocketLocked(line_with_nl);
+  if (any_dropped) {
+    records_dropped_backpressure_.fetch_add(1U, std::memory_order_relaxed);
+    return false;
   }
-
-  if (spool_ok && unix_ok) {
-    records_emitted_.fetch_add(1U, std::memory_order_relaxed);
-    return true;
-  }
-
-  if ((want_spool && spool_ok) || (want_unix && unix_ok)) {
-    // At least one sink accepted while another dropped under backpressure.
+  if (any_written) {
     records_emitted_.fetch_add(1U, std::memory_order_relaxed);
   }
-  records_dropped_backpressure_.fetch_add(1U, std::memory_order_relaxed);
-  return false;
+  return true;
 }
 
 bool TelemTap::WriteToSpoolLocked(const std::string& line_with_nl) {
-  if (spool_fd_ < 0) return false;
+  if (spool_fd_ < 0) {
+    std::error_code fs_ec;
+    const auto parent = std::filesystem::path(cfg_.spool_path).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent, fs_ec);
+    spool_fd_ = ::open(cfg_.spool_path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (spool_fd_ < 0) return false;
+    struct stat st {};
+    if (::fstat(spool_fd_, &st) == 0) {
+      spool_bytes_written_ = static_cast<std::size_t>(st.st_size);
+    }
+  }
 
   if (cfg_.max_spool_bytes > 0U &&
       spool_bytes_written_ + line_with_nl.size() > cfg_.max_spool_bytes) {
     ::close(spool_fd_);
     spool_fd_ = -1;
     const std::string rotated = cfg_.spool_path + ".1";
-    std::rename(cfg_.spool_path.c_str(), rotated.c_str());
-    spool_fd_ = ::open(cfg_.spool_path.c_str(),
-                       O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_NONBLOCK | O_CLOEXEC,
-                       0644);
-    spool_bytes_written_ = 0;
-    spool_rotations_.fetch_add(1U, std::memory_order_relaxed);
+    (void)::rename(cfg_.spool_path.c_str(), rotated.c_str());
+    spool_fd_ = ::open(cfg_.spool_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (spool_fd_ < 0) return false;
+    spool_bytes_written_ = 0U;
+    spool_rotations_.fetch_add(1U, std::memory_order_relaxed);
   }
 
   const ssize_t n = ::write(spool_fd_, line_with_nl.data(), line_with_nl.size());
-  if (n != static_cast<ssize_t>(line_with_nl.size())) {
+  if (n > 0) {
+    spool_bytes_written_ += static_cast<std::size_t>(n);
+    return static_cast<std::size_t>(n) == line_with_nl.size();
+  }
+  return false;
+}
+
+bool TelemTap::WriteToSqliteLocked(const TelemetryPoint& pt, const std::string& json_line) {
+  if (sqlite_db_ == nullptr) return false;
+  static constexpr const char* kInsertSql =
+      "INSERT INTO telem_spool(event_time_utc_ns,ingested_at_utc_ns,measurement,domain,"
+      "instance_id,json_line) VALUES(?,?,?,?,?,?);";
+  sqlite3_stmt* stmt = nullptr;
+  if (::sqlite3_prepare_v2(sqlite_db_, kInsertSql, -1, &stmt, nullptr) != SQLITE_OK) {
     return false;
   }
-  spool_bytes_written_ += line_with_nl.size();
+  ::sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(pt.event_time_utc_ns));
+  ::sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(pt.ingested_at_utc_ns));
+  ::sqlite3_bind_text(stmt, 3, pt.measurement.c_str(), static_cast<int>(pt.measurement.size()),
+                      SQLITE_TRANSIENT);
+  ::sqlite3_bind_text(stmt, 4, pt.domain.c_str(), static_cast<int>(pt.domain.size()),
+                      SQLITE_TRANSIENT);
+  ::sqlite3_bind_text(stmt, 5, pt.instance_id.c_str(), static_cast<int>(pt.instance_id.size()),
+                      SQLITE_TRANSIENT);
+  ::sqlite3_bind_text(stmt, 6, json_line.c_str(), static_cast<int>(json_line.size()),
+                      SQLITE_TRANSIENT);
+  const bool inserted = (::sqlite3_step(stmt) == SQLITE_DONE);
+  ::sqlite3_finalize(stmt);
+  if (!inserted) return false;
+
+  sqlite_rows_written_.fetch_add(1U, std::memory_order_relaxed);
+  ++sqlite_row_count_;
+
+  if (cfg_.max_sqlite_spool_rows > 0U && sqlite_row_count_ > cfg_.max_sqlite_spool_rows) {
+    const std::size_t excess = sqlite_row_count_ - cfg_.max_sqlite_spool_rows;
+    const std::string del_sql =
+        "DELETE FROM telem_spool WHERE id IN (SELECT id FROM telem_spool ORDER BY id ASC LIMIT " +
+        std::to_string(excess) + ");";
+    char* errmsg = nullptr;
+    if (::sqlite3_exec(sqlite_db_, del_sql.c_str(), nullptr, nullptr, &errmsg) == SQLITE_OK) {
+      const int changed = ::sqlite3_changes(sqlite_db_);
+      if (changed > 0) {
+        sqlite_rows_evicted_.fetch_add(static_cast<std::uint64_t>(changed),
+                                       std::memory_order_relaxed);
+        sqlite_row_count_ =
+            (sqlite_row_count_ > static_cast<std::size_t>(changed))
+                ? (sqlite_row_count_ - static_cast<std::size_t>(changed))
+                : 0U;
+      }
+    } else if (errmsg != nullptr) {
+      ::sqlite3_free(errmsg);
+    }
+  }
   return true;
 }
 
 bool TelemTap::EnsureUnixSocketConnectedLocked() {
   if (unix_fd_ >= 0) return true;
-  if (cfg_.unix_socket_path.empty() || cfg_.unix_socket_path.size() >= sizeof(sockaddr_un{}.sun_path)) {
+  if (cfg_.unix_socket_path.empty() ||
+      cfg_.unix_socket_path.size() >= sizeof(sockaddr_un::sun_path)) {
     return false;
   }
-
   const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (fd < 0) return false;
-
   if (cfg_.unix_sndbuf_bytes > 0) {
-    const int sndbuf = cfg_.unix_sndbuf_bytes;
-    ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &cfg_.unix_sndbuf_bytes,
+                 static_cast<socklen_t>(sizeof(cfg_.unix_sndbuf_bytes)));
   }
-
   sockaddr_un addr{};
   addr.sun_family = AF_UNIX;
-  std::strncpy(addr.sun_path, cfg_.unix_socket_path.c_str(), sizeof(addr.sun_path) - 1U);
-
+  std::memcpy(addr.sun_path, cfg_.unix_socket_path.data(), cfg_.unix_socket_path.size());
+  addr.sun_path[cfg_.unix_socket_path.size()] = '\0';
   if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
     ::close(fd);
     return false;
@@ -667,19 +860,14 @@ bool TelemTap::WriteToUnixSocketLocked(const std::string& line_with_nl) {
   if (!EnsureUnixSocketConnectedLocked()) {
     return false;
   }
-
   const ssize_t n =
       ::send(unix_fd_, line_with_nl.data(), line_with_nl.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
   if (n == static_cast<ssize_t>(line_with_nl.size())) {
     return true;
   }
-
-  if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS)) {
-    // Kernel socket buffer is full because downstream peer stopped reading: drop immediately!
+  if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
     return false;
   }
-
-  // Peer closed or partial write occurred: close socket so stream framing never tears.
   ::close(unix_fd_);
   unix_fd_ = -1;
   return false;
@@ -689,10 +877,11 @@ TelemTapCounters TelemTap::SnapshotCounters() const noexcept {
   TelemTapCounters c{};
   c.records_emitted = records_emitted_.load(std::memory_order_relaxed);
   c.records_dropped_backpressure = records_dropped_backpressure_.load(std::memory_order_relaxed);
-  c.http_polls_ok = http_polls_ok_.load(std::memory_order_relaxed);
-  c.http_polls_failed = http_polls_failed_.load(std::memory_order_relaxed);
-  c.zmq_frames_received = zmq_frames_received_.load(std::memory_order_relaxed);
-  c.zmq_bytes_received = zmq_bytes_received_.load(std::memory_order_relaxed);
+  c.state_messages_received = state_messages_received_.load(std::memory_order_relaxed);
+  c.state_bytes_received = state_bytes_received_.load(std::memory_order_relaxed);
+  c.proto_decode_errors = proto_decode_errors_.load(std::memory_order_relaxed);
+  c.sqlite_rows_written = sqlite_rows_written_.load(std::memory_order_relaxed);
+  c.sqlite_rows_evicted = sqlite_rows_evicted_.load(std::memory_order_relaxed);
   c.spool_rotations = spool_rotations_.load(std::memory_order_relaxed);
   return c;
 }

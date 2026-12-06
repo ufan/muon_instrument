@@ -64,6 +64,8 @@ class LvController {
   [[nodiscard]] const LvRailState* FindRail(std::string_view rail_id) const noexcept;
   [[nodiscard]] DomainHealth health() const noexcept { return health_; }
   [[nodiscard]] const std::vector<AlarmRecord>& alarms() const noexcept { return alarms_; }
+  [[nodiscard]] std::uint64_t observed_utc_ns() const noexcept { return observed_at_.utc_ns; }
+  [[nodiscard]] const HostTimestamp& observed_at() const noexcept { return observed_at_; }
   [[nodiscard]] const ServiceIdentity& identity() const noexcept { return identity_; }
   [[nodiscard]] std::string state_summary() const;
   [[nodiscard]] std::string ToContractJsonString() const;
@@ -164,8 +166,11 @@ class HvController {
   [[nodiscard]] const std::string& local_env_interlock_reason() const noexcept {
     return local_env_interlock_reason_;
   }
+  [[nodiscard]] bool emergency_cut_latched() const noexcept { return emergency_cut_latched_; }
   [[nodiscard]] DomainHealth health() const noexcept { return health_; }
   [[nodiscard]] const std::vector<AlarmRecord>& alarms() const noexcept { return alarms_; }
+  [[nodiscard]] std::uint64_t observed_utc_ns() const noexcept { return observed_at_.utc_ns; }
+  [[nodiscard]] const HostTimestamp& observed_at() const noexcept { return observed_at_; }
   [[nodiscard]] const ServiceIdentity& identity() const noexcept { return identity_; }
   [[nodiscard]] std::string state_summary() const;
   [[nodiscard]] std::string ToContractJsonString() const;
@@ -249,8 +254,11 @@ class GasController {
   [[nodiscard]] const std::string& pressure_protection_state() const noexcept {
     return pressure_protection_state_;
   }
+  [[nodiscard]] bool pressure_sensor_fault() const noexcept { return pressure_sensor_fault_; }
   [[nodiscard]] DomainHealth health() const noexcept { return health_; }
   [[nodiscard]] const std::vector<AlarmRecord>& alarms() const noexcept { return alarms_; }
+  [[nodiscard]] std::uint64_t observed_utc_ns() const noexcept { return observed_at_.utc_ns; }
+  [[nodiscard]] const HostTimestamp& observed_at() const noexcept { return observed_at_; }
   [[nodiscard]] const ServiceIdentity& identity() const noexcept { return identity_; }
   [[nodiscard]] std::string state_summary() const { return mode_; }
   [[nodiscard]] std::string ToContractJsonString() const;
@@ -316,6 +324,8 @@ class EnvController {
   [[nodiscard]] std::optional<double> pressure_kpa() const noexcept { return pressure_kpa_; }
   [[nodiscard]] DomainHealth health() const noexcept { return health_; }
   [[nodiscard]] const std::vector<AlarmRecord>& alarms() const noexcept { return alarms_; }
+  [[nodiscard]] std::uint64_t observed_utc_ns() const noexcept { return observed_at_.utc_ns; }
+  [[nodiscard]] const HostTimestamp& observed_at() const noexcept { return observed_at_; }
   [[nodiscard]] const ServiceIdentity& identity() const noexcept { return identity_; }
   [[nodiscard]] std::string state_summary() const { return ToString(health_); }
   [[nodiscard]] std::string ToContractJsonString() const;
@@ -374,6 +384,8 @@ class VibrationController {
   [[nodiscard]] bool shock_detected() const noexcept { return shock_detected_; }
   [[nodiscard]] DomainHealth health() const noexcept { return health_; }
   [[nodiscard]] const std::vector<AlarmRecord>& alarms() const noexcept { return alarms_; }
+  [[nodiscard]] std::uint64_t observed_utc_ns() const noexcept { return observed_at_.utc_ns; }
+  [[nodiscard]] const HostTimestamp& observed_at() const noexcept { return observed_at_; }
   [[nodiscard]] const ServiceIdentity& identity() const noexcept { return identity_; }
   [[nodiscard]] std::string state_summary() const {
     return shock_detected_ ? "shock_latched" : "monitoring";
@@ -487,11 +499,14 @@ class PoseController {
   [[nodiscard]] double sensor_temp_c() const noexcept { return sensor_temp_c_; }
   [[nodiscard]] bool tare_locked() const noexcept { return tare_locked_; }
   [[nodiscard]] bool tilt_shifted() const noexcept { return tilt_shifted_; }
+  [[nodiscard]] const std::array<double, 9>& cov_3x3_deg2() const noexcept { return cov_3x3_deg2_; }
   [[nodiscard]] const std::optional<StationExtrinsicsData>& outdoor_extrinsics() const noexcept {
     return outdoor_extrinsics_;
   }
   [[nodiscard]] DomainHealth health() const noexcept { return health_; }
   [[nodiscard]] const std::vector<AlarmRecord>& alarms() const noexcept { return alarms_; }
+  [[nodiscard]] std::uint64_t observed_utc_ns() const noexcept { return observed_at_.utc_ns; }
+  [[nodiscard]] const HostTimestamp& observed_at() const noexcept { return observed_at_; }
   [[nodiscard]] const ServiceIdentity& identity() const noexcept { return identity_; }
   [[nodiscard]] std::string state_summary() const {
     return tilt_shifted_ ? "tilt_shifted" : "nominal";

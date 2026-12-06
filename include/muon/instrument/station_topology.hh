@@ -15,10 +15,16 @@ enum class DomainPresence {
 
 struct DomainEndpointSlot {
   DomainPresence presence{DomainPresence::kDisabled};
-  std::string url{};
+  std::string url{};             // Legacy / generic endpoint alias
+  std::string rpc_endpoint{};    // Backbone ROUTER/DEALER endpoint (inproc://, ipc://, tcp://)
+  std::string state_endpoint{};  // Optional Backbone XPUB StateBus endpoint
   // Maximum tolerated age of the last good sample (poll freshness, frozen-value detection and,
   // in live time mode, observed_at.utc_ns age). <= 0 uses StationSafetyConfig::default_max_age_s.
   double max_age_s{0.0};
+
+  [[nodiscard]] const std::string& effective_rpc_endpoint() const noexcept {
+    return !rpc_endpoint.empty() ? rpc_endpoint : url;
+  }
 };
 
 enum class StationTimeSource {
@@ -71,18 +77,22 @@ struct StationTopology {
   SiteExtrinsicsConfig site{};
   StationSafetyConfig safety{};
 
-  DomainEndpointSlot daq{DomainPresence::kRequired, "http://127.0.0.1:8080"};
-  DomainEndpointSlot dqm{DomainPresence::kOptional, "http://127.0.0.1:8081"};
-  DomainEndpointSlot regimed{DomainPresence::kDisabled, "http://127.0.0.1:8083"};
+  DomainEndpointSlot daq{DomainPresence::kRequired, "ipc:///tmp/muon_daq_rpc.ipc",
+                         "ipc:///tmp/muon_daq_rpc.ipc", "ipc:///tmp/muon_daq_state.ipc"};
+  DomainEndpointSlot dqm{DomainPresence::kOptional, "ipc:///tmp/muon_pipe_rpc.ipc",
+                         "ipc:///tmp/muon_pipe_rpc.ipc", "ipc:///tmp/muon_pipe_state.ipc"};
+  DomainEndpointSlot regimed{DomainPresence::kDisabled, "ipc:///tmp/muon_regime_rpc.ipc",
+                             "ipc:///tmp/muon_regime_rpc.ipc",
+                             "ipc:///tmp/muon_regime_state.ipc"};
 
-  DomainEndpointSlot lv{DomainPresence::kDisabled, ""};
-  DomainEndpointSlot hv{DomainPresence::kDisabled, ""};
-  DomainEndpointSlot gas{DomainPresence::kDisabled, ""};
-  DomainEndpointSlot env_internal{DomainPresence::kDisabled, ""};
-  DomainEndpointSlot env_external{DomainPresence::kDisabled, ""};
-  DomainEndpointSlot vibration_internal{DomainPresence::kDisabled, ""};
-  DomainEndpointSlot vibration_external{DomainPresence::kDisabled, ""};
-  DomainEndpointSlot pose{DomainPresence::kDisabled, ""};
+  DomainEndpointSlot lv{DomainPresence::kDisabled, "", "", ""};
+  DomainEndpointSlot hv{DomainPresence::kDisabled, "", "", ""};
+  DomainEndpointSlot gas{DomainPresence::kDisabled, "", "", ""};
+  DomainEndpointSlot env_internal{DomainPresence::kDisabled, "", "", ""};
+  DomainEndpointSlot env_external{DomainPresence::kDisabled, "", "", ""};
+  DomainEndpointSlot vibration_internal{DomainPresence::kDisabled, "", "", ""};
+  DomainEndpointSlot vibration_external{DomainPresence::kDisabled, "", "", ""};
+  DomainEndpointSlot pose{DomainPresence::kDisabled, "", "", ""};
 };
 
 [[nodiscard]] const char* ToString(DomainPresence p) noexcept;

@@ -1,6 +1,6 @@
 # Instrument Coordinator & Station Services Requirements (`instrument:FR-NNN`)
 
-Authoritative rationale: `platform/docs/adr/ADR-015`, `ADR-016`, `ADR-017`, `ADR-018`.
+Authoritative rationale: `platform/docs/adr/ADR-015`, `ADR-016`, `ADR-017`, `ADR-018`, `ADR-019`.
 
 - **`FR-001` Three-Region Orthogonal Statechart (`HFSM2 v2.12.1`)**: `muon_instrumentd` SHALL execute a three-region orthogonal statechart (`SafetySupervisor` × `CampaignLifecycle` × `OperationalContext`) where Region 1 (`Normal | Degraded | Interlocked | SafeShutdown`) supervises station safety 24/7 even in `Idle` and `ManualHold`, Region 2 manages `Idle`, `ManualHold`, `SafeFault`, and `Autonomous::{Bootstrap, Active::{Calibrating, CanaryVerify, RunningPhysics, PausedExcavating, PausedMoving, EmiBackoff, RollbackPending}}` with guaranteed LCA `exit()` teardown, and Region 3 independently tracks `NoiseLevel` (`quiet | elevated_coherent | extreme`) × `MotionState` (`stationary | moving`).
 - **`FR-002` Startup & Interleaved `0x0F` Baseline Calibration + 3-Way Threshold Policy**: In `Autonomous`, the coordinator SHALL orchestrate `0x0F` baseline capture, `muon_calib` extraction, initial threshold canary verification, and `hardware_threshold_policy` (`frozen` default keeping `threshold_epoch_id` fixed across runs while `PedestalCalibration` IOVs update downstream `HitCalibrator`, or `adaptive_bounded` with automatic canary rollback to LKG).

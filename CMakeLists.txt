@@ -1,76 +1,186 @@
-cmake_minimum_required(VERSION 3.16)
-project(muon_instrument VERSION 0.2.0 LANGUAGES C CXX)
-
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
+cmake_minimum_required(VERSION 3.20)
+project(muon_instrument VERSION 0.3.0 LANGUAGES CXX)
 
 include(CTest)
-find_package(Threads REQUIRED)
+include(GNUInstallDirs)
+
+# Locate MuonCMake in superbuild, sibling platform/, or CMAKE_PREFIX_PATH.
+if(NOT DEFINED MUON_CMAKE_DIR)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../platform/cmake/MuonCMake.cmake")
+    get_filename_component(MUON_CMAKE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../platform/cmake" REALPATH)
+  endif()
+endif()
+if(DEFINED MUON_CMAKE_DIR)
+  include("${MUON_CMAKE_DIR}/MuonCMake.cmake")
+else()
+  find_package(MuonCMake REQUIRED)
+endif()
+
+option(MUON_INSTRUMENT_BUILD_ONLINE_PIPE "Build integrated online_pipe targets when MuonCore is available" ON)
+
+set(_muon_stage_cfg "${CMAKE_BUILD_TYPE}")
+if(NOT _muon_stage_cfg)
+  set(_muon_stage_cfg "Debug")
+endif()
+
+# ---------------- Locate / Auto-stage Platform v3 Packages ----------------
+if(NOT TARGET Muon::ContractsProto OR NOT TARGET Muon::WireFx3)
+  find_package(MuonContracts CONFIG QUIET COMPONENTS WireFx3 ContractsProto)
+  if(NOT MuonContracts_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../contracts/CMakeLists.txt")
+    set(_contracts_stage_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/contracts_stage")
+    set(_contracts_build_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/contracts_build")
+    if(NOT EXISTS "${_contracts_stage_dir}/lib/cmake/MuonContracts/MuonContractsConfig.cmake")
+      message(STATUS "muon_instrument: staging sibling ../contracts into ${_contracts_stage_dir}")
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}"
+          -S "${CMAKE_CURRENT_SOURCE_DIR}/../contracts"
+          -B "${_contracts_build_dir}"
+          -G "${CMAKE_GENERATOR}"
+          "-DCMAKE_BUILD_TYPE=${_muon_stage_cfg}"
+          -DMUON_CONTRACTS_BUILD_WIRE=ON
+          -DMUON_CONTRACTS_BUILD_PROTO=ON
+          -DBUILD_TESTING=OFF
+          "-DCMAKE_INSTALL_PREFIX=${_contracts_stage_dir}"
+        RESULT_VARIABLE _contracts_cfg_rc
+      )
+      if(NOT _contracts_cfg_rc EQUAL 0)
+        message(FATAL_ERROR "muon_instrument: failed to configure sibling ../contracts (${_contracts_cfg_rc})")
+      endif()
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}" --build "${_contracts_build_dir}" --parallel
+        RESULT_VARIABLE _contracts_bld_rc
+      )
+      if(NOT _contracts_bld_rc EQUAL 0)
+        message(FATAL_ERROR "muon_instrument: failed to build sibling ../contracts (${_contracts_bld_rc})")
+      endif()
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}" --install "${_contracts_build_dir}"
+        RESULT_VARIABLE _contracts_inst_rc
+      )
+      if(NOT _contracts_inst_rc EQUAL 0)
+        message(FATAL_ERROR "muon_instrument: failed to install sibling ../contracts (${_contracts_inst_rc})")
+      endif()
+    endif()
+    list(PREPEND CMAKE_PREFIX_PATH "${_contracts_stage_dir}")
+    find_package(MuonContracts CONFIG REQUIRED COMPONENTS WireFx3 ContractsProto)
+  elseif(NOT MuonContracts_FOUND)
+    find_package(MuonContracts CONFIG REQUIRED COMPONENTS WireFx3 ContractsProto)
+  endif()
+endif()
+
+if(NOT TARGET Muon::Backbone)
+  find_package(MuonBackbone CONFIG QUIET)
+  if(NOT MuonBackbone_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../backbone/CMakeLists.txt")
+    set(_backbone_stage_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/backbone_stage")
+    set(_backbone_build_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/backbone_build")
+    if(NOT EXISTS "${_backbone_stage_dir}/lib/cmake/MuonBackbone/MuonBackboneConfig.cmake")
+      message(STATUS "muon_instrument: staging sibling ../backbone into ${_backbone_stage_dir}")
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}"
+          -S "${CMAKE_CURRENT_SOURCE_DIR}/../backbone"
+          -B "${_backbone_build_dir}"
+          -G "${CMAKE_GENERATOR}"
+          "-DCMAKE_BUILD_TYPE=${_muon_stage_cfg}"
+          "-DCMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}"
+          -DBUILD_TESTING=OFF
+          "-DCMAKE_INSTALL_PREFIX=${_backbone_stage_dir}"
+        RESULT_VARIABLE _bb_cfg_rc
+      )
+      if(NOT _bb_cfg_rc EQUAL 0)
+        message(FATAL_ERROR "muon_instrument: failed to configure sibling ../backbone (${_bb_cfg_rc})")
+      endif()
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}" --build "${_backbone_build_dir}" --parallel
+        RESULT_VARIABLE _bb_bld_rc
+      )
+      if(NOT _bb_bld_rc EQUAL 0)
+        message(FATAL_ERROR "muon_instrument: failed to build sibling ../backbone (${_bb_bld_rc})")
+      endif()
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}" --install "${_backbone_build_dir}"
+        RESULT_VARIABLE _bb_inst_rc
+      )
+      if(NOT _bb_inst_rc EQUAL 0)
+        message(FATAL_ERROR "muon_instrument: failed to install sibling ../backbone (${_bb_inst_rc})")
+      endif()
+    endif()
+    list(PREPEND CMAKE_PREFIX_PATH "${_backbone_stage_dir}")
+    find_package(MuonBackbone CONFIG REQUIRED)
+  elseif(NOT MuonBackbone_FOUND)
+    find_package(MuonBackbone CONFIG REQUIRED)
+  endif()
+endif()
+
+if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND NOT TARGET Muon::Core)
+  find_package(MuonCore CONFIG QUIET COMPONENTS
+    Edm Conditions Pipeline Preprocess Recon Calibration Monitoring Io Core)
+  if(NOT MuonCore_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../core/CMakeLists.txt")
+    set(_core_stage_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/core_stage")
+    set(_core_build_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/core_build")
+    if(NOT EXISTS "${_core_stage_dir}/lib/cmake/MuonCore/MuonCoreConfig.cmake")
+      message(STATUS "muon_instrument: staging sibling ../core into ${_core_stage_dir}")
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}"
+          -S "${CMAKE_CURRENT_SOURCE_DIR}/../core"
+          -B "${_core_build_dir}"
+          -G "${CMAKE_GENERATOR}"
+          "-DCMAKE_BUILD_TYPE=${_muon_stage_cfg}"
+          "-DCMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}"
+          -DBUILD_TESTING=OFF
+          "-DCMAKE_INSTALL_PREFIX=${_core_stage_dir}"
+        RESULT_VARIABLE _core_cfg_rc
+      )
+      if(NOT _core_cfg_rc EQUAL 0)
+        message(FATAL_ERROR "muon_instrument: failed to configure sibling ../core (${_core_cfg_rc})")
+      endif()
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}" --build "${_core_build_dir}" --parallel
+        RESULT_VARIABLE _core_bld_rc
+      )
+      if(NOT _core_bld_rc EQUAL 0)
+        message(FATAL_ERROR "muon_instrument: failed to build sibling ../core (${_core_bld_rc})")
+      endif()
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}" --install "${_core_build_dir}"
+        RESULT_VARIABLE _core_inst_rc
+      )
+      if(NOT _core_inst_rc EQUAL 0)
+        message(FATAL_ERROR "muon_instrument: failed to install sibling ../core (${_core_inst_rc})")
+      endif()
+    endif()
+    list(PREPEND CMAKE_PREFIX_PATH "${_core_stage_dir}")
+    find_package(MuonCore CONFIG QUIET COMPONENTS
+      Edm Conditions Pipeline Preprocess Recon Calibration Monitoring Io Core)
+  endif()
+endif()
+
+# ---------------- Vendored Third-Party Deps via MuonCMake ----------------
+muon_provide_threads()
+muon_provide_asio()
+muon_provide_hfsm2()
+muon_provide_tomlplusplus()
+muon_provide_nlohmann_json()
+muon_provide_cli11()
+muon_provide_libmodbus()
+muon_provide_sqlite3()
+muon_provide_catch2()
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
-find_package(SQLite3 REQUIRED)
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(MODBUS REQUIRED IMPORTED_TARGET libmodbus)
-pkg_check_modules(ZMQ REQUIRED IMPORTED_TARGET libzmq)
 
-# Build minimal static vendored libhv for replaceable outer HTTP/SSE/OpenMetrics adapters.
-set(BUILD_SHARED OFF CACHE BOOL "" FORCE)
-set(BUILD_STATIC ON CACHE BOOL "" FORCE)
-set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(BUILD_UNITTEST OFF CACHE BOOL "" FORCE)
-set(WITH_OPENSSL OFF CACHE BOOL "" FORCE)
-set(WITH_GNUTLS OFF CACHE BOOL "" FORCE)
-set(WITH_MBEDTLS OFF CACHE BOOL "" FORCE)
-set(WITH_NGHTTP2 OFF CACHE BOOL "" FORCE)
-set(WITH_MQTT OFF CACHE BOOL "" FORCE)
-set(WITH_HTTP_CLIENT OFF CACHE BOOL "" FORCE)
-set(WITH_HTTP_SERVER ON CACHE BOOL "" FORCE)
-set(WITH_WEBSOCKET ON CACHE BOOL "" FORCE)
-add_subdirectory(third_party/libhv EXCLUDE_FROM_ALL)
-
-# Inject build-time git SHA for service identity / provenance (P2-9).
-execute_process(
-  COMMAND git rev-parse --short=12 HEAD
-  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-  OUTPUT_VARIABLE MUON_INSTRUMENT_GIT_SHA
-  OUTPUT_STRIP_TRAILING_WHITESPACE
-  ERROR_QUIET
-)
+# Inject build-time git SHA for service identity / provenance.
+find_package(Git QUIET)
+set(MUON_INSTRUMENT_GIT_SHA "unknown")
+if(Git_FOUND)
+  execute_process(
+    COMMAND ${GIT_EXECUTABLE} rev-parse --short=12 HEAD
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    OUTPUT_VARIABLE MUON_INSTRUMENT_GIT_SHA
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+  )
+endif()
 if(NOT MUON_INSTRUMENT_GIT_SHA)
   set(MUON_INSTRUMENT_GIT_SHA "unknown")
 endif()
-
-# Shared RFC 7230 HTTP/1.1 client (libhv Http1Parser) + auth/audit helpers (P1-8, P2-5).
-add_library(muon_http_client STATIC
-  src/http_client.cc
-)
-target_include_directories(muon_http_client
-  PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libhv/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libhv/http
-)
-target_link_libraries(muon_http_client
-  PRIVATE
-    muon_hv_static
-    Threads::Threads
-)
-target_compile_options(muon_http_client PRIVATE -Wall -Wextra -Wpedantic)
-
-# Vendored Standalone Asio v1.39.0 (separate compilation TU).
-add_library(muon_instrument_asio STATIC
-  src/asio_separate.cc
-)
-target_include_directories(muon_instrument_asio PUBLIC
-  ${CMAKE_CURRENT_SOURCE_DIR}/third_party/asio/include
-)
-target_compile_definitions(muon_instrument_asio PUBLIC
-  ASIO_STANDALONE
-  ASIO_SEPARATE_COMPILATION
-  ASIO_NO_DEPRECATED
-)
-target_link_libraries(muon_instrument_asio PUBLIC Threads::Threads)
 
 # ---------------- 1. muon_hal + muon_mbusd ----------------
 add_library(muon_hal STATIC
@@ -82,57 +192,54 @@ add_library(muon_hal STATIC
 target_include_directories(muon_hal
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/hal/include>
-  PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/tomlplusplus
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libhv/cpputil
 )
 target_link_libraries(muon_hal
   PUBLIC
-    muon_instrument_asio
+    Muon::Asio
     Threads::Threads
   PRIVATE
+    Muon::TomlPlusPlus
+    nlohmann_json::nlohmann_json
     PkgConfig::MODBUS
 )
-target_compile_options(muon_hal PRIVATE -Wall -Wextra -Wpedantic)
+muon_apply_compile_options(muon_hal PEDANTIC)
 
 add_executable(muon_mbusd
   hal/apps/muon_mbusd_main.cc
 )
 target_link_libraries(muon_mbusd PRIVATE muon_hal)
-target_compile_options(muon_mbusd PRIVATE -Wall -Wextra -Wpedantic)
+muon_apply_compile_options(muon_mbusd PEDANTIC)
 
 # ---------------- 2. muon_domains + muon_domaind ----------------
 add_library(muon_domains STATIC
   domains/src/domain_common.cc
   domains/src/controllers.cc
   domains/src/gen1_modbus_adapters.cc
-  domains/src/libhv_domain_server.cc
+  domains/src/backbone_domain_server.cc
 )
 target_include_directories(muon_domains
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/domains/include>
-  PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libhv/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libhv/cpputil
 )
 target_link_libraries(muon_domains
   PUBLIC
     muon_hal
+    Muon::Backbone
+    Muon::ContractsProto
     Threads::Threads
   PRIVATE
-    muon_http_client
-    muon_hv_static
+    nlohmann_json::nlohmann_json
 )
 target_compile_definitions(muon_domains PUBLIC
   MUON_INSTRUMENT_GIT_SHA="${MUON_INSTRUMENT_GIT_SHA}"
 )
-target_compile_options(muon_domains PRIVATE -Wall -Wextra -Wpedantic)
+muon_apply_compile_options(muon_domains PEDANTIC)
 
 add_executable(muon_domaind
   domains/apps/muon_domaind_main.cc
 )
-target_link_libraries(muon_domaind PRIVATE muon_domains muon_http_client)
-target_compile_options(muon_domaind PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(muon_domaind PRIVATE muon_domains CLI11::CLI11)
+muon_apply_compile_options(muon_domaind PEDANTIC)
 
 # ---------------- 3. muon_regime + muon_regimed ----------------
 add_library(muon_regime_core STATIC
@@ -142,49 +249,48 @@ add_library(muon_regime_core STATIC
 target_include_directories(muon_regime_core
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/regime/include>
-  PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libhv/cpputil
 )
 target_link_libraries(muon_regime_core
   PUBLIC
     SQLite3::SQLite3
     Threads::Threads
+  PRIVATE
+    nlohmann_json::nlohmann_json
 )
-target_compile_options(muon_regime_core PRIVATE -Wall -Wextra -Wpedantic)
+muon_apply_compile_options(muon_regime_core PEDANTIC)
 
 add_library(muon_regime_server STATIC
-  regime/src/libhv_regime_server.cc
+  regime/src/backbone_regime_server.cc
 )
 target_include_directories(muon_regime_server
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/regime/include>
-  PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libhv/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libhv/cpputil
 )
 target_link_libraries(muon_regime_server
   PUBLIC
     muon_regime_core
-    muon_hv_static
+    Muon::Backbone
+    Muon::ContractsProto
     Threads::Threads
   PRIVATE
-    muon_http_client
+    nlohmann_json::nlohmann_json
 )
-target_compile_options(muon_regime_server PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_definitions(muon_regime_server PRIVATE
+  MUON_INSTRUMENT_GIT_SHA="${MUON_INSTRUMENT_GIT_SHA}"
+)
+muon_apply_compile_options(muon_regime_server PEDANTIC)
 
 add_executable(muon_regimed
   regime/apps/muon_regimed_main.cc
 )
-target_include_directories(muon_regimed PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libhv/cpputil
-)
 target_link_libraries(muon_regimed PRIVATE
   muon_regime_server
-  muon_http_client
-  muon_instrument_asio
+  Muon::Asio
+  CLI11::CLI11
+  nlohmann_json::nlohmann_json
   Threads::Threads
 )
-target_compile_options(muon_regimed PRIVATE -Wall -Wextra -Wpedantic)
+muon_apply_compile_options(muon_regimed PEDANTIC)
 
 # ---------------- 4. muon_telem_tap ----------------
 add_library(muon_telem_tap_lib STATIC
@@ -193,29 +299,30 @@ add_library(muon_telem_tap_lib STATIC
 target_include_directories(muon_telem_tap_lib
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/telem_tap/include>
-  PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libhv/cpputil
 )
 target_link_libraries(muon_telem_tap_lib
   PUBLIC
-    PkgConfig::ZMQ
+    Muon::Backbone
+    Muon::ContractsProto
+    SQLite3::SQLite3
     Threads::Threads
   PRIVATE
-    muon_http_client
+    nlohmann_json::nlohmann_json
 )
-target_compile_options(muon_telem_tap_lib PRIVATE -Wall -Wextra -Wpedantic)
+muon_apply_compile_options(muon_telem_tap_lib PEDANTIC)
 
 add_executable(muon_telem_tap
   telem_tap/apps/muon_telem_tap_main.cc
 )
 target_link_libraries(muon_telem_tap PRIVATE
   muon_telem_tap_lib
-  muon_instrument_asio
+  Muon::Asio
+  CLI11::CLI11
   Threads::Threads
 )
-target_compile_options(muon_telem_tap PRIVATE -Wall -Wextra -Wpedantic)
+muon_apply_compile_options(muon_telem_tap PEDANTIC)
 
-# ---------------- 5. muon_instrument_core + muon_instrumentd ----------------
+# ---------------- 5. muon_instrument_core + adapters + daemons + muonctl ----------------
 add_library(muon_instrument_core STATIC
   src/campaign_config.cc
   src/station_topology.cc
@@ -232,44 +339,117 @@ add_library(muon_instrument_core STATIC
 target_include_directories(muon_instrument_core
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/hfsm2/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/tomlplusplus
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libhv/cpputil
 )
 target_link_libraries(muon_instrument_core
   PUBLIC
-    muon_instrument_asio
+    Muon::Asio
     SQLite3::SQLite3
     Threads::Threads
+  PRIVATE
+    Muon::Hfsm2
+    Muon::TomlPlusPlus
+    nlohmann_json::nlohmann_json
 )
-target_compile_options(muon_instrument_core PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_definitions(muon_instrument_core PUBLIC
+  MUON_INSTRUMENT_GIT_SHA="${MUON_INSTRUMENT_GIT_SHA}"
+)
+muon_apply_compile_options(muon_instrument_core PEDANTIC)
 
 add_library(muon_instrument_adapters STATIC
-  src/http_domain_clients.cc
-  src/libhv_instrument_server.cc
+  src/backbone_domain_clients.cc
+  src/backbone_instrument_server.cc
 )
 target_include_directories(muon_instrument_adapters
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libhv/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libhv/cpputil
 )
 target_link_libraries(muon_instrument_adapters
   PUBLIC
     muon_instrument_core
-    muon_http_client
-    muon_hv_static
+    Muon::Backbone
+    Muon::ContractsProto
     Threads::Threads
+  PRIVATE
+    nlohmann_json::nlohmann_json
 )
-target_compile_options(muon_instrument_adapters PRIVATE -Wall -Wextra -Wpedantic)
+if(TARGET Muon::Io)
+  target_link_libraries(muon_instrument_adapters PRIVATE Muon::Io)
+  target_compile_definitions(muon_instrument_adapters PRIVATE MUON_INSTRUMENT_HAS_CORE_IO=1)
+endif()
+muon_apply_compile_options(muon_instrument_adapters PEDANTIC)
+
+add_library(muon_station_host STATIC
+  src/station_host.cc
+)
+target_include_directories(muon_station_host
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
+target_link_libraries(muon_station_host
+  PUBLIC
+    muon_instrument_adapters
+    muon_domains
+    muon_regime_server
+    Threads::Threads
+  PRIVATE
+    nlohmann_json::nlohmann_json
+)
+muon_apply_compile_options(muon_station_host PEDANTIC)
 
 add_executable(muon_instrumentd
   apps/muon_instrumentd_main.cc
 )
-target_link_libraries(muon_instrumentd PRIVATE muon_instrument_adapters)
-target_compile_options(muon_instrumentd PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(muon_instrumentd PRIVATE
+  muon_instrument_adapters
+  CLI11::CLI11
+)
+muon_apply_compile_options(muon_instrumentd PEDANTIC)
+
+add_executable(muon_stationd
+  apps/muon_stationd_main.cc
+)
+target_link_libraries(muon_stationd PRIVATE
+  muon_station_host
+  CLI11::CLI11
+)
+muon_apply_compile_options(muon_stationd PEDANTIC)
+
+add_executable(muonctl
+  apps/muonctl_main.cc
+)
+target_link_libraries(muonctl PRIVATE
+  Muon::Backbone
+  Muon::ContractsProto
+  CLI11::CLI11
+  nlohmann_json::nlohmann_json
+  Threads::Threads
+)
+muon_apply_compile_options(muonctl PEDANTIC)
+
+# ---------------- 6. Integrated online_pipe (when MuonCore is available) ----------------
+if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND TARGET Muon::Core)
+  set(MUON_ONLINE_PIPE_BUILD_TESTS ${BUILD_TESTING} CACHE BOOL "" FORCE)
+  add_subdirectory(online_pipe)
+endif()
+
+# ADR-019 DAG purity guard: zero libhv or libusb anywhere inside instrument/!
+if(TARGET PkgConfig::LIBUSB OR TARGET Muon::LibHv OR TARGET hv_static OR TARGET hv)
+  message(FATAL_ERROR "DAG purity violation: instrument must NEVER depend on libhv or libusb")
+endif()
+
+install(TARGETS
+  muon_mbusd
+  muon_domaind
+  muon_regimed
+  muon_telem_tap
+  muon_instrumentd
+  muon_stationd
+  muonctl
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+if(TARGET muon_online_pipe)
+  install(TARGETS muon_online_pipe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 
 # ---------------- CTest Suite ----------------
 if(BUILD_TESTING)
@@ -282,25 +462,59 @@ if(BUILD_TESTING)
     tests/hfsm2_statechart_test.cc
   )
   target_link_libraries(instrument_hfsm2_statechart_test PRIVATE muon_instrument_core)
-  target_compile_options(instrument_hfsm2_statechart_test PRIVATE -Wall -Wextra -Wpedantic)
+  muon_apply_compile_options(instrument_hfsm2_statechart_test PEDANTIC)
   add_test(NAME instrument.hfsm2_statechart_test COMMAND instrument_hfsm2_statechart_test)
+
+  # Optional hints for sibling v3 binaries (muon_daqd & muon_calib) for full live E2E.
+  set(_muon_bin_hints "")
+  foreach(_pfx IN LISTS CMAKE_PREFIX_PATH)
+    list(APPEND _muon_bin_hints "${_pfx}/bin")
+  endforeach()
+  if(DEFINED MuonCore_DIR)
+    list(APPEND _muon_bin_hints "${MuonCore_DIR}/../../../bin")
+  endif()
+  if(DEFINED MuonContracts_DIR)
+    list(APPEND _muon_bin_hints "${MuonContracts_DIR}/../../../bin")
+  endif()
+  list(APPEND _muon_bin_hints
+    "${CMAKE_CURRENT_SOURCE_DIR}/../daq/build/dev"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../daq/build/release"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../core/build/dev/calibration"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../core/build/release/calibration"
+  )
+  find_program(MUON_DAQD_BIN_HINT NAMES muon_daqd PATHS ${_muon_bin_hints} NO_DEFAULT_PATH)
+  find_program(MUON_CALIB_BIN_HINT NAMES muon_calib PATHS ${_muon_bin_hints} NO_DEFAULT_PATH)
 
   add_executable(instrument_e2e_test
     tests/instrument_e2e_test.cc
   )
   target_link_libraries(instrument_e2e_test PRIVATE muon_instrument_adapters)
-  target_compile_options(instrument_e2e_test PRIVATE -Wall -Wextra -Wpedantic)
+  muon_apply_compile_options(instrument_e2e_test PEDANTIC)
   target_compile_definitions(instrument_e2e_test PRIVATE
     MUON_INSTRUMENT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     MUON_WORKSPACE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/.."
+    MUON_DAQD_BIN_HINT="$<IF:$<BOOL:${MUON_DAQD_BIN_HINT}>,${MUON_DAQD_BIN_HINT},>"
+    MUON_CALIB_BIN_HINT="$<IF:$<BOOL:${MUON_CALIB_BIN_HINT}>,${MUON_CALIB_BIN_HINT},>"
+    MUON_ONLINE_PIPE_BIN_HINT="$<IF:$<TARGET_EXISTS:muon_online_pipe>,$<TARGET_FILE:muon_online_pipe>,>"
   )
   add_test(NAME instrument.e2e_test COMMAND instrument_e2e_test)
+
+  add_executable(instrument_stationd_inproc_test
+    tests/stationd_inproc_test.cc
+  )
+  target_link_libraries(instrument_stationd_inproc_test PRIVATE muon_station_host)
+  muon_apply_compile_options(instrument_stationd_inproc_test PEDANTIC)
+  target_compile_definitions(instrument_stationd_inproc_test PRIVATE
+    MUON_INSTRUMENT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    MUON_CTL_BIN_HINT="$<TARGET_FILE:muonctl>"
+  )
+  add_test(NAME instrument.stationd_inproc_test COMMAND instrument_stationd_inproc_test)
 
   add_executable(hal_mbusd_and_replay_test
     hal/tests/mbusd_and_replay_test.cc
   )
   target_link_libraries(hal_mbusd_and_replay_test PRIVATE muon_hal PkgConfig::MODBUS Threads::Threads)
-  target_compile_options(hal_mbusd_and_replay_test PRIVATE -Wall -Wextra -Wpedantic)
+  muon_apply_compile_options(hal_mbusd_and_replay_test PEDANTIC)
   target_compile_definitions(hal_mbusd_and_replay_test PRIVATE
     MUON_INSTRUMENT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
   )
@@ -309,11 +523,10 @@ if(BUILD_TESTING)
   add_executable(domains_controllers_test
     domains/tests/domain_controllers_test.cc
   )
-  target_include_directories(domains_controllers_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libhv/cpputil
+  target_link_libraries(domains_controllers_test PRIVATE
+    muon_domains muon_hal nlohmann_json::nlohmann_json Threads::Threads
   )
-  target_link_libraries(domains_controllers_test PRIVATE muon_domains muon_hal muon_http_client Threads::Threads)
-  target_compile_options(domains_controllers_test PRIVATE -Wall -Wextra -Wpedantic)
+  muon_apply_compile_options(domains_controllers_test PEDANTIC)
   target_compile_definitions(domains_controllers_test PRIVATE
     MUON_INSTRUMENT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
   )
@@ -322,20 +535,18 @@ if(BUILD_TESTING)
   add_executable(instrument_regime_engine_test
     regime/tests/regime_engine_test.cc
   )
-  target_include_directories(instrument_regime_engine_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libhv/cpputil
+  target_link_libraries(instrument_regime_engine_test PRIVATE
+    muon_regime_server nlohmann_json::nlohmann_json Threads::Threads
   )
-  target_link_libraries(instrument_regime_engine_test PRIVATE muon_regime_server muon_http_client Threads::Threads)
-  target_compile_options(instrument_regime_engine_test PRIVATE -Wall -Wextra -Wpedantic)
+  muon_apply_compile_options(instrument_regime_engine_test PEDANTIC)
   add_test(NAME instrument.regime_engine_test COMMAND instrument_regime_engine_test)
 
   add_executable(instrument_telem_tap_test
     telem_tap/tests/telem_tap_test.cc
   )
-  target_include_directories(instrument_telem_tap_test PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libhv/cpputil
+  target_link_libraries(instrument_telem_tap_test PRIVATE
+    muon_telem_tap_lib nlohmann_json::nlohmann_json Threads::Threads
   )
-  target_link_libraries(instrument_telem_tap_test PRIVATE muon_telem_tap_lib PkgConfig::ZMQ Threads::Threads)
-  target_compile_options(instrument_telem_tap_test PRIVATE -Wall -Wextra -Wpedantic)
+  muon_apply_compile_options(instrument_telem_tap_test PEDANTIC)
   add_test(NAME instrument.telem_tap_test COMMAND instrument_telem_tap_test)
 endif()

@@ -1,0 +1,1446 @@
+#include "muon/instrument/domain_clients.hh"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "muon/backbone/backbone.hh"
+#include "muon/v1/common.pb.h"
+#include "muon/v1/domains.pb.h"
+#include "muon/v1/instrument.pb.h"
+#include "muon/v1/telemetry.pb.h"
+
+#ifdef MUON_INSTRUMENT_HAS_CORE_IO
+#include "muon/io/mcap_io.hh"
+#endif
+
+namespace muon::instrument {
+
+namespace {
+
+using Json = nlohmann::json;
+
+std::string HealthToString(muon::v1::Health h) {
+  switch (h) {
+    case muon::v1::HEALTH_OK:
+      return "ok";
+    case muon::v1::HEALTH_DEGRADED:
+      return "degraded";
+    case muon::v1::HEALTH_FAULT:
+      return "fault";
+    default:
+      return "unknown";
+  }
+}
+
+std::string DaqStateToString(muon::v1::DaqFsmState s) {
+  switch (s) {
+    case muon::v1::DAQ_STATE_OFFLINE:
+      return "disconnected";
+    case muon::v1::DAQ_STATE_IDLE:
+      return "connected";
+    case muon::v1::DAQ_STATE_CONFIGURED:
+      return "configured";
+    case muon::v1::DAQ_STATE_RUNNING:
+      return "running";
+    case muon::v1::DAQ_STATE_FAULT:
+      return "fault";
+    default:
+      return "unknown";
+  }
+}
+
+std::string HvChannelStateToString(muon::v1::HvChannelState s) {
+  switch (s) {
+    case muon::v1::HV_STATE_OFF:
+      return "off";
+    case muon::v1::HV_STATE_RAMPING_UP:
+      return "ramping_up";
+    case muon::v1::HV_STATE_ON:
+      return "on";
+    case muon::v1::HV_STATE_RAMPING_DOWN:
+      return "ramping_down";
+    case muon::v1::HV_STATE_TRIPPED:
+      return "tripped";
+    default:
+      return "off";
+  }
+}
+
+std::string GasModeToString(muon::v1::GasMode m) {
+  switch (m) {
+    case muon::v1::GAS_MODE_CONTINUOUS:
+      return "continuous";
+    case muon::v1::GAS_MODE_AUTO_CYCLE:
+      return "auto_cycle";
+    case muon::v1::GAS_MODE_CLOSED:
+      return "closed";
+    case muon::v1::GAS_MODE_PURGE:
+      return "purge";
+    default:
+      return "closed";
+  }
+}
+
+std::string PressureStateToString(muon::v1::PressureProtectionState s) {
+  switch (s) {
+    case muon::v1::PRESSURE_PROT_NORMAL:
+      return "normal";
+    case muon::v1::PRESSURE_PROT_WARN_HIGH:
+      return "warn_high";
+    case muon::v1::PRESSURE_PROT_RELIEF_VALVE_FORCED_OPEN:
+      return "relief_valve_forced_open";
+    case muon::v1::PRESSURE_PROT_INLET_FORCED_CLOSED:
+      return "inlet_forced_closed";
+    default:
+      return "normal";
+  }
+}
+
+ContextNoiseLevel ParseNoiseLevel(muon::v1::NoiseLevel n) noexcept {
+  switch (n) {
+    case muon::v1::NOISE_LEVEL_EXTREME:
+      return ContextNoiseLevel::kExtreme;
+    case muon::v1::NOISE_LEVEL_ELEVATED_COHERENT:
+      return ContextNoiseLevel::kElevatedCoherent;
+    default:
+      return ContextNoiseLevel::kQuiet;
+  }
+}
+
+ContextMotionState ParseMotionState(muon::v1::MotionState m) noexcept {
+  return (m == muon::v1::MOTION_STATE_MOVING) ? ContextMotionState::kMoving
+                                              : ContextMotionState::kStationary;
+}
+
+std::string OriginTierToString(muon::v1::OriginTier t) {
+  switch (t) {
+    case muon::v1::ORIGIN_TIER_OFFICIAL_LOG:
+      return "official_log";
+    case muon::v1::ORIGIN_TIER_EXTERNAL_SENSOR:
+      return "external_sensor";
+    case muon::v1::ORIGIN_TIER_MUON_INTRINSIC:
+      return "muon_intrinsic";
+    case muon::v1::ORIGIN_TIER_HOLDOVER:
+      return "holdover";
+    default:
+      return "muon_intrinsic";
+  }
+}
+
+class RpcEndpointClientBase {
+ public:
+  RpcEndpointClientBase(muon::bb::BackboneContext& ctx, std::string endpoint, int timeout_ms)
+      : ctx_(ctx), endpoint_(std::move(endpoint)), timeout_ms_(std::max(50, timeout_ms)) {}
+
+  ~RpcEndpointClientBase() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (rpc_) {
+      rpc_->stop();
+      rpc_.reset();
+    }
+  }
+
+ protected:
+  template <typename TReq, typename TRep>
+  muon::bb::TypedRpcResult<TRep> Call(std::string_view service,
+                                      std::string_view method,
+                                      const TReq& req) {
+    muon::bb::RpcClient* cli = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (!rpc_) {
+        rpc_ = std::make_unique<muon::bb::RpcClient>(ctx_, endpoint_);
+      }
+      cli = rpc_.get();
+    }
+    muon::bb::RpcCallOptions ropts{};
+    ropts.timeout = std::chrono::milliseconds(timeout_ms_);
+    return cli->call<TReq, TRep>(std::string(service), std::string(method), req, ropts);
+  }
+
+  muon::bb::BackboneContext& ctx_;
+  std::string endpoint_;
+  int timeout_ms_;
+  std::mutex mu_;
+  std::unique_ptr<muon::bb::RpcClient> rpc_;
+};
+
+DomainSafetyActionDto CallDomainSafetyCommand(
+    const std::function<muon::bb::TypedRpcResult<muon::v1::CommandResponse>()>& fn) {
+  DomainSafetyActionDto out{};
+  const auto res = fn();
+  if (!res.status.ok) {
+    out.status_code = res.status.status != 0 ? res.status.status : 503;
+    out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
+    return out;
+  }
+  out.status_code = 200;
+  out.ok = res.reply.accepted();
+  if (!out.ok) {
+    out.error = !res.reply.message().empty() ? res.reply.message() : res.reply.error_code();
+  }
+  return out;
+}
+
+class BackboneDaqServiceClient final : public IDaqServiceClient, public RpcEndpointClientBase {
+ public:
+  BackboneDaqServiceClient(muon::bb::BackboneContext& ctx,
+                           std::string rpc_endpoint,
+                           int timeout_ms,
+                           std::string /*state_endpoint*/)
+      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms) {}
+
+  DaqStatusDto GetStatus() override {
+    DaqStatusDto out{};
+    muon::v1::CommandRequest req;
+    req.set_command("GetStatus");
+    const auto res = Call<muon::v1::CommandRequest, muon::v1::DaqStatus>("daq", "GetStatus", req);
+    if (!res.status.ok) {
+      out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
+      return out;
+    }
+    const auto& s = res.reply;
+    out.ok = true;
+    out.state = DaqStateToString(s.state());
+    out.health = HealthToString(s.health());
+    out.link_state = (s.state() == muon::v1::DAQ_STATE_OFFLINE) ? "offline" : "online";
+    out.storage_state = s.active_segment_path().empty() ? "ready" : "recording";
+    out.valid_frames = s.valid_frames();
+    out.dropped_frames = s.dropped_frames();
+    out.crc_errors = s.crc_errors();
+
+    std::lock_guard<std::mutex> lk(cache_mu_);
+    if (!s.run_id().empty()) {
+      cached_run_id_ = s.run_id();
+    }
+    if (!s.run_type().empty()) {
+      cached_run_type_ = s.run_type();
+    }
+    if (!s.active_segment_path().empty()) {
+      const auto p = std::filesystem::path(s.active_segment_path());
+      cached_run_dir_ = p.has_parent_path() ? p.parent_path().string() : s.active_segment_path();
+    }
+    cached_threshold_epoch_id_ = s.threshold_epoch_id();
+    return out;
+  }
+
+  DaqRunManifestDto GetCurrentRun() override {
+    DaqRunManifestDto out{};
+    muon::v1::CommandRequest req;
+    req.set_command("GetStatus");
+    const auto res = Call<muon::v1::CommandRequest, muon::v1::DaqStatus>("daq", "GetStatus", req);
+    if (!res.status.ok) {
+      out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
+      return out;
+    }
+    const auto& s = res.reply;
+    std::lock_guard<std::mutex> lk(cache_mu_);
+    out.run_id = !s.run_id().empty() ? s.run_id() : cached_run_id_;
+    out.run_type = !s.run_type().empty() ? s.run_type() : cached_run_type_;
+    out.threshold_epoch_id =
+        s.threshold_epoch_id() > 0U ? s.threshold_epoch_id() : cached_threshold_epoch_id_;
+    if (!s.active_segment_path().empty()) {
+      const auto p = std::filesystem::path(s.active_segment_path());
+      out.run_dir = p.has_parent_path() ? p.parent_path().string() : s.active_segment_path();
+      cached_run_dir_ = out.run_dir;
+    } else {
+      out.run_dir = cached_run_dir_;
+    }
+    out.ok = !out.run_id.empty();
+    if (!out.ok) {
+      out.error = "no active/recorded run_id reported by DAQ";
+    }
+    return out;
+  }
+
+  DaqLeaseDto AcquireLease(const std::string& owner,
+                           double ttl_seconds,
+                           const std::string& existing_lease_id) override {
+    Json p = {{"action", "acquire"}, {"owner", owner}, {"ttl_seconds", ttl_seconds}};
+    if (!existing_lease_id.empty()) {
+      p["lease_id"] = existing_lease_id;
+    }
+    return CallManageLease(p);
+  }
+
+  DaqLeaseDto RenewLease(const std::string& lease_id, double ttl_seconds) override {
+    return CallManageLease(
+        Json{{"action", "renew"}, {"lease_id", lease_id}, {"ttl_seconds", ttl_seconds}});
+  }
+
+  DaqLeaseDto ReleaseLease(const std::string& lease_id) override {
+    return CallManageLease(Json{{"action", "release"}, {"lease_id", lease_id}});
+  }
+
+  DaqCommandResultDto Connect(const std::string& lease_id) override {
+    return CallSimpleCommand("Connect", Json::object(), lease_id);
+  }
+
+  DaqCommandResultDto Configure(const DaqConfigureParams& params,
+                                const std::string& lease_id) override {
+    Json p = {
+        {"work_mode", params.work_mode},
+        {"fired_strips", params.fired_strips},
+        {"trigger_layers", params.trigger_layers},
+    };
+    if (!params.threshold_file.empty()) p["threshold_file"] = params.threshold_file;
+    if (!params.campaign_id.empty()) p["campaign_id"] = params.campaign_id;
+    if (!params.run_type.empty()) p["run_type"] = params.run_type;
+    if (!params.trigger_threshold_config_sha256.empty()) {
+      p["trigger_threshold_config_sha256"] = params.trigger_threshold_config_sha256;
+    }
+    if (params.threshold_epoch_id > 0U) {
+      p["threshold_epoch_id"] = params.threshold_epoch_id;
+    }
+    return CallSimpleCommand("Configure", p, lease_id);
+  }
+
+  DaqCommandResultDto Start(const std::string& lease_id) override {
+    muon::v1::DaqStartRunRequest req;
+    req.set_lease_token(lease_id);
+    const auto res =
+        Call<muon::v1::DaqStartRunRequest, muon::v1::CommandResponse>("daq", "StartRun", req);
+    return MapCommandReply(res);
+  }
+
+  DaqCommandResultDto Stop(const std::string& lease_id) override {
+    muon::v1::DaqStopRunRequest req;
+    req.set_reason("instrument_coordinator_stop");
+    req.set_lease_token(lease_id);
+    const auto res =
+        Call<muon::v1::DaqStopRunRequest, muon::v1::CommandResponse>("daq", "StopRun", req);
+    return MapCommandReply(res);
+  }
+
+  DaqCommandResultDto Abort(const std::string& lease_id) override {
+    return CallSimpleCommand("Abort", Json::object(), lease_id);
+  }
+
+  DaqCommandResultDto Reset(const std::string& lease_id) override {
+    return CallSimpleCommand("Reset", Json::object(), lease_id);
+  }
+
+ private:
+  DaqLeaseDto CallManageLease(const Json& payload) {
+    DaqLeaseDto out{};
+    muon::v1::CommandRequest req;
+    req.set_request_id("inst-lease-" + std::to_string(++seq_));
+    req.set_command("ManageLease");
+    req.set_issued_by("muon_instrumentd");
+    req.set_json_params(payload.dump());
+    const auto res =
+        Call<muon::v1::CommandRequest, muon::v1::CommandResponse>("daq", "ManageLease", req);
+    if (!res.status.ok) {
+      if (res.status.status == 423 || res.status.error_code == "CONTROL_LEASE_LOCKED") {
+        out.locked_by_other = true;
+      }
+      out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
+      return out;
+    }
+    try {
+      const Json j = res.reply.action_summary().empty() ? Json::object()
+                                                        : Json::parse(res.reply.action_summary());
+      out.ok = res.reply.accepted();
+      out.active = j.value("active", false);
+      out.owner = j.value("owner", std::string{});
+      out.lease_id = j.value("lease_id", std::string{});
+      out.remaining_seconds = j.value("remaining_seconds", 0.0);
+    } catch (const std::exception& ex) {
+      out.ok = false;
+      out.error = ex.what();
+    }
+    return out;
+  }
+
+  DaqCommandResultDto CallSimpleCommand(const std::string& method,
+                                        const Json& params,
+                                        const std::string& lease_id) {
+    muon::v1::CommandRequest req;
+    req.set_request_id("inst-cmd-" + std::to_string(++seq_));
+    req.set_command(method);
+    req.set_issued_by("muon_instrumentd");
+    req.set_lease_token(lease_id);
+    if (!params.empty()) {
+      req.set_json_params(params.dump());
+    }
+    const auto res =
+        Call<muon::v1::CommandRequest, muon::v1::CommandResponse>("daq", method, req);
+    return MapCommandReply(res);
+  }
+
+  static DaqCommandResultDto MapCommandReply(
+      const muon::bb::TypedRpcResult<muon::v1::CommandResponse>& res) {
+    DaqCommandResultDto out{};
+    out.status_code = res.status.ok ? 200 : (res.status.status != 0 ? res.status.status : 503);
+    if (!res.status.ok) {
+      if (res.status.status == 423 || res.status.error_code == "CONTROL_LEASE_LOCKED") {
+        out.lease_locked = true;
+      }
+      out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
+      return out;
+    }
+    out.ok = res.reply.accepted();
+    out.previous_state = res.reply.previous_state();
+    out.state = res.reply.state();
+    if (!out.ok) {
+      out.error = !res.reply.message().empty() ? res.reply.message() : res.reply.error_code();
+    }
+    return out;
+  }
+
+  std::uint64_t seq_{0};
+  std::mutex cache_mu_;
+  std::string cached_run_id_;
+  std::string cached_run_type_;
+  std::string cached_run_dir_;
+  std::uint64_t cached_threshold_epoch_id_{0};
+};
+
+class BackboneDqmServiceClient final : public IDqmServiceClient, public RpcEndpointClientBase {
+ public:
+  BackboneDqmServiceClient(muon::bb::BackboneContext& ctx,
+                           std::string rpc_endpoint,
+                           int timeout_ms,
+                           std::string /*state_endpoint*/)
+      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms) {}
+
+  DqmStatusDto GetStatus() override {
+    DqmStatusDto out{};
+    muon::v1::CommandRequest req;
+    req.set_command("GetStatus");
+    const auto res = Call<muon::v1::CommandRequest, muon::v1::PipelineMetricsSnapshot>(
+        "pipeline", "GetStatus", req);
+    if (!res.status.ok) {
+      out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
+      return out;
+    }
+    const auto& snap = res.reply;
+    out.ok = true;
+    out.health = "ok";
+    out.frames = snap.total_frames();
+    out.valid_frames = snap.total_frames();
+    out.triggers = snap.total_events();
+    out.trigger_rate_1s_hz = snap.event_rate_hz();
+    out.trigger_rate_10s_hz = snap.event_rate_hz();
+    out.regime = AcousticRegime::kQuiet;
+    out.muon_intrinsic_noise_level = "quiet";
+    out.regime_source = "muon_online_pipe";
+    for (const auto& st : snap.stages()) {
+      auto cb_it = st.custom_gauges().find("coherent_burst_count");
+      if (cb_it != st.custom_gauges().end() && cb_it->second > 0.0) {
+        out.coherent_burst_count = std::max<std::uint64_t>(
+            out.coherent_burst_count, static_cast<std::uint64_t>(cb_it->second));
+      }
+      auto rate1_it = st.custom_gauges().find("trigger_rate_1s_hz");
+      if (rate1_it != st.custom_gauges().end()) {
+        out.trigger_rate_1s_hz = rate1_it->second;
+      }
+      auto reg_it = st.custom_gauges().find("excavating_active");
+      if (reg_it != st.custom_gauges().end() && reg_it->second > 0.5) {
+        out.regime = AcousticRegime::kExcavating;
+        out.muon_intrinsic_noise_level = "elevated_coherent";
+      }
+    }
+    return out;
+  }
+};
+
+class BackboneContextServiceClient final : public IContextServiceClient,
+                                         public RpcEndpointClientBase {
+ public:
+  BackboneContextServiceClient(muon::bb::BackboneContext& ctx,
+                               std::string rpc_endpoint,
+                               int timeout_ms,
+                               std::string /*state_endpoint*/)
+      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms) {}
+
+  ContextStateDto GetContextState() override {
+    ContextStateDto out{};
+    muon::v1::CommandRequest req;
+    req.set_command("GetStatus");
+    const auto res =
+        Call<muon::v1::CommandRequest, muon::v1::RegimeStatus>("regime", "GetStatus", req);
+    if (!res.status.ok) {
+      out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
+      return out;
+    }
+    const auto& rs = res.reply;
+    const auto& s = rs.state();
+    out.ok = true;
+    out.observed_utc_ns = static_cast<std::int64_t>(s.observed_at().utc_ns());
+    out.noise_level = ParseNoiseLevel(s.noise_level());
+    out.motion_state = ParseMotionState(s.motion_state());
+    out.regime_label = s.regime_label().empty() ? "quiet" : s.regime_label();
+    out.confidence = s.confidence();
+    out.origin_tier = OriginTierToString(s.origin_tier());
+    out.disagreement_active = s.disagreement_active();
+    if (s.ring_no() > 0) {
+      out.has_ring_no = true;
+      out.ring_no = s.ring_no();
+    }
+    if (s.chainage_m() != 0.0 || out.has_ring_no) {
+      out.has_chainage_m = true;
+      out.chainage_m = s.chainage_m();
+    }
+    return out;
+  }
+
+  ContextBackfillBatchDto PollBackfill(std::uint64_t since_cursor) override {
+    ContextBackfillBatchDto out{};
+    out.next_cursor = since_cursor;
+    muon::v1::CommandRequest req;
+    req.set_command("GetBackfill");
+    req.set_json_params(Json{{"since_id", since_cursor}, {"limit", 500}}.dump());
+    const auto res =
+        Call<muon::v1::CommandRequest, muon::v1::CommandResponse>("regime", "GetBackfill", req);
+    if (!res.status.ok) {
+      out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
+      return out;
+    }
+    try {
+      const Json j = Json::parse(res.reply.action_summary());
+      out.ok = true;
+      out.next_cursor = j.value("next_id", since_cursor);
+      if (j.contains("context_intervals") && j["context_intervals"].is_array()) {
+        for (const auto& item : j["context_intervals"]) {
+          ContextIntervalBridgeRecord rec{};
+          rec.campaign_id = item.value("campaign_id", std::string{"default"});
+          rec.revision = item.value("revision", 2);
+          rec.noise_level = item.value("noise_level", std::string{"quiet"});
+          rec.motion_state = item.value("motion_state", std::string{"stationary"});
+          rec.regime_label = item.value("regime_label", std::string{"quiet"});
+          rec.confidence = item.value("confidence", 1.0);
+          rec.origin_tier = item.value("origin_tier", std::string{"official_log"});
+          rec.start_utc_ns = item.value("start_utc_ns", std::int64_t{0});
+          rec.end_utc_ns = item.value("end_utc_ns", std::int64_t{0});
+          out.context_intervals.push_back(std::move(rec));
+        }
+      }
+      if (j.contains("tbm_ring_intervals") && j["tbm_ring_intervals"].is_array()) {
+        for (const auto& item : j["tbm_ring_intervals"]) {
+          RingPositionInput rp{};
+          rp.valid = true;
+          rp.ring_no = item.value("ring_no", std::int64_t{0});
+          if (item.contains("chainage_m") && item["chainage_m"].is_number()) {
+            rp.has_chainage_m = true;
+            rp.chainage_m = item["chainage_m"].get<double>();
+          }
+          rp.position_source = "tbm_official_backfill";
+          rp.revision = item.value("revision", 2);
+          rp.valid_from_utc_ns = item.value("start_utc_ns", std::int64_t{0});
+          rp.valid_to_utc_ns = item.value("end_utc_ns", std::int64_t{0});
+          out.ring_intervals.push_back(std::move(rp));
+        }
+      }
+    } catch (const std::exception& ex) {
+      out.ok = false;
+      out.error = ex.what();
+    }
+    return out;
+  }
+};
+
+class BackboneLvDomainClient final : public ILvDomainClient, public RpcEndpointClientBase {
+ public:
+  BackboneLvDomainClient(muon::bb::BackboneContext& ctx,
+                         std::string rpc_endpoint,
+                         int timeout_ms,
+                         std::string service_name)
+      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms),
+        service_(std::move(service_name)) {}
+
+  LvStatusDto GetStatus() override {
+    LvStatusDto out{};
+    muon::v1::CommandRequest req;
+    req.set_command("GetStatus");
+    const auto res = Call<muon::v1::CommandRequest, muon::v1::LvStatus>(service_, "GetStatus", req);
+    if (!res.status.ok) {
+      out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
+      return out;
+    }
+    const auto& s = res.reply;
+    out.ok = true;
+    out.health = HealthToString(s.health());
+    out.observed_utc_ns = static_cast<std::int64_t>(s.observed_at().utc_ns());
+    for (const auto& rl : s.rails()) {
+      LvRailDto d{};
+      d.rail_id = rl.rail_id();
+      d.protected_on = rl.protected_on();
+      d.enabled = rl.enabled();
+      d.voltage_v = rl.voltage_v();
+      d.current_a = rl.current_a();
+      out.rails.push_back(std::move(d));
+    }
+    return out;
+  }
+
+  DomainSafetyActionDto SafeStandby(const std::string& reason) override {
+    return CallDomainSafetyCommand([&]() {
+      muon::v1::SafetyCommandRequest r;
+      r.set_verb(muon::v1::SAFETY_PREEMPTION_SAFE_STANDBY);
+      r.set_issued_by("muon_instrumentd");
+      r.set_reason(reason);
+      return Call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(service_, "SafetyCommand", r);
+    });
+  }
+
+  DomainSafetyActionDto Abort(const std::string& reason) override {
+    return CallDomainSafetyCommand([&]() {
+      muon::v1::SafetyCommandRequest r;
+      r.set_verb(muon::v1::SAFETY_PREEMPTION_ABORT);
+      r.set_issued_by("muon_instrumentd");
+      r.set_reason(reason);
+      return Call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(service_, "SafetyCommand", r);
+    });
+  }
+
+  DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
+                                             const std::string& reason) override {
+    return CallDomainSafetyCommand([&]() {
+      muon::v1::CommandRequest r;
+      r.set_command("set_bypass");
+      r.set_issued_by("muon_instrumentd");
+      r.set_json_params(Json{{"ttl_seconds", ttl_seconds}, {"reason", reason}}.dump());
+      return Call<muon::v1::CommandRequest, muon::v1::CommandResponse>(service_, "SetBypass", r);
+    });
+  }
+
+ private:
+  std::string service_;
+};
+
+class BackboneHvDomainClient final : public IHvDomainClient, public RpcEndpointClientBase {
+ public:
+  BackboneHvDomainClient(muon::bb::BackboneContext& ctx,
+                         std::string rpc_endpoint,
+                         int timeout_ms,
+                         std::string service_name)
+      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms),
+        service_(std::move(service_name)) {}
+
+  HvStatusDto GetStatus() override {
+    HvStatusDto out{};
+    muon::v1::CommandRequest req;
+    req.set_command("GetStatus");
+    const auto res = Call<muon::v1::CommandRequest, muon::v1::HvStatus>(service_, "GetStatus", req);
+    if (!res.status.ok) {
+      out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
+      return out;
+    }
+    const auto& s = res.reply;
+    out.ok = true;
+    out.health = HealthToString(s.health());
+    out.observed_utc_ns = static_cast<std::int64_t>(s.observed_at().utc_ns());
+    for (const auto& al : s.alarms()) {
+      if (al.code() == "HV_LOCAL_ENV_INTERLOCK" || al.code() == "HV_LOCAL_EXTREME_OVERTEMP") {
+        out.local_env_interlocked = true;
+        out.local_env_interlock_reason = al.message();
+      }
+    }
+    for (const auto& ch : s.channels()) {
+      HvChannelDto d{};
+      d.channel_id = ch.channel_id();
+      d.role = ch.role();
+      d.state = HvChannelStateToString(ch.state());
+      d.setpoint_v = ch.setpoint_v();
+      d.voltage_v = ch.voltage_v();
+      d.current_na = ch.current_na();
+      d.tripped = ch.tripped();
+      out.channels.push_back(std::move(d));
+    }
+    return out;
+  }
+
+  DomainSafetyActionDto SafeStandby(const std::string& reason) override {
+    return CallDomainSafetyCommand([&]() {
+      muon::v1::SafetyCommandRequest r;
+      r.set_verb(muon::v1::SAFETY_PREEMPTION_SAFE_STANDBY);
+      r.set_issued_by("muon_instrumentd");
+      r.set_reason(reason);
+      return Call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(service_, "SafetyCommand", r);
+    });
+  }
+
+  DomainSafetyActionDto Abort(const std::string& reason) override {
+    return CallDomainSafetyCommand([&]() {
+      muon::v1::SafetyCommandRequest r;
+      r.set_verb(muon::v1::SAFETY_PREEMPTION_ABORT);
+      r.set_issued_by("muon_instrumentd");
+      r.set_reason(reason);
+      return Call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(service_, "SafetyCommand", r);
+    });
+  }
+
+  DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
+                                             const std::string& reason) override {
+    return CallDomainSafetyCommand([&]() {
+      muon::v1::CommandRequest r;
+      r.set_command("set_bypass");
+      r.set_issued_by("muon_instrumentd");
+      r.set_json_params(Json{{"ttl_seconds", ttl_seconds}, {"reason", reason}}.dump());
+      return Call<muon::v1::CommandRequest, muon::v1::CommandResponse>(service_, "SetBypass", r);
+    });
+  }
+
+ private:
+  std::string service_;
+};
+
+class BackboneGasDomainClient final : public IGasDomainClient, public RpcEndpointClientBase {
+ public:
+  BackboneGasDomainClient(muon::bb::BackboneContext& ctx,
+                          std::string rpc_endpoint,
+                          int timeout_ms,
+                          std::string service_name)
+      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms),
+        service_(std::move(service_name)) {}
+
+  GasStatusDto GetStatus() override {
+    GasStatusDto out{};
+    muon::v1::CommandRequest req;
+    req.set_command("GetStatus");
+    const auto res =
+        Call<muon::v1::CommandRequest, muon::v1::GasStatus>(service_, "GetStatus", req);
+    if (!res.status.ok) {
+      out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
+      return out;
+    }
+    const auto& s = res.reply;
+    out.ok = true;
+    out.health = HealthToString(s.health());
+    out.observed_utc_ns = static_cast<std::int64_t>(s.observed_at().utc_ns());
+    out.mode = GasModeToString(s.mode());
+    out.flow_in_sccm = s.flow_in_sccm();
+    out.flow_set_sccm = s.flow_set_sccm();
+    out.flow_out_sccm = s.flow_out_sccm();
+    out.box_pressure_kpa = s.box_pressure_kpa();
+    out.mfc_open = s.mfc_open();
+    out.outlet_valve_open = s.outlet_valve_open();
+    out.pressure_protection_state = PressureStateToString(s.pressure_protection_state());
+    return out;
+  }
+
+  DomainSafetyActionDto SafeStandby(const std::string& reason) override {
+    return CallDomainSafetyCommand([&]() {
+      muon::v1::SafetyCommandRequest r;
+      r.set_verb(muon::v1::SAFETY_PREEMPTION_SAFE_STANDBY);
+      r.set_issued_by("muon_instrumentd");
+      r.set_reason(reason);
+      return Call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(service_, "SafetyCommand", r);
+    });
+  }
+
+  DomainSafetyActionDto Abort(const std::string& reason) override {
+    return CallDomainSafetyCommand([&]() {
+      muon::v1::SafetyCommandRequest r;
+      r.set_verb(muon::v1::SAFETY_PREEMPTION_ABORT);
+      r.set_issued_by("muon_instrumentd");
+      r.set_reason(reason);
+      return Call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(service_, "SafetyCommand", r);
+    });
+  }
+
+  DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
+                                             const std::string& reason) override {
+    return CallDomainSafetyCommand([&]() {
+      muon::v1::CommandRequest r;
+      r.set_command("set_bypass");
+      r.set_issued_by("muon_instrumentd");
+      r.set_json_params(Json{{"ttl_seconds", ttl_seconds}, {"reason", reason}}.dump());
+      return Call<muon::v1::CommandRequest, muon::v1::CommandResponse>(service_, "SetBypass", r);
+    });
+  }
+
+ private:
+  std::string service_;
+};
+
+class BackboneEnvDomainClient final : public IEnvDomainClient, public RpcEndpointClientBase {
+ public:
+  BackboneEnvDomainClient(muon::bb::BackboneContext& ctx,
+                          std::string rpc_endpoint,
+                          int timeout_ms,
+                          std::string service_name)
+      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms),
+        service_(std::move(service_name)) {}
+
+  EnvStatusDto GetStatus() override {
+    EnvStatusDto out{};
+    muon::v1::CommandRequest req;
+    req.set_command("GetStatus");
+    const auto res =
+        Call<muon::v1::CommandRequest, muon::v1::EnvStatus>(service_, "GetStatus", req);
+    if (!res.status.ok) {
+      out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
+      return out;
+    }
+    const auto& s = res.reply;
+    out.ok = true;
+    out.health = HealthToString(s.health());
+    out.observed_utc_ns = static_cast<std::int64_t>(s.observed_at().utc_ns());
+    out.zone = s.zone().empty() ? "internal" : s.zone();
+    out.temperature_c = s.temperature_c();
+    out.humidity_rh = s.humidity_rh();
+    out.dewpoint_c = s.dewpoint_c();
+    if (s.pressure_kpa() != 0.0) {
+      out.has_pressure_kpa = true;
+      out.pressure_kpa = s.pressure_kpa();
+    }
+    return out;
+  }
+
+ private:
+  std::string service_;
+};
+
+class BackboneVibrationDomainClient final : public IVibrationDomainClient,
+                                          public RpcEndpointClientBase {
+ public:
+  BackboneVibrationDomainClient(muon::bb::BackboneContext& ctx,
+                                std::string rpc_endpoint,
+                                int timeout_ms,
+                                std::string service_name)
+      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms),
+        service_(std::move(service_name)) {}
+
+  VibrationStatusDto GetStatus() override {
+    VibrationStatusDto out{};
+    muon::v1::CommandRequest req;
+    req.set_command("GetStatus");
+    const auto res =
+        Call<muon::v1::CommandRequest, muon::v1::VibrationStatus>(service_, "GetStatus", req);
+    if (!res.status.ok) {
+      out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
+      return out;
+    }
+    const auto& st = res.reply;
+    const auto& s = st.sample();
+    out.ok = true;
+    out.health = HealthToString(st.health());
+    out.observed_utc_ns = static_cast<std::int64_t>(s.observed_at().utc_ns());
+    out.zone = s.zone().empty() ? "internal" : s.zone();
+    out.shock_detected = s.shock_detected();
+    out.peak_g = s.peak_g();
+    out.vel_norm_mm_s = s.vel_norm_mm_s();
+    out.dom_freq_z_hz = s.dom_freq_hz().z();
+    return out;
+  }
+
+  DomainSafetyActionDto AckShock(const std::string& reason) override {
+    return CallDomainSafetyCommand([&]() {
+      muon::v1::CommandRequest r;
+      r.set_command("ack_shock");
+      r.set_issued_by("muon_instrumentd");
+      r.set_json_params(Json{{"reason", reason}}.dump());
+      return Call<muon::v1::CommandRequest, muon::v1::CommandResponse>(service_, "AckShock", r);
+    });
+  }
+
+ private:
+  std::string service_;
+};
+
+class BackbonePoseDomainClient final : public IPoseDomainClient, public RpcEndpointClientBase {
+ public:
+  BackbonePoseDomainClient(muon::bb::BackboneContext& ctx,
+                           std::string rpc_endpoint,
+                           int timeout_ms,
+                           std::string service_name)
+      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms),
+        service_(std::move(service_name)) {}
+
+  PoseStatusDto GetStatus() override {
+    PoseStatusDto out{};
+    muon::v1::CommandRequest req;
+    req.set_command("GetStatus");
+    const auto res =
+        Call<muon::v1::CommandRequest, muon::v1::PoseStatus>(service_, "GetStatus", req);
+    if (!res.status.ok) {
+      out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
+      return out;
+    }
+    const auto& st = res.reply;
+    const auto& a = st.attitude();
+    out.ok = true;
+    out.health = HealthToString(st.health());
+    out.observed_utc_ns = static_cast<std::int64_t>(a.observed_at().utc_ns());
+    out.roll_deg = a.roll_deg();
+    out.pitch_deg = a.pitch_deg();
+    out.yaw_deg = a.yaw_deg();
+    out.tare_locked = a.tare_locked();
+    out.tilt_shifted = a.tilt_shifted();
+    return out;
+  }
+
+  DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
+                                             const std::string& reason) override {
+    return CallDomainSafetyCommand([&]() {
+      muon::v1::CommandRequest r;
+      r.set_command("set_bypass");
+      r.set_issued_by("muon_instrumentd");
+      r.set_json_params(Json{{"ttl_seconds", ttl_seconds}, {"reason", reason}}.dump());
+      return Call<muon::v1::CommandRequest, muon::v1::CommandResponse>(service_, "SetBypass", r);
+    });
+  }
+
+ private:
+  std::string service_;
+};
+
+bool RunSubprocessCaptureStdout(const std::vector<std::string>& args,
+                                int& exit_code_out,
+                                std::string& stdout_out,
+                                std::string& error_out,
+                                int timeout_s = 60) {
+  if (args.empty()) {
+    error_out = "empty subprocess argv";
+    return false;
+  }
+  int pipefd[2]{-1, -1};
+  if (::pipe(pipefd) != 0) {
+    error_out = "pipe() failed";
+    return false;
+  }
+
+  std::vector<char*> argv;
+  argv.reserve(args.size() + 1U);
+  for (const auto& s : args) {
+    argv.push_back(const_cast<char*>(s.c_str()));
+  }
+  argv.push_back(nullptr);
+
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    ::close(pipefd[0]);
+    ::close(pipefd[1]);
+    error_out = "fork() failed";
+    return false;
+  }
+  if (pid == 0) {
+    ::close(pipefd[0]);
+    ::dup2(pipefd[1], STDOUT_FILENO);
+    ::close(pipefd[1]);
+    ::execvp(argv[0], argv.data());
+    _exit(127);
+  }
+
+  ::close(pipefd[1]);
+  const int rflags = ::fcntl(pipefd[0], F_GETFL, 0);
+  if (rflags >= 0) {
+    (void)::fcntl(pipefd[0], F_SETFL, rflags | O_NONBLOCK);
+  }
+
+  stdout_out.clear();
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(std::max(1, timeout_s));
+  bool timed_out = false;
+  char buf[4096];
+  while (true) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      timed_out = true;
+      break;
+    }
+    const int rem_ms = std::max(
+        1, static_cast<int>(
+               std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
+    pollfd pfd{};
+    pfd.fd = pipefd[0];
+    pfd.events = POLLIN;
+    const int pr = ::poll(&pfd, 1, rem_ms);
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (pr == 0) {
+      timed_out = true;
+      break;
+    }
+    const ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+    if (n > 0) {
+      stdout_out.append(buf, static_cast<std::size_t>(n));
+    } else if (n == 0) {
+      break;
+    } else if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+      break;
+    }
+  }
+  ::close(pipefd[0]);
+
+  if (timed_out) {
+    (void)::kill(pid, SIGKILL);
+  }
+  int status = 0;
+  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  if (timed_out) {
+    exit_code_out = -1;
+    error_out = "subprocess timed out after " + std::to_string(timeout_s) + "s";
+    return false;
+  }
+  if (WIFEXITED(status)) {
+    exit_code_out = WEXITSTATUS(status);
+  } else {
+    exit_code_out = -1;
+  }
+  return true;
+}
+
+void ComputeCsvMedianMeanSigma(const std::string& csv_path, double& med_mean, double& med_sigma) {
+  std::ifstream ifs(csv_path);
+  if (!ifs.is_open()) return;
+  std::string line;
+  std::getline(ifs, line);  // header
+  std::vector<double> means;
+  std::vector<double> sigmas;
+  while (std::getline(ifs, line)) {
+    if (line.empty() || line[0] == '#') continue;
+    std::istringstream ss(line);
+    std::string tok;
+    int col = 0;
+    double m = 0.0;
+    double s = 0.0;
+    std::string flag;
+    while (std::getline(ss, tok, ',')) {
+      if (col == 3) {
+        try { m = std::stod(tok); } catch (...) {}
+      } else if (col == 4) {
+        try { s = std::stod(tok); } catch (...) {}
+      } else if (col == 11) {
+        flag = tok;
+      }
+      ++col;
+    }
+    if (col >= 6 && flag != "UNCONNECTED" && s > 0.0) {
+      means.push_back(m);
+      sigmas.push_back(s);
+    }
+  }
+  if (!means.empty()) {
+    std::nth_element(means.begin(), means.begin() + means.size() / 2U, means.end());
+    med_mean = means[means.size() / 2U];
+  }
+  if (!sigmas.empty()) {
+    std::nth_element(sigmas.begin(), sigmas.begin() + sigmas.size() / 2U, sigmas.end());
+    med_sigma = sigmas[sigmas.size() / 2U];
+  }
+}
+
+class SubprocessCalibrationRunner final : public ICalibrationRunner {
+ public:
+  explicit SubprocessCalibrationRunner(std::string calib_bin)
+      : calib_bin_(std::move(calib_bin)) {}
+
+  BaselineExtractResult ExtractBaseline(const BaselineExtractRequest& req) override {
+    BaselineExtractResult res{};
+    std::string effective_input;
+    std::string temp_dat_cleanup;
+    if (!ResolveRawInputForCalib(req, effective_input, temp_dat_cleanup, res.error)) {
+      return res;
+    }
+    struct TempFileGuard {
+      std::string path;
+      ~TempFileGuard() {
+        if (!path.empty()) {
+          std::error_code ec;
+          std::filesystem::remove(path, ec);
+        }
+      }
+    } temp_guard{temp_dat_cleanup};
+
+    std::vector<std::string> args = {
+        calib_bin_,
+        "extract",
+        "--input",
+        effective_input,
+        "--out-csv",
+        req.out_csv,
+        "--regime",
+        std::string(CampaignStateMachine::ToString(req.regime)),
+    };
+    if (!req.out_meta.empty()) {
+      args.push_back("--out-meta");
+      args.push_back(req.out_meta);
+    }
+    if (!req.channel_map_path.empty()) {
+      args.push_back("--channel-map");
+      args.push_back(req.channel_map_path);
+    }
+    if (!req.conditions_db_dir.empty()) {
+      args.push_back("--conditions-db");
+      args.push_back(req.conditions_db_dir);
+    }
+    if (!req.contracts_dir.empty()) {
+      args.push_back("--contracts-dir");
+      args.push_back(req.contracts_dir);
+    }
+    if (!req.campaign_id.empty()) {
+      args.push_back("--campaign-id");
+      args.push_back(req.campaign_id);
+    }
+    if (!req.snapshot_id.empty()) {
+      args.push_back("--snapshot-id");
+      args.push_back(req.snapshot_id);
+    }
+    if (req.valid_from_utc_ns > 0) {
+      args.push_back("--valid-from-utc-ns");
+      args.push_back(std::to_string(req.valid_from_utc_ns));
+    }
+
+    int rc = -1;
+    std::string out_json;
+    if (!RunSubprocessCaptureStdout(args, rc, out_json, res.error)) {
+      return res;
+    }
+    try {
+      const Json j = Json::parse(out_json);
+      if (rc != 0 || !j.value("ok", false)) {
+        res.error = j.value("error", "muon_calib extract exited " + std::to_string(rc));
+        return res;
+      }
+      res.ok = true;
+      res.pedestal_iov_published = j.contains("pedestal_iov");
+      res.out_csv = j.value("out_csv", req.out_csv);
+      res.out_meta = j.value("out_meta", req.out_meta);
+      res.sha256 = j.value("payload_sha256", std::string{});
+      res.frames_processed = j.value("decoded_frames", std::uint64_t{0});
+      res.channels_fitted = j.value("channel_count", std::uint32_t{0});
+      ComputeCsvMedianMeanSigma(res.out_csv, res.median_mean_adc, res.median_sigma_adc);
+    } catch (const std::exception& e) {
+      res.ok = false;
+      res.error = std::string("failed to parse muon_calib extract output: ") + e.what() +
+                  " (rc=" + std::to_string(rc) + ")";
+    }
+    return res;
+  }
+
+  BuildThresholdsResult BuildThresholds(const BuildThresholdsRequest& req) override {
+    BuildThresholdsResult res{};
+    std::vector<std::string> args = {
+        calib_bin_,
+        "build-thresholds",
+        "--pedestal-csv",
+        req.pedestal_csv,
+        "--campaign-config",
+        req.campaign_config_path,
+        "--out-csv",
+        req.out_csv,
+    };
+    if (!req.pedestal_meta.empty()) {
+      args.push_back("--pedestal-meta");
+      args.push_back(req.pedestal_meta);
+    }
+    if (!req.out_meta.empty()) {
+      args.push_back("--out-meta");
+      args.push_back(req.out_meta);
+    }
+    if (!req.daq_th_csv.empty()) {
+      args.push_back("--daq-th-csv");
+      args.push_back(req.daq_th_csv);
+    }
+    if (!req.channel_map_path.empty()) {
+      args.push_back("--channel-map");
+      args.push_back(req.channel_map_path);
+    }
+    if (!req.conditions_db_dir.empty()) {
+      args.push_back("--conditions-db");
+      args.push_back(req.conditions_db_dir);
+    }
+    if (!req.contracts_dir.empty()) {
+      args.push_back("--contracts-dir");
+      args.push_back(req.contracts_dir);
+    }
+    if (!req.snapshot_id.empty()) {
+      args.push_back("--snapshot-id");
+      args.push_back(req.snapshot_id);
+    }
+    if (!req.hot_mask_overlay.empty()) {
+      std::ostringstream oss;
+      for (std::size_t i = 0; i < req.hot_mask_overlay.size(); ++i) {
+        if (i > 0U) oss << ',';
+        oss << static_cast<int>(req.hot_mask_overlay[i].adm) << ':'
+            << static_cast<int>(req.hot_mask_overlay[i].chip) << ':'
+            << static_cast<int>(req.hot_mask_overlay[i].ch);
+      }
+      args.push_back("--hot-mask");
+      args.push_back(oss.str());
+    }
+
+    int rc = -1;
+    std::string out_json;
+    if (!RunSubprocessCaptureStdout(args, rc, out_json, res.error)) {
+      return res;
+    }
+    try {
+      const Json j = Json::parse(out_json);
+      res.plane_budget_ok = j.value("budget_passed", false);
+      if (rc != 0 || !j.value("ok", false)) {
+        res.error = j.value("error", "muon_calib build-thresholds rejected (budget_passed=" +
+                                         std::string(res.plane_budget_ok ? "true" : "false") + ")");
+        return res;
+      }
+      res.ok = true;
+      res.out_csv = j.value("out_csv", req.out_csv);
+      res.out_meta = j.value("out_meta", req.out_meta);
+      res.daq_th_csv = j.value("daq_th_csv", req.daq_th_csv);
+      res.sha256 = j.value("payload_sha256", std::string{});
+      res.masked_total = j.value("masked_total_count", std::uint32_t{0});
+      res.masked_unconnected = j.value("masked_unconnected_count", std::uint32_t{0});
+      res.masked_emi = j.value("masked_noisy_count", std::uint32_t{0});
+      res.masked_manual = j.value("masked_hot_overlay_count", std::uint32_t{0});
+    } catch (const std::exception& e) {
+      res.ok = false;
+      res.error = std::string("failed to parse muon_calib build-thresholds output: ") + e.what() +
+                  " (rc=" + std::to_string(rc) + ")";
+    }
+    return res;
+  }
+
+ private:
+  static bool ResolveRawInputForCalib(const BaselineExtractRequest& req,
+                                     std::string& effective_input_out,
+                                     std::string& temp_cleanup_out,
+                                     std::string& error_out) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path in_p(req.input_path);
+    if (!fs::exists(in_p, ec)) {
+      error_out = "Baseline input path does not exist: " + req.input_path;
+      return false;
+    }
+    if (!fs::is_directory(in_p, ec)) {
+      if (in_p.extension() != ".mcap") {
+        effective_input_out = req.input_path;
+        return true;
+      }
+    }
+
+    // Wait briefly for in-flight DAQ manifest/segment sealing when pointing at a run_dir.
+    std::vector<fs::path> dat_files;
+    std::vector<fs::path> mcap_files;
+    if (fs::is_directory(in_p, ec)) {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+      for (;;) {
+        dat_files.clear();
+        mcap_files.clear();
+        for (const auto& ent : fs::directory_iterator(in_p, ec)) {
+          if (!ent.is_regular_file(ec)) continue;
+          const auto ext = ent.path().extension();
+          if (ext == ".dat") {
+            dat_files.push_back(ent.path());
+          } else if (ext == ".mcap") {
+            mcap_files.push_back(ent.path());
+          }
+        }
+        std::sort(dat_files.begin(), dat_files.end());
+        std::sort(mcap_files.begin(), mcap_files.end());
+
+        bool manifest_pending = false;
+        const fs::path mf = in_p / "run_manifest.json";
+        if (fs::exists(mf, ec)) {
+          std::ifstream ifs(mf);
+          const auto j = Json::parse(ifs, nullptr, false);
+          if (j.is_object() && (!j.contains("ended_at") || j["ended_at"].is_null())) {
+            manifest_pending = true;
+          }
+        }
+        if ((!dat_files.empty() || !mcap_files.empty()) && !manifest_pending) {
+          break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+      }
+    } else {
+      mcap_files.push_back(in_p);
+    }
+
+    if (dat_files.size() == 1U) {
+      effective_input_out = dat_files.front().string();
+      return true;
+    }
+
+    const std::string out_dat =
+        (!req.out_csv.empty() ? req.out_csv : (req.input_path + "/extracted")) + ".fx3_tmp.dat";
+    std::ofstream ofs(out_dat, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+      error_out = "Failed to open staging .dat file for baseline extraction: " + out_dat;
+      return false;
+    }
+
+    std::size_t bytes_written = 0U;
+    if (!dat_files.empty()) {
+      for (const auto& df : dat_files) {
+        std::ifstream ifs(df, std::ios::binary);
+        if (!ifs.is_open()) continue;
+        std::vector<char> buf(262144U);
+        while (ifs.read(buf.data(), static_cast<std::streamsize>(buf.size())) || ifs.gcount() > 0) {
+          const auto n = ifs.gcount();
+          ofs.write(buf.data(), n);
+          bytes_written += static_cast<std::size_t>(n);
+        }
+      }
+    } else if (!mcap_files.empty()) {
+#ifdef MUON_INSTRUMENT_HAS_CORE_IO
+      for (const auto& mf_path : mcap_files) {
+        muon::io::McapChunkSource src(mf_path.string());
+        if (!src.Open()) {
+          error_out = "Failed to open MCAP segment '" + mf_path.string() + "': " + src.last_error();
+          ofs.close();
+          fs::remove(out_dat, ec);
+          return false;
+        }
+        muon::preprocess::RawStreamChunk chunk{};
+        for (;;) {
+          const auto st = src.Read(chunk, 0);
+          if (st == muon::preprocess::RawReadStatus::kOk) {
+            if (!chunk.bytes.empty()) {
+              ofs.write(reinterpret_cast<const char*>(chunk.bytes.data()),
+                        static_cast<std::streamsize>(chunk.bytes.size()));
+              bytes_written += chunk.bytes.size();
+            }
+          } else if (st == muon::preprocess::RawReadStatus::kEndOfStream) {
+            break;
+          } else if (st == muon::preprocess::RawReadStatus::kTimeout) {
+            continue;
+          } else {
+            error_out = "Error reading MCAP segment '" + mf_path.string() + "': " + src.last_error();
+            src.Close();
+            ofs.close();
+            fs::remove(out_dat, ec);
+            return false;
+          }
+        }
+        src.Close();
+      }
+#else
+      ofs.close();
+      fs::remove(out_dat, ec);
+      error_out = "Baseline input contains MCAP files but instrument was built without Muon::Io";
+      return false;
+#endif
+    }
+
+    ofs.flush();
+    ofs.close();
+    if (bytes_written == 0U) {
+      fs::remove(out_dat, ec);
+      error_out = "No raw FX3 baseline bytes found in " + req.input_path;
+      return false;
+    }
+    effective_input_out = out_dat;
+    temp_cleanup_out = out_dat;
+    return true;
+  }
+
+  std::string calib_bin_;
+};
+
+}  // namespace
+
+std::unique_ptr<IDaqServiceClient> MakeBackboneDaqServiceClient(muon::bb::BackboneContext& ctx,
+                                                                std::string rpc_endpoint,
+                                                                int timeout_ms,
+                                                                std::string state_endpoint) {
+  return std::make_unique<BackboneDaqServiceClient>(
+      ctx, std::move(rpc_endpoint), timeout_ms, std::move(state_endpoint));
+}
+
+std::unique_ptr<IDqmServiceClient> MakeBackboneDqmServiceClient(muon::bb::BackboneContext& ctx,
+                                                                std::string rpc_endpoint,
+                                                                int timeout_ms,
+                                                                std::string state_endpoint) {
+  return std::make_unique<BackboneDqmServiceClient>(
+      ctx, std::move(rpc_endpoint), timeout_ms, std::move(state_endpoint));
+}
+
+std::unique_ptr<IContextServiceClient> MakeBackboneContextServiceClient(
+    muon::bb::BackboneContext& ctx,
+    std::string rpc_endpoint,
+    int timeout_ms,
+    std::string state_endpoint) {
+  return std::make_unique<BackboneContextServiceClient>(
+      ctx, std::move(rpc_endpoint), timeout_ms, std::move(state_endpoint));
+}
+
+std::unique_ptr<ILvDomainClient> MakeBackboneLvDomainClient(muon::bb::BackboneContext& ctx,
+                                                            std::string rpc_endpoint,
+                                                            int timeout_ms,
+                                                            std::string service_name,
+                                                            std::string /*state_endpoint*/) {
+  return std::make_unique<BackboneLvDomainClient>(
+      ctx, std::move(rpc_endpoint), timeout_ms, std::move(service_name));
+}
+
+std::unique_ptr<IHvDomainClient> MakeBackboneHvDomainClient(muon::bb::BackboneContext& ctx,
+                                                            std::string rpc_endpoint,
+                                                            int timeout_ms,
+                                                            std::string service_name,
+                                                            std::string /*state_endpoint*/) {
+  return std::make_unique<BackboneHvDomainClient>(
+      ctx, std::move(rpc_endpoint), timeout_ms, std::move(service_name));
+}
+
+std::unique_ptr<IGasDomainClient> MakeBackboneGasDomainClient(muon::bb::BackboneContext& ctx,
+                                                              std::string rpc_endpoint,
+                                                              int timeout_ms,
+                                                              std::string service_name,
+                                                              std::string /*state_endpoint*/) {
+  return std::make_unique<BackboneGasDomainClient>(
+      ctx, std::move(rpc_endpoint), timeout_ms, std::move(service_name));
+}
+
+std::unique_ptr<IEnvDomainClient> MakeBackboneEnvDomainClient(muon::bb::BackboneContext& ctx,
+                                                              std::string rpc_endpoint,
+                                                              int timeout_ms,
+                                                              std::string service_name,
+                                                              std::string /*state_endpoint*/) {
+  return std::make_unique<BackboneEnvDomainClient>(
+      ctx, std::move(rpc_endpoint), timeout_ms, std::move(service_name));
+}
+
+std::unique_ptr<IVibrationDomainClient> MakeBackboneVibrationDomainClient(
+    muon::bb::BackboneContext& ctx,
+    std::string rpc_endpoint,
+    int timeout_ms,
+    std::string service_name,
+    std::string /*state_endpoint*/) {
+  return std::make_unique<BackboneVibrationDomainClient>(
+      ctx, std::move(rpc_endpoint), timeout_ms, std::move(service_name));
+}
+
+std::unique_ptr<IPoseDomainClient> MakeBackbonePoseDomainClient(muon::bb::BackboneContext& ctx,
+                                                                std::string rpc_endpoint,
+                                                                int timeout_ms,
+                                                                std::string service_name,
+                                                                std::string /*state_endpoint*/) {
+  return std::make_unique<BackbonePoseDomainClient>(
+      ctx, std::move(rpc_endpoint), timeout_ms, std::move(service_name));
+}
+
+std::unique_ptr<ICalibrationRunner> MakeSubprocessCalibrationRunner(std::string calib_binary_path) {
+  return std::make_unique<SubprocessCalibrationRunner>(std::move(calib_binary_path));
+}
+
+}  // namespace muon::instrument

@@ -1,8 +1,12 @@
+#include "muon/backbone/backbone.hh"
 #include "muon/instrument/campaign_config.hh"
 #include "muon/instrument/domain_clients.hh"
-#include "muon/instrument/http_client.hh"
 #include "muon/instrument/instrument_coordinator.hh"
 #include "muon/instrument/instrument_server.hh"
+#include "muon/v1/common.pb.h"
+#include "muon/v1/domains.pb.h"
+#include "muon/v1/instrument.pb.h"
+#include "muon/v1/telemetry.pb.h"
 
 #include <signal.h>
 #include <sys/stat.h>
@@ -12,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <mutex>
@@ -257,7 +262,8 @@ class RecordingServer final : public IInstrumentServer {
  public:
   bool Start(std::string&) override { return true; }
   void Stop() override {}
-  std::uint16_t bound_port() const noexcept override { return 0; }
+  std::string rpc_endpoint() const override { return "inproc://recording"; }
+  std::string state_endpoint() const override { return ""; }
   void PublishEvent(const InstrumentCloudEvent& ev) override {
     std::lock_guard<std::mutex> lk(mu);
     events.push_back(ev);
@@ -982,70 +988,111 @@ void KillProcess(pid_t pid) {
   ::waitpid(pid, &status, 0);
 }
 
+std::string ResolveSiblingBinary(const char* hint_define,
+                                 const std::vector<std::string>& fallbacks) {
+  if (hint_define != nullptr && std::string(hint_define).size() > 0U &&
+      FileExecutable(hint_define)) {
+    return std::string(hint_define);
+  }
+  for (const auto& p : fallbacks) {
+    if (FileExecutable(p)) return p;
+  }
+  return {};
+}
+
 void RunLiveWorkspaceProcessE2E() {
   const std::string ws = MUON_WORKSPACE_ROOT;
-  const std::string daqd_bin = ws + "/core/build/dev/daq/muon_daqd";
-  const std::string dqm_bin = ws + "/core/build/dev/monitoring/muon_dqm";
-  const std::string calib_bin = ws + "/core/build/dev/calibration/muon_calib";
+  const std::string daqd_bin = ResolveSiblingBinary(
+#ifdef MUON_DAQD_BIN_HINT
+      MUON_DAQD_BIN_HINT,
+#else
+      "",
+#endif
+      {ws + "/daq/build/dev/muon_daqd", ws + "/daq/build/release/muon_daqd"});
+  const std::string pipe_bin = ResolveSiblingBinary(
+#ifdef MUON_ONLINE_PIPE_BIN_HINT
+      MUON_ONLINE_PIPE_BIN_HINT,
+#else
+      "",
+#endif
+      {});
+  const std::string calib_bin = ResolveSiblingBinary(
+#ifdef MUON_CALIB_BIN_HINT
+      MUON_CALIB_BIN_HINT,
+#else
+      "",
+#endif
+      {ws + "/core/build/dev/calibration/muon_calib",
+       ws + "/core/build/release/calibration/muon_calib"});
+
   const std::string contracts_dir = ws + "/core/contracts";
   const std::string channel_map_dir = ws + "/legacy/config/shentie";
+  const std::string pipe_cfg = ws + "/core/configs/topologies/T1_standard_muon.toml";
+  const std::string mock_file = ws + "/daq/tests/fixtures/f1_baseline_t0.dat";
 
-  if (!FileExecutable(daqd_bin) || !FileExecutable(dqm_bin) || !FileExecutable(calib_bin)) {
-    std::cout << "  [SKIP] live sibling core binaries not built (standalone instrument CI mode)\n";
+  if (daqd_bin.empty() || pipe_bin.empty() || calib_bin.empty() ||
+      !std::filesystem::exists(mock_file) || !std::filesystem::exists(pipe_cfg)) {
+    std::cout << "  [SKIP] live sibling v3 binaries/fixtures unavailable (daqd='" << daqd_bin
+              << "', pipe='" << pipe_bin << "', calib='" << calib_bin << "')\n";
     return;
   }
 
   const std::string base = "/tmp/muon_instrument_live_e2e_" + std::to_string(::getpid());
+  std::filesystem::remove_all(base);
   const std::string daq_out = base + "/daq_runs";
   const std::string cond_db = base + "/conditions_db";
   const std::string work_dir = base + "/work";
-  const std::string zmq_ep = "ipc://" + base + "/raw_tap.ipc";
-  ::mkdir(base.c_str(), 0755);
-  ::mkdir(daq_out.c_str(), 0755);
-  ::mkdir(cond_db.c_str(), 0755);
-  ::mkdir(work_dir.c_str(), 0755);
+  std::filesystem::create_directories(daq_out);
+  std::filesystem::create_directories(cond_db);
+  std::filesystem::create_directories(work_dir);
 
-  const int daq_port = 18880 + (::getpid() % 200);
-  const int dqm_port = daq_port + 1;
-  const int inst_port = daq_port + 2;
+  const std::string daq_rpc_ep = "ipc://" + base + "/daq_rpc.ipc";
+  const std::string daq_state_ep = "ipc://" + base + "/daq_state.ipc";
+  const std::string daq_slab_ep = "ipc://" + base + "/daq_slab.ipc";
+  const std::string pipe_rpc_ep = "ipc://" + base + "/pipe_rpc.ipc";
+  const std::string pipe_state_ep = "ipc://" + base + "/pipe_state.ipc";
+  const std::string inst_rpc_ep = "ipc://" + base + "/inst_rpc.ipc";
+  const std::string inst_state_ep = "ipc://" + base + "/inst_state.ipc";
 
-  const std::string mock_file = ws + "/core/daq/tests/fixtures/f1_baseline_t0.dat";
   const pid_t daqd_pid = SpawnProcess({
       daqd_bin,
       "--mode=mock",
-      "--mock-file=" + mock_file,
-      "--mock-loop",
-      "--mock-chunk-interval-ms=20",
-      "--http-port=" + std::to_string(daq_port),
+      "--mock-fixture=" + mock_file,
+      "--rpc-endpoint=" + daq_rpc_ep,
+      "--state-endpoint=" + daq_state_ep,
+      "--slab-endpoint=" + daq_slab_ep,
+      "--pattern=pubsub",
       "--output-dir=" + daq_out,
-      "--zmq-endpoint=" + zmq_ep,
+      "--quiet",
   });
 
-  const pid_t dqm_pid = SpawnProcess({
-      dqm_bin,
-      "--mode",
-      "live",
-      "--endpoint",
-      zmq_ep,
-      "--channel-map",
-      channel_map_dir,
-      "--conditions-db",
-      cond_db,
-      "--http-port",
-      std::to_string(dqm_port),
+  const pid_t pipe_pid = SpawnProcess({
+      pipe_bin,
+      "--config=" + pipe_cfg,
+      "--detector=shentie",
+      "--slab-endpoint=" + daq_slab_ep,
+      "--pattern=pubsub",
+      "--rpc-endpoint=" + pipe_rpc_ep,
+      "--state-pub=" + pipe_state_ep,
+      "--telemetry-period-ms=100",
+      "--quiet",
   });
 
   auto cleanup = [&]() {
-    KillProcess(dqm_pid);
+    KillProcess(pipe_pid);
     KillProcess(daqd_pid);
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
   };
 
-  auto daq_client_probe = MakeHttpDaqServiceClient("http://127.0.0.1:" + std::to_string(daq_port));
-  auto dqm_client_probe = MakeHttpDqmServiceClient("http://127.0.0.1:" + std::to_string(dqm_port));
+  muon::bb::BackboneContext bb_ctx(1);
+  auto daq_client_probe = MakeBackboneDaqServiceClient(bb_ctx, daq_rpc_ep, 3000, daq_state_ep);
+  auto dqm_client_probe = MakeBackboneDqmServiceClient(bb_ctx, pipe_rpc_ep, 2000, pipe_state_ep);
   if (!WaitUntil([&]() { return daq_client_probe->GetStatus().ok && dqm_client_probe->GetStatus().ok; },
-                 8000)) {
+                 10000)) {
+    bb_ctx.shutdown();
     cleanup();
-    std::cerr << "FAIL: live muon_daqd/muon_dqm did not become ready\n";
+    std::cerr << "FAIL: live muon_daqd/muon_online_pipe did not become ready\n";
     std::exit(1);
   }
 
@@ -1080,20 +1127,23 @@ void RunLiveWorkspaceProcessE2E() {
       io_ctx,
       opts,
       cfg,
-      MakeHttpDaqServiceClient("http://127.0.0.1:" + std::to_string(daq_port)),
-      MakeHttpDqmServiceClient("http://127.0.0.1:" + std::to_string(dqm_port)),
+      MakeBackboneDaqServiceClient(bb_ctx, daq_rpc_ep, 5000, daq_state_ep),
+      MakeBackboneDqmServiceClient(bb_ctx, pipe_rpc_ep, 2000, pipe_state_ep),
       MakeSubprocessCalibrationRunner(calib_bin));
 
   InstrumentServerConfig srv_cfg{};
-  srv_cfg.bind_port = static_cast<std::uint16_t>(inst_port);
+  srv_cfg.rpc_endpoint = inst_rpc_ep;
+  srv_cfg.state_endpoint = inst_state_ep;
   InstrumentServerCallbacks cb{};
   cb.get_status = [&]() { return coord.SnapshotStatus(); };
   cb.start_campaign = [&]() { return coord.RequestStartCampaign(); };
   cb.stop_campaign = [&]() { return coord.RequestStopCampaign(); };
   cb.set_mode = [&](const ModeChangeRequest& r) { return coord.RequestSetMode(r); };
+  cb.safety_ack = [&](const SafetyAckRequest& r) { return coord.RequestSafetyAck(r); };
+  cb.safety_bypass = [&](const SafetyBypassRequest& r) { return coord.RequestSafetyBypass(r); };
   cb.get_openmetrics = [&]() { return coord.RenderOpenMetrics(); };
 
-  auto server = MakeLibhvInstrumentServer(srv_cfg, std::move(cb));
+  auto server = MakeBackboneInstrumentServer(srv_cfg, std::move(cb));
   coord.AttachServer(server.get());
   std::string srv_err;
   EXPECT_TRUE(server->Start(srv_err));
@@ -1118,6 +1168,9 @@ void RunLiveWorkspaceProcessE2E() {
     guard.reset();
     io_ctx.stop();
     io_thread.join();
+    daq_client_probe.reset();
+    dqm_client_probe.reset();
+    bb_ctx.shutdown();
     cleanup();
     std::exit(1);
   }
@@ -1130,36 +1183,43 @@ void RunLiveWorkspaceProcessE2E() {
   const auto locked_probe = daq_client_probe->Stop("");
   EXPECT_TRUE(locked_probe.lease_locked);
 
-  // Switch to manual mode -> lease MUST be released so un-leased muon_daqd command succeeds!
-  ModeChangeRequest mreq{};
-  mreq.mode = "manual";
-  mreq.reason = "live_e2e_handoff";
-  mreq.has_auto_revert_override = true;
-  mreq.auto_revert_seconds = 1U;
-  const auto mres = coord.RequestSetMode(mreq);
-  EXPECT_TRUE(mres.ok);
-  EXPECT_TRUE(!mres.snapshot.lease_held);
+  // Switch to manual mode via Backbone station/SetMode -> releases lease!
+  {
+    muon::bb::RpcClient inst_rpc(bb_ctx, inst_rpc_ep);
+    muon::v1::CommandRequest mcmd;
+    mcmd.set_command("SetMode");
+    mcmd.set_json_params(R"({"mode":"manual","reason":"live_e2e_handoff","auto_revert_seconds":1})");
+    muon::bb::RpcCallOptions ropts{};
+    ropts.timeout = std::chrono::milliseconds(3000);
+    const auto mres = inst_rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+        "station", "SetMode", mcmd, ropts);
+    EXPECT_TRUE(mres.status.ok && mres.reply.accepted());
+    EXPECT_TRUE(!coord.SnapshotStatus().lease_held);
+  }
 
-  // Now an external operator (no lease header) can control muon_daqd!
+  // Now an external operator (no lease token) can inspect/control muon_daqd!
   const auto ext_daq = daq_client_probe->GetStatus();
   EXPECT_TRUE(ext_daq.ok);
   EXPECT_TRUE(ext_daq.state != "running");
 
-  // Wait for 2s auto-revert to reclaim lease and re-enter autonomous!
+  // Wait for 1s auto-revert to reclaim lease and re-enter autonomous!
   EXPECT_TRUE(WaitUntil(
       [&]() {
         const auto s = coord.SnapshotStatus();
         return s.mode == "autonomous" && s.lease_held;
       },
-      6000));
+      8000));
 
   coord.Shutdown();
   server->Stop();
   guard.reset();
   io_ctx.stop();
   io_thread.join();
+  daq_client_probe.reset();
+  dqm_client_probe.reset();
+  bb_ctx.shutdown();
   cleanup();
-  std::cout << "  [PASS] live workspace E2E (muon_daqd + muon_dqm + muon_calib + muon_instrumentd)\n";
+  std::cout << "  [PASS] live workspace v3 E2E (muon_daqd + muon_online_pipe + muon_calib + muon_instrumentd)\n";
 }
 
 }  // namespace
@@ -1298,52 +1358,89 @@ void RunThresholdEpochPersistenceAcrossRestartTest() {
   std::cout << "  [PASS] Threshold epoch & LKG persistence across restart + DAQ Configure forwarding\n";
 }
 
-void RunInstrumentServerAuthTest() {
-  // ADR-018 P1-8: non-loopback bind without auth_token is rejected; mutating POST requires Bearer.
-  InstrumentServerConfig bad_cfg{};
-  bad_cfg.bind_host = "0.0.0.0";
-  bad_cfg.bind_port = 0U;
-  auto bad_srv = MakeLibhvInstrumentServer(bad_cfg, InstrumentServerCallbacks{});
-  std::string err;
-  EXPECT_TRUE(!bad_srv->Start(err));
-  EXPECT_TRUE(err.find("auth_token") != std::string::npos);
+void RunBackboneInstrumentServerTest() {
+  const std::string dir = "/tmp/muon_inst_bb_srv_test_" + std::to_string(::getpid());
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
 
-  // Empty bind_host resolves to INADDR_ANY in libhv and must also be refused without auth_token.
-  InstrumentServerConfig empty_cfg{};
-  empty_cfg.bind_host = "";
-  empty_cfg.bind_port = 0U;
-  auto empty_srv = MakeLibhvInstrumentServer(empty_cfg, InstrumentServerCallbacks{});
-  err.clear();
-  EXPECT_TRUE(!empty_srv->Start(err));
-  EXPECT_TRUE(err.find("auth_token") != std::string::npos);
+  InstrumentServerConfig cfg{};
+  cfg.rpc_endpoint = "ipc://" + dir + "/inst_rpc.ipc";
+  cfg.state_endpoint = "ipc://" + dir + "/inst_state.ipc";
 
-  InstrumentServerConfig ok_cfg{};
-  ok_cfg.bind_host = "127.0.0.1";
-  ok_cfg.bind_port = 0U;
-  ok_cfg.auth_token = "inst-secret-token";
+  InstrumentStatusSnapshot snap{};
+  snap.instance_id = "inst-bb-01";
+  snap.machine_id = "shentie-device-3";
+  snap.safety = SafetySupervisorState::kNormal;
+  snap.lifecycle = CampaignLifecycleState::kIdle;
+  snap.health = "ok";
+
   InstrumentServerCallbacks cb{};
-  cb.get_status = []() { return InstrumentStatusSnapshot{}; };
-  cb.stop_campaign = []() {
-    ControlActionResult r{};
-    r.ok = true;
-    r.status_code = 200;
-    return r;
+  cb.get_status = [&]() { return snap; };
+  cb.stop_campaign = [&]() {
+    snap.lifecycle = CampaignLifecycleState::kIdle;
+    return ControlActionResult{true, 200, "", "stopped", snap};
   };
-  auto srv = MakeLibhvInstrumentServer(ok_cfg, std::move(cb));
+  cb.safety_preempt = [&](const std::string& verb, const std::string&, const std::string& reason) {
+    snap.safety = SafetySupervisorState::kInterlocked;
+    snap.health = "fault";
+    snap.safety_reason = verb + ":" + reason;
+    return ControlActionResult{true, 200, "", "preempted", snap};
+  };
+
+  auto srv = MakeBackboneInstrumentServer(cfg, std::move(cb));
+  std::string err;
   EXPECT_TRUE(srv->Start(err));
-  const std::string base = "http://127.0.0.1:" + std::to_string(srv->bound_port());
-  EXPECT_TRUE(HttpRequestSync(base, "GET", "/api/v1/instrument/status").status_code == 200);
-  EXPECT_TRUE(HttpRequestSync(base, "POST", "/api/v1/instrument/campaign/stop").status_code == 401);
-  EXPECT_TRUE(HttpRequestSync(base, "POST", "/api/v1/instrument/campaign/stop", "", {}, 2000, 4000,
-                              "inst-secret-token", "test-operator")
-                  .status_code == 200);
+
+  muon::bb::BackboneContext cli_ctx(1);
+  std::atomic<int> lvc_msgs{0};
+  muon::bb::StateSubscriber sub(cli_ctx, cfg.state_endpoint);
+  sub.subscribe("coordinator/status");
+  sub.subscribe("station/overview");
+  sub.set_handler([&](std::string_view topic, std::string_view payload) {
+    if (topic == "coordinator/status") {
+      muon::v1::CoordinatorStatus cs;
+      if (muon::bb::StateSubscriber::parse_proto(payload, cs) &&
+          cs.identity().instance_id() == "inst-bb-01") {
+        lvc_msgs.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  });
+  sub.start();
+  EXPECT_TRUE(WaitUntil([&]() { return lvc_msgs.load() >= 1; }, 2000));
+
+  muon::bb::RpcClient rpc(cli_ctx, cfg.rpc_endpoint);
+  muon::bb::RpcCallOptions ropts{};
+  ropts.timeout = std::chrono::milliseconds(1500);
+  {
+    muon::v1::CommandRequest qreq;
+    qreq.set_command("GetStatus");
+    const auto res = rpc.call<muon::v1::CommandRequest, muon::v1::CoordinatorStatus>(
+        "station", "GetStatus", qreq, ropts);
+    EXPECT_TRUE(res.status.ok);
+    EXPECT_TRUE(res.reply.identity().instance_id() == "inst-bb-01");
+  }
+  {
+    muon::v1::SafetyCommandRequest sreq;
+    sreq.set_verb(muon::v1::SAFETY_PREEMPTION_SAFE_STANDBY);
+    sreq.set_issued_by("test");
+    sreq.set_reason("e2e_check");
+    const auto sres = rpc.call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
+        "station", "SafetyPreempt", sreq, ropts);
+    EXPECT_TRUE(sres.status.ok && sres.reply.accepted());
+    EXPECT_TRUE(snap.safety == SafetySupervisorState::kInterlocked);
+  }
+
+  sub.stop();
+  rpc.stop();
+  cli_ctx.shutdown();
   srv->Stop();
-  std::cout << "  [PASS] LibhvInstrumentServer non-loopback guard & Bearer auth (P1-8)\n";
+  std::filesystem::remove_all(dir);
+  std::cout << "  [PASS] BackboneInstrumentServer RPC & StateBus LVC\n";
 }
 
 int main() {
   RunCampaignConfigSchemaParityAndValidationTest();
-  RunInstrumentServerAuthTest();
+  RunBackboneInstrumentServerTest();
   RunDeterministicScenarios();
   RunConditionsBridgeAppendOnlyAndMonotonicTest();
   RunThresholdEpochPersistenceAcrossRestartTest();

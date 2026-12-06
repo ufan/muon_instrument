@@ -10,7 +10,7 @@
 #pragma GCC diagnostic ignored "-Wpedantic"
 #pragma GCC diagnostic ignored "-Wshadow"
 #endif
-#include <json.hpp>
+#include <nlohmann/json.hpp>
 #include <toml.hpp>
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
