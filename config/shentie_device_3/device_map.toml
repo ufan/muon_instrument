@@ -107,3 +107,4 @@ domain_instance = "gas"
 bus_id = "bus_usrio_rtu"
 unit_id = 10
 driver_model = "gen1_gas_usrio"
+flow_out_gas_factor = 0.63

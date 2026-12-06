@@ -234,6 +234,17 @@ bool ParseDeviceMapJson(const Json& j, DeviceMap& out, std::string& error_out) {
         return false;
       }
     }
+    if (dj.contains("flow_out_gas_factor")) {
+      if (!dj["flow_out_gas_factor"].is_number()) {
+        error_out = "device '" + db.component_id + "' flow_out_gas_factor must be numeric";
+        return false;
+      }
+      db.flow_out_gas_factor = dj["flow_out_gas_factor"].get<double>();
+      if (db.flow_out_gas_factor <= 0.0 || db.flow_out_gas_factor > 10.0) {
+        error_out = "device '" + db.component_id + "' flow_out_gas_factor out of (0, 10]";
+        return false;
+      }
+    }
     if (dj.contains("pose_axis_map")) {
       if (!dj["pose_axis_map"].is_array() || dj["pose_axis_map"].size() != 3U) {
         error_out = "device '" + db.component_id + "' pose_axis_map must be array of 3 ints";
@@ -366,6 +377,7 @@ std::string SerializeDeviceMapToJson(const DeviceMap& map) {
         {"unit_id", d.unit_id},
         {"driver_model", d.driver_model},
         {"velocity_scale", d.velocity_scale},
+        {"flow_out_gas_factor", d.flow_out_gas_factor},
         {"pose_axis_map", d.pose_axis_map},
         {"pose_axis_sign", d.pose_axis_sign},
         {"pose_tilt_warn_deg", d.pose_tilt_warn_deg},

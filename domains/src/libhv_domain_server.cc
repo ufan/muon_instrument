@@ -292,13 +292,18 @@ class LibhvDomainServer final : public IDomainServer {
         bool have_in = false;
         if (adapters_.lv_modbus) {
           if (!adapters_.lv_modbus->PollInputs(pin, error_out)) return false;
+          if (!adopted_live_hw_) {
+            lv_->AdoptHardwareState(pin);
+            adopted_live_hw_ = true;
+          }
           have_in = true;
         } else if (trace_frame.has_value()) {
           pin = MakeLvInputsFromTrace(*trace_frame, *lv_);
           have_in = true;
         }
         const LvPlantOutputs pout = lv_->Step(dt_s, have_in ? &pin : nullptr);
-        if (adapters_.lv_modbus && !adapters_.lv_modbus->ApplyOutputs(pout, error_out)) {
+        if (!cfg_.read_only && adapters_.lv_modbus &&
+            !adapters_.lv_modbus->ApplyOutputs(pout, error_out)) {
           return false;
         }
         return true;
@@ -308,6 +313,14 @@ class LibhvDomainServer final : public IDomainServer {
         HvPlantInputs pin{};
         bool have_in = false;
         if (adapters_.hv_modbus) {
+          if (!adopted_live_hw_) {
+            HvPlantOutputs hw_cfg{};
+            std::string cfg_err;
+            if (adapters_.hv_modbus->PollInitialConfig(hw_cfg, cfg_err)) {
+              hv_->AdoptHardwareConfig(hw_cfg);
+              adopted_live_hw_ = true;
+            }
+          }
           if (!adapters_.hv_modbus->PollInputs(pin, error_out)) return false;
           have_in = true;
         } else if (trace_frame.has_value()) {
@@ -344,7 +357,8 @@ class LibhvDomainServer final : public IDomainServer {
           }
         }
         const HvPlantOutputs pout = hv_->Step(dt_s, have_in ? &pin : nullptr);
-        if (adapters_.hv_modbus && !adapters_.hv_modbus->ApplyOutputs(pout, error_out)) {
+        if (!cfg_.read_only && adapters_.hv_modbus &&
+            !adapters_.hv_modbus->ApplyOutputs(pout, error_out)) {
           return false;
         }
         return true;
@@ -355,13 +369,18 @@ class LibhvDomainServer final : public IDomainServer {
         bool have_in = false;
         if (adapters_.gas_modbus) {
           if (!adapters_.gas_modbus->PollInputs(pin, error_out)) return false;
+          if (!adopted_live_hw_) {
+            gas_->AdoptHardwareState(pin);
+            adopted_live_hw_ = true;
+          }
           have_in = true;
         } else if (trace_frame.has_value()) {
           pin = MakeGasInputsFromTrace(*trace_frame);
           have_in = true;
         }
         const GasPlantOutputs pout = gas_->Step(dt_s, have_in ? &pin : nullptr);
-        if (adapters_.gas_modbus && !adapters_.gas_modbus->ApplyOutputs(pout, error_out)) {
+        if (!cfg_.read_only && adapters_.gas_modbus &&
+            !adapters_.gas_modbus->ApplyOutputs(pout, error_out)) {
           return false;
         }
         return true;
@@ -407,7 +426,8 @@ class LibhvDomainServer final : public IDomainServer {
         }
         const PosePlantOutputs pout =
             pose_->Step(dt_s, have_in ? &pin : nullptr, bypass_active);
-        if (adapters_.pose_modbus && !adapters_.pose_modbus->ApplyOutputs(pout, error_out)) {
+        if (!cfg_.read_only && adapters_.pose_modbus &&
+            !adapters_.pose_modbus->ApplyOutputs(pout, error_out)) {
           return false;
         }
         return true;
@@ -417,6 +437,7 @@ class LibhvDomainServer final : public IDomainServer {
   }
 
   void FlushOutputsLocked() {
+    if (cfg_.read_only) return;
     std::string ignored_err;
     switch (kind_) {
       case HostedDomainKind::kLv: {
@@ -754,6 +775,12 @@ class LibhvDomainServer final : public IDomainServer {
   int HandleSafetyPreemption(HttpRequest* req, HttpResponse* resp, bool is_abort) {
     const std::string endpoint = is_abort ? "/api/v1/domain/abort" : "/api/v1/domain/safe_standby";
     if (!CheckMutatingAuth(req, resp, endpoint)) return 401;
+    if (cfg_.read_only) {
+      return SetProblemResponse(resp, 409, "https://muon.local/problems/read-only",
+                                "Domain server is in read-only mode",
+                                "Actuator writes are disabled in --read-only commissioning mode",
+                                endpoint, "READ_ONLY_MODE");
+    }
     std::string req_id = "safety-" + std::to_string(++req_seq_);
     std::string reason;
     if (!req->body.empty()) {
@@ -924,6 +951,12 @@ class LibhvDomainServer final : public IDomainServer {
 
     router_.POST("/api/v1/domain/command", [this](HttpRequest* req, HttpResponse* resp) {
       if (!CheckMutatingAuth(req, resp, "/api/v1/domain/command")) return 401;
+      if (cfg_.read_only) {
+        return SetProblemResponse(resp, 409, "https://muon.local/problems/read-only",
+                                  "Domain server is in read-only mode",
+                                  "Actuator commands are disabled in --read-only commissioning mode",
+                                  "/api/v1/domain/command", "READ_ONLY_MODE");
+      }
       Json body;
       try {
         body = Json::parse(req->body);
@@ -1154,6 +1187,7 @@ class LibhvDomainServer final : public IDomainServer {
   std::unordered_set<HttpResponseWriterPtr> sse_clients_;
   std::atomic<std::uint64_t> event_seq_{0};
   std::atomic<std::uint64_t> req_seq_{0};
+  bool adopted_live_hw_{false};
 };
 
 }  // namespace
@@ -1198,7 +1232,8 @@ DomainAdaptersBinding BuildModbusAdaptersFromDeviceMap(
       auto mfc_cli = MakeClientForDeviceBinding(map, *mfc_b, sim_bus);
       auto io_cli = MakeClientForDeviceBinding(map, *io_b, sim_bus);
       out.gas_modbus = std::make_shared<Gen1GasModbusAdapter>(
-          std::move(mfc_cli), mfc_b->unit_id, std::move(io_cli), io_b->unit_id);
+          std::move(mfc_cli), mfc_b->unit_id, std::move(io_cli), io_b->unit_id,
+          io_b->flow_out_gas_factor);
     }
   } else if (domain_instance == "env/internal" || domain_instance == "env/external") {
     auto cli = MakeClientForDeviceBinding(map, devs.front(), std::move(sim_bus));

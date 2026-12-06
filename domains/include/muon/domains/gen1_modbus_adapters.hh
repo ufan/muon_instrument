@@ -40,6 +40,7 @@ class Gen1HvModbusAdapter {
   Gen1HvModbusAdapter(std::shared_ptr<hal::IModbusClient> client, std::uint8_t unit_id);
 
   bool PollInputs(HvPlantInputs& out, std::string& err);
+  bool PollInitialConfig(HvPlantOutputs& cfg_out, std::string& err);
   bool ApplyOutputs(const HvPlantOutputs& outputs, std::string& err);
 
   static void SeedSimInputRegisters(hal::SimModbusBus& bus,
@@ -61,7 +62,8 @@ class Gen1GasModbusAdapter {
   Gen1GasModbusAdapter(std::shared_ptr<hal::IModbusClient> mfc_client,
                        std::uint8_t mfc_unit_id,
                        std::shared_ptr<hal::IModbusClient> usrio_client,
-                       std::uint8_t usrio_unit_id);
+                       std::uint8_t usrio_unit_id,
+                       double flow_out_gas_factor = 1.0);
 
   bool PollInputs(GasPlantInputs& out, std::string& err);
   bool ApplyOutputs(const GasPlantOutputs& outputs, std::string& err);
@@ -83,6 +85,7 @@ class Gen1GasModbusAdapter {
   std::uint8_t mfc_unit_id_;
   std::shared_ptr<hal::IModbusClient> usrio_client_;
   std::uint8_t usrio_unit_id_;
+  double flow_out_gas_factor_{1.0};
   bool have_prev_outputs_{false};
   GasPlantOutputs prev_outputs_{};
 };

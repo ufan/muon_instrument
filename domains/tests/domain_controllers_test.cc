@@ -76,7 +76,7 @@ RawHttpResponse DoLocalHttp(std::uint16_t port,
 // Covers requirement: instrument:FR-DOM-001 (LvController protected rails ipc & comms)
 void TestFrDom001LvProtectedRails() {
   muon::domains::LvController lv;
-  assert(lv.rails().size() == 9U);
+  assert(lv.rails().size() == 10U);
   assert(lv.FindRail("ipc")->protected_on);
   assert(lv.FindRail("comms")->protected_on);
   assert(lv.FindRail("ipc")->enabled);
@@ -107,7 +107,7 @@ void TestFrDom001LvProtectedRails() {
 
   const Json j = Json::parse(lv.ToContractJsonString());
   assert(j["identity"]["domain"] == "lv");
-  assert(j["rails"].size() == 9U);
+  assert(j["rails"].size() == 10U);
 }
 
 // Covers requirement: instrument:FR-DOM-002 (HvController ramp, trip, safe_standby vs abort)
@@ -612,18 +612,108 @@ void TestFrDom007LibhvServerAndModbusE2e() {
         lease_a);
     assert(bad_type.status == 400);
 
-    // TryDecodeFloatAbcd rejects NaN/Inf; HV read-modify-write preserves unknown vendor regs.
+    // TryDecodeFloatAbcd rejects NaN/Inf; HV read-modify-write preserves polarity, ramp time,
+    // unknown vendor regs, uses mode-4 current limit, and clears HW switch bit on emergency cut.
     float f_nan = 0.0F;
     assert(!muon::domains::TryDecodeFloatAbcd(0x7FC0U, 0x0000U, f_nan));
     assert(!muon::domains::TryDecodeFloatAbcd(0x7F80U, 0x0000U, f_nan));
-    sim_bus->SetHoldingRegister(8U, 44U, 0x1234U);  // unknown vendor reg offset 4 of ch0 (base 40)
+    sim_bus->SetHoldingRegisters(
+        8U, 40U, {257U, 1U, 8800U, 500U, 20U, 300U, 10U, 0U, 0U, 20000U, 4U, 0U, 30000U, 0x1234U});
     muon::domains::Gen1HvModbusAdapter hv_rmw_ad(
         std::shared_ptr<muon::hal::IModbusClient>(muon::hal::MakeModbusClient(mux_uri, 500)), 8U);
-    muon::domains::HvPlantOutputs hv_out{};
-    hv_out.power_enable[0] = true;
+    muon::domains::HvPlantOutputs adopted_hv{};
+    assert(hv_rmw_ad.PollInitialConfig(adopted_hv, err));
+    assert(adopted_hv.power_enable[0] == true);
+    assert(std::abs(adopted_hv.setpoint_v[0] - 880.0) < 1e-6);
+    assert(std::abs(adopted_hv.ramp_up_v_per_s[0] - 25.0) < 1e-6);
+    assert(std::abs(adopted_hv.current_limit_na[0] - 3000.0) < 1e-6);
+
+    muon::domains::HvPlantOutputs hv_out = adopted_hv;
     hv_out.setpoint_v[0] = 850.0;
+    hv_out.current_limit_na[0] = 10000.0;  // 100000 (0.1 nA) > 65535 -> tests 32-bit split!
     assert(hv_rmw_ad.ApplyOutputs(hv_out, err));
-    assert(sim_bus->GetHoldingRegister(8U, 44U) == 0x1234U);
+    assert(sim_bus->GetHoldingRegister(8U, 40U) == 257U);     // preserved negative polarity + HW ON
+    assert(sim_bus->GetHoldingRegister(8U, 44U) == 20U);      // preserved up_t = 2.0s
+    assert(sim_bus->GetHoldingRegister(8U, 49U) == 20000U);   // preserved voltage limit
+    assert(sim_bus->GetHoldingRegister(8U, 50U) == 4U);       // mode 4 = HW cut on overcurrent
+    assert(sim_bus->GetHoldingRegister(8U, 51U) == 1U);       // 100000 >> 16
+    assert(sim_bus->GetHoldingRegister(8U, 52U) == 34464U);   // 100000 & 0xFFFF
+    assert(sim_bus->GetHoldingRegister(8U, 53U) == 0x1234U);  // preserved unknown reg 13
+
+    hv_out.emergency_zero_cut = true;
+    hv_out.power_enable[0] = false;
+    hv_out.setpoint_v[0] = 0.0;
+    assert(hv_rmw_ad.ApplyOutputs(hv_out, err));
+    assert(sim_bus->GetHoldingRegister(8U, 40U) == 256U);  // HW switch cleared, polarity kept!
+    assert(sim_bus->GetHoldingRegister(8U, 41U) == 0U);    // SW switch cleared!
+
+    // Read-only commissioning mode polls telemetry, adopts hardware state, never writes outputs,
+    // and rejects mutating commands with HTTP 409 READ_ONLY_MODE.
+    {
+      sim_bus->SetHoldingRegisters(
+          8U, 40U, {1U, 1U, 8800U, 500U, 20U, 300U, 10U, 0U, 0U, 20000U, 4U, 0U, 30000U, 0U});
+      muon::domains::DomainAdaptersBinding ro_bind{};
+      ro_bind.hv_modbus = std::make_shared<muon::domains::Gen1HvModbusAdapter>(
+          std::shared_ptr<muon::hal::IModbusClient>(muon::hal::MakeModbusClient(mux_uri, 500)), 8U);
+      muon::domains::DomainServerConfig ro_cfg{};
+      ro_cfg.domain_instance = "hv";
+      ro_cfg.read_only = true;
+      auto ro_srv = muon::domains::MakeLibhvDomainServer(ro_cfg, ro_bind);
+      assert(ro_srv->Start(err));
+      assert(ro_srv->TickOnce(0.1, err));
+      const auto ro_st = DoLocalHttp(ro_srv->bound_port(), "GET", "/api/v1/domain/status");
+      assert(ro_st.status == 200);
+      const Json ro_j = Json::parse(ro_st.body);
+      assert(std::abs(ro_j["channels"][0]["setpoint_v"].get<double>() - 880.0) < 0.1);
+      // Real Gen-1 HV analog readback offset (~2.1 V at 880 V plateau) must settle as "on".
+      muon::domains::HvController hv_plateau;
+      muon::domains::HvPlantOutputs plateau_cfg{};
+      plateau_cfg.power_enable = {true, true, true, true};
+      plateau_cfg.setpoint_v = {880.0, 890.0, 880.0, 985.0};
+      hv_plateau.AdoptHardwareConfig(plateau_cfg);
+      muon::domains::HvPlantInputs plateau_in{};
+      plateau_in.use_measured_voltage = true;
+      plateau_in.use_measured_current = true;
+      plateau_in.voltage_v = {879.0, 888.9, 877.9, 984.0};
+      plateau_in.current_na = {5.9, -2.3, 2.4, -3.1};
+      (void)hv_plateau.Step(0.5, &plateau_in);
+      for (const auto& ch : hv_plateau.channels()) {
+        assert(ch.state == "on");
+      }
+      assert(hv_plateau.state_summary() == "on");
+      const auto ro_cmd = DoLocalHttp(ro_srv->bound_port(), "POST", "/api/v1/domain/abort", "{}");
+      assert(ro_cmd.status == 409);
+      assert(Json::parse(ro_cmd.body)["error_code"] == "READ_ONLY_MODE");
+      assert(sim_bus->GetHoldingRegister(8U, 42U) == 8800U);  // hardware untouched!
+      ro_srv->Stop();
+    }
+
+    // Gas adapter flags < 3.5 mA pressure loop fault as degraded without dropping live flow,
+    // and applies Ar/CO2 flow_out_gas_factor = 0.63.
+    {
+      muon::domains::Gen1GasModbusAdapter::SeedSimRegisters(
+          *sim_bus, 4U, *sim_bus, 10U, 15.0, 15.0, 9.45, 1000.0, 0.0, true, true);
+      // Force AI2 = 0.0 uA (disconnected pressure loop, matching live shentie-device-3)
+      sim_bus->SetInputRegisters(10U, 2U, {0U, 0U});
+      muon::domains::Gen1GasModbusAdapter gas_ad(
+          std::shared_ptr<muon::hal::IModbusClient>(muon::hal::MakeModbusClient(mux_uri, 500)), 4U,
+          std::shared_ptr<muon::hal::IModbusClient>(muon::hal::MakeModbusClient(mux_uri, 500)), 10U,
+          0.63);
+      muon::domains::GasPlantInputs gpin{};
+      assert(gas_ad.PollInputs(gpin, err));
+      assert(gpin.pressure_sensor_fault == true);
+      assert(gpin.has_actuator_feedback == true);
+      assert(gpin.hw_mfc_open == true);
+      assert(gpin.hw_outlet_valve_open == true);
+      assert(std::abs(gpin.flow_in_sccm - 15.0) < 0.05);
+      assert(std::abs(gpin.flow_out_sccm - 15.0) < 0.1);  // 9.45 / 0.63 = 15.0 sccm
+      muon::domains::GasController gctrl;
+      gctrl.AdoptHardwareState(gpin);
+      (void)gctrl.Step(0.1, &gpin);
+      assert(gctrl.mode() == "continuous");
+      assert(gctrl.health() == muon::domains::DomainHealth::kDegraded);
+      assert(!gctrl.alarms().empty() && gctrl.alarms()[0].code == "GAS_PRESSURE_SENSOR_FAULT");
+    }
 
     // Live HV local env interlock via direct hv_local_env_modbus adapter (Claude P0-2).
     {

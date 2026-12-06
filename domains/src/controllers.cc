@@ -72,14 +72,24 @@ LvController::LvController(std::string instance_id, std::string target_id) {
       {"ipc", "Host Industrial PC", true, true, 12.0, 1.2, 12.0, 1.2},
       {"comms", "Switch & RS-485 Gateways", true, true, 12.0, 0.4, 12.0, 0.4},
       {"sensors", "Environmental & Attitude Sensors", false, true, 12.0, 0.15, 12.0, 0.15},
-      {"hv_supply", "High-Voltage Module Supply", false, false, 24.0, 0.25, 0.0, 0.0},
-      {"daq", "DAQ Readout Master", false, false, 12.0, 0.8, 0.0, 0.0},
-      {"fec_top", "Top Micromegas FEC", false, false, 12.0, 0.9, 0.0, 0.0},
+      {"hv_supply", "High-Voltage Module Supply", false, false, 12.0, 0.8, 0.0, 0.0},
+      {"daq", "DAQ Readout Master", false, false, 12.0, 1.0, 0.0, 0.0},
+      {"fec_top", "Top Micromegas FEC", false, false, 12.0, 1.1, 0.0, 0.0},
       {"fec_mid", "Middle Micromegas FEC", false, false, 12.0, 0.9, 0.0, 0.0},
       {"fec_bot", "Bottom Micromegas FEC", false, false, 12.0, 0.9, 0.0, 0.0},
-      {"aux", "Auxiliary Payload Rail", false, false, 48.0, 0.2, 0.0, 0.0},
+      {"aux", "Battery / Auxiliary Rail", false, false, 12.0, 0.3, 0.0, 0.0},
+      {"ext", "Expansion Payload Rail", false, false, 12.0, 1.4, 0.0, 0.0},
   };
   observed_at_ = MakeCurrentHostTimestamp();
+}
+
+void LvController::AdoptHardwareState(const LvPlantInputs& plant_in) {
+  if (!plant_in.has_measurements) return;
+  for (std::size_t i = 0; i < rails_.size() && i < kRailCount; ++i) {
+    rails_[i].enabled = rails_[i].protected_on ? true : plant_in.enabled[i];
+    rails_[i].voltage_v = plant_in.voltage_v[i];
+    rails_[i].current_a = plant_in.current_a[i];
+  }
 }
 
 bool LvController::SetRail(std::string_view rail_id,
@@ -343,6 +353,29 @@ void HvController::SetLocalEnvLimits(double overtemp_c,
   local_min_dewpoint_margin_c_ = min_dewpoint_margin_c;
 }
 
+void HvController::AdoptHardwareConfig(const HvPlantOutputs& hw_cfg) {
+  for (std::size_t i = 0; i < channels_.size() && i < kChannelCount; ++i) {
+    auto& ch = channels_[i];
+    if (std::isfinite(hw_cfg.setpoint_v[i]) && hw_cfg.setpoint_v[i] >= 0.0 &&
+        hw_cfg.setpoint_v[i] <= 2500.0) {
+      ch.setpoint_v = hw_cfg.power_enable[i] ? hw_cfg.setpoint_v[i] : 0.0;
+    }
+    if (std::isfinite(hw_cfg.ramp_up_v_per_s[i]) && hw_cfg.ramp_up_v_per_s[i] >= 0.1 &&
+        hw_cfg.ramp_up_v_per_s[i] <= 500.0) {
+      ch.ramp_up_v_per_s = hw_cfg.ramp_up_v_per_s[i];
+    }
+    if (std::isfinite(hw_cfg.ramp_down_v_per_s[i]) && hw_cfg.ramp_down_v_per_s[i] >= 0.1 &&
+        hw_cfg.ramp_down_v_per_s[i] <= 1000.0) {
+      ch.ramp_down_v_per_s = hw_cfg.ramp_down_v_per_s[i];
+    }
+    if (std::isfinite(hw_cfg.current_limit_na[i]) && hw_cfg.current_limit_na[i] >= 0.0) {
+      ch.current_limit_na = hw_cfg.current_limit_na[i];
+    }
+    ch.current_limit_enabled = hw_cfg.current_limit_enabled[i];
+    RecomputeHealthAndState(i);
+  }
+}
+
 void HvController::SafeStandby() {
   emergency_cut_latched_ = false;
   for (std::size_t i = 0; i < channels_.size(); ++i) {
@@ -372,12 +405,15 @@ void HvController::RecomputeHealthAndState(std::size_t idx) {
     ch.state = "tripped";
     return;
   }
-  constexpr double kEpsV = 0.05;
-  if (ch.setpoint_v <= kEpsV && ch.voltage_v <= kEpsV) {
+  constexpr double kZeroEpsV = 0.05;
+  // Real Gen-1 HV modules exhibit ~1-2 V analog readback offset at 880-985 V plateau (~0.25%);
+  // use a proportional settling tolerance (0.5% of setpoint, capped at 5.0 V, min 0.05 V).
+  const double settle_tol_v = std::max(kZeroEpsV, std::min(5.0, ch.setpoint_v * 0.005));
+  if (ch.setpoint_v <= kZeroEpsV && ch.voltage_v <= kZeroEpsV) {
     ch.state = "off";
-  } else if (ch.voltage_v + kEpsV < ch.setpoint_v) {
+  } else if (ch.voltage_v + settle_tol_v < ch.setpoint_v) {
     ch.state = "ramping_up";
-  } else if (ch.voltage_v > ch.setpoint_v + kEpsV) {
+  } else if (ch.voltage_v > ch.setpoint_v + settle_tol_v) {
     ch.state = "ramping_down";
   } else {
     ch.state = "on";
@@ -708,6 +744,21 @@ void GasController::Abort() {
   EvaluatePressureProtection();
 }
 
+void GasController::AdoptHardwareState(const GasPlantInputs& plant_in) {
+  if (!plant_in.has_actuator_feedback) return;
+  if (std::isfinite(plant_in.hw_flow_set_sccm) && plant_in.hw_flow_set_sccm >= 0.0) {
+    flow_set_sccm_ = plant_in.hw_flow_set_sccm;
+  }
+  cmd_mfc_open_ = plant_in.hw_mfc_open;
+  cmd_outlet_valve_open_ = plant_in.hw_outlet_valve_open;
+  mfc_open_ = plant_in.hw_mfc_open;
+  outlet_valve_open_ = plant_in.hw_outlet_valve_open;
+  desired_flow_on_ = (plant_in.hw_mfc_open || plant_in.hw_outlet_valve_open);
+  mode_ = desired_flow_on_ ? "continuous" : "closed";
+  open_lead_remaining_s_ = 0.0;
+  close_lag_remaining_s_ = 0.0;
+}
+
 void GasController::EvaluatePressureProtection() {
   alarms_.clear();
   mfc_open_ = cmd_mfc_open_;
@@ -755,6 +806,20 @@ void GasController::EvaluatePressureProtection() {
   } else {
     pressure_protection_state_ = "normal";
     health_ = DomainHealth::kOk;
+  }
+  if (pressure_sensor_fault_) {
+    if (health_ == DomainHealth::kOk) {
+      health_ = DomainHealth::kDegraded;
+    }
+    alarms_.push_back(AlarmRecord{
+        "gas-pressure-sensor-loop",
+        DomainHealth::kDegraded,
+        "GAS_PRESSURE_SENSOR_FAULT",
+        "Gas box pressure 4-20 mA sensor loop open or unpowered (< 3.5 mA)",
+        observed_at_,
+        false,
+        false,
+    });
   }
 }
 
@@ -805,6 +870,9 @@ GasPlantOutputs GasController::Step(double dt_s, const GasPlantInputs* plant_in)
 
   if (plant_in != nullptr && plant_in->has_measurements) {
     box_pressure_kpa_ = plant_in->box_pressure_kpa;
+    pressure_sensor_fault_ = plant_in->pressure_sensor_fault;
+  } else {
+    pressure_sensor_fault_ = false;
   }
 
   EvaluatePressureProtection();

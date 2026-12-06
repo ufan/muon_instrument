@@ -37,6 +37,9 @@ struct DomainServerConfig {
   // Optional env/internal domain service URL for HV autonomous local environmental interlock
   // when HV does not have a direct local env Modbus binding (Claude P0-2).
   std::string local_env_url{};
+  // Observe-only / shadow commissioning mode: polls hardware telemetry but NEVER writes
+  // Modbus actuator outputs and rejects mutating actuator commands with HTTP 409.
+  bool read_only{false};
 };
 
 struct DomainAdaptersBinding {

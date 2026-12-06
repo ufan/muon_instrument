@@ -114,6 +114,10 @@ bool Gen1LvModbusAdapter::PollInputs(LvPlantInputs& out, std::string& err) {
   }
   out.enabled[0] = true;  // ipc protected_on
   out.enabled[1] = true;  // comms protected_on
+  if (!have_prev_outputs_) {
+    prev_outputs_.coil_enable = out.enabled;
+    have_prev_outputs_ = true;
+  }
   return true;
 }
 
@@ -176,6 +180,35 @@ bool Gen1HvModbusAdapter::PollInputs(HvPlantInputs& out, std::string& err) {
   return true;
 }
 
+bool Gen1HvModbusAdapter::PollInitialConfig(HvPlantOutputs& cfg_out, std::string& err) {
+  if (!EnsureClientConnected(client_.get(), err)) return false;
+
+  cfg_out = HvPlantOutputs{};
+  for (std::size_t ch = 0; ch < HvController::kChannelCount; ++ch) {
+    const auto base_addr = static_cast<std::uint16_t>(40U * (ch + 1U));
+    std::vector<std::uint16_t> hr;
+    if (!client_->ReadHoldingRegisters(unit_id_, base_addr, 14U, hr, err) || hr.size() < 13U) {
+      return false;
+    }
+    const bool hw_on = ((hr[0] & 1U) != 0U);
+    const bool sw_on = (hr[1] != 0U);
+    cfg_out.power_enable[ch] = (hw_on && sw_on);
+    cfg_out.setpoint_v[ch] = static_cast<double>(hr[2]) / 10.0;
+    const double up_t_s = (hr[4] >= 1U && hr[4] <= 600U) ? (static_cast<double>(hr[4]) / 10.0) : 1.0;
+    const double dn_t_s = (hr[6] >= 1U && hr[6] <= 600U) ? (static_cast<double>(hr[6]) / 10.0) : 1.0;
+    const double up_rate = (static_cast<double>(hr[3]) / 10.0) / up_t_s;
+    const double dn_rate = (static_cast<double>(hr[5]) / 10.0) / dn_t_s;
+    cfg_out.ramp_up_v_per_s[ch] = (up_rate >= 0.1) ? std::clamp(up_rate, 0.1, 500.0) : 20.0;
+    cfg_out.ramp_down_v_per_s[ch] = (dn_rate >= 0.1) ? std::clamp(dn_rate, 0.1, 1000.0) : 50.0;
+    cfg_out.current_limit_enabled[ch] = (hr[10] != 0U);
+    const double clim_na = static_cast<double>(CombineInt32Be(hr[11], hr[12])) / 10.0;
+    cfg_out.current_limit_na[ch] = (clim_na > 0.0) ? clim_na : 1000.0;
+  }
+  prev_outputs_ = cfg_out;
+  have_prev_outputs_ = true;
+  return true;
+}
+
 bool Gen1HvModbusAdapter::ApplyOutputs(const HvPlantOutputs& outputs, std::string& err) {
   if (!EnsureClientConnected(client_.get(), err)) return false;
 
@@ -192,21 +225,36 @@ bool Gen1HvModbusAdapter::ApplyOutputs(const HvPlantOutputs& outputs, std::strin
     if (!changed) continue;
 
     const auto base_addr = static_cast<std::uint16_t>(40U * (ch + 1U));
-    // Read-modify-write so unknown vendor limit/protection registers are never clobbered with 0.
+    // Read-modify-write so vendor polarity high-byte, ramp wait timers, and voltage limit regs
+    // are never clobbered (verified against live shentie-device-3 HV holding registers & Node-RED).
     std::vector<std::uint16_t> block;
     std::string rmw_err;
     if (!client_->ReadHoldingRegisters(unit_id_, base_addr, 14U, block, rmw_err) ||
         block.size() != 14U) {
       block.assign(14U, 0U);
     }
-    block[0] = 1U;
-    block[1] = outputs.power_enable[ch] ? 1U : 0U;
+    const auto polarity_hi = static_cast<std::uint16_t>(block[0] & 0xFF00U);
+    if (outputs.emergency_zero_cut) {
+      // Hardware emergency cut (Node-RED killVol: [0, 0], preserving negative polarity bit 8).
+      block[0] = polarity_hi;
+      block[1] = 0U;
+    } else {
+      block[0] = static_cast<std::uint16_t>(polarity_hi | 1U);
+      block[1] = outputs.power_enable[ch] ? 1U : 0U;
+    }
     block[2] = ClampU16(outputs.setpoint_v[ch] * 10.0);
-    block[3] = ClampU16(outputs.ramp_up_v_per_s[ch] * 10.0);
+    const double up_t_s =
+        (block[4] >= 1U && block[4] <= 600U) ? (static_cast<double>(block[4]) / 10.0) : 1.0;
+    const double dn_t_s =
+        (block[6] >= 1U && block[6] <= 600U) ? (static_cast<double>(block[6]) / 10.0) : 1.0;
+    block[3] = ClampU16(outputs.ramp_up_v_per_s[ch] * up_t_s * 10.0);
     block[5] = ClampU16((outputs.emergency_zero_cut ? 5000.0 : outputs.ramp_down_v_per_s[ch]) *
-                        10.0);
-    block[10] = outputs.current_limit_enabled[ch] ? 1U : 0U;
-    block[12] = ClampU16(outputs.current_limit_na[ch] * 10.0);
+                        dn_t_s * 10.0);
+    // Node-RED & live hardware use mode 4 (hardware direct cut to 0 on overcurrent trip).
+    block[10] = outputs.current_limit_enabled[ch] ? 4U : 0U;
+    SplitInt32Be(static_cast<std::int32_t>(
+                     std::llround(std::clamp(outputs.current_limit_na[ch], 0.0, 200000000.0) * 10.0)),
+                 block[11], block[12]);
 
     if (!client_->WriteMultipleRegisters(unit_id_, base_addr, block, err)) {
       return false;
@@ -243,11 +291,15 @@ void Gen1HvModbusAdapter::SeedSimInputRegisters(hal::SimModbusBus& bus,
 Gen1GasModbusAdapter::Gen1GasModbusAdapter(std::shared_ptr<hal::IModbusClient> mfc_client,
                                            std::uint8_t mfc_unit_id,
                                            std::shared_ptr<hal::IModbusClient> usrio_client,
-                                           std::uint8_t usrio_unit_id)
+                                           std::uint8_t usrio_unit_id,
+                                           double flow_out_gas_factor)
     : mfc_client_(std::move(mfc_client)),
       mfc_unit_id_(mfc_unit_id),
       usrio_client_(std::move(usrio_client)),
-      usrio_unit_id_(usrio_unit_id) {}
+      usrio_unit_id_(usrio_unit_id),
+      flow_out_gas_factor_((std::isfinite(flow_out_gas_factor) && flow_out_gas_factor > 0.0)
+                               ? flow_out_gas_factor
+                               : 1.0) {}
 
 bool Gen1GasModbusAdapter::PollInputs(GasPlantInputs& out, std::string& err) {
   if (!EnsureClientConnected(mfc_client_.get(), err)) return false;
@@ -261,6 +313,10 @@ bool Gen1GasModbusAdapter::PollInputs(GasPlantInputs& out, std::string& err) {
   if (!mfc_client_->ReadHoldingRegisters(mfc_unit_id_, 49U, 5U, mfc_ctrl, err)) {
     return false;
   }
+  std::vector<std::uint8_t> io_do;
+  if (!usrio_client_->ReadCoils(usrio_unit_id_, 0U, 4U, io_do, err)) {
+    return false;
+  }
   std::vector<std::uint16_t> io_ai;
   if (!usrio_client_->ReadInputRegisters(usrio_unit_id_, 0U, 4U, io_ai, err)) {
     return false;
@@ -271,6 +327,11 @@ bool Gen1GasModbusAdapter::PollInputs(GasPlantInputs& out, std::string& err) {
   out.flow_in_sccm = static_cast<double>(mfc_flow[0]) / 50.0;
   out.flow_sum_sccm =
       static_cast<double>(CombineInt32Be(mfc_ctrl[3], mfc_ctrl[2])) / 50.0;
+  out.has_actuator_feedback = true;
+  out.hw_flow_set_sccm = static_cast<double>(mfc_ctrl[0]) / 50.0;
+  // Gen-1 MFC register 0x35 (53 = mfc_ctrl[4]): 0 = OPEN, 1 = CLOSED!
+  out.hw_mfc_open = (mfc_ctrl[4] == 0U);
+  out.hw_outlet_valve_open = (io_do.size() > 1U && io_do[1] != 0U);
 
   float ai1_ua = 0.0F;
   float ai2_ua = 0.0F;
@@ -279,14 +340,20 @@ bool Gen1GasModbusAdapter::PollInputs(GasPlantInputs& out, std::string& err) {
     err = "non-finite IEEE-754 float in USR-IO analog input registers";
     return false;
   }
-  if (ai2_ua < 3500.0F) {
-    err = "gas pressure 4-20mA sensor loop fault (current < 3.5 mA)";
-    return false;
-  }
-  out.flow_out_sccm =
+  // Flag 4-20 mA pressure loop fault (< 3.5 mA) without discarding live MFC flow telemetry.
+  out.pressure_sensor_fault = (ai2_ua < 3500.0F);
+  const double raw_flow_out =
       (ai1_ua >= 3130.0F) ? ((static_cast<double>(ai1_ua) / 1000.0 - 3.125) * 8.0) : 0.0;
+  out.flow_out_sccm = raw_flow_out / flow_out_gas_factor_;
   out.box_pressure_kpa =
       (ai2_ua >= 4000.0F) ? ((static_cast<double>(ai2_ua) / 1000.0 - 4.0) * 0.625) : 0.0;
+
+  if (!have_prev_outputs_) {
+    prev_outputs_.flow_set_sccm = out.hw_flow_set_sccm;
+    prev_outputs_.mfc_open = out.hw_mfc_open;
+    prev_outputs_.outlet_valve_open = out.hw_outlet_valve_open;
+    have_prev_outputs_ = true;
+  }
   return true;
 }
 

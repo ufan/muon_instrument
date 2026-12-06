@@ -15,7 +15,7 @@
 namespace muon::domains {
 
 // ============================================================================
-// 1. LV Controller (9 named rails; protected_on = true on ipc & comms)
+// 1. LV Controller (10 named 12V rails; protected_on = true on ipc & comms)
 // ============================================================================
 
 struct LvRailState {
@@ -32,21 +32,23 @@ struct LvRailState {
 struct LvPlantInputs {
   std::uint64_t observed_utc_ns{0};
   bool has_measurements{false};
-  std::array<bool, 9> enabled{};
-  std::array<double, 9> voltage_v{};
-  std::array<double, 9> current_a{};
+  std::array<bool, 10> enabled{};
+  std::array<double, 10> voltage_v{};
+  std::array<double, 10> current_a{};
 };
 
 struct LvPlantOutputs {
-  std::array<bool, 9> coil_enable{};
+  std::array<bool, 10> coil_enable{};
 };
 
 class LvController {
  public:
-  static constexpr std::size_t kRailCount = 9U;
+  static constexpr std::size_t kRailCount = 10U;
 
   explicit LvController(std::string instance_id = "lv",
                         std::string target_id = "shentie-device-3");
+
+  void AdoptHardwareState(const LvPlantInputs& plant_in);
 
   bool SetRail(std::string_view rail_id,
                bool enabled,
@@ -150,6 +152,9 @@ class HvController {
                          double max_rh,
                          double min_dewpoint_margin_c) noexcept;
 
+  // Bumpless startup adoption from live hardware holding registers.
+  void AdoptHardwareConfig(const HvPlantOutputs& hw_cfg);
+
   HvPlantOutputs Step(double dt_s, const HvPlantInputs* plant_in = nullptr);
   [[nodiscard]] HvPlantOutputs CurrentPlantOutputs() const noexcept;
 
@@ -195,6 +200,11 @@ struct GasPlantInputs {
   double flow_out_sccm{0.0};
   double flow_sum_sccm{-1.0};  // < 0 means controller integrates simulated flow_sum_sccm
   double box_pressure_kpa{0.0};
+  bool pressure_sensor_fault{false};
+  bool has_actuator_feedback{false};
+  bool hw_mfc_open{false};
+  bool hw_outlet_valve_open{false};
+  double hw_flow_set_sccm{0.0};
 };
 
 struct GasPlantOutputs {
@@ -220,6 +230,7 @@ class GasController {
 
   void SafeStandby();
   void Abort();
+  void AdoptHardwareState(const GasPlantInputs& plant_in);
 
   GasPlantOutputs Step(double dt_s, const GasPlantInputs* plant_in = nullptr);
 
@@ -271,6 +282,7 @@ class GasController {
   double cycle_remaining_s_{0.0};
 
   std::string pressure_protection_state_{"normal"};
+  bool pressure_sensor_fault_{false};
   HostTimestamp observed_at_;
   DomainHealth health_{DomainHealth::kOk};
   std::vector<AlarmRecord> alarms_;
