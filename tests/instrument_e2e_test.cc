@@ -4,9 +4,16 @@
 #include "muon/instrument/instrument_coordinator.hh"
 #include "muon/instrument/instrument_server.hh"
 #include "muon/v1/common.pb.h"
-#include "muon/v1/domains.pb.h"
+#include "muon/v1/daq.pb.h"
+#include "muon/v1/env.pb.h"
+#include "muon/v1/gas.pb.h"
+#include "muon/v1/hv.pb.h"
 #include "muon/v1/instrument.pb.h"
+#include "muon/v1/lv.pb.h"
+#include "muon/v1/pose.pb.h"
+#include "muon/v1/regime.pb.h"
 #include "muon/v1/telemetry.pb.h"
+#include "muon/v1/vibration.pb.h"
 
 #include <signal.h>
 #include <sys/stat.h>
@@ -1183,16 +1190,17 @@ void RunLiveWorkspaceProcessE2E() {
   const auto locked_probe = daq_client_probe->Stop("");
   EXPECT_TRUE(locked_probe.lease_locked);
 
-  // Switch to manual mode via Backbone station/SetMode -> releases lease!
+  // Switch to manual mode via Backbone station/AcquireLease (with 1s TTL auto-revert) -> releases lease!
   {
     muon::bb::RpcClient inst_rpc(bb_ctx, inst_rpc_ep);
-    muon::v1::CommandRequest mcmd;
-    mcmd.set_command("SetMode");
-    mcmd.set_json_params(R"({"mode":"manual","reason":"live_e2e_handoff","auto_revert_seconds":1})");
+    muon::v1::AcquireLeaseRequest mcmd;
+    mcmd.set_holder("live_e2e_handoff");
+    mcmd.set_ttl_seconds(1U);
+    mcmd.set_manual_override(true);
     muon::bb::RpcCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(3000);
-    const auto mres = inst_rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
-        "station", "SetMode", mcmd, ropts);
+    const auto mres = inst_rpc.call<muon::v1::AcquireLeaseRequest, muon::v1::CommandResponse>(
+        "station", "AcquireLease", mcmd, ropts);
     EXPECT_TRUE(mres.status.ok && mres.reply.accepted());
     EXPECT_TRUE(!coord.SnapshotStatus().lease_held);
   }
@@ -1412,9 +1420,9 @@ void RunBackboneInstrumentServerTest() {
   muon::bb::RpcCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(1500);
   {
-    muon::v1::CommandRequest qreq;
-    qreq.set_command("GetStatus");
-    const auto res = rpc.call<muon::v1::CommandRequest, muon::v1::CoordinatorStatus>(
+    muon::v1::GetStatusRequest qreq;
+    qreq.set_request_id("e2e-get-status");
+    const auto res = rpc.call<muon::v1::GetStatusRequest, muon::v1::CoordinatorStatus>(
         "station", "GetStatus", qreq, ropts);
     EXPECT_TRUE(res.status.ok);
     EXPECT_TRUE(res.reply.identity().instance_id() == "inst-bb-01");

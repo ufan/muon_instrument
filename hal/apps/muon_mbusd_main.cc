@@ -1,5 +1,8 @@
 #include "muon/hal/device_map.hh"
 #include "muon/hal/mbusd_server.hh"
+#include "muon/instrument/cli_config_env.hh"
+
+#include <CLI/CLI.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -47,13 +50,6 @@ bool ParseListenAuthority(std::string spec,
   return true;
 }
 
-void PrintUsage(const char* argv0) {
-  std::cerr << "Usage:\n"
-            << "  " << argv0 << " --config <device_map.toml> --bus <bus_id>\n"
-            << "  " << argv0
-            << " --listen <host:port> --upstream <uri> [--delay-ms <n>] [--timeout-ms <n>]\n";
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -65,36 +61,41 @@ int main(int argc, char** argv) {
   int timeout_ms = -1;
   int max_consecutive_writes = 4;
 
-  for (int i = 1; i < argc; ++i) {
-    const std::string arg = argv[i];
-    if (arg == "--config" && i + 1 < argc) {
-      config_path = argv[++i];
-    } else if (arg == "--bus" && i + 1 < argc) {
-      bus_id = argv[++i];
-    } else if (arg == "--listen" && i + 1 < argc) {
-      listen_spec = argv[++i];
-    } else if (arg == "--upstream" && i + 1 < argc) {
-      upstream_uri = argv[++i];
-    } else if (arg == "--delay-ms" && i + 1 < argc) {
-      delay_ms = std::stoi(argv[++i]);
-    } else if (arg == "--timeout-ms" && i + 1 < argc) {
-      timeout_ms = std::stoi(argv[++i]);
-    } else if (arg == "--max-writes" && i + 1 < argc) {
-      max_consecutive_writes = std::stoi(argv[++i]);
-    } else if (arg == "--help" || arg == "-h") {
-      PrintUsage(argv[0]);
-      return 0;
-    } else {
-      std::cerr << "Unknown argument: " << arg << "\n";
-      PrintUsage(argv[0]);
-      return 2;
-    }
+  CLI::App app{"muon_mbusd - Modbus-TCP Multiplexer & Write-Preemption Proxy"};
+  muon::instrument::ConfigureCliConfigFile(
+      app, "--cli-config", "MUON_MBUSD_CLI_CONFIG",
+      "Read CLI options from INI/TOML config file", argc, argv);
+  app.add_option("--config", config_path, "Station device_map.toml configuration file")
+      ->envname("MUON_MBUSD_CONFIG");
+  app.add_option("--bus", bus_id, "Bus ID within device_map.toml (required with --config)")
+      ->envname("MUON_MBUSD_BUS");
+  app.add_option("--listen", listen_spec, "Listen <host:port> or tcp://<host:port>")
+      ->envname("MUON_MBUSD_LISTEN");
+  app.add_option("--upstream", upstream_uri, "Upstream Modbus URI (when not using --config)")
+      ->envname("MUON_MBUSD_UPSTREAM");
+  app.add_option("--delay-ms", delay_ms, "Minimum inter-command gap delay (ms)")
+      ->envname("MUON_MBUSD_DELAY_MS");
+  app.add_option("--timeout-ms", timeout_ms, "Modbus transaction timeout (ms)")
+      ->envname("MUON_MBUSD_TIMEOUT_MS");
+  app.add_option("--max-writes", max_consecutive_writes,
+                 "Max consecutive high-priority writes before yielding to reads")
+      ->envname("MUON_MBUSD_MAX_WRITES");
+
+  try {
+    app.parse(argc, argv);
+  } catch (const CLI::ParseError& e) {
+    const int exit_code = app.exit(e);
+    return (exit_code == 0) ? 0 : 2;
   }
 
   muon::hal::MbusdConfig mcfg{};
   mcfg.max_consecutive_writes = max_consecutive_writes;
 
   if (!config_path.empty()) {
+    if (!upstream_uri.empty()) {
+      std::cerr << "--upstream cannot be specified together with --config\n";
+      return 2;
+    }
     if (bus_id.empty()) {
       std::cerr << "--bus <bus_id> is required when --config is specified\n";
       return 2;
@@ -124,8 +125,9 @@ int main(int argc, char** argv) {
       return 1;
     }
   } else {
-    if (listen_spec.empty() || upstream_uri.empty()) {
-      PrintUsage(argv[0]);
+    if (!bus_id.empty() || listen_spec.empty() || upstream_uri.empty()) {
+      std::cerr << "Either (--config <toml> --bus <id>) or (--listen <ep> --upstream <uri>) "
+                   "must be specified\n";
       return 2;
     }
     std::string err;

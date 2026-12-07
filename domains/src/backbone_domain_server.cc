@@ -14,7 +14,12 @@
 #include <nlohmann/json.hpp>
 
 #include "muon/v1/common.pb.h"
-#include "muon/v1/domains.pb.h"
+#include "muon/v1/env.pb.h"
+#include "muon/v1/gas.pb.h"
+#include "muon/v1/hv.pb.h"
+#include "muon/v1/lv.pb.h"
+#include "muon/v1/pose.pb.h"
+#include "muon/v1/vibration.pb.h"
 
 namespace muon::domains {
 
@@ -135,6 +140,31 @@ muon::bb::RpcStatus MakeRpcError(int status,
       muon::bb::RpcStatus::Error(status, code, detail, title.empty() ? code : title);
   st.request_id = req_id;
   return st;
+}
+
+void FillProtoLease(const LeaseSnapshot& src, muon::v1::ControlLease* dst) {
+  if (!dst) return;
+  dst->set_holder(src.owner);
+  dst->set_token(src.lease_id);
+  const auto now_mono = std::chrono::steady_clock::now().time_since_epoch();
+  const std::uint64_t mono_ns = static_cast<std::uint64_t>(std::max<std::int64_t>(
+      0, std::chrono::duration_cast<std::chrono::nanoseconds>(now_mono).count()));
+  dst->set_acquired_mono_ns(src.active ? mono_ns : 0ULL);
+  if (src.active && src.remaining_seconds > 0.0) {
+    dst->set_expires_mono_ns(
+        mono_ns + static_cast<std::uint64_t>(src.remaining_seconds * 1e9));
+  } else {
+    dst->set_expires_mono_ns(0ULL);
+  }
+  dst->set_manual_override(false);
+}
+
+void FillProtoBypass(const MaintenanceBypassSnapshot& src, muon::v1::MaintenanceBypass* dst) {
+  if (!dst) return;
+  dst->set_active(src.active);
+  dst->set_reason(src.reason);
+  dst->set_issued_by(src.issued_by);
+  dst->set_remaining_seconds(src.remaining_seconds);
 }
 
 Json LeaseSnapshotToJson(const LeaseSnapshot& s) {
@@ -334,6 +364,10 @@ class BackboneDomainServer final : public IDomainServer {
         owned_host_->start_all();
       }
 
+      if (adapters_.trace_cursor) {
+        std::lock_guard<std::mutex> lk(mu_);
+        PrimeTraceSnapshotLocked();
+      }
       PublishCurrentState();
       running_.store(true, std::memory_order_release);
 
@@ -387,6 +421,15 @@ class BackboneDomainServer final : public IDomainServer {
     bool poll_ok = true;
     std::lock_guard<std::mutex> lk(mu_);
     const bool bypass_active = bypass_.IsActive();
+    const double step_dt_s =
+        (cfg_.advance_trace_cursor_on_tick && adapters_.trace_cursor)
+            ? (adapters_.trace_cursor->is_paused()
+                   ? 0.0
+                   : std::clamp(dt_s * adapters_.trace_cursor->speedup_factor(), 0.0, 30.0))
+            : dt_s;
+    if (cfg_.advance_trace_cursor_on_tick && adapters_.trace_cursor) {
+      (void)adapters_.trace_cursor->AdvanceFromMonotonic();
+    }
 
     if (lv_) {
       LvPlantInputs in{};
@@ -408,7 +451,7 @@ class BackboneDomainServer final : public IDomainServer {
           pin = &in;
         }
       }
-      const auto out = lv_->Step(dt_s, pin);
+      const auto out = lv_->Step(step_dt_s, pin);
       if (adapters_.lv_modbus && poll_ok && !cfg_.read_only) {
         std::string werr;
         if (!adapters_.lv_modbus->ApplyOutputs(out, werr)) {
@@ -464,7 +507,7 @@ class BackboneDomainServer final : public IDomainServer {
         }
       }
 
-      const auto out = hv_->Step(dt_s, pin);
+      const auto out = hv_->Step(step_dt_s, pin);
       if (adapters_.hv_modbus && poll_ok && !cfg_.read_only) {
         std::string werr;
         if (!adapters_.hv_modbus->ApplyOutputs(out, werr)) {
@@ -492,7 +535,7 @@ class BackboneDomainServer final : public IDomainServer {
           pin = &in;
         }
       }
-      const auto out = gas_->Step(dt_s, pin);
+      const auto out = gas_->Step(step_dt_s, pin);
       if (adapters_.gas_modbus && poll_ok && !cfg_.read_only) {
         std::string werr;
         if (!adapters_.gas_modbus->ApplyOutputs(out, werr)) {
@@ -516,7 +559,7 @@ class BackboneDomainServer final : public IDomainServer {
           pin = &in;
         }
       }
-      env_->Step(dt_s, pin);
+      env_->Step(step_dt_s, pin);
     } else if (vib_) {
       VibrationPlantInputs in{};
       const VibrationPlantInputs* pin = nullptr;
@@ -533,7 +576,7 @@ class BackboneDomainServer final : public IDomainServer {
           pin = &in;
         }
       }
-      vib_->Step(dt_s, pin);
+      vib_->Step(step_dt_s, pin);
     } else if (pose_) {
       PosePlantInputs in{};
       const PosePlantInputs* pin = nullptr;
@@ -550,7 +593,7 @@ class BackboneDomainServer final : public IDomainServer {
           pin = &in;
         }
       }
-      const auto out = pose_->Step(dt_s, pin, bypass_active);
+      const auto out = pose_->Step(step_dt_s, pin, bypass_active);
       if (adapters_.pose_modbus && out.trigger_hw_tare && !cfg_.read_only) {
         std::string werr;
         if (!adapters_.pose_modbus->ApplyOutputs(out, werr)) {
@@ -565,6 +608,32 @@ class BackboneDomainServer final : public IDomainServer {
   }
 
  private:
+  void PrimeTraceSnapshotLocked() {
+    hal::HistoricalStationFrame f{};
+    if (!NextTraceFrame(f)) {
+      return;
+    }
+    if (lv_) {
+      const auto in = MakeLvInputsFromTrace(f, *lv_);
+      (void)lv_->Step(0.0, &in);
+    } else if (hv_) {
+      const auto in = MakeHvInputsFromTrace(f);
+      (void)hv_->Step(0.0, &in);
+    } else if (gas_) {
+      const auto in = MakeGasInputsFromTrace(f);
+      (void)gas_->Step(0.0, &in);
+    } else if (env_) {
+      const auto in = MakeEnvInputsFromTrace(f, env_->zone());
+      env_->Step(0.0, &in);
+    } else if (vib_) {
+      const auto in = MakeVibrationInputsFromTrace(f, vib_->zone());
+      vib_->Step(0.0, &in);
+    } else if (pose_) {
+      const auto in = MakePoseInputsFromTrace(f);
+      (void)pose_->Step(0.0, &in, bypass_.IsActive());
+    }
+  }
+
   void StopLocked() {
     running_.store(false, std::memory_order_release);
     stop_bg_.store(true, std::memory_order_release);
@@ -599,11 +668,12 @@ class BackboneDomainServer final : public IDomainServer {
       local_env_rpc_client_ =
           std::make_unique<muon::bb::RpcClient>(*ctx_, cfg_.local_env_rpc_endpoint);
     }
-    muon::v1::CommandRequest req;
-    req.set_command("GetStatus");
+    muon::v1::GetStatusRequest req;
+    req.set_request_id("hv-local-env");
+    req.set_include_alarms(false);
     muon::bb::RpcCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(300);
-    const auto res = local_env_rpc_client_->call<muon::v1::CommandRequest, muon::v1::EnvStatus>(
+    const auto res = local_env_rpc_client_->call<muon::v1::GetStatusRequest, muon::v1::EnvStatus>(
         cfg_.local_env_rpc_service, "GetStatus", req, ropts);
     if (!res.status.ok) {
       return false;
@@ -671,6 +741,9 @@ class BackboneDomainServer final : public IDomainServer {
       pc->set_tripped(ch.tripped);
     }
     FillProtoAlarms(hv_->alarms(), out.mutable_alarms());
+    out.set_local_env_interlocked(hv_->local_env_interlocked());
+    FillProtoLease(lease_.GetSnapshot(), out.mutable_lease());
+    FillProtoBypass(bypass_.GetSnapshot(), out.mutable_maintenance_bypass());
     return out;
   }
 
@@ -707,6 +780,15 @@ class BackboneDomainServer final : public IDomainServer {
     out.set_dewpoint_c(env_->dewpoint_c());
     if (env_->pressure_kpa().has_value()) {
       out.set_pressure_kpa(*env_->pressure_kpa());
+    }
+    if (env_->hvac_running().has_value()) {
+      out.set_hvac_running(*env_->hvac_running());
+    }
+    if (env_->hvac_set_temp_c().has_value()) {
+      out.set_hvac_set_temp_c(*env_->hvac_set_temp_c());
+    }
+    if (env_->hvac_fault_code().has_value()) {
+      out.set_hvac_fault_code(*env_->hvac_fault_code());
     }
     FillProtoAlarms(env_->alarms(), out.mutable_alarms());
     return out;
@@ -1169,6 +1251,15 @@ class BackboneDomainServer final : public IDomainServer {
 
   void RegisterHandlers(muon::bb::ServiceEndpoint& ep) {
     std::vector<std::string> services{cfg_.domain_instance};
+    if (cfg_.domain_instance == "env/internal") {
+      services.emplace_back("env_internal");
+    } else if (cfg_.domain_instance == "env/external") {
+      services.emplace_back("env_external");
+    } else if (cfg_.domain_instance == "vibration/internal") {
+      services.emplace_back("vib_internal");
+    } else if (cfg_.domain_instance == "vibration/external") {
+      services.emplace_back("vib_external");
+    }
     if (cfg_.shared_rpc_endpoint == nullptr) {
       if (cfg_.domain_instance == "env/internal" || cfg_.domain_instance == "env/external") {
         services.emplace_back("env");
@@ -1190,22 +1281,92 @@ class BackboneDomainServer final : public IDomainServer {
             return HandleCommandRequest(rctx, req, rep);
           });
 
-      ep.register_handler<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+      ep.register_handler<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>(
           svc, "ManageLease",
-          [this](const muon::bb::RpcContext& rctx, const muon::v1::CommandRequest& req,
-                 muon::v1::CommandResponse& rep) {
-            muon::v1::CommandRequest wrapped = req;
-            if (wrapped.command().empty()) wrapped.set_command("manage_lease");
-            return HandleCommandRequest(rctx, wrapped, rep);
+          [this](const muon::bb::RpcContext& rctx, const muon::v1::ManageLeaseRequest& req,
+                 muon::v1::ManageLeaseResponse& rep) {
+            std::lock_guard<std::mutex> lk(mu_);
+            const double ttl = req.ttl_seconds() > 0U ? static_cast<double>(req.ttl_seconds())
+                                                      : 30.0;
+            const std::string owner = !req.holder().empty() ? req.holder()
+                                                            : std::string{"operator"};
+            LeaseResult res{};
+            switch (req.action()) {
+              case muon::v1::LEASE_ACTION_GET:
+              case muon::v1::LEASE_ACTION_UNSPECIFIED:
+                res.ok = true;
+                res.snapshot = lease_.GetSnapshot();
+                break;
+              case muon::v1::LEASE_ACTION_ACQUIRE:
+                res = lease_.Acquire(owner, ttl, req.token());
+                break;
+              case muon::v1::LEASE_ACTION_RENEW:
+                res = lease_.Renew(req.token(), ttl);
+                break;
+              case muon::v1::LEASE_ACTION_RELEASE:
+                res = lease_.Release(req.token());
+                break;
+              case muon::v1::LEASE_ACTION_FORCE_RECLAIM:
+                res = lease_.ForceReclaim(owner, ttl);
+                break;
+              default:
+                res.ok = false;
+                res.error_code = "INVALID_LEASE_ACTION";
+                res.message = "Unknown lease action";
+                res.snapshot = lease_.GetSnapshot();
+                break;
+            }
+            rep.set_ok(res.ok);
+            rep.set_error_code(res.error_code);
+            rep.set_message(res.message);
+            FillProtoLease(res.snapshot, rep.mutable_lease());
+            if (!res.ok) {
+              const int code = res.locked_by_other ? 423 : 400;
+              return MakeRpcError(code, res.error_code, res.message, "Control Lease Error",
+                                  rctx.request_id);
+            }
+            PublishCurrentStateLocked();
+            return muon::bb::RpcStatus::Ok();
           });
 
-      ep.register_handler<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+      ep.register_handler<muon::v1::SetBypassRequest, muon::v1::SetBypassResponse>(
           svc, "SetBypass",
-          [this](const muon::bb::RpcContext& rctx, const muon::v1::CommandRequest& req,
-                 muon::v1::CommandResponse& rep) {
-            muon::v1::CommandRequest wrapped = req;
-            wrapped.set_command("set_bypass");
-            return HandleCommandRequest(rctx, wrapped, rep);
+          [this](const muon::bb::RpcContext& rctx, const muon::v1::SetBypassRequest& req,
+                 muon::v1::SetBypassResponse& rep) {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (cfg_.read_only) {
+              rep.set_ok(false);
+              rep.set_error_code("READ_ONLY_MODE");
+              rep.set_message("Domain is in read-only mode");
+              FillProtoBypass(bypass_.GetSnapshot(), rep.mutable_bypass());
+              return MakeRpcError(409, "READ_ONLY_MODE", "Domain is in read-only mode",
+                                  "Read Only Mode", rctx.request_id);
+            }
+            const std::string actor = !req.issued_by().empty() ? req.issued_by()
+                                                               : std::string{"operator"};
+            const double ttl_s = static_cast<double>(req.ttl_seconds());
+            if (!req.enable() || ttl_s <= 0.0) {
+              bypass_.Clear();
+            } else {
+              const std::string reason = req.reason().empty() ? std::string{"maintenance"}
+                                                              : req.reason();
+              if (!bypass_.Activate(ttl_s, reason, actor)) {
+                rep.set_ok(false);
+                rep.set_error_code("INVALID_BYPASS_TTL");
+                rep.set_message("ttl_seconds must be in (0, 86400] with non-empty reason");
+                FillProtoBypass(bypass_.GetSnapshot(), rep.mutable_bypass());
+                return MakeRpcError(400, "INVALID_BYPASS_TTL", rep.message(),
+                                    "Invalid Bypass TTL", rctx.request_id);
+              }
+            }
+            if (pose_) {
+              pose_->RefreshBypassState(bypass_.IsActive());
+            }
+            PublishCurrentStateLocked();
+            rep.set_ok(true);
+            rep.set_message("maintenance_bypass updated");
+            FillProtoBypass(bypass_.GetSnapshot(), rep.mutable_bypass());
+            return muon::bb::RpcStatus::Ok();
           });
 
       ep.register_handler<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
@@ -1217,9 +1378,9 @@ class BackboneDomainServer final : public IDomainServer {
           });
 
       if (lv_) {
-        ep.register_handler<muon::v1::CommandRequest, muon::v1::LvStatus>(
+        ep.register_handler<muon::v1::GetStatusRequest, muon::v1::LvStatus>(
             svc, "GetStatus",
-            [this](const muon::bb::RpcContext&, const muon::v1::CommandRequest&,
+            [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
                    muon::v1::LvStatus& rep) {
               std::lock_guard<std::mutex> lk(mu_);
               rep = BuildLvStatusLocked();
@@ -1255,10 +1416,35 @@ class BackboneDomainServer final : public IDomainServer {
               PublishCurrentStateLocked();
               return muon::bb::RpcStatus::Ok();
             });
+        ep.register_handler<muon::v1::LvAllOffRequest, muon::v1::CommandResponse>(
+            svc, "AllOff",
+            [this](const muon::bb::RpcContext& rctx, const muon::v1::LvAllOffRequest& req,
+                   muon::v1::CommandResponse& rep) {
+              const std::string req_id = rctx.request_id;
+              const std::string tok = !req.lease_token().empty() ? req.lease_token()
+                                                                 : rctx.lease_token;
+              std::lock_guard<std::mutex> lk(mu_);
+              muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+              if (!AuthorizeMutationLocked(tok, false, req_id, err_st)) {
+                return err_st;
+              }
+              const std::string prev = lv_->state_summary();
+              lv_->SafeStandby();
+              rep.set_request_id(req_id);
+              rep.set_accepted(true);
+              rep.set_previous_state(prev);
+              rep.set_state(lv_->state_summary());
+              rep.set_health(ToProtoHealth(lv_->health()));
+              rep.set_action_summary("all_off");
+              rep.set_message(req.reason());
+              PushOutputsToHardwareLocked();
+              PublishCurrentStateLocked();
+              return muon::bb::RpcStatus::Ok();
+            });
       } else if (hv_) {
-        ep.register_handler<muon::v1::CommandRequest, muon::v1::HvStatus>(
+        ep.register_handler<muon::v1::GetStatusRequest, muon::v1::HvStatus>(
             svc, "GetStatus",
-            [this](const muon::bb::RpcContext&, const muon::v1::CommandRequest&,
+            [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
                    muon::v1::HvStatus& rep) {
               std::lock_guard<std::mutex> lk(mu_);
               rep = BuildHvStatusLocked();
@@ -1277,17 +1463,26 @@ class BackboneDomainServer final : public IDomainServer {
                 return err_st;
               }
               HvChannelConfigUpdate upd{};
-              if (!req.enable()) {
+              if (req.has_enable() && !req.enable()) {
                 upd.setpoint_v = 0.0;
-              } else if (req.setpoint_v() >= 0.0) {
+              } else if (req.has_setpoint_v()) {
                 upd.setpoint_v = req.setpoint_v();
               }
-              if (req.ramp_v_per_s() > 0.0) {
+              if (req.has_ramp_v_per_s()) {
                 upd.ramp_up_v_per_s = req.ramp_v_per_s();
                 upd.ramp_down_v_per_s = req.ramp_v_per_s();
               }
-              if (req.current_limit_na() > 0.0) {
+              if (req.has_ramp_up_v_per_s()) {
+                upd.ramp_up_v_per_s = req.ramp_up_v_per_s();
+              }
+              if (req.has_ramp_down_v_per_s()) {
+                upd.ramp_down_v_per_s = req.ramp_down_v_per_s();
+              }
+              if (req.has_current_limit_na()) {
                 upd.current_limit_na = req.current_limit_na();
+              }
+              if (req.has_current_limit_enabled()) {
+                upd.current_limit_enabled = req.current_limit_enabled();
               }
               const std::string prev = hv_->state_summary();
               std::string ec, em;
@@ -1312,10 +1507,70 @@ class BackboneDomainServer final : public IDomainServer {
               PublishCurrentStateLocked();
               return muon::bb::RpcStatus::Ok();
             });
+        ep.register_handler<muon::v1::HvRampAllOffRequest, muon::v1::CommandResponse>(
+            svc, "RampAllOff",
+            [this](const muon::bb::RpcContext& rctx, const muon::v1::HvRampAllOffRequest& req,
+                   muon::v1::CommandResponse& rep) {
+              const std::string req_id = rctx.request_id;
+              const std::string tok = !req.lease_token().empty() ? req.lease_token()
+                                                                 : rctx.lease_token;
+              std::lock_guard<std::mutex> lk(mu_);
+              muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+              if (!AuthorizeMutationLocked(tok, false, req_id, err_st)) {
+                return err_st;
+              }
+              const std::string prev = hv_->state_summary();
+              hv_->SafeStandby();
+              rep.set_request_id(req_id);
+              rep.set_accepted(true);
+              rep.set_previous_state(prev);
+              rep.set_state(hv_->state_summary());
+              rep.set_health(ToProtoHealth(hv_->health()));
+              rep.set_action_summary("ramp_all_off");
+              rep.set_message(req.reason());
+              PushOutputsToHardwareLocked();
+              PublishCurrentStateLocked();
+              return muon::bb::RpcStatus::Ok();
+            });
+        ep.register_handler<muon::v1::HvClearTripRequest, muon::v1::CommandResponse>(
+            svc, "ClearTrip",
+            [this](const muon::bb::RpcContext& rctx, const muon::v1::HvClearTripRequest& req,
+                   muon::v1::CommandResponse& rep) {
+              const std::string req_id = rctx.request_id;
+              const std::string tok = !req.lease_token().empty() ? req.lease_token()
+                                                                 : rctx.lease_token;
+              std::lock_guard<std::mutex> lk(mu_);
+              muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+              if (!AuthorizeMutationLocked(tok, false, req_id, err_st)) {
+                return err_st;
+              }
+              const std::string prev = hv_->state_summary();
+              std::string ec, em;
+              const std::string ch = req.channel_id().empty() ? std::string{"all"}
+                                                              : req.channel_id();
+              const bool ok = hv_->ClearTrip(ch, ec, em);
+              rep.set_request_id(req_id);
+              rep.set_accepted(ok);
+              rep.set_previous_state(prev);
+              rep.set_state(hv_->state_summary());
+              rep.set_health(ToProtoHealth(hv_->health()));
+              rep.set_action_summary("clear_trip:" + ch);
+              rep.set_error_code(ec);
+              rep.set_message(em);
+              if (!ok) {
+                const int st_code =
+                    (ec == "HV_LOCAL_ENV_HAZARD_ACTIVE" || ec == "HV_LOCAL_ENV_INTERLOCKED") ? 409
+                                                                                             : 400;
+                return MakeRpcError(st_code, ec, em, ec, req_id);
+              }
+              PushOutputsToHardwareLocked();
+              PublishCurrentStateLocked();
+              return muon::bb::RpcStatus::Ok();
+            });
       } else if (gas_) {
-        ep.register_handler<muon::v1::CommandRequest, muon::v1::GasStatus>(
+        ep.register_handler<muon::v1::GetStatusRequest, muon::v1::GasStatus>(
             svc, "GetStatus",
-            [this](const muon::bb::RpcContext&, const muon::v1::CommandRequest&,
+            [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
                    muon::v1::GasStatus& rep) {
               std::lock_guard<std::mutex> lk(mu_);
               rep = BuildGasStatusLocked();
@@ -1335,18 +1590,28 @@ class BackboneDomainServer final : public IDomainServer {
           const std::string prev = gas_->state_summary();
           std::string ec, em;
           bool ok = true;
-          const std::string mstr = GasModeFromProto(req.mode());
-          if (!mstr.empty()) {
-            std::optional<double> on_m =
-                req.cycle_on_minutes() > 0.0 ? std::optional<double>(req.cycle_on_minutes())
-                                             : std::nullopt;
-            std::optional<double> off_m =
-                req.cycle_off_minutes() > 0.0 ? std::optional<double>(req.cycle_off_minutes())
-                                              : std::nullopt;
-            ok = gas_->SetMode(mstr, on_m, off_m, ec, em);
+          std::string mstr;
+          if (req.has_purge() && req.purge()) {
+            mstr = "purge";
+          } else if (req.has_mode()) {
+            mstr = GasModeFromProto(req.mode());
+            if (mstr.empty()) {
+              ec = "INVALID_GAS_MODE";
+              em = "mode must be continuous, auto_cycle, closed, or purge";
+              ok = false;
+            }
           }
-          if (ok && (req.flow_set_sccm() > 0.0 ||
-                     (mstr.empty() && req.flow_set_sccm() == 0.0))) {
+          std::optional<double> on_m =
+              req.has_cycle_on_minutes() ? std::optional<double>(req.cycle_on_minutes())
+                                         : std::nullopt;
+          std::optional<double> off_m =
+              req.has_cycle_off_minutes() ? std::optional<double>(req.cycle_off_minutes())
+                                          : std::nullopt;
+          if (ok && (!mstr.empty() || on_m.has_value() || off_m.has_value())) {
+            const std::string target_mode = !mstr.empty() ? mstr : gas_->mode();
+            ok = gas_->SetMode(target_mode, on_m, off_m, ec, em);
+          }
+          if (ok && req.has_flow_set_sccm()) {
             ok = gas_->SetFlow(req.flow_set_sccm(), ec, em);
           }
           rep.set_request_id(req_id);
@@ -1368,54 +1633,160 @@ class BackboneDomainServer final : public IDomainServer {
             svc, "Command", handle_gas_cmd);
         ep.register_handler<muon::v1::GasCommandRequest, muon::v1::CommandResponse>(
             svc, "SetMode", handle_gas_cmd);
-        ep.register_handler<muon::v1::CommandRequest, muon::v1::CommandResponse>(
-            svc, "Manage",
-            [this](const muon::bb::RpcContext& rctx, const muon::v1::CommandRequest& req,
+        ep.register_handler<muon::v1::GasCommandRequest, muon::v1::CommandResponse>(
+            svc, "ConfigureDuty", handle_gas_cmd);
+        ep.register_handler<muon::v1::GasSetFlowRequest, muon::v1::CommandResponse>(
+            svc, "SetFlow",
+            [this](const muon::bb::RpcContext& rctx, const muon::v1::GasSetFlowRequest& req,
                    muon::v1::CommandResponse& rep) {
-              return HandleCommandRequest(rctx, req, rep);
+              const std::string req_id = rctx.request_id;
+              const std::string tok = !req.lease_token().empty() ? req.lease_token()
+                                                                 : rctx.lease_token;
+              std::lock_guard<std::mutex> lk(mu_);
+              muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+              if (!AuthorizeMutationLocked(tok, false, req_id, err_st)) {
+                return err_st;
+              }
+              const std::string prev = gas_->state_summary();
+              std::string ec, em;
+              bool ok = true;
+              if (req.has_purge() && req.purge()) {
+                ok = gas_->SetMode("purge", std::nullopt, std::nullopt, ec, em);
+              }
+              if (ok) {
+                ok = gas_->SetFlow(req.flow_set_sccm(), ec, em);
+              }
+              rep.set_request_id(req_id);
+              rep.set_accepted(ok);
+              rep.set_previous_state(prev);
+              rep.set_state(gas_->state_summary());
+              rep.set_health(ToProtoHealth(gas_->health()));
+              rep.set_action_summary("set_flow");
+              rep.set_error_code(ec);
+              rep.set_message(em);
+              if (!ok) {
+                return MakeRpcError(400, ec, em, ec, req_id);
+              }
+              PushOutputsToHardwareLocked();
+              PublishCurrentStateLocked();
+              return muon::bb::RpcStatus::Ok();
+            });
+        ep.register_handler<muon::v1::GasStopFlowRequest, muon::v1::CommandResponse>(
+            svc, "StopFlow",
+            [this](const muon::bb::RpcContext& rctx, const muon::v1::GasStopFlowRequest& req,
+                   muon::v1::CommandResponse& rep) {
+              const std::string req_id = rctx.request_id;
+              const std::string tok = !req.lease_token().empty() ? req.lease_token()
+                                                                 : rctx.lease_token;
+              std::lock_guard<std::mutex> lk(mu_);
+              muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+              if (!AuthorizeMutationLocked(tok, false, req_id, err_st)) {
+                return err_st;
+              }
+              const std::string prev = gas_->state_summary();
+              gas_->SafeStandby();
+              rep.set_request_id(req_id);
+              rep.set_accepted(true);
+              rep.set_previous_state(prev);
+              rep.set_state(gas_->state_summary());
+              rep.set_health(ToProtoHealth(gas_->health()));
+              rep.set_action_summary("stop_flow");
+              rep.set_message(req.reason());
+              PushOutputsToHardwareLocked();
+              PublishCurrentStateLocked();
+              return muon::bb::RpcStatus::Ok();
             });
       } else if (env_) {
-        ep.register_handler<muon::v1::CommandRequest, muon::v1::EnvStatus>(
+        ep.register_handler<muon::v1::GetStatusRequest, muon::v1::EnvStatus>(
             svc, "GetStatus",
-            [this](const muon::bb::RpcContext&, const muon::v1::CommandRequest&,
+            [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
                    muon::v1::EnvStatus& rep) {
               std::lock_guard<std::mutex> lk(mu_);
               rep = BuildEnvStatusLocked();
               return muon::bb::RpcStatus::Ok();
             });
       } else if (vib_) {
-        ep.register_handler<muon::v1::CommandRequest, muon::v1::VibrationStatus>(
+        ep.register_handler<muon::v1::GetStatusRequest, muon::v1::VibrationStatus>(
             svc, "GetStatus",
-            [this](const muon::bb::RpcContext&, const muon::v1::CommandRequest&,
+            [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
                    muon::v1::VibrationStatus& rep) {
               std::lock_guard<std::mutex> lk(mu_);
               rep = BuildVibStatusLocked();
               return muon::bb::RpcStatus::Ok();
             });
-        ep.register_handler<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+        ep.register_handler<muon::v1::VibrationAckShockRequest, muon::v1::CommandResponse>(
             svc, "AckShock",
-            [this](const muon::bb::RpcContext& rctx, const muon::v1::CommandRequest& req,
+            [this](const muon::bb::RpcContext& rctx, const muon::v1::VibrationAckShockRequest& req,
                    muon::v1::CommandResponse& rep) {
-              muon::v1::CommandRequest wrapped = req;
-              wrapped.set_command("ack_shock");
-              return HandleCommandRequest(rctx, wrapped, rep);
+              const std::string req_id = rctx.request_id;
+              const std::string tok = !req.lease_token().empty() ? req.lease_token()
+                                                                 : rctx.lease_token;
+              std::lock_guard<std::mutex> lk(mu_);
+              muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+              if (!AuthorizeMutationLocked(tok, false, req_id, err_st)) {
+                return err_st;
+              }
+              const std::string prev = vib_->state_summary();
+              vib_->AckShock();
+              rep.set_request_id(req_id);
+              rep.set_accepted(true);
+              rep.set_previous_state(prev);
+              rep.set_state(vib_->state_summary());
+              rep.set_health(ToProtoHealth(vib_->health()));
+              rep.set_action_summary("ack_shock");
+              rep.set_message(req.reason());
+              PublishCurrentStateLocked();
+              return muon::bb::RpcStatus::Ok();
             });
       } else if (pose_) {
-        ep.register_handler<muon::v1::CommandRequest, muon::v1::PoseStatus>(
+        ep.register_handler<muon::v1::GetStatusRequest, muon::v1::PoseStatus>(
             svc, "GetStatus",
-            [this](const muon::bb::RpcContext&, const muon::v1::CommandRequest&,
+            [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
                    muon::v1::PoseStatus& rep) {
               std::lock_guard<std::mutex> lk(mu_);
               rep = BuildPoseStatusLocked();
               return muon::bb::RpcStatus::Ok();
             });
-        ep.register_handler<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+        ep.register_handler<muon::v1::PoseTareRequest, muon::v1::CommandResponse>(
             svc, "Tare",
-            [this](const muon::bb::RpcContext& rctx, const muon::v1::CommandRequest& req,
+            [this](const muon::bb::RpcContext& rctx, const muon::v1::PoseTareRequest& req,
                    muon::v1::CommandResponse& rep) {
-              muon::v1::CommandRequest wrapped = req;
-              wrapped.set_command("tare");
-              return HandleCommandRequest(rctx, wrapped, rep);
+              const std::string req_id = rctx.request_id;
+              const std::string tok = !req.lease_token().empty() ? req.lease_token()
+                                                                 : rctx.lease_token;
+              std::lock_guard<std::mutex> lk(mu_);
+              muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+              if (!AuthorizeMutationLocked(tok, false, req_id, err_st)) {
+                return err_st;
+              }
+              const std::string prev = pose_->state_summary();
+              std::string ec, em;
+              const bool clear_tare = req.has_clear_tare() && req.clear_tare();
+              const std::optional<double> r_roll =
+                  req.has_ref_roll_deg() ? std::optional<double>(req.ref_roll_deg()) : std::nullopt;
+              const std::optional<double> r_pitch =
+                  req.has_ref_pitch_deg() ? std::optional<double>(req.ref_pitch_deg())
+                                          : std::nullopt;
+              const std::optional<double> r_yaw =
+                  req.has_ref_yaw_deg() ? std::optional<double>(req.ref_yaw_deg()) : std::nullopt;
+              const bool ok =
+                  pose_->ConfigureTare(bypass_.IsActive(), clear_tare, r_roll, r_pitch, r_yaw,
+                                       ec, em);
+              rep.set_request_id(req_id);
+              rep.set_accepted(ok);
+              rep.set_previous_state(prev);
+              rep.set_state(pose_->state_summary());
+              rep.set_health(ToProtoHealth(pose_->health()));
+              rep.set_action_summary(clear_tare ? "clear_tare" : "tare");
+              rep.set_error_code(ec);
+              rep.set_message(em);
+              if (!ok) {
+                const int http_st = (ec == "MAINTENANCE_BYPASS_REQUIRED") ? 409 : 400;
+                return MakeRpcError(http_st, ec, em, ec, req_id);
+              }
+              PushOutputsToHardwareLocked();
+              PublishCurrentStateLocked();
+              return muon::bb::RpcStatus::Ok();
             });
       }
     }
@@ -1426,7 +1797,6 @@ class BackboneDomainServer final : public IDomainServer {
 
   bool NextTraceFrame(hal::HistoricalStationFrame& frame_out) const {
     if (!adapters_.trace_cursor) return false;
-    adapters_.trace_cursor->AdvanceFromMonotonic();
     const auto opt = adapters_.trace_cursor->CurrentFrame();
     if (!opt.has_value()) return false;
     frame_out = *opt;
@@ -1478,10 +1848,13 @@ bool StationDomainBundle::StartAll(const std::string& target_id,
                                    const std::string& rpc_endpoint,
                                    const std::string& state_endpoint,
                                    bool enable_background_loop,
-                                   bool sim_only) {
+                                   bool sim_only,
+                                   bool advance_cursor_on_tick_all) {
   StopAll();
   rpc_endpoint_ = rpc_endpoint;
   state_endpoint_ = state_endpoint;
+  trace_cursor_ = trace_cursor;
+  advance_cursor_on_tick_all_ = advance_cursor_on_tick_all;
 
   muon::bb::BackboneContext* ctx = external_ctx_;
   if (ctx == nullptr) {
@@ -1515,6 +1888,7 @@ bool StationDomainBundle::StartAll(const std::string& target_id,
       cfg.require_lease_for_commands = require_lease_for_commands;
       cfg.enable_background_loop = enable_background_loop;
       cfg.publish_base_topic_alias = (dom == "env/internal" || dom == "vibration/internal");
+      cfg.advance_trace_cursor_on_tick = false;
 
       DomainAdaptersBinding bind{};
       if (device_map != nullptr && !sim_only) {
@@ -1546,7 +1920,9 @@ bool StationDomainBundle::StartAll(const std::string& target_id,
       state_pub_->start();
     }
     node_host_->start_all();
-    TickAll(0.05);
+    for (auto& kv : servers_) {
+      if (kv.second) (void)kv.second->TickOnce(0.05);
+    }
     return true;
   } catch (const std::exception& ex) {
     if (error_out) *error_out = ex.what();
@@ -1576,8 +1952,15 @@ void StationDomainBundle::StopAll() {
 }
 
 void StationDomainBundle::TickAll(double dt_s) {
+  double eff_dt = dt_s;
+  if (advance_cursor_on_tick_all_ && trace_cursor_) {
+    eff_dt = trace_cursor_->is_paused()
+                 ? 0.0
+                 : std::clamp(dt_s * trace_cursor_->speedup_factor(), 0.0, 30.0);
+    (void)trace_cursor_->AdvanceFromMonotonic();
+  }
   for (auto& kv : servers_) {
-    if (kv.second) (void)kv.second->TickOnce(dt_s);
+    if (kv.second) (void)kv.second->TickOnce(eff_dt);
   }
 }
 

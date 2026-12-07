@@ -67,6 +67,10 @@ class StationPoller {
   void Start(CycleCallback on_cycle);
   void Stop();
 
+  // Optional predicate telling replay staleness checks that the replay cursor is intentionally
+  // paused or at EOF so held historical timestamps do not raise false "frozen_value" alarms.
+  void SetReplayClockFrozenFn(std::function<bool()> fn);
+
   [[nodiscard]] bool has_any_source() const noexcept;
   [[nodiscard]] StationSnapshot Snapshot() const;
 
@@ -87,6 +91,7 @@ class StationPoller {
   StationSafetyConfig safety_{};
   IDqmServiceClient* dqm_{nullptr};
   IContextServiceClient* context_{nullptr};
+  std::function<bool()> replay_frozen_fn_{};
 
   std::vector<std::unique_ptr<Slot>> slots_{};
   std::vector<std::thread> threads_{};

@@ -76,6 +76,10 @@ class LeaseManager {
                       const std::string& existing_lease_id = {},
                       Clock::time_point now = Clock::now());
 
+  LeaseResult ForceReclaim(const std::string& owner,
+                           double ttl_seconds,
+                           Clock::time_point now = Clock::now());
+
   LeaseResult Renew(const std::string& lease_id,
                     double ttl_seconds,
                     Clock::time_point now = Clock::now());

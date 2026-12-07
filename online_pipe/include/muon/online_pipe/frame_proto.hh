@@ -1,7 +1,10 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "muon/edm/batch_frame.hh"
 #include "muon/edm/column_schema.hh"
@@ -25,13 +28,16 @@ inline constexpr const char* kTopicPipelineTapPrefix = "tap/pipeline/";
 void FillHostTimestamp(muon::v1::Timestamp& out) noexcept;
 
 /// Converts a BatchFrame + BatchSchema into a structured PipelineTapSample protobuf.
-/// Respects max_rows_per_collection cap so dynamic live taps cannot saturate StateBus.
+/// Respects max_rows_per_collection (0 = unlimited up to max_sample_bytes budget) and
+/// optional collections_filter without clobbering columns of the same EDM type.
 void PopulateTapSampleFromFrame(const muon::edm::BatchFrame& frame,
                                 const muon::edm::BatchSchema& schema,
                                 std::string_view stage_id,
                                 std::string_view run_id,
                                 std::uint64_t seq_id,
                                 muon::v1::PipelineTapSample& out,
-                                std::size_t max_rows_per_collection = 64U);
+                                std::size_t max_rows_per_collection = 64U,
+                                const std::vector<std::string>& collections_filter = {},
+                                std::size_t max_sample_bytes = 0U);
 
 }  // namespace muon::online

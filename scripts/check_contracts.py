@@ -76,10 +76,23 @@ def main() -> int:
 
     proto_dir = ws_contracts / "proto/muon/v1"
     if proto_dir.is_dir():
-        proto_text = (proto_dir / "instrument.proto").read_text(encoding="utf-8") + "\n" + (
-            proto_dir / "domains.proto"
-        ).read_text(encoding="utf-8")
-        for msg in ("CoordinatorStatus", "StationOverview", "RegimeStatus", "HvStatus", "LvStatus", "GasStatus", "EnvStatus", "VibrationStatus", "PoseStatus"):
+        proto_text = "\n".join(
+            p.read_text(encoding="utf-8") for p in sorted(proto_dir.glob("*.proto"))
+        )
+        for msg in (
+            "CoordinatorStatus",
+            "StationOverview",
+            "ScenarioReplayStatus",
+            "RegimeStatus",
+            "HvStatus",
+            "LvStatus",
+            "GasStatus",
+            "EnvStatus",
+            "VibrationStatus",
+            "PoseStatus",
+            "DaqStatus",
+            "PipelineMetricsSnapshot",
+        ):
             if f"message {msg}" not in proto_text:
                 print(f"FAIL: sibling contracts proto missing message {msg}", file=sys.stderr)
                 return 1

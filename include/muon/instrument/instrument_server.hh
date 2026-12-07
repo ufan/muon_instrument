@@ -139,6 +139,45 @@ struct SafetyAckRequest {
   std::string reason{};
 };
 
+struct CalibrationRunParams {
+  std::string kind{"full"};
+  bool has_k_sigma{false};
+  double k_sigma{3.0};
+  bool has_duration_s{false};
+  std::uint32_t duration_s{0};
+};
+
+struct ScenarioReplaySnapshot {
+  std::string state{"idle"};
+  std::string clock_policy{"recorded"};
+  double speedup{1.0};
+  bool max_speed{false};
+  bool loop{false};
+  bool paused{false};
+  std::uint64_t virtual_utc_ns{0};
+  std::uint64_t start_utc_ns{0};
+  std::uint64_t end_utc_ns{0};
+  double progress_ratio{0.0};
+  std::uint64_t daq_frames{0};
+  std::uint64_t sensor_frames{0};
+  std::uint64_t tbm_events{0};
+  std::string last_error{};
+};
+
+struct ScenarioReplayCommand {
+  std::string action{};
+  bool has_speedup{false};
+  double speedup{1.0};
+  bool has_max_speed{false};
+  bool max_speed{false};
+  bool has_seek_utc_ns{false};
+  std::uint64_t seek_utc_ns{0};
+  bool has_seek_progress_ratio{false};
+  double seek_progress_ratio{0.0};
+  bool has_loop{false};
+  bool loop{false};
+};
+
 struct ControlActionResult {
   bool ok{false};
   int status_code{200};
@@ -154,12 +193,15 @@ struct InstrumentServerCallbacks {
   std::function<ControlActionResult(const ModeChangeRequest&)> set_mode;
   std::function<ControlActionResult(const SafetyAckRequest&)> safety_ack;
   std::function<ControlActionResult(const SafetyBypassRequest&)> safety_bypass;
+  std::function<ControlActionResult(const CalibrationRunParams&)> run_calibration;
   std::function<std::string()> get_openmetrics;
   std::function<ControlActionResult(const std::string& verb,
                                     const std::string& issued_by,
                                     const std::string& reason)>
       safety_preempt;
   std::function<std::string()> fill_overview_proto_bytes;
+  std::function<ScenarioReplaySnapshot()> get_scenario_replay_status;
+  std::function<ScenarioReplaySnapshot(const ScenarioReplayCommand&)> control_scenario_replay;
 };
 
 struct InstrumentServerConfig {

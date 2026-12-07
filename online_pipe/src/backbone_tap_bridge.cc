@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
@@ -20,15 +21,21 @@ struct StageTapRuntime {
   std::mutex topic_mu;
   std::unordered_map<std::string, std::uint32_t> topic_refcounts;
   bool rpc_pinned{false};
+  std::uint32_t recording_refcount{0U};
   std::string rpc_topic;
   double max_hz{30.0};
+  double active_hz{30.0};
   double max_mbps{0.0};
   std::uint32_t every_nth{1U};
+  std::uint32_t max_rows_per_column{64U};
+  std::vector<std::string> collections_filter;
   bool tap_active{false};
   std::atomic<std::uint64_t> seq_counter{0};
   std::atomic<std::uint64_t> call_counter{0};
   std::uint64_t window_bytes{0};
   std::chrono::steady_clock::time_point window_start{std::chrono::steady_clock::now()};
+  std::chrono::steady_clock::time_point last_pub_time{
+      std::chrono::steady_clock::time_point::min()};
 };
 
 std::string StripTapTopicPrefix(std::string_view topic) {
@@ -92,7 +99,7 @@ struct BackboneTapBridge::Impl : public std::enable_shared_from_this<BackboneTap
   Impl(muon::bb::StatePublisher& pub, std::string rid, double hz, double mbps)
       : state_pub(pub),
         run_id(std::move(rid)),
-        default_max_hz(hz > 0.0 ? hz : 30.0),
+        default_max_hz(hz > 0.0 ? hz : 0.0),
         default_max_mbps(mbps >= 0.0 ? mbps : 0.0) {}
 
   std::shared_ptr<StageTapRuntime> GetOrCreateStage(const std::string& compiled_id) {
@@ -114,11 +121,23 @@ struct BackboneTapBridge::Impl : public std::enable_shared_from_this<BackboneTap
     }
 
     bool should_be_active = false;
-    double hz = default_max_hz;
+    bool has_recording = false;
+    double pub_hz = default_max_hz;
     {
       std::lock_guard<std::mutex> tlk(st->topic_mu);
-      should_be_active = st->rpc_pinned || !st->topic_refcounts.empty();
-      hz = st->max_hz;
+      const bool has_pub = st->rpc_pinned || !st->topic_refcounts.empty();
+      has_recording = st->recording_refcount > 0U;
+      should_be_active = has_pub || has_recording;
+      pub_hz = st->max_hz;
+    }
+    // MuonCore TapDispatcher treats max_hz <= 0 as 30 Hz fallback; 1e7 yields 0 us min_interval.
+    const double target_enable_hz = (has_recording || pub_hz <= 0.0) ? 1.0e7 : pub_hz;
+    if (should_be_active && st->tap_active &&
+        std::abs(st->active_hz - target_enable_hz) > 1e-6) {
+      if (pipe->DisableTap(st->compiled_stage_id)) {
+        dynamic_disables.fetch_add(1U, std::memory_order_relaxed);
+      }
+      st->tap_active = false;
     }
 
     if (should_be_active && !st->tap_active) {
@@ -127,23 +146,23 @@ struct BackboneTapBridge::Impl : public std::enable_shared_from_this<BackboneTap
       std::weak_ptr<Impl> weak_self = weak_from_this();
       std::string err;
       if (pipe->EnableTap(
-              st->compiled_stage_id, hz,
+              st->compiled_stage_id, target_enable_hz,
               [weak_self, st, schema_ptr, rid](std::string_view /*stage*/,
                                                const muon::edm::FrameLease& lease) {
                 auto self = weak_self.lock();
                 if (!self || !lease.valid()) {
                   return;
                 }
-                const std::uint64_t call_idx =
-                    st->call_counter.fetch_add(1U, std::memory_order_relaxed);
                 std::vector<std::string> topics;
                 double mbps_cap = 0.0;
+                double eff_pub_hz = 0.0;
+                bool recording_active = false;
+                std::uint32_t max_rows = 64U;
+                std::vector<std::string> cols_filter;
+                const auto now = std::chrono::steady_clock::now();
                 {
                   std::lock_guard<std::mutex> tlk(st->topic_mu);
-                  if (st->every_nth > 1U && (call_idx % st->every_nth) != 0U) {
-                    self->samples_throttled.fetch_add(1U, std::memory_order_relaxed);
-                    return;
-                  }
+                  recording_active = st->recording_refcount > 0U;
                   topics.reserve(st->topic_refcounts.size() + 1U);
                   for (const auto& kv : st->topic_refcounts) {
                     if (kv.second > 0U) {
@@ -154,10 +173,29 @@ struct BackboneTapBridge::Impl : public std::enable_shared_from_this<BackboneTap
                       std::find(topics.begin(), topics.end(), st->rpc_topic) == topics.end()) {
                     topics.push_back(st->rpc_topic);
                   }
+                  if (topics.empty()) {
+                    return;
+                  }
+                  const std::uint64_t call_idx =
+                      st->call_counter.fetch_add(1U, std::memory_order_relaxed);
+                  if (st->every_nth > 1U && (call_idx % st->every_nth) != 0U) {
+                    self->samples_throttled.fetch_add(1U, std::memory_order_relaxed);
+                    return;
+                  }
+                  eff_pub_hz = st->max_hz;
+                  if (recording_active && eff_pub_hz > 0.0 &&
+                      st->last_pub_time != std::chrono::steady_clock::time_point::min()) {
+                    const auto min_pub = std::chrono::microseconds(
+                        static_cast<std::int64_t>(std::llround(1000000.0 / eff_pub_hz)));
+                    if (now - st->last_pub_time < min_pub) {
+                      self->samples_throttled.fetch_add(1U, std::memory_order_relaxed);
+                      return;
+                    }
+                  }
+                  st->last_pub_time = now;
                   mbps_cap = st->max_mbps;
-                }
-                if (topics.empty()) {
-                  return;
+                  max_rows = st->max_rows_per_column;
+                  cols_filter = st->collections_filter;
                 }
 
                 const std::uint64_t seq_id =
@@ -165,6 +203,13 @@ struct BackboneTapBridge::Impl : public std::enable_shared_from_this<BackboneTap
                 const std::string primary_stage =
                     (topics.size() == 1U) ? StripTapTopicPrefix(topics.front())
                                           : st->compiled_stage_id;
+                std::size_t sample_budget = 4U * 1024U * 1024U;
+                if (mbps_cap > 0.0) {
+                  const double max_bytes_per_s = (mbps_cap * 1000.0 * 1000.0) / 8.0;
+                  sample_budget = std::min<std::size_t>(
+                      sample_budget,
+                      static_cast<std::size_t>(std::max(16384.0, max_bytes_per_s)));
+                }
                 muon::v1::PipelineTapSample sample;
                 PopulateTapSampleFromFrame(*lease,
                                            *schema_ptr,
@@ -173,7 +218,9 @@ struct BackboneTapBridge::Impl : public std::enable_shared_from_this<BackboneTap
                                            rid,
                                            seq_id,
                                            sample,
-                                           64U);
+                                           max_rows,
+                                           cols_filter,
+                                           sample_budget);
                 std::string bytes;
                 if (!sample.SerializeToString(&bytes)) {
                   return;
@@ -181,11 +228,11 @@ struct BackboneTapBridge::Impl : public std::enable_shared_from_this<BackboneTap
 
                 if (mbps_cap > 0.0) {
                   std::lock_guard<std::mutex> tlk(st->topic_mu);
-                  const auto now = std::chrono::steady_clock::now();
+                  const auto win_now = std::chrono::steady_clock::now();
                   const double elapsed =
-                      std::chrono::duration<double>(now - st->window_start).count();
+                      std::chrono::duration<double>(win_now - st->window_start).count();
                   if (elapsed >= 1.0) {
-                    st->window_start = now;
+                    st->window_start = win_now;
                     st->window_bytes = 0U;
                   }
                   const double max_bps = (mbps_cap * 1000.0 * 1000.0) / 8.0;
@@ -202,6 +249,7 @@ struct BackboneTapBridge::Impl : public std::enable_shared_from_this<BackboneTap
                 }
               },
               err)) {
+        st->active_hz = target_enable_hz;
         st->tap_active = true;
         dynamic_enables.fetch_add(1U, std::memory_order_relaxed);
       }
@@ -337,28 +385,28 @@ bool BackboneTapBridge::ConfigureTap(const muon::v1::ConfigureTapRequest& req,
 
   auto st = impl_->GetOrCreateStage(compiled_id);
   const bool was_active = st->tap_active;
-  const double next_hz =
-      (req.max_rate_hz() > 0.0) ? req.max_rate_hz() : impl_->default_max_hz;
+  const double next_hz = (req.max_rate_hz() > 0.0) ? req.max_rate_hz() : 0.0;
+  const double next_mbps =
+      req.has_max_mbps() ? std::max(0.0, req.max_mbps()) : impl_->default_max_mbps;
+  const std::uint32_t next_max_rows =
+      req.has_max_rows_per_column() ? req.max_rows_per_column() : 64U;
+  std::vector<std::string> next_cols(req.collections().begin(), req.collections().end());
   const std::uint32_t next_nth =
       (req.policy() == muon::v1::TAP_POLICY_EVERY_NTH && req.every_nth() > 0U)
           ? req.every_nth()
           : 1U;
-  const bool force_rearm = was_active && req.enable() && (st->max_hz != next_hz);
 
   {
     std::lock_guard<std::mutex> tlk(st->topic_mu);
     st->max_hz = next_hz;
+    st->max_mbps = next_mbps;
     st->every_nth = next_nth;
+    st->max_rows_per_column = next_max_rows;
+    st->collections_filter = std::move(next_cols);
     st->rpc_pinned = req.enable();
     st->rpc_topic = std::string(kTopicPipelineTapPrefix) + req.stage_id();
   }
 
-  if (force_rearm) {
-    if (impl_->pipe->DisableTap(st->compiled_stage_id)) {
-      impl_->dynamic_disables.fetch_add(1U, std::memory_order_relaxed);
-    }
-    st->tap_active = false;
-  }
   impl_->SyncStageTapLocked(st);
 
   rep.set_accepted(true);
@@ -367,6 +415,48 @@ bool BackboneTapBridge::ConfigureTap(const muon::v1::ConfigureTapRequest& req,
   rep.set_health(muon::v1::HEALTH_OK);
   rep.set_action_summary("configured tap on " + compiled_id);
   return true;
+}
+
+bool BackboneTapBridge::AcquireRecordingPin(std::string_view requested_stage_id,
+                                            std::string& resolved_stage_id_out,
+                                            std::string& error_out) {
+  std::lock_guard<std::mutex> lk(impl_->ctrl_mu);
+  if (impl_->pipe == nullptr) {
+    error_out = "pipeline is not attached";
+    return false;
+  }
+  const std::string compiled_id = ResolveStageId(*impl_->pipe, requested_stage_id);
+  if (compiled_id.empty()) {
+    error_out = "unknown or pruned stage '" + std::string(requested_stage_id) + "'";
+    return false;
+  }
+  auto st = impl_->GetOrCreateStage(compiled_id);
+  {
+    std::lock_guard<std::mutex> tlk(st->topic_mu);
+    ++st->recording_refcount;
+  }
+  impl_->SyncStageTapLocked(st);
+  resolved_stage_id_out = compiled_id;
+  return true;
+}
+
+void BackboneTapBridge::ReleaseRecordingPin(std::string_view resolved_stage_id) {
+  std::lock_guard<std::mutex> lk(impl_->ctrl_mu);
+  if (impl_->pipe == nullptr) {
+    return;
+  }
+  auto it = impl_->stage_states.find(std::string(resolved_stage_id));
+  if (it == impl_->stage_states.end() || !it->second) {
+    return;
+  }
+  auto st = it->second;
+  {
+    std::lock_guard<std::mutex> tlk(st->topic_mu);
+    if (st->recording_refcount > 0U) {
+      --st->recording_refcount;
+    }
+  }
+  impl_->SyncStageTapLocked(st);
 }
 
 TapBridgeStats BackboneTapBridge::Stats() const {

@@ -128,6 +128,29 @@ LeaseResult LeaseManager::Acquire(const std::string& owner,
   return res;
 }
 
+LeaseResult LeaseManager::ForceReclaim(const std::string& owner,
+                                       double ttl_seconds,
+                                       Clock::time_point now) {
+  std::lock_guard<std::mutex> lk(mu_);
+  LeaseResult res{};
+  const std::string eff_owner = owner.empty() ? std::string{"operator"} : owner;
+  if (!std::isfinite(ttl_seconds) || ttl_seconds <= 0.0) {
+    res.error_code = "INVALID_LEASE_TTL";
+    res.message = "ttl_seconds must be > 0";
+    res.snapshot = BuildSnapshotLocked(now);
+    return res;
+  }
+  lease_id_ = "lease-" + std::to_string(++next_seq_);
+  active_ = true;
+  owner_ = eff_owner;
+  const auto ttl_ns = std::chrono::duration_cast<Clock::duration>(
+      std::chrono::duration<double>(std::min(ttl_seconds, 86400.0)));
+  expires_at_ = now + ttl_ns;
+  res.ok = true;
+  res.snapshot = BuildSnapshotLocked(now);
+  return res;
+}
+
 LeaseResult LeaseManager::Renew(const std::string& lease_id,
                                 double ttl_seconds,
                                 Clock::time_point now) {

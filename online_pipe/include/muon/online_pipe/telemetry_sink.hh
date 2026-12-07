@@ -1,8 +1,10 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "muon/backbone/backbone.hh"
 #include "muon/pipeline/node_metrics.hh"
@@ -35,7 +37,14 @@ class BackboneTelemetrySink final : public muon::pipeline::ITelemetrySink {
   [[nodiscard]] bool Flush(const muon::pipeline::CompiledPipeline* pipe,
                            std::string& error_out);
 
+  void AddCleanTracks(std::uint64_t count) noexcept;
+  void SetActiveRecordings(std::uint32_t count) noexcept;
+  void SetTapFrameHook(
+      std::function<void(std::string_view stage_id, const muon::edm::FrameLease& lease)> cb);
+
   [[nodiscard]] std::uint64_t snapshots_published() const noexcept;
+  [[nodiscard]] std::uint64_t clean_tracks_count() const noexcept;
+  [[nodiscard]] std::uint32_t active_recordings() const noexcept;
 
  private:
   struct Impl;

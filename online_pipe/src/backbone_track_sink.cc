@@ -1,8 +1,13 @@
 #include "muon/online_pipe/track_sink.hh"
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cmath>
 #include <filesystem>
 
+#include "muon/edm/canonical_tracks.hh"
+#include "muon/edm/planar_edm.hh"
 #include "muon/io/data_sinks.hh"
 #include "muon/io/edm_io.hh"
 #include "muon/io/mcap_io.hh"
@@ -12,24 +17,41 @@ namespace muon::online {
 
 namespace {
 
-std::shared_ptr<muon::pipeline::IDataSink> MakeFileSink(
+inline constexpr double kCleanTrackRmseMm = 2.5;
+
+std::string NormalizeFormat(std::string fmt, const std::string& path) {
+  if (fmt.empty()) {
+    fmt = std::filesystem::path(path).extension().string();
+  }
+  std::string out;
+  out.reserve(fmt.size());
+  for (const char ch : fmt) {
+    if (ch != '.') {
+      out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+std::shared_ptr<muon::pipeline::IDataSink> MakePipelineFileSink(
     const std::string& path,
+    const std::string& format,
     const std::string& run_id,
     const std::vector<std::string>& keep_cols) {
   if (path.empty()) {
     return nullptr;
   }
-  const std::string ext = std::filesystem::path(path).extension().string();
-  if (ext == ".edm") {
+  const std::string fmt = NormalizeFormat(format, path);
+  if (fmt == "edm") {
     return std::make_shared<muon::io::EdmBinarySink>(path, keep_cols);
   }
-  if (ext == ".mcap") {
-    return std::make_shared<muon::io::McapFileSink>(path, run_id);
+  if (fmt == "mcap") {
+    return std::make_shared<muon::io::McapFileSink>(path, run_id, keep_cols);
   }
-  return std::make_shared<muon::io::JsonlSummarySink>(path, false);
+  return std::make_shared<muon::io::JsonlSummarySink>(path, false, keep_cols);
 }
-
-}  // namespace
 
 struct BackboneTrackSink::Impl {
   muon::bb::StatePublisher* state_pub{nullptr};
@@ -37,35 +59,60 @@ struct BackboneTrackSink::Impl {
   std::string run_id;
   std::shared_ptr<muon::pipeline::IDataSink> file_sink;
   const muon::edm::BatchSchema* schema{nullptr};
+  muon::edm::SlotId clean_track_slot{muon::edm::kInvalidSlotId};
+  bool clean_slot_is_fused{false};
+  std::function<void(std::uint64_t)> on_clean_tracks;
   std::atomic<std::uint64_t> frames_consumed{0};
   std::atomic<std::uint64_t> published_count{0};
+  std::atomic<std::uint64_t> clean_tracks{0};
 
   Impl(muon::bb::StatePublisher* pub,
        std::string sid,
        std::string rid,
        std::string out_path,
-       std::vector<std::string> keep_cols)
+       std::vector<std::string> keep_cols,
+       std::string format_hint)
       : state_pub(pub),
         stage_id(sid.empty() ? std::string("site_transform") : std::move(sid)),
         run_id(std::move(rid)),
-        file_sink(MakeFileSink(out_path, run_id, keep_cols)) {}
+        file_sink(MakePipelineFileSink(out_path, format_hint, run_id, keep_cols)) {}
 };
 
 BackboneTrackSink::BackboneTrackSink(muon::bb::StatePublisher* state_pub,
                                      std::string stage_id,
                                      std::string run_id,
                                      std::string tracks_out_path,
-                                     std::vector<std::string> keep_cols)
+                                     std::vector<std::string> keep_cols,
+                                     std::string format_hint)
     : impl_(std::make_unique<Impl>(state_pub,
                                    std::move(stage_id),
                                    std::move(run_id),
                                    std::move(tracks_out_path),
-                                   std::move(keep_cols))) {}
+                                   std::move(keep_cols),
+                                   std::move(format_hint))) {}
 
 BackboneTrackSink::~BackboneTrackSink() = default;
 
+void BackboneTrackSink::SetCleanTrackCallback(std::function<void(std::uint64_t)> cb) {
+  impl_->on_clean_tracks = std::move(cb);
+}
+
 bool BackboneTrackSink::Open(const muon::edm::BatchSchema& schema, std::string& error_out) {
   impl_->schema = &schema;
+  impl_->clean_track_slot = muon::edm::kInvalidSlotId;
+  impl_->clean_slot_is_fused = false;
+  for (const auto& sp : schema.specs()) {
+    if (sp.type_name == muon::edm::Track::kTypeName) {
+      if (sp.tag == "tracks" || impl_->clean_track_slot == muon::edm::kInvalidSlotId) {
+        impl_->clean_track_slot = sp.slot;
+        impl_->clean_slot_is_fused = false;
+      }
+    } else if (sp.type_name == muon::edm::FusedEvent::kTypeName &&
+               impl_->clean_track_slot == muon::edm::kInvalidSlotId) {
+      impl_->clean_track_slot = sp.slot;
+      impl_->clean_slot_is_fused = true;
+    }
+  }
   if (impl_->file_sink && !impl_->file_sink->Open(schema, error_out)) {
     return false;
   }
@@ -76,6 +123,31 @@ bool BackboneTrackSink::Consume(const muon::edm::BatchFrame& frame, std::string&
   const std::uint64_t idx = impl_->frames_consumed.fetch_add(1U, std::memory_order_relaxed) + 1U;
   if (impl_->file_sink && !impl_->file_sink->Consume(frame, error_out)) {
     return false;
+  }
+  if (impl_->clean_track_slot != muon::edm::kInvalidSlotId &&
+      frame.SlotWritten(impl_->clean_track_slot)) {
+    std::uint64_t clean = 0ULL;
+    if (!impl_->clean_slot_is_fused) {
+      const auto& col = frame.ConstColumn<muon::edm::Track>(impl_->clean_track_slot);
+      for (const auto& tr : col.rows()) {
+        if (std::hypot(tr.rmse_x_mm, tr.rmse_y_mm) <= kCleanTrackRmseMm) {
+          ++clean;
+        }
+      }
+    } else {
+      const auto& col = frame.ConstColumn<muon::edm::FusedEvent>(impl_->clean_track_slot);
+      for (const auto& fe : col.rows()) {
+        if (fe.rmse_mm <= kCleanTrackRmseMm) {
+          ++clean;
+        }
+      }
+    }
+    if (clean > 0ULL) {
+      impl_->clean_tracks.fetch_add(clean, std::memory_order_relaxed);
+      if (impl_->on_clean_tracks) {
+        impl_->on_clean_tracks(clean);
+      }
+    }
   }
   if (impl_->state_pub != nullptr && impl_->state_pub->is_running() && impl_->schema != nullptr) {
     muon::v1::PipelineTapSample msg;
@@ -97,6 +169,10 @@ bool BackboneTrackSink::Close(std::string& error_out) {
 
 std::uint64_t BackboneTrackSink::frames_consumed() const noexcept {
   return impl_->frames_consumed.load(std::memory_order_relaxed);
+}
+
+std::uint64_t BackboneTrackSink::clean_tracks_count() const noexcept {
+  return impl_->clean_tracks.load(std::memory_order_relaxed);
 }
 
 std::uint64_t BackboneTrackSink::published_count() const noexcept {

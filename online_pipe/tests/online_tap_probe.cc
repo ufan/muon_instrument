@@ -92,11 +92,10 @@ int main(int argc, char** argv) {
   bool saw_both_enabled_via_rpc = false;
   if (!rpc_ep.empty() && rpc_ep != "none") {
     muon::bb::RpcClient rpc(ctx, rpc_ep);
-    muon::v1::CommandRequest req;
-    req.set_command("GetStatus");
+    muon::v1::GetStatusRequest req;
     muon::bb::RpcCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(1500);
-    const auto res = rpc.call<muon::v1::CommandRequest, muon::v1::PipelineMetricsSnapshot>(
+    const auto res = rpc.call<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
         "pipeline", "GetStatus", req, ropts);
     if (res.status.ok) {
       bool cm_on = false;
@@ -125,11 +124,10 @@ int main(int argc, char** argv) {
   bool saw_both_disabled_via_rpc = false;
   if (!rpc_ep.empty() && rpc_ep != "none") {
     muon::bb::RpcClient rpc(ctx, rpc_ep);
-    muon::v1::CommandRequest req;
-    req.set_command("GetStatus");
+    muon::v1::GetStatusRequest req;
     muon::bb::RpcCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(1500);
-    const auto res = rpc.call<muon::v1::CommandRequest, muon::v1::PipelineMetricsSnapshot>(
+    const auto res = rpc.call<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
         "pipeline", "GetStatus", req, ropts);
     if (res.status.ok) {
       bool any_on = false;

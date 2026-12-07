@@ -12,7 +12,7 @@
 
 #include "muon/regime/regime_engine.hh"
 #include "muon/v1/common.pb.h"
-#include "muon/v1/instrument.pb.h"
+#include "muon/v1/regime.pb.h"
 
 namespace muon::regime {
 
@@ -88,110 +88,132 @@ muon::bb::RpcStatus MakeRpcError(int status,
   return st;
 }
 
-Json ContextStateToJson(const ContextState& s) {
-  Json j = {
-      {"observed_at",
-       {{"utc_ns", s.observed_utc_ns}, {"mono_ns", s.observed_mono_ns}}},
-      {"noise_level", std::string(ToString(s.noise_level))},
-      {"motion_state", std::string(ToString(s.motion_state))},
-      {"regime_label", s.regime_label},
-      {"confidence", s.confidence},
-      {"origin_tier", std::string(ToString(s.origin_tier))},
-      {"disagreement_active", s.disagreement_active},
-  };
-  if (s.has_ring_no) j["ring_no"] = s.ring_no;
-  if (s.has_chainage_m) j["chainage_m"] = s.chainage_m;
-  return j;
+void FillContextStateProto(const ContextState& s,
+                           const std::string& boot_id,
+                           std::uint64_t uncertainty_ns,
+                           std::string_view sync_state,
+                           muon::v1::ContextState* st) {
+  if (!st) return;
+  auto* ts = st->mutable_observed_at();
+  ts->set_utc_ns(s.observed_utc_ns);
+  ts->set_mono_ns(s.observed_mono_ns);
+  ts->set_boot_id(boot_id);
+  const std::uint64_t unc = std::min<std::uint64_t>(
+      uncertainty_ns, std::numeric_limits<std::uint32_t>::max());
+  ts->set_uncertainty_ns(static_cast<std::uint32_t>(unc));
+  ts->set_sync_state(ToProtoSyncState(sync_state));
+  st->set_noise_level(ToProtoNoiseLevel(s.noise_level));
+  st->set_motion_state(ToProtoMotionState(s.motion_state));
+  st->set_regime_label(s.regime_label);
+  st->set_confidence(s.confidence);
+  st->set_origin_tier(ToProtoOriginTier(s.origin_tier));
+  st->set_disagreement_active(s.disagreement_active);
+  if (s.has_ring_no) {
+    st->set_ring_no(s.ring_no);
+  }
+  if (s.has_chainage_m) {
+    st->set_chainage_m(s.chainage_m);
+  }
 }
 
-Json BackfillToJson(const BackfillQueryResult& q) {
-  Json items_arr = Json::array();
-  Json ctx_arr = Json::array();
-  Json ring_arr = Json::array();
-
-  for (const auto& it : q.items) {
-    if (it.kind == BackfillKind::kContextInterval) {
-      Json cj = {
-          {"id", it.id},
-          {"campaign_id", it.context_interval.campaign_id},
-          {"revision", it.context_interval.revision},
-          {"noise_level", std::string(ToString(it.context_interval.noise_level))},
-          {"motion_state", std::string(ToString(it.context_interval.motion_state))},
-          {"regime_label", it.context_interval.regime_label},
-          {"confidence", it.context_interval.confidence},
-          {"origin_tier", std::string(ToString(it.context_interval.origin_tier))},
-          {"start_utc_ns", it.context_interval.start_utc_ns},
-          {"end_utc_ns", it.context_interval.end_utc_ns},
-          {"ingested_at_utc_ns", it.ingested_at_utc_ns},
-      };
-      ctx_arr.push_back(cj);
-      cj["kind"] = "context_interval";
-      items_arr.push_back(std::move(cj));
-    } else {
-      Json rj = {
-          {"id", it.id},
-          {"revision", it.ring_interval.revision},
-          {"origin_tier", std::string(ToString(it.ring_interval.origin_tier))},
-          {"ring_no", it.ring_interval.ring_no},
-          {"start_utc_ns", it.ring_interval.start_utc_ns},
-          {"end_utc_ns", it.ring_interval.end_utc_ns},
-          {"ingested_at_utc_ns", it.ingested_at_utc_ns},
-      };
-      if (it.ring_interval.has_chainage_m) {
-        rj["chainage_m"] = it.ring_interval.chainage_m;
-      }
-      ring_arr.push_back(rj);
-      rj["kind"] = "tbm_ring_interval";
-      items_arr.push_back(std::move(rj));
-    }
-  }
-  return Json{
-      {"since_id", q.since_id},
-      {"next_id", q.next_id},
-      {"items", std::move(items_arr)},
-      {"context_intervals", std::move(ctx_arr)},
-      {"tbm_ring_intervals", std::move(ring_arr)},
-  };
-}
-
-bool ParseObservationObject(const Json& obj,
-                            SignalObservation& out,
-                            std::string& err_out) {
-  if (!obj.is_object()) {
-    err_out = "observation entry must be a JSON object";
-    return false;
-  }
+bool ProtoObservationToNative(const muon::v1::SignalObservation& src,
+                              SignalObservation& out,
+                              std::string& err_out) {
   out = SignalObservation{};
-  out.source_id = obj.value("source_id", std::string{"unknown"});
-  const std::string tier_s = obj.value("origin_tier", std::string{});
-  if (!ParseOriginTier(tier_s, out.origin_tier)) {
-    err_out = "invalid or missing origin_tier: '" + tier_s + "'";
-    return false;
-  }
-  if (obj.contains("event_time_utc_ns")) {
-    if (!obj["event_time_utc_ns"].is_number_unsigned() &&
-        !obj["event_time_utc_ns"].is_number_integer()) {
-      err_out = "event_time_utc_ns must be integer";
+  out.event_time_utc_ns = src.event_time_utc_ns();
+  out.ingested_at_utc_ns = src.ingested_at_utc_ns();
+
+  switch (src.source()) {
+    case muon::v1::SIGNAL_SOURCE_OFFICIAL_LOG:
+      out.origin_tier = OriginTier::kOfficialLog;
+      out.source_id = "official_log";
+      break;
+    case muon::v1::SIGNAL_SOURCE_PLC_TELEMETRY:
+      out.origin_tier = OriginTier::kOfficialLog;
+      out.source_id = "plc_telemetry";
+      break;
+    case muon::v1::SIGNAL_SOURCE_SCHEDULE:
+      out.origin_tier = OriginTier::kOfficialLog;
+      out.source_id = "schedule";
+      break;
+    case muon::v1::SIGNAL_SOURCE_VIBRATION_EXTERNAL:
+      out.origin_tier = OriginTier::kExternalSensor;
+      out.source_id = "vibration/external";
+      break;
+    case muon::v1::SIGNAL_SOURCE_VIBRATION_INTERNAL:
+      out.origin_tier = OriginTier::kExternalSensor;
+      out.source_id = "vibration/internal";
+      break;
+    case muon::v1::SIGNAL_SOURCE_MUON_INTRINSIC:
+      out.origin_tier = OriginTier::kMuonIntrinsic;
+      out.source_id = "muon_online_pipe";
+      break;
+    default:
+      err_out = "unsupported SignalSourceKind in SignalObservation";
       return false;
+  }
+
+  switch (src.detail_case()) {
+    case muon::v1::SignalObservation::kVibration: {
+      const auto& v = src.vibration();
+      if (!v.instance_id().empty()) {
+        out.source_id = v.instance_id();
+      }
+      const Json j = {
+          {"instance_id", out.source_id},
+          {"zone", (src.source() == muon::v1::SIGNAL_SOURCE_VIBRATION_EXTERNAL) ? "external"
+                                                                                : "internal"},
+          {"dynamic_rms_g", v.dynamic_rms_g()},
+          {"vel_norm_mm_s", v.vel_norm_mm_s()},
+          {"shock_detected", v.shock_detected()},
+      };
+      out.payload_json = j.dump();
+      return true;
     }
-    out.event_time_utc_ns = obj["event_time_utc_ns"].get<std::uint64_t>();
-  } else {
-    out.event_time_utc_ns = RegimeEngine::NowUtcNs();
+    case muon::v1::SignalObservation::kTbm: {
+      const auto& t = src.tbm();
+      Json j = Json::object();
+      if (!t.raw_json().empty()) {
+        auto parsed = Json::parse(t.raw_json(), nullptr, false);
+        if (parsed.is_object()) {
+          j = std::move(parsed);
+        }
+      }
+      if (t.has_ring_no()) j["ring_no"] = t.ring_no();
+      if (t.has_chainage_m()) j["chainage_m"] = t.chainage_m();
+      if (!t.shield_state().empty()) j["SHIELD_STATE"] = t.shield_state();
+      if (t.has_advance_rate_mm_min()) j["advance_rate_mm_min"] = t.advance_rate_mm_min();
+      if (t.has_cutterhead_rpm()) j["cutterhead_rpm"] = t.cutterhead_rpm();
+      if (t.has_thrust_kn()) j["thrust_kn"] = t.thrust_kn();
+      out.payload_json = j.dump();
+      return true;
+    }
+    case muon::v1::SignalObservation::kSchedule: {
+      const auto& s = src.schedule();
+      Json j = {
+          {"window_label", s.window_label()},
+          {"SHIELD_STATE", s.expected_state()},
+      };
+      if (s.has_planned_ring_no()) j["ring_no"] = s.planned_ring_no();
+      out.payload_json = j.dump();
+      return true;
+    }
+    case muon::v1::SignalObservation::kMuonIntrinsic: {
+      const auto& m = src.muon_intrinsic();
+      const Json j = {
+          {"raw_rate_hz", m.raw_rate_hz()},
+          {"clean_rate_hz", m.clean_rate_hz()},
+          {"trigger_rate_hz", m.trigger_rate_hz()},
+          {"event_rate_hz", m.trigger_rate_hz()},
+          {"splash_fraction", m.splash_fraction()},
+      };
+      out.payload_json = j.dump();
+      return true;
+    }
+    default:
+      err_out = "SignalObservation detail oneof is unset";
+      return false;
   }
-  if (obj.contains("ingested_at_utc_ns")) {
-    out.ingested_at_utc_ns = obj["ingested_at_utc_ns"].get<std::uint64_t>();
-  } else {
-    out.ingested_at_utc_ns = RegimeEngine::NowUtcNs();
-  }
-  if (obj.contains("payload")) {
-    out.payload_json = obj["payload"].is_string() ? obj["payload"].get<std::string>()
-                                                  : obj["payload"].dump();
-  } else if (obj.contains("payload_json") && obj["payload_json"].is_string()) {
-    out.payload_json = obj["payload_json"].get<std::string>();
-  } else {
-    out.payload_json = obj.dump();
-  }
-  return true;
 }
 
 }  // namespace
@@ -206,29 +228,8 @@ muon::v1::RegimeStatus RegimeSnapshotToProto(const RegimeStatusSnapshot& snap) {
   id->set_contract_version(1U);
 
   out.set_health(ToProtoHealth(snap.health));
-
-  auto* st = out.mutable_state();
-  auto* ts = st->mutable_observed_at();
-  ts->set_utc_ns(snap.state.observed_utc_ns);
-  ts->set_mono_ns(snap.state.observed_mono_ns);
-  ts->set_boot_id(snap.boot_id);
-  const std::uint64_t unc = std::min<std::uint64_t>(
-      snap.uncertainty_ns, std::numeric_limits<std::uint32_t>::max());
-  ts->set_uncertainty_ns(static_cast<std::uint32_t>(unc));
-  ts->set_sync_state(ToProtoSyncState(snap.sync_state));
-
-  st->set_noise_level(ToProtoNoiseLevel(snap.state.noise_level));
-  st->set_motion_state(ToProtoMotionState(snap.state.motion_state));
-  st->set_regime_label(snap.state.regime_label);
-  st->set_confidence(snap.state.confidence);
-  st->set_origin_tier(ToProtoOriginTier(snap.state.origin_tier));
-  st->set_disagreement_active(snap.state.disagreement_active);
-  if (snap.state.has_ring_no) {
-    st->set_ring_no(snap.state.ring_no);
-  }
-  if (snap.state.has_chainage_m) {
-    st->set_chainage_m(snap.state.chainage_m);
-  }
+  FillContextStateProto(snap.state, snap.boot_id, snap.uncertainty_ns, snap.sync_state,
+                        out.mutable_state());
   return out;
 }
 
@@ -346,9 +347,9 @@ class BackboneRegimeServer final : public IRegimeServer {
 
   void RegisterHandlers(muon::bb::ServiceEndpoint& ep) {
     for (const char* svc : {"regime", "muon.v1.RegimeService"}) {
-      ep.register_handler<muon::v1::CommandRequest, muon::v1::RegimeStatus>(
+      ep.register_handler<muon::v1::GetStatusRequest, muon::v1::RegimeStatus>(
           svc, "GetStatus",
-          [this](const muon::bb::RpcContext&, const muon::v1::CommandRequest&,
+          [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
                  muon::v1::RegimeStatus& rep) {
             if (!cb_.get_status) {
               return MakeRpcError(500, "NO_CALLBACK", "get_status callback missing");
@@ -357,65 +358,42 @@ class BackboneRegimeServer final : public IRegimeServer {
             return muon::bb::RpcStatus::Ok();
           });
 
-      ep.register_handler<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+      ep.register_handler<muon::v1::IngestObservationsRequest,
+                          muon::v1::IngestObservationsResponse>(
           svc, "IngestObservations",
-          [this](const muon::bb::RpcContext& rctx, const muon::v1::CommandRequest& req,
-                 muon::v1::CommandResponse& rep) {
-            const std::string rid = !req.request_id().empty() ? req.request_id() : rctx.request_id;
-            if (!cb_.ingest_observations) {
+          [this](const muon::bb::RpcContext& rctx,
+                 const muon::v1::IngestObservationsRequest& req,
+                 muon::v1::IngestObservationsResponse& rep) {
+            const std::string rid = rctx.request_id;
+            if (!cb_.ingest_observations_with_mode && !cb_.ingest_observations) {
               return MakeRpcError(500, "NO_CALLBACK", "ingest_observations missing", rid);
             }
-            Json body;
-            try {
-              body = Json::parse(req.json_params().empty() ? "{}" : req.json_params());
-            } catch (const std::exception& ex) {
-              return MakeRpcError(400, "INVALID_JSON", ex.what(), rid);
-            }
             std::vector<SignalObservation> batch;
+            batch.reserve(static_cast<std::size_t>(req.observations_size()));
             std::string err;
-            if (body.is_object() && body.contains("observations") &&
-                body["observations"].is_array()) {
-              for (const auto& item : body["observations"]) {
-                SignalObservation obs{};
-                if (!ParseObservationObject(item, obs, err)) {
-                  return MakeRpcError(400, "INVALID_OBSERVATION", err, rid);
-                }
-                batch.push_back(std::move(obs));
-              }
-            } else if (body.is_array()) {
-              for (const auto& item : body) {
-                SignalObservation obs{};
-                if (!ParseObservationObject(item, obs, err)) {
-                  return MakeRpcError(400, "INVALID_OBSERVATION", err, rid);
-                }
-                batch.push_back(std::move(obs));
-              }
-            } else {
+            for (const auto& item : req.observations()) {
               SignalObservation obs{};
-              if (!ParseObservationObject(body, obs, err)) {
+              if (!ProtoObservationToNative(item, obs, err)) {
                 return MakeRpcError(400, "INVALID_OBSERVATION", err, rid);
               }
               batch.push_back(std::move(obs));
             }
 
-            const auto res = cb_.ingest_observations(batch);
+            const std::uint64_t ref_utc =
+                req.has_reference_utc_ns() ? req.reference_utc_ns() : 0ULL;
+            const IngestResult res =
+                cb_.ingest_observations_with_mode
+                    ? cb_.ingest_observations_with_mode(batch, req.replay_mode(), ref_utc)
+                    : cb_.ingest_observations(batch);
             PublishCurrentStatus();
 
-            rep.set_request_id(rid);
             rep.set_accepted(res.ok);
-            rep.set_state(res.state.regime_label);
-            rep.set_health(res.ok ? muon::v1::HEALTH_OK : muon::v1::HEALTH_FAULT);
-            rep.set_error_code(res.error_code);
+            rep.set_ingested_count(static_cast<std::uint32_t>(res.ingested_count));
+            rep.set_live_count(static_cast<std::uint32_t>(res.live_count));
+            rep.set_backfill_count(static_cast<std::uint32_t>(res.backfill_count));
+            FillContextStateProto(res.state, "local-boot-0", 10000000ULL, "synced_ntp",
+                                  rep.mutable_current_state());
             rep.set_message(res.detail);
-            const Json summary = {
-                {"accepted", res.ok},
-                {"ingested_count", res.ingested_count},
-                {"live_count", res.live_count},
-                {"backfill_count", res.backfill_count},
-                {"reconciled_intervals", res.reconciled_intervals},
-                {"state", ContextStateToJson(res.state)},
-            };
-            rep.set_action_summary(summary.dump());
             if (!res.ok) {
               return MakeRpcError(res.status_code != 0 ? res.status_code : 400, res.error_code,
                                   res.detail, rid);
@@ -423,33 +401,176 @@ class BackboneRegimeServer final : public IRegimeServer {
             return muon::bb::RpcStatus::Ok();
           });
 
-      ep.register_handler<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+      ep.register_handler<muon::v1::GetBackfillRequest, muon::v1::GetBackfillResponse>(
           svc, "GetBackfill",
-          [this](const muon::bb::RpcContext& rctx, const muon::v1::CommandRequest& req,
-                 muon::v1::CommandResponse& rep) {
-            const std::string rid = !req.request_id().empty() ? req.request_id() : rctx.request_id;
+          [this](const muon::bb::RpcContext& rctx,
+                 const muon::v1::GetBackfillRequest& req,
+                 muon::v1::GetBackfillResponse& rep) {
+            const std::string rid = rctx.request_id;
+            const std::size_t limit =
+                (req.limit() > 0U) ? static_cast<std::size_t>(req.limit()) : 500U;
+            if (cb_.query_backfill) {
+              const auto w = cb_.query_backfill(req.start_utc_ns(), req.end_utc_ns(), limit);
+              for (const auto& ci : w.intervals) {
+                auto* dst = rep.add_intervals();
+                dst->set_valid_from_utc_ns(ci.start_utc_ns);
+                dst->set_valid_to_utc_ns(ci.end_utc_ns);
+                ContextState st{};
+                st.observed_utc_ns = ci.start_utc_ns;
+                st.noise_level = ci.noise_level;
+                st.motion_state = ci.motion_state;
+                st.regime_label = ci.regime_label;
+                st.confidence = ci.confidence;
+                st.origin_tier = ci.origin_tier;
+                FillContextStateProto(st, "local-boot-0", 10000000ULL, "synced_ntp",
+                                      dst->mutable_state());
+              }
+              for (const auto& ri : w.ring_intervals) {
+                auto* dst = rep.add_ring_intervals();
+                dst->set_ring_no(ri.ring_no);
+                if (ri.has_chainage_m) {
+                  dst->set_chainage_m(ri.chainage_m);
+                }
+                dst->set_start_utc_ns(ri.start_utc_ns);
+                dst->set_stop_utc_ns(ri.end_utc_ns);
+                dst->set_valid(true);
+              }
+              return muon::bb::RpcStatus::Ok();
+            }
             if (!cb_.get_backfill) {
               return MakeRpcError(500, "NO_CALLBACK", "get_backfill missing", rid);
             }
-            std::uint64_t since_id = 0U;
-            std::size_t limit = 500U;
-            if (!req.json_params().empty()) {
-              try {
-                const Json j = Json::parse(req.json_params());
-                if (j.is_object()) {
-                  since_id = j.value("since_id", std::uint64_t{0});
-                  limit = j.value("limit", std::size_t{500});
+            const auto bf = cb_.get_backfill(0ULL, limit);
+            for (const auto& it : bf.items) {
+              if (it.kind == BackfillKind::kContextInterval) {
+                const auto& ci = it.context_interval;
+                if (req.start_utc_ns() > 0ULL && ci.start_utc_ns < req.start_utc_ns() &&
+                    (ci.end_utc_ns == 0ULL || ci.end_utc_ns < req.start_utc_ns())) {
+                  continue;
                 }
-              } catch (const std::exception& ex) {
-                return MakeRpcError(400, "INVALID_JSON", ex.what(), rid);
+                if (req.end_utc_ns() > 0ULL && ci.start_utc_ns > req.end_utc_ns()) {
+                  continue;
+                }
+                auto* dst = rep.add_intervals();
+                dst->set_valid_from_utc_ns(ci.start_utc_ns);
+                dst->set_valid_to_utc_ns(ci.end_utc_ns);
+                ContextState st{};
+                st.observed_utc_ns = ci.start_utc_ns;
+                st.noise_level = ci.noise_level;
+                st.motion_state = ci.motion_state;
+                st.regime_label = ci.regime_label;
+                st.confidence = ci.confidence;
+                st.origin_tier = ci.origin_tier;
+                FillContextStateProto(st, "local-boot-0", 10000000ULL, "synced_ntp",
+                                      dst->mutable_state());
+              } else {
+                const auto& ri = it.ring_interval;
+                if (req.start_utc_ns() > 0ULL && ri.start_utc_ns < req.start_utc_ns() &&
+                    (ri.end_utc_ns == 0ULL || ri.end_utc_ns < req.start_utc_ns())) {
+                  continue;
+                }
+                if (req.end_utc_ns() > 0ULL && ri.start_utc_ns > req.end_utc_ns()) {
+                  continue;
+                }
+                auto* dst = rep.add_ring_intervals();
+                dst->set_ring_no(ri.ring_no);
+                if (ri.has_chainage_m) dst->set_chainage_m(ri.chainage_m);
+                dst->set_start_utc_ns(ri.start_utc_ns);
+                dst->set_stop_utc_ns(ri.end_utc_ns);
+                dst->set_valid(true);
               }
             }
-            const auto bf = cb_.get_backfill(since_id, limit);
-            rep.set_request_id(rid);
-            rep.set_accepted(true);
-            rep.set_health(muon::v1::HEALTH_OK);
-            rep.set_action_summary(BackfillToJson(bf).dump());
             return muon::bb::RpcStatus::Ok();
+          });
+
+      ep.register_handler<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>(
+          svc, "ManageLease",
+          [this](const muon::bb::RpcContext& rctx,
+                 const muon::v1::ManageLeaseRequest& req,
+                 muon::v1::ManageLeaseResponse& rep) {
+            std::lock_guard<std::mutex> lk(lease_mu_);
+            const auto now_mono = std::chrono::steady_clock::now();
+            const std::uint64_t now_ns = static_cast<std::uint64_t>(std::max<std::int64_t>(
+                0, std::chrono::duration_cast<std::chrono::nanoseconds>(now_mono.time_since_epoch())
+                       .count()));
+            if (lease_active_ && now_ns >= lease_.expires_mono_ns()) {
+              lease_active_ = false;
+              lease_.Clear();
+            }
+            const std::uint64_t ttl_ns =
+                static_cast<std::uint64_t>(req.ttl_seconds() > 0U ? req.ttl_seconds() : 30U) *
+                1000000000ULL;
+            const std::string owner = !req.holder().empty() ? req.holder()
+                                                            : std::string{"operator"};
+            auto fill_ok = [&](std::string msg) {
+              rep.set_ok(true);
+              rep.set_message(std::move(msg));
+              if (lease_active_) {
+                *rep.mutable_lease() = lease_;
+              }
+              return muon::bb::RpcStatus::Ok();
+            };
+            auto fail_with = [&](int code, std::string ec, std::string msg) {
+              rep.set_ok(false);
+              rep.set_error_code(ec);
+              rep.set_message(msg);
+              if (lease_active_) {
+                *rep.mutable_lease() = lease_;
+              }
+              return MakeRpcError(code, ec, msg, rctx.request_id);
+            };
+
+            switch (req.action()) {
+              case muon::v1::LEASE_ACTION_GET:
+              case muon::v1::LEASE_ACTION_UNSPECIFIED:
+                return fill_ok("lease status");
+              case muon::v1::LEASE_ACTION_ACQUIRE:
+                if (lease_active_ && req.token() != lease_.token() &&
+                    (!req.token().empty() || owner != lease_.holder())) {
+                  return fail_with(423, "LEASE_LOCKED_BY_OTHER",
+                                   "regime lease held by '" + lease_.holder() + "'");
+                }
+                if (!lease_active_) {
+                  lease_.set_token("regime-lease-" + std::to_string(++lease_seq_));
+                }
+                lease_.set_holder(owner);
+                lease_.set_acquired_mono_ns(now_ns);
+                lease_.set_expires_mono_ns(now_ns + ttl_ns);
+                lease_.set_manual_override(req.manual_override());
+                lease_active_ = true;
+                return fill_ok("lease acquired");
+              case muon::v1::LEASE_ACTION_RENEW:
+                if (!lease_active_) {
+                  return fail_with(400, "LEASE_NOT_ACTIVE", "no active regime lease");
+                }
+                if (req.token() != lease_.token()) {
+                  return fail_with(423, "LEASE_LOCKED_BY_OTHER",
+                                   "regime lease token mismatch");
+                }
+                lease_.set_expires_mono_ns(now_ns + ttl_ns);
+                return fill_ok("lease renewed");
+              case muon::v1::LEASE_ACTION_RELEASE:
+                if (!lease_active_) {
+                  return fill_ok("no active lease");
+                }
+                if (req.token() != lease_.token()) {
+                  return fail_with(423, "LEASE_LOCKED_BY_OTHER",
+                                   "regime lease token mismatch");
+                }
+                lease_active_ = false;
+                lease_.Clear();
+                return fill_ok("lease released");
+              case muon::v1::LEASE_ACTION_FORCE_RECLAIM:
+                lease_.set_token("regime-lease-" + std::to_string(++lease_seq_));
+                lease_.set_holder(owner);
+                lease_.set_acquired_mono_ns(now_ns);
+                lease_.set_expires_mono_ns(now_ns + ttl_ns);
+                lease_.set_manual_override(req.manual_override());
+                lease_active_ = true;
+                return fill_ok("lease reclaimed");
+              default:
+                return fail_with(400, "INVALID_LEASE_ACTION", "unknown lease action");
+            }
           });
     }
   }
@@ -457,6 +578,10 @@ class BackboneRegimeServer final : public IRegimeServer {
   RegimeServerConfig cfg_;
   RegimeServerCallbacks cb_;
   std::mutex life_mu_;
+  std::mutex lease_mu_;
+  bool lease_active_{false};
+  std::uint64_t lease_seq_{0};
+  muon::v1::ControlLease lease_{};
   std::atomic<bool> running_{false};
   std::unique_ptr<muon::bb::BackboneContext> owned_ctx_;
   std::unique_ptr<muon::bb::NodeHost> owned_host_;

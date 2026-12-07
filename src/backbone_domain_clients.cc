@@ -26,9 +26,16 @@
 
 #include "muon/backbone/backbone.hh"
 #include "muon/v1/common.pb.h"
-#include "muon/v1/domains.pb.h"
+#include "muon/v1/daq.pb.h"
+#include "muon/v1/env.pb.h"
+#include "muon/v1/gas.pb.h"
+#include "muon/v1/hv.pb.h"
 #include "muon/v1/instrument.pb.h"
+#include "muon/v1/lv.pb.h"
+#include "muon/v1/pose.pb.h"
+#include "muon/v1/regime.pb.h"
 #include "muon/v1/telemetry.pb.h"
+#include "muon/v1/vibration.pb.h"
 
 #ifdef MUON_INSTRUMENT_HAS_CORE_IO
 #include "muon/io/mcap_io.hh"
@@ -203,6 +210,22 @@ DomainSafetyActionDto CallDomainSafetyCommand(
   return out;
 }
 
+template <typename RpcFn>
+DomainSafetyActionDto CallDomainSetBypass(RpcFn&& fn) {
+  DomainSafetyActionDto out{};
+  const auto res = fn();
+  out.status_code = res.status.ok ? 200 : (res.status.status != 0 ? res.status.status : 503);
+  if (!res.status.ok) {
+    out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
+    return out;
+  }
+  out.ok = res.reply.ok();
+  if (!out.ok) {
+    out.error = !res.reply.message().empty() ? res.reply.message() : res.reply.error_code();
+  }
+  return out;
+}
+
 class BackboneDaqServiceClient final : public IDaqServiceClient, public RpcEndpointClientBase {
  public:
   BackboneDaqServiceClient(muon::bb::BackboneContext& ctx,
@@ -213,9 +236,9 @@ class BackboneDaqServiceClient final : public IDaqServiceClient, public RpcEndpo
 
   DaqStatusDto GetStatus() override {
     DaqStatusDto out{};
-    muon::v1::CommandRequest req;
-    req.set_command("GetStatus");
-    const auto res = Call<muon::v1::CommandRequest, muon::v1::DaqStatus>("daq", "GetStatus", req);
+    muon::v1::GetStatusRequest req;
+    req.set_request_id("inst-daq-get");
+    const auto res = Call<muon::v1::GetStatusRequest, muon::v1::DaqStatus>("daq", "GetStatus", req);
     if (!res.status.ok) {
       out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
       return out;
@@ -247,9 +270,9 @@ class BackboneDaqServiceClient final : public IDaqServiceClient, public RpcEndpo
 
   DaqRunManifestDto GetCurrentRun() override {
     DaqRunManifestDto out{};
-    muon::v1::CommandRequest req;
-    req.set_command("GetStatus");
-    const auto res = Call<muon::v1::CommandRequest, muon::v1::DaqStatus>("daq", "GetStatus", req);
+    muon::v1::GetStatusRequest req;
+    req.set_request_id("inst-daq-run");
+    const auto res = Call<muon::v1::GetStatusRequest, muon::v1::DaqStatus>("daq", "GetStatus", req);
     if (!res.status.ok) {
       out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
       return out;
@@ -277,43 +300,47 @@ class BackboneDaqServiceClient final : public IDaqServiceClient, public RpcEndpo
   DaqLeaseDto AcquireLease(const std::string& owner,
                            double ttl_seconds,
                            const std::string& existing_lease_id) override {
-    Json p = {{"action", "acquire"}, {"owner", owner}, {"ttl_seconds", ttl_seconds}};
-    if (!existing_lease_id.empty()) {
-      p["lease_id"] = existing_lease_id;
-    }
-    return CallManageLease(p);
+    return CallManageLease(muon::v1::LEASE_ACTION_ACQUIRE, owner, ttl_seconds, existing_lease_id);
   }
 
   DaqLeaseDto RenewLease(const std::string& lease_id, double ttl_seconds) override {
-    return CallManageLease(
-        Json{{"action", "renew"}, {"lease_id", lease_id}, {"ttl_seconds", ttl_seconds}});
+    return CallManageLease(muon::v1::LEASE_ACTION_RENEW, "", ttl_seconds, lease_id);
   }
 
   DaqLeaseDto ReleaseLease(const std::string& lease_id) override {
-    return CallManageLease(Json{{"action", "release"}, {"lease_id", lease_id}});
+    return CallManageLease(muon::v1::LEASE_ACTION_RELEASE, "", 0.0, lease_id);
   }
 
   DaqCommandResultDto Connect(const std::string& lease_id) override {
-    return CallSimpleCommand("Connect", Json::object(), lease_id);
+    muon::v1::DaqPrepareRequest req;
+    req.set_issued_by("muon_instrumentd");
+    req.set_lease_token(lease_id);
+    const auto res =
+        Call<muon::v1::DaqPrepareRequest, muon::v1::CommandResponse>("daq", "Connect", req);
+    return MapCommandReply(res);
   }
 
   DaqCommandResultDto Configure(const DaqConfigureParams& params,
                                 const std::string& lease_id) override {
-    Json p = {
-        {"work_mode", params.work_mode},
-        {"fired_strips", params.fired_strips},
-        {"trigger_layers", params.trigger_layers},
-    };
-    if (!params.threshold_file.empty()) p["threshold_file"] = params.threshold_file;
-    if (!params.campaign_id.empty()) p["campaign_id"] = params.campaign_id;
-    if (!params.run_type.empty()) p["run_type"] = params.run_type;
+    muon::v1::DaqConfigureRequest req;
+    req.set_fired_strips(params.fired_strips);
+    req.set_trigger_layers(params.trigger_layers);
+    if (!params.run_type.empty()) req.set_run_type(params.run_type);
+    if (!params.threshold_file.empty()) req.set_thresholds_file(params.threshold_file);
+    req.set_issued_by("muon_instrumentd");
+    req.set_lease_token(lease_id);
+    auto& extra = *req.mutable_extra_params();
+    if (!params.work_mode.empty()) extra["work_mode"] = params.work_mode;
+    if (!params.campaign_id.empty()) extra["campaign_id"] = params.campaign_id;
     if (!params.trigger_threshold_config_sha256.empty()) {
-      p["trigger_threshold_config_sha256"] = params.trigger_threshold_config_sha256;
+      extra["trigger_threshold_config_sha256"] = params.trigger_threshold_config_sha256;
     }
     if (params.threshold_epoch_id > 0U) {
-      p["threshold_epoch_id"] = params.threshold_epoch_id;
+      extra["threshold_epoch_id"] = std::to_string(params.threshold_epoch_id);
     }
-    return CallSimpleCommand("Configure", p, lease_id);
+    const auto res =
+        Call<muon::v1::DaqConfigureRequest, muon::v1::CommandResponse>("daq", "Configure", req);
+    return MapCommandReply(res);
   }
 
   DaqCommandResultDto Start(const std::string& lease_id) override {
@@ -334,23 +361,40 @@ class BackboneDaqServiceClient final : public IDaqServiceClient, public RpcEndpo
   }
 
   DaqCommandResultDto Abort(const std::string& lease_id) override {
-    return CallSimpleCommand("Abort", Json::object(), lease_id);
+    muon::v1::DaqLifecycleRequest req;
+    req.set_reason("instrument_abort");
+    req.set_issued_by("muon_instrumentd");
+    req.set_lease_token(lease_id);
+    const auto res =
+        Call<muon::v1::DaqLifecycleRequest, muon::v1::CommandResponse>("daq", "Abort", req);
+    return MapCommandReply(res);
   }
 
   DaqCommandResultDto Reset(const std::string& lease_id) override {
-    return CallSimpleCommand("Reset", Json::object(), lease_id);
+    muon::v1::DaqLifecycleRequest req;
+    req.set_reason("instrument_reset");
+    req.set_issued_by("muon_instrumentd");
+    req.set_lease_token(lease_id);
+    const auto res =
+        Call<muon::v1::DaqLifecycleRequest, muon::v1::CommandResponse>("daq", "Reset", req);
+    return MapCommandReply(res);
   }
 
  private:
-  DaqLeaseDto CallManageLease(const Json& payload) {
+  DaqLeaseDto CallManageLease(muon::v1::LeaseAction action,
+                              const std::string& owner,
+                              double ttl_seconds,
+                              const std::string& token) {
     DaqLeaseDto out{};
-    muon::v1::CommandRequest req;
-    req.set_request_id("inst-lease-" + std::to_string(++seq_));
-    req.set_command("ManageLease");
-    req.set_issued_by("muon_instrumentd");
-    req.set_json_params(payload.dump());
+    muon::v1::ManageLeaseRequest req;
+    req.set_action(action);
+    if (!owner.empty()) req.set_holder(owner);
+    if (!token.empty()) req.set_token(token);
+    if (ttl_seconds > 0.0) {
+      req.set_ttl_seconds(static_cast<std::uint32_t>(std::ceil(ttl_seconds)));
+    }
     const auto res =
-        Call<muon::v1::CommandRequest, muon::v1::CommandResponse>("daq", "ManageLease", req);
+        Call<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>("daq", "ManageLease", req);
     if (!res.status.ok) {
       if (res.status.status == 423 || res.status.error_code == "CONTROL_LEASE_LOCKED") {
         out.locked_by_other = true;
@@ -358,35 +402,18 @@ class BackboneDaqServiceClient final : public IDaqServiceClient, public RpcEndpo
       out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
       return out;
     }
-    try {
-      const Json j = res.reply.action_summary().empty() ? Json::object()
-                                                        : Json::parse(res.reply.action_summary());
-      out.ok = res.reply.accepted();
-      out.active = j.value("active", false);
-      out.owner = j.value("owner", std::string{});
-      out.lease_id = j.value("lease_id", std::string{});
-      out.remaining_seconds = j.value("remaining_seconds", 0.0);
-    } catch (const std::exception& ex) {
-      out.ok = false;
-      out.error = ex.what();
+    out.ok = res.reply.ok();
+    const auto& l = res.reply.lease();
+    out.owner = l.holder();
+    out.lease_id = l.token();
+    out.active = !out.lease_id.empty();
+    if (l.expires_mono_ns() > l.acquired_mono_ns()) {
+      out.remaining_seconds = static_cast<double>(l.expires_mono_ns() - l.acquired_mono_ns()) / 1e9;
+    }
+    if (!out.ok) {
+      out.error = !res.reply.message().empty() ? res.reply.message() : res.reply.error_code();
     }
     return out;
-  }
-
-  DaqCommandResultDto CallSimpleCommand(const std::string& method,
-                                        const Json& params,
-                                        const std::string& lease_id) {
-    muon::v1::CommandRequest req;
-    req.set_request_id("inst-cmd-" + std::to_string(++seq_));
-    req.set_command(method);
-    req.set_issued_by("muon_instrumentd");
-    req.set_lease_token(lease_id);
-    if (!params.empty()) {
-      req.set_json_params(params.dump());
-    }
-    const auto res =
-        Call<muon::v1::CommandRequest, muon::v1::CommandResponse>("daq", method, req);
-    return MapCommandReply(res);
   }
 
   static DaqCommandResultDto MapCommandReply(
@@ -427,9 +454,9 @@ class BackboneDqmServiceClient final : public IDqmServiceClient, public RpcEndpo
 
   DqmStatusDto GetStatus() override {
     DqmStatusDto out{};
-    muon::v1::CommandRequest req;
-    req.set_command("GetStatus");
-    const auto res = Call<muon::v1::CommandRequest, muon::v1::PipelineMetricsSnapshot>(
+    muon::v1::GetStatusRequest req;
+    req.set_request_id("inst-pipe-get");
+    const auto res = Call<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
         "pipeline", "GetStatus", req);
     if (!res.status.ok) {
       out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
@@ -477,10 +504,10 @@ class BackboneContextServiceClient final : public IContextServiceClient,
 
   ContextStateDto GetContextState() override {
     ContextStateDto out{};
-    muon::v1::CommandRequest req;
-    req.set_command("GetStatus");
+    muon::v1::GetStatusRequest req;
+    req.set_request_id("inst-regime-get");
     const auto res =
-        Call<muon::v1::CommandRequest, muon::v1::RegimeStatus>("regime", "GetStatus", req);
+        Call<muon::v1::GetStatusRequest, muon::v1::RegimeStatus>("regime", "GetStatus", req);
     if (!res.status.ok) {
       out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
       return out;
@@ -509,54 +536,64 @@ class BackboneContextServiceClient final : public IContextServiceClient,
   ContextBackfillBatchDto PollBackfill(std::uint64_t since_cursor) override {
     ContextBackfillBatchDto out{};
     out.next_cursor = since_cursor;
-    muon::v1::CommandRequest req;
-    req.set_command("GetBackfill");
-    req.set_json_params(Json{{"since_id", since_cursor}, {"limit", 500}}.dump());
+    muon::v1::GetBackfillRequest req;
+    req.set_start_utc_ns(since_cursor);
+    req.set_limit(500U);
     const auto res =
-        Call<muon::v1::CommandRequest, muon::v1::CommandResponse>("regime", "GetBackfill", req);
+        Call<muon::v1::GetBackfillRequest, muon::v1::GetBackfillResponse>(
+            "regime", "GetBackfill", req);
     if (!res.status.ok) {
       out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
       return out;
     }
-    try {
-      const Json j = Json::parse(res.reply.action_summary());
-      out.ok = true;
-      out.next_cursor = j.value("next_id", since_cursor);
-      if (j.contains("context_intervals") && j["context_intervals"].is_array()) {
-        for (const auto& item : j["context_intervals"]) {
-          ContextIntervalBridgeRecord rec{};
-          rec.campaign_id = item.value("campaign_id", std::string{"default"});
-          rec.revision = item.value("revision", 2);
-          rec.noise_level = item.value("noise_level", std::string{"quiet"});
-          rec.motion_state = item.value("motion_state", std::string{"stationary"});
-          rec.regime_label = item.value("regime_label", std::string{"quiet"});
-          rec.confidence = item.value("confidence", 1.0);
-          rec.origin_tier = item.value("origin_tier", std::string{"official_log"});
-          rec.start_utc_ns = item.value("start_utc_ns", std::int64_t{0});
-          rec.end_utc_ns = item.value("end_utc_ns", std::int64_t{0});
-          out.context_intervals.push_back(std::move(rec));
-        }
+    out.ok = true;
+    std::uint64_t max_cursor = since_cursor;
+    for (const auto& iv : res.reply.intervals()) {
+      ContextIntervalBridgeRecord rec{};
+      rec.campaign_id = "default";
+      rec.revision = 2;
+      const auto& st = iv.state();
+      switch (st.noise_level()) {
+        case muon::v1::NOISE_LEVEL_EXTREME:
+          rec.noise_level = "extreme";
+          break;
+        case muon::v1::NOISE_LEVEL_ELEVATED_COHERENT:
+          rec.noise_level = "elevated_coherent";
+          break;
+        default:
+          rec.noise_level = "quiet";
+          break;
       }
-      if (j.contains("tbm_ring_intervals") && j["tbm_ring_intervals"].is_array()) {
-        for (const auto& item : j["tbm_ring_intervals"]) {
-          RingPositionInput rp{};
-          rp.valid = true;
-          rp.ring_no = item.value("ring_no", std::int64_t{0});
-          if (item.contains("chainage_m") && item["chainage_m"].is_number()) {
-            rp.has_chainage_m = true;
-            rp.chainage_m = item["chainage_m"].get<double>();
-          }
-          rp.position_source = "tbm_official_backfill";
-          rp.revision = item.value("revision", 2);
-          rp.valid_from_utc_ns = item.value("start_utc_ns", std::int64_t{0});
-          rp.valid_to_utc_ns = item.value("end_utc_ns", std::int64_t{0});
-          out.ring_intervals.push_back(std::move(rp));
-        }
+      rec.motion_state = (st.motion_state() == muon::v1::MOTION_STATE_MOVING) ? "moving"
+                                                                              : "stationary";
+      rec.regime_label = st.regime_label().empty() ? std::string{"quiet"} : st.regime_label();
+      rec.confidence = st.confidence();
+      rec.origin_tier = OriginTierToString(st.origin_tier());
+      rec.start_utc_ns = static_cast<std::int64_t>(iv.valid_from_utc_ns());
+      rec.end_utc_ns = static_cast<std::int64_t>(iv.valid_to_utc_ns());
+      out.context_intervals.push_back(std::move(rec));
+      max_cursor = std::max<std::uint64_t>(max_cursor, iv.valid_from_utc_ns() + 1ULL);
+      if (iv.valid_to_utc_ns() > 0ULL) {
+        max_cursor = std::max<std::uint64_t>(max_cursor, iv.valid_to_utc_ns() + 1ULL);
       }
-    } catch (const std::exception& ex) {
-      out.ok = false;
-      out.error = ex.what();
     }
+    for (const auto& ri : res.reply.ring_intervals()) {
+      RingPositionInput rp{};
+      rp.valid = ri.valid();
+      rp.ring_no = ri.ring_no();
+      rp.has_chainage_m = (ri.chainage_m() != 0.0);
+      rp.chainage_m = ri.chainage_m();
+      rp.position_source = "tbm_official_backfill";
+      rp.revision = 2;
+      rp.valid_from_utc_ns = static_cast<std::int64_t>(ri.start_utc_ns());
+      rp.valid_to_utc_ns = static_cast<std::int64_t>(ri.stop_utc_ns());
+      out.ring_intervals.push_back(std::move(rp));
+      max_cursor = std::max<std::uint64_t>(max_cursor, ri.start_utc_ns() + 1ULL);
+      if (ri.stop_utc_ns() > 0ULL) {
+        max_cursor = std::max<std::uint64_t>(max_cursor, ri.stop_utc_ns() + 1ULL);
+      }
+    }
+    out.next_cursor = max_cursor;
     return out;
   }
 };
@@ -572,9 +609,9 @@ class BackboneLvDomainClient final : public ILvDomainClient, public RpcEndpointC
 
   LvStatusDto GetStatus() override {
     LvStatusDto out{};
-    muon::v1::CommandRequest req;
-    req.set_command("GetStatus");
-    const auto res = Call<muon::v1::CommandRequest, muon::v1::LvStatus>(service_, "GetStatus", req);
+    muon::v1::GetStatusRequest req;
+    req.set_request_id("inst-lv-get");
+    const auto res = Call<muon::v1::GetStatusRequest, muon::v1::LvStatus>(service_, "GetStatus", req);
     if (!res.status.ok) {
       out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
       return out;
@@ -617,12 +654,13 @@ class BackboneLvDomainClient final : public ILvDomainClient, public RpcEndpointC
 
   DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
                                              const std::string& reason) override {
-    return CallDomainSafetyCommand([&]() {
-      muon::v1::CommandRequest r;
-      r.set_command("set_bypass");
+    return CallDomainSetBypass([&]() {
+      muon::v1::SetBypassRequest r;
+      r.set_enable(ttl_seconds > 0U);
+      r.set_ttl_seconds(ttl_seconds);
+      r.set_reason(reason);
       r.set_issued_by("muon_instrumentd");
-      r.set_json_params(Json{{"ttl_seconds", ttl_seconds}, {"reason", reason}}.dump());
-      return Call<muon::v1::CommandRequest, muon::v1::CommandResponse>(service_, "SetBypass", r);
+      return Call<muon::v1::SetBypassRequest, muon::v1::SetBypassResponse>(service_, "SetBypass", r);
     });
   }
 
@@ -641,9 +679,9 @@ class BackboneHvDomainClient final : public IHvDomainClient, public RpcEndpointC
 
   HvStatusDto GetStatus() override {
     HvStatusDto out{};
-    muon::v1::CommandRequest req;
-    req.set_command("GetStatus");
-    const auto res = Call<muon::v1::CommandRequest, muon::v1::HvStatus>(service_, "GetStatus", req);
+    muon::v1::GetStatusRequest req;
+    req.set_request_id("inst-hv-get");
+    const auto res = Call<muon::v1::GetStatusRequest, muon::v1::HvStatus>(service_, "GetStatus", req);
     if (!res.status.ok) {
       out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
       return out;
@@ -694,12 +732,13 @@ class BackboneHvDomainClient final : public IHvDomainClient, public RpcEndpointC
 
   DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
                                              const std::string& reason) override {
-    return CallDomainSafetyCommand([&]() {
-      muon::v1::CommandRequest r;
-      r.set_command("set_bypass");
+    return CallDomainSetBypass([&]() {
+      muon::v1::SetBypassRequest r;
+      r.set_enable(ttl_seconds > 0U);
+      r.set_ttl_seconds(ttl_seconds);
+      r.set_reason(reason);
       r.set_issued_by("muon_instrumentd");
-      r.set_json_params(Json{{"ttl_seconds", ttl_seconds}, {"reason", reason}}.dump());
-      return Call<muon::v1::CommandRequest, muon::v1::CommandResponse>(service_, "SetBypass", r);
+      return Call<muon::v1::SetBypassRequest, muon::v1::SetBypassResponse>(service_, "SetBypass", r);
     });
   }
 
@@ -718,10 +757,10 @@ class BackboneGasDomainClient final : public IGasDomainClient, public RpcEndpoin
 
   GasStatusDto GetStatus() override {
     GasStatusDto out{};
-    muon::v1::CommandRequest req;
-    req.set_command("GetStatus");
+    muon::v1::GetStatusRequest req;
+    req.set_request_id("inst-gas-get");
     const auto res =
-        Call<muon::v1::CommandRequest, muon::v1::GasStatus>(service_, "GetStatus", req);
+        Call<muon::v1::GetStatusRequest, muon::v1::GasStatus>(service_, "GetStatus", req);
     if (!res.status.ok) {
       out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
       return out;
@@ -763,12 +802,13 @@ class BackboneGasDomainClient final : public IGasDomainClient, public RpcEndpoin
 
   DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
                                              const std::string& reason) override {
-    return CallDomainSafetyCommand([&]() {
-      muon::v1::CommandRequest r;
-      r.set_command("set_bypass");
+    return CallDomainSetBypass([&]() {
+      muon::v1::SetBypassRequest r;
+      r.set_enable(ttl_seconds > 0U);
+      r.set_ttl_seconds(ttl_seconds);
+      r.set_reason(reason);
       r.set_issued_by("muon_instrumentd");
-      r.set_json_params(Json{{"ttl_seconds", ttl_seconds}, {"reason", reason}}.dump());
-      return Call<muon::v1::CommandRequest, muon::v1::CommandResponse>(service_, "SetBypass", r);
+      return Call<muon::v1::SetBypassRequest, muon::v1::SetBypassResponse>(service_, "SetBypass", r);
     });
   }
 
@@ -787,10 +827,10 @@ class BackboneEnvDomainClient final : public IEnvDomainClient, public RpcEndpoin
 
   EnvStatusDto GetStatus() override {
     EnvStatusDto out{};
-    muon::v1::CommandRequest req;
-    req.set_command("GetStatus");
+    muon::v1::GetStatusRequest req;
+    req.set_request_id("inst-env-get");
     const auto res =
-        Call<muon::v1::CommandRequest, muon::v1::EnvStatus>(service_, "GetStatus", req);
+        Call<muon::v1::GetStatusRequest, muon::v1::EnvStatus>(service_, "GetStatus", req);
     if (!res.status.ok) {
       out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
       return out;
@@ -826,10 +866,10 @@ class BackboneVibrationDomainClient final : public IVibrationDomainClient,
 
   VibrationStatusDto GetStatus() override {
     VibrationStatusDto out{};
-    muon::v1::CommandRequest req;
-    req.set_command("GetStatus");
+    muon::v1::GetStatusRequest req;
+    req.set_request_id("inst-vib-get");
     const auto res =
-        Call<muon::v1::CommandRequest, muon::v1::VibrationStatus>(service_, "GetStatus", req);
+        Call<muon::v1::GetStatusRequest, muon::v1::VibrationStatus>(service_, "GetStatus", req);
     if (!res.status.ok) {
       out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
       return out;
@@ -849,11 +889,11 @@ class BackboneVibrationDomainClient final : public IVibrationDomainClient,
 
   DomainSafetyActionDto AckShock(const std::string& reason) override {
     return CallDomainSafetyCommand([&]() {
-      muon::v1::CommandRequest r;
-      r.set_command("ack_shock");
+      muon::v1::VibrationAckShockRequest r;
       r.set_issued_by("muon_instrumentd");
-      r.set_json_params(Json{{"reason", reason}}.dump());
-      return Call<muon::v1::CommandRequest, muon::v1::CommandResponse>(service_, "AckShock", r);
+      r.set_reason(reason);
+      return Call<muon::v1::VibrationAckShockRequest, muon::v1::CommandResponse>(
+          service_, "AckShock", r);
     });
   }
 
@@ -872,10 +912,10 @@ class BackbonePoseDomainClient final : public IPoseDomainClient, public RpcEndpo
 
   PoseStatusDto GetStatus() override {
     PoseStatusDto out{};
-    muon::v1::CommandRequest req;
-    req.set_command("GetStatus");
+    muon::v1::GetStatusRequest req;
+    req.set_request_id("inst-pose-get");
     const auto res =
-        Call<muon::v1::CommandRequest, muon::v1::PoseStatus>(service_, "GetStatus", req);
+        Call<muon::v1::GetStatusRequest, muon::v1::PoseStatus>(service_, "GetStatus", req);
     if (!res.status.ok) {
       out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
       return out;
@@ -895,12 +935,13 @@ class BackbonePoseDomainClient final : public IPoseDomainClient, public RpcEndpo
 
   DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
                                              const std::string& reason) override {
-    return CallDomainSafetyCommand([&]() {
-      muon::v1::CommandRequest r;
-      r.set_command("set_bypass");
+    return CallDomainSetBypass([&]() {
+      muon::v1::SetBypassRequest r;
+      r.set_enable(ttl_seconds > 0U);
+      r.set_ttl_seconds(ttl_seconds);
+      r.set_reason(reason);
       r.set_issued_by("muon_instrumentd");
-      r.set_json_params(Json{{"ttl_seconds", ttl_seconds}, {"reason", reason}}.dump());
-      return Call<muon::v1::CommandRequest, muon::v1::CommandResponse>(service_, "SetBypass", r);
+      return Call<muon::v1::SetBypassRequest, muon::v1::SetBypassResponse>(service_, "SetBypass", r);
     });
   }
 

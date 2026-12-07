@@ -146,13 +146,15 @@ int main() {
     return EXIT_FAILURE;
   }
 
-  // Test ConfigureTap RPC rate control on zero_suppress
+  // Test ConfigureTap RPC rate control & reflection options (max_rate_hz=0 unthrottled + max_rows=0)
   {
     muon::bb::RpcClient rpc(cli_ctx, rpc_ep);
     muon::v1::ConfigureTapRequest treq;
     treq.set_stage_id("zero_suppress");
     treq.set_enable(true);
-    treq.set_max_rate_hz(500.0);
+    treq.set_max_rate_hz(0.0);
+    treq.set_max_mbps(100.0);
+    treq.set_max_rows_per_column(0U);
     treq.set_policy(muon::v1::TAP_POLICY_LATEST_HZ);
     muon::bb::RpcCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(1500);

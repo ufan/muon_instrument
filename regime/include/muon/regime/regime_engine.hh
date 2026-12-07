@@ -154,15 +154,26 @@ class RegimeEngine {
 
   IngestResult IngestObservation(const SignalObservation& obs);
   IngestResult IngestObservations(const std::vector<SignalObservation>& observations);
+  IngestResult IngestObservations(const std::vector<SignalObservation>& observations,
+                                  bool replay_mode,
+                                  std::uint64_t reference_utc_ns);
+
+  void ResetForReplay();
 
   // Evaluates tier TTL expiration -> holdover transitions on steady_timer ticks.
-  void Tick(std::uint64_t now_utc_ns, std::uint64_t now_mono_ns = 0);
+  void Tick(std::uint64_t now_utc_ns,
+            std::uint64_t now_mono_ns = 0,
+            bool replay_mode = false);
 
   ContextState CurrentState() const;
   RegimeStatusSnapshot SnapshotStatus() const;
 
   BackfillQueryResult DrainOrQueryBackfill(std::uint64_t since_id,
                                            std::size_t limit = 1000) const;
+
+  BackfillWindowResult QueryBackfillWindow(std::uint64_t start_utc_ns,
+                                           std::uint64_t end_utc_ns,
+                                           std::size_t limit = 500) const;
 
   std::string RenderOpenMetrics() const;
 

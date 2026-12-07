@@ -5,6 +5,7 @@
 #include <iostream>
 #include <string>
 
+#include "muon/instrument/cli_config_env.hh"
 #include "muon/online_pipe/online_pipe_app.hh"
 
 namespace {
@@ -20,30 +21,58 @@ int main(int argc, char** argv) {
   std::string pattern_str = "pubsub";
 
   CLI::App app{"muon_online_pipe - Streaming Backbone + MuonCore Online Reconstruction Process"};
-  app.add_option("--config", cfg.config_path, "Pipeline topology TOML config")->required();
-  app.add_option("--plugin", cfg.plugins, "Dynamic plugin shared library (.so)");
-  app.add_option("--detector", cfg.detector, "Detector preset (shentie | nankeda)");
-  app.add_option("--site-config", cfg.site_config_dir, "Override detector config directory");
-  app.add_option("--pedestal", cfg.pedestal_csv, "Override pedestal calibration CSV path");
-  app.add_option("--gain", cfg.gain_csv, "Override gas-gain calibration CSV path");
-  app.add_option("--aux-input,--input-aux", cfg.aux_input_csv, "Auxiliary sensor CSV input");
-  app.add_option("--run-id", cfg.run_id, "Override run ID (defaults to TOML run_id)");
-  app.add_option("--metrics", cfg.metrics_mode, "Metrics mode (off | basic | physics_hist)");
-  app.add_option("--workers,-j", cfg.workers, "oneTBB worker threads (0 = auto)");
-  app.add_option("--slab-endpoint,--slab-sub", cfg.slab_endpoint, "SlabSubscriber endpoint URI");
-  app.add_option("--pattern", pattern_str, "Slab transport pattern (pubsub | pushpull)");
-  app.add_option("--rcvhwm", cfg.rcvhwm, "SlabSubscriber ZMQ_RCVHWM");
-  app.add_flag("--stop-on-eos", cfg.stop_on_eos, "Stop and flush cleanly upon DAQ EOS slab");
-  app.add_option("--state-pub", cfg.state_pub_endpoint, "StatePublisher XPUB URI ('none' disables)");
-  app.add_option("--rpc-endpoint", cfg.rpc_endpoint, "ServiceEndpoint RPC bind URI ('none' disables)");
-  app.add_option("--replay-rpc", cfg.replay_rpc_endpoint, "Optional muon_replay RPC URI for readiness");
-  app.add_option("--replay-state", cfg.replay_state_endpoint, "Optional muon_replay StatePublisher URI");
-  app.add_option("--tracks-out,-o", cfg.tracks_out_path, "Output file path (.jsonl, .edm, .mcap)");
-  app.add_option("--metrics-out", cfg.metrics_out_path, "Per-stage NodeMetrics output (.csv or .json)");
-  app.add_option("--tap-max-hz", cfg.tap_default_max_hz, "Default dynamic tap rate limit (Hz)");
-  app.add_option("--tap-max-mbps", cfg.tap_max_mbps, "Optional dynamic tap bandwidth limit (Mbps)");
-  app.add_option("--telemetry-period-ms", cfg.telemetry_period_ms, "Telemetry metrics publish interval (ms)");
-  app.add_flag("--quiet", cfg.quiet, "Suppress stderr runtime banner");
+  muon::instrument::ConfigureCliConfigFile(
+      app, "--cli-config", "MUON_PIPE_CLI_CONFIG", "Read CLI options from INI/TOML config file", argc,
+      argv);
+  app.add_option("--config", cfg.config_path, "Pipeline topology TOML config")
+      ->envname("MUON_PIPE_CONFIG")
+      ->required();
+  app.add_option("--plugin", cfg.plugins, "Dynamic plugin shared library (.so)")
+      ->envname("MUON_PIPE_PLUGINS");
+  app.add_option("--detector", cfg.detector, "Detector preset (shentie | nankeda)")
+      ->envname("MUON_PIPE_DETECTOR");
+  app.add_option("--site-config", cfg.site_config_dir, "Override detector config directory")
+      ->envname("MUON_PIPE_SITE_CONFIG");
+  app.add_option("--pedestal", cfg.pedestal_csv, "Override pedestal calibration CSV path")
+      ->envname("MUON_PIPE_PEDESTAL");
+  app.add_option("--gain", cfg.gain_csv, "Override gas-gain calibration CSV path")
+      ->envname("MUON_PIPE_GAIN");
+  app.add_option("--aux-input,--input-aux", cfg.aux_input_csv, "Auxiliary sensor CSV input")
+      ->envname("MUON_PIPE_AUX_INPUT");
+  app.add_option("--run-id", cfg.run_id, "Override run ID (defaults to TOML run_id)")
+      ->envname("MUON_PIPE_RUN_ID");
+  app.add_option("--metrics", cfg.metrics_mode, "Metrics mode (off | basic | physics_hist)")
+      ->envname("MUON_PIPE_METRICS");
+  app.add_option("--workers,-j", cfg.workers, "oneTBB worker threads (0 = auto)")
+      ->envname("MUON_PIPE_WORKERS");
+  app.add_option("--slab-endpoint,--slab-sub", cfg.slab_endpoint, "SlabSubscriber endpoint URI")
+      ->envname("MUON_DAQ_SLAB");
+  app.add_option("--pattern", pattern_str, "Slab transport pattern (pubsub | pushpull)")
+      ->envname("MUON_PIPE_PATTERN");
+  app.add_option("--rcvhwm", cfg.rcvhwm, "SlabSubscriber ZMQ_RCVHWM")
+      ->envname("MUON_PIPE_RCVHWM");
+  app.add_flag("--stop-on-eos", cfg.stop_on_eos, "Stop and flush cleanly upon DAQ EOS slab")
+      ->envname("MUON_PIPE_STOP_ON_EOS");
+  app.add_option("--state-pub", cfg.state_pub_endpoint, "StatePublisher XPUB URI ('none' disables)")
+      ->envname("MUON_PIPE_STATE");
+  app.add_option("--rpc-endpoint", cfg.rpc_endpoint, "ServiceEndpoint RPC bind URI ('none' disables)")
+      ->envname("MUON_PIPE_RPC");
+  app.add_option("--replay-rpc", cfg.replay_rpc_endpoint, "Optional muon_replay RPC URI for readiness")
+      ->envname("MUON_REPLAY_RPC");
+  app.add_option("--replay-state", cfg.replay_state_endpoint, "Optional muon_replay StatePublisher URI")
+      ->envname("MUON_REPLAY_STATE");
+  app.add_option("--tracks-out,-o", cfg.tracks_out_path, "Output file path (.jsonl, .edm, .mcap)")
+      ->envname("MUON_PIPE_TRACKS_OUT");
+  app.add_option("--metrics-out", cfg.metrics_out_path, "Per-stage NodeMetrics output (.csv or .json)")
+      ->envname("MUON_PIPE_METRICS_OUT");
+  app.add_option("--tap-max-hz", cfg.tap_default_max_hz, "Default dynamic tap rate limit (Hz)")
+      ->envname("MUON_PIPE_TAP_MAX_HZ");
+  app.add_option("--tap-max-mbps", cfg.tap_max_mbps, "Optional dynamic tap bandwidth limit (Mbps)")
+      ->envname("MUON_PIPE_TAP_MAX_MBPS");
+  app.add_option("--telemetry-period-ms", cfg.telemetry_period_ms, "Telemetry metrics publish interval (ms)")
+      ->envname("MUON_PIPE_TELEMETRY_PERIOD_MS");
+  app.add_flag("--quiet", cfg.quiet, "Suppress stderr runtime banner")
+      ->envname("MUON_PIPE_QUIET");
 
   CLI11_PARSE(app, argc, argv);
 

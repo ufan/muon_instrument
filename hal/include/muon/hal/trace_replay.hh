@@ -57,6 +57,12 @@ struct HistoricalStationFrame {
   std::optional<std::string> tbm_shield_state;  // e.g. "停止", "拼装", "掘进"
   std::optional<int> tbm_ring_no;
   std::optional<double> tbm_chainage_m;
+
+  std::optional<bool> hvac_running;
+  std::optional<double> hvac_inside_temp_c;
+  std::optional<double> hvac_outside_temp_c;
+  std::optional<double> hvac_set_temp_c;
+  std::optional<std::uint32_t> hvac_fault_code;
 };
 
 // Parses "YYYY-MM-DD HH:MM:SS[.fff]" in Beijing Time (UTC+8) and subtracts 8h -> UTC ns.
@@ -111,6 +117,28 @@ class TraceReplayCursor {
   [[nodiscard]] std::size_t current_index() const noexcept;
   [[nodiscard]] std::uint64_t cursor_utc_ns() const noexcept;
 
+  // Synchronized multi-domain replay controls (P1-1 / Issue #2).
+  void Pause();
+  void Resume();
+  bool SeekToUtcNs(std::uint64_t target_utc_ns);
+  bool SeekToProgress(double progress_ratio);
+  void SetSpeedup(double speedup_factor);
+  void SetMaxSpeed(bool max_speed);
+  void SetLoop(bool loop);
+
+  [[nodiscard]] bool is_paused() const noexcept;
+  [[nodiscard]] bool is_at_eof() const noexcept;
+  [[nodiscard]] bool is_max_speed() const noexcept;
+  [[nodiscard]] bool is_loop() const noexcept;
+  [[nodiscard]] std::uint64_t virtual_utc_ns() const noexcept;
+  [[nodiscard]] std::uint64_t recorded_cursor_utc_ns() const noexcept;
+  [[nodiscard]] std::uint64_t start_utc_ns() const noexcept;
+  [[nodiscard]] std::uint64_t end_utc_ns() const noexcept;
+  [[nodiscard]] std::uint64_t recorded_start_utc_ns() const noexcept;
+  [[nodiscard]] std::uint64_t recorded_end_utc_ns() const noexcept;
+  [[nodiscard]] double progress_ratio() const noexcept;
+  [[nodiscard]] std::uint64_t frames_emitted() const noexcept;
+
   bool StepToIndex(std::size_t index);
   bool StepByNs(std::uint64_t dt_ns);
 
@@ -121,7 +149,10 @@ class TraceReplayCursor {
   [[nodiscard]] std::optional<HistoricalStationFrame> CurrentFrame() const;
 
  private:
+  [[nodiscard]] std::uint64_t EffectiveRebaseOriginLocked() const noexcept;
   [[nodiscard]] std::uint64_t MapTimestampLocked(std::uint64_t recorded_utc_ns) const noexcept;
+  [[nodiscard]] std::size_t IndexForRecordedUtcLocked(std::uint64_t recorded_utc_ns) const noexcept;
+  void SeekRecordedUtcLocked(std::uint64_t recorded_utc_ns);
 
   mutable std::mutex mu_;
   std::vector<HistoricalStationFrame> frames_;
@@ -131,6 +162,12 @@ class TraceReplayCursor {
   ReplayClockMode clock_mode_{ReplayClockMode::kRecorded};
   std::uint64_t rebase_origin_utc_ns_{0};
   bool monotonic_active_{false};
+  bool paused_{false};
+  bool max_speed_{false};
+  bool loop_{false};
+  bool at_eof_{false};
+  bool initial_frame_emitted_{false};
+  std::uint64_t frames_emitted_{0};
   std::chrono::steady_clock::time_point anchor_mono_{};
   std::uint64_t anchor_utc_ns_{0};
 };

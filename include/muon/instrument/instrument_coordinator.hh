@@ -42,6 +42,7 @@ struct CoordinatorOptions {
   std::uint32_t safety_poll_interval_ms{500};
   std::uint32_t baseline_poll_step_ms{250};
   std::uint32_t canary_poll_step_ms{250};
+  std::function<bool()> replay_clock_frozen_fn{};
 };
 
 // Core 7x24 field and interactive lab instrument coordinator running strictly on Standalone Asio
@@ -71,6 +72,7 @@ class InstrumentCoordinator {
   ControlActionResult RequestSetMode(const ModeChangeRequest& req);
   ControlActionResult RequestSafetyAck(const SafetyAckRequest& req);
   ControlActionResult RequestSafetyBypass(const SafetyBypassRequest& req);
+  ControlActionResult RequestRunCalibration(const CalibrationRunParams& req);
 
   // Cleanly stops timers, halts active DAQ run if owned, and releases DAQ lease.
   void Shutdown();

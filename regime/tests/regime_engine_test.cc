@@ -4,7 +4,7 @@
 #include "muon/regime/regime_store.hh"
 #include "muon/regime/regime_types.hh"
 #include "muon/v1/common.pb.h"
-#include "muon/v1/instrument.pb.h"
+#include "muon/v1/regime.pb.h"
 
 #include <unistd.h>
 
@@ -265,9 +265,19 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
   cb.ingest_observations = [&engine](const std::vector<SignalObservation>& batch) {
     return engine.IngestObservations(batch);
   };
+  cb.ingest_observations_with_mode =
+      [&engine](const std::vector<SignalObservation>& batch,
+                bool replay_mode,
+                std::uint64_t ref_utc_ns) {
+        return engine.IngestObservations(batch, replay_mode, ref_utc_ns);
+      };
   cb.get_backfill = [&engine](std::uint64_t since_id, std::size_t limit) {
     return engine.DrainOrQueryBackfill(since_id, limit);
   };
+  cb.query_backfill =
+      [&engine](std::uint64_t start_utc_ns, std::uint64_t end_utc_ns, std::size_t limit) {
+        return engine.QueryBackfillWindow(start_utc_ns, end_utc_ns, limit);
+      };
   cb.get_openmetrics = [&engine]() { return engine.RenderOpenMetrics(); };
 
   auto server = MakeBackboneRegimeServer(srv_cfg, std::move(cb));
@@ -315,23 +325,18 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
   // Establish live ContextState at t_now: quiet / stationary ("拼装", ring 1390).
   const std::uint64_t t_now = RegimeEngine::NowUtcNs();
   {
-    Json live_obs = {
-        {"source_id", "tbm_live_plc"},
-        {"origin_tier", "official_log"},
-        {"event_time_utc_ns", t_now},
-        {"ingested_at_utc_ns", t_now},
-        {"payload",
-         {
-             {"SHIELD_STATE", "拼装"},
-             {"ring_no", 1390},
-             {"chainage_m", 2085.0},
-         }},
-    };
-    muon::v1::CommandRequest req;
-    req.set_command("IngestObservations");
-    req.set_json_params(live_obs.dump());
-    const auto post_live = rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
-        "regime", "IngestObservations", req, DefaultRpcOpts());
+    muon::v1::IngestObservationsRequest req;
+    auto* obs = req.add_observations();
+    obs->set_source(muon::v1::SIGNAL_SOURCE_OFFICIAL_LOG);
+    obs->set_event_time_utc_ns(t_now);
+    obs->set_ingested_at_utc_ns(t_now);
+    auto* tbm = obs->mutable_tbm();
+    tbm->set_shield_state("拼装");
+    tbm->set_ring_no(1390);
+    tbm->set_chainage_m(2085.0);
+    const auto post_live =
+        rpc.call<muon::v1::IngestObservationsRequest, muon::v1::IngestObservationsResponse>(
+            "regime", "IngestObservations", req, DefaultRpcOpts());
     if (!post_live.status.ok || !post_live.reply.accepted()) {
       std::cerr << "post_live failed: ok=" << post_live.status.ok
                 << " st=" << post_live.status.status
@@ -341,13 +346,12 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
                 << " msg=" << post_live.reply.message() << "\n";
     }
     EXPECT_TRUE(post_live.status.ok && post_live.reply.accepted());
-    const Json rj = Json::parse(post_live.reply.action_summary());
-    EXPECT_TRUE(rj.value("accepted", false));
-    EXPECT_TRUE(rj.value("live_count", 0) == 1);
-    EXPECT_TRUE(rj["state"]["noise_level"] == "quiet");
-    EXPECT_TRUE(rj["state"]["motion_state"] == "stationary");
-    EXPECT_TRUE(rj["state"]["regime_label"] == "tbm_ring_build");
-    EXPECT_TRUE(rj["state"]["ring_no"] == 1390);
+    EXPECT_TRUE(post_live.reply.live_count() == 1U);
+    EXPECT_TRUE(post_live.reply.current_state().noise_level() == muon::v1::NOISE_LEVEL_QUIET);
+    EXPECT_TRUE(post_live.reply.current_state().motion_state() ==
+                muon::v1::MOTION_STATE_STATIONARY);
+    EXPECT_TRUE(post_live.reply.current_state().regime_label() == "tbm_ring_build");
+    EXPECT_TRUE(post_live.reply.current_state().ring_no() == 1390);
   }
 
   const ContextState before_backfill = engine.CurrentState();
@@ -358,47 +362,33 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
   const std::uint64_t t_hist_mid = t_hist_start + 1800ULL * 1000000000ULL;
   const std::uint64_t t_hist_end = t_hist_start + 3600ULL * 1000000000ULL;
   {
-    Json batch_body = {
-        {"observations",
-         Json::array({
-             {
-                 {"source_id", "shentie_daily_csv"},
-                 {"origin_tier", "official_log"},
-                 {"event_time_utc_ns", t_hist_start},
-                 {"ingested_at_utc_ns", t_now},
-                 {"payload",
-                  {
-                      {"SHIELD_STATE", "掘进"},
-                      {"ring_no", 1368},
-                      {"chainage_m", 2052.0},
-                  }},
-             },
-             {
-                 {"source_id", "shentie_daily_csv"},
-                 {"origin_tier", "official_log"},
-                 {"event_time_utc_ns", t_hist_mid},
-                 {"ingested_at_utc_ns", t_now},
-                 {"payload",
-                  {
-                      {"SHIELD_STATE", "拼装"},
-                      {"ring_no", 1368},
-                      {"chainage_m", 2052.0},
-                      {"end_utc_ns", t_hist_end},
-                  }},
-             },
-         })},
-    };
-    muon::v1::CommandRequest req;
-    req.set_command("IngestObservations");
-    req.set_json_params(batch_body.dump());
-    const auto post_bf = rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
-        "regime", "IngestObservations", req, DefaultRpcOpts());
+    muon::v1::IngestObservationsRequest req;
+    {
+      auto* o1 = req.add_observations();
+      o1->set_source(muon::v1::SIGNAL_SOURCE_OFFICIAL_LOG);
+      o1->set_event_time_utc_ns(t_hist_start);
+      o1->set_ingested_at_utc_ns(t_now);
+      o1->mutable_tbm()->set_shield_state("掘进");
+      o1->mutable_tbm()->set_ring_no(1368);
+      o1->mutable_tbm()->set_chainage_m(2052.0);
+    }
+    {
+      auto* o2 = req.add_observations();
+      o2->set_source(muon::v1::SIGNAL_SOURCE_OFFICIAL_LOG);
+      o2->set_event_time_utc_ns(t_hist_mid);
+      o2->set_ingested_at_utc_ns(t_now);
+      o2->mutable_tbm()->set_shield_state("拼装");
+      o2->mutable_tbm()->set_ring_no(1368);
+      o2->mutable_tbm()->set_chainage_m(2052.0);
+      o2->mutable_tbm()->set_raw_json(
+          Json{{"end_utc_ns", t_hist_end}}.dump());
+    }
+    const auto post_bf =
+        rpc.call<muon::v1::IngestObservationsRequest, muon::v1::IngestObservationsResponse>(
+            "regime", "IngestObservations", req, DefaultRpcOpts());
     EXPECT_TRUE(post_bf.status.ok && post_bf.reply.accepted());
-    const Json bf_reply = Json::parse(post_bf.reply.action_summary());
-    EXPECT_TRUE(bf_reply.value("accepted", false));
-    EXPECT_TRUE(bf_reply.value("live_count", 99) == 0);
-    EXPECT_TRUE(bf_reply.value("backfill_count", 0) == 2);
-    EXPECT_TRUE(bf_reply.value("reconciled_intervals", 0) >= 2);
+    EXPECT_TRUE(post_bf.reply.live_count() == 0U);
+    EXPECT_TRUE(post_bf.reply.backfill_count() == 2U);
   }
 
   // Prove live ContextState is 100% UNCHANGED by the 24h delayed batch!
@@ -411,9 +401,9 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
 
   // Verify regime/GetStatus RPC returns proto matching context contract!
   {
-    muon::v1::CommandRequest qreq;
-    qreq.set_command("GetStatus");
-    const auto st_res = rpc.call<muon::v1::CommandRequest, muon::v1::RegimeStatus>(
+    muon::v1::GetStatusRequest qreq;
+    qreq.set_request_id("regime-status");
+    const auto st_res = rpc.call<muon::v1::GetStatusRequest, muon::v1::RegimeStatus>(
         "regime", "GetStatus", qreq, DefaultRpcOpts());
     EXPECT_TRUE(st_res.status.ok);
     EXPECT_TRUE(st_res.reply.state().noise_level() == muon::v1::NOISE_LEVEL_QUIET);
@@ -450,29 +440,34 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
     EXPECT_TRUE(rev2_rings[0].end_utc_ns == t_hist_end);
   }
 
-  // Verify regime/GetBackfill since_id=0 exposes reconciled items and monotonic cursor!
-  std::uint64_t cursor_next = 0;
+  // Verify regime/GetBackfill (GetBackfillRequest -> GetBackfillResponse) & ManageLease!
   {
-    muon::v1::CommandRequest breq;
-    breq.set_command("GetBackfill");
-    breq.set_json_params(R"({"since_id":0,"limit":500})");
-    const auto bf_res = rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+    muon::v1::GetBackfillRequest breq;
+    breq.set_start_utc_ns(0ULL);
+    breq.set_end_utc_ns(t_hist_end + 1000ULL);
+    breq.set_limit(500U);
+    const auto bf_res = rpc.call<muon::v1::GetBackfillRequest, muon::v1::GetBackfillResponse>(
         "regime", "GetBackfill", breq, DefaultRpcOpts());
-    EXPECT_TRUE(bf_res.status.ok && bf_res.reply.accepted());
-    const Json bfj = Json::parse(bf_res.reply.action_summary());
-    cursor_next = bfj["next_id"].get<std::uint64_t>();
-    EXPECT_TRUE(cursor_next >= 3U);
-    EXPECT_TRUE(bfj["context_intervals"].size() == 2U);
-    EXPECT_TRUE(bfj["tbm_ring_intervals"].size() == 1U);
-    EXPECT_TRUE(bfj["tbm_ring_intervals"][0]["ring_no"] == 1368);
-    EXPECT_TRUE(bfj["tbm_ring_intervals"][0]["revision"] == 2);
+    EXPECT_TRUE(bf_res.status.ok);
+    EXPECT_TRUE(bf_res.reply.intervals_size() == 2);
+    EXPECT_TRUE(bf_res.reply.ring_intervals_size() == 1);
+    EXPECT_TRUE(bf_res.reply.ring_intervals(0).ring_no() == 1368);
 
-    breq.set_json_params(Json{{"since_id", cursor_next}, {"limit", 500}}.dump());
-    const auto bf_res2 = rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
-        "regime", "GetBackfill", breq, DefaultRpcOpts());
+    muon::v1::GetBackfillRequest breq2;
+    breq2.set_start_utc_ns(t_hist_end + 1ULL);
+    breq2.set_limit(500U);
+    const auto bf_res2 = rpc.call<muon::v1::GetBackfillRequest, muon::v1::GetBackfillResponse>(
+        "regime", "GetBackfill", breq2, DefaultRpcOpts());
     EXPECT_TRUE(bf_res2.status.ok);
-    const Json bfj2 = Json::parse(bf_res2.reply.action_summary());
-    EXPECT_TRUE(bfj2["items"].empty());
+    EXPECT_TRUE(bf_res2.reply.intervals_size() == 0);
+
+    muon::v1::ManageLeaseRequest lreq;
+    lreq.set_action(muon::v1::LEASE_ACTION_ACQUIRE);
+    lreq.set_holder("test-op");
+    lreq.set_ttl_seconds(30U);
+    const auto lres = rpc.call<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>(
+        "regime", "ManageLease", lreq, DefaultRpcOpts());
+    EXPECT_TRUE(lres.status.ok && lres.reply.ok() && !lres.reply.lease().token().empty());
   }
 
   // Verify OpenMetrics counters & StateBus event emission!
@@ -524,9 +519,9 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
     host.start_all();
 
     muon::bb::RpcClient irpc(inproc_ctx, "inproc://test/regime/rpc");
-    muon::v1::CommandRequest qreq;
-    qreq.set_command("GetStatus");
-    const auto ires = irpc.call<muon::v1::CommandRequest, muon::v1::RegimeStatus>(
+    muon::v1::GetStatusRequest qreq;
+    qreq.set_request_id("inproc-regime-get");
+    const auto ires = irpc.call<muon::v1::GetStatusRequest, muon::v1::RegimeStatus>(
         "regime", "GetStatus", qreq, DefaultRpcOpts());
     EXPECT_TRUE(ires.status.ok && ires.reply.identity().domain() == "regime");
 

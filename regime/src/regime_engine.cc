@@ -181,6 +181,10 @@ bool IsFresh(const ExtractedTierEstimate& est,
              std::uint64_t ref_utc_ns,
              std::uint64_t holdover_ttl_ns) noexcept {
   if (!est.valid) return false;
+  if (est.explicit_end_utc_ns > 0ULL && ref_utc_ns <= est.explicit_end_utc_ns &&
+      ref_utc_ns >= est.event_time_utc_ns) {
+    return true;
+  }
   if (ref_utc_ns <= est.event_time_utc_ns) return true;
   return (ref_utc_ns - est.event_time_utc_ns) <= holdover_ttl_ns;
 }
@@ -236,6 +240,42 @@ bool OfficialLogExtractor::ParsePayload(const SignalObservation& obs,
     return false;
   }
 
+  // Merge nested `shield_raw` (stringified JSON from MySQL detector_api or nested object) cleanly.
+  if (j.contains("shield_raw")) {
+    Json raw_obj;
+    if (j["shield_raw"].is_string()) {
+      raw_obj = Json::parse(j["shield_raw"].get<std::string>(), nullptr, false);
+    } else if (j["shield_raw"].is_object()) {
+      raw_obj = j["shield_raw"];
+    }
+    if (raw_obj.is_object()) {
+      for (auto it = raw_obj.begin(); it != raw_obj.end(); ++it) {
+        if (!j.contains(it.key())) {
+          j[it.key()] = it.value();
+        }
+      }
+    }
+  }
+
+  if (j.contains("is_valid")) {
+    const auto& iv = j["is_valid"];
+    if ((iv.is_boolean() && !iv.get<bool>()) ||
+        (iv.is_number_integer() && iv.get<std::int64_t>() == 0)) {
+      out.valid = false;
+      error_out = "official_log record marked is_valid=0";
+      return false;
+    }
+  }
+  if (j.contains("valid")) {
+    const auto& vv = j["valid"];
+    if ((vv.is_boolean() && !vv.get<bool>()) ||
+        (vv.is_number_integer() && vv.get<std::int64_t>() == 0)) {
+      out.valid = false;
+      error_out = "official_log record marked valid=false";
+      return false;
+    }
+  }
+
   out.origin_tier = OriginTier::kOfficialLog;
   out.event_time_utc_ns = obs.event_time_utc_ns;
   out.confidence = j.value("confidence", 0.95);
@@ -287,7 +327,8 @@ bool OfficialLogExtractor::ParsePayload(const SignalObservation& obs,
 
   std::int64_t ring_val = 0;
   if (TryExtractInt64(j, "ring_no", ring_val) || TryExtractInt64(j, "ring_number", ring_val) ||
-      TryExtractInt64(j, "RING_NO", ring_val) || TryExtractInt64(j, "RING_NUMBER", ring_val)) {
+      TryExtractInt64(j, "RING_NO", ring_val) || TryExtractInt64(j, "RING_NUMBER", ring_val) ||
+      TryExtractInt64(j, "CURRENT_RINGNUM", ring_val)) {
     out.has_ring_no = true;
     out.ring_no = ring_val;
     if (!matched_state) {
@@ -301,7 +342,8 @@ bool OfficialLogExtractor::ParsePayload(const SignalObservation& obs,
 
   double chain_val = 0.0;
   if (TryExtractDouble(j, "chainage_m", chain_val) || TryExtractDouble(j, "chainage", chain_val) ||
-      TryExtractDouble(j, "CHAINAGE_M", chain_val)) {
+      TryExtractDouble(j, "CHAINAGE_M", chain_val) || TryExtractDouble(j, "real_mileage", chain_val) ||
+      TryExtractDouble(j, "REAL_MILEAGE", chain_val)) {
     out.has_chainage_m = true;
     out.chainage_m = chain_val;
   }
@@ -765,9 +807,18 @@ IngestResult RegimeEngine::IngestObservation(const SignalObservation& obs) {
 }
 
 IngestResult RegimeEngine::IngestObservations(const std::vector<SignalObservation>& observations) {
+  return IngestObservations(observations, false, 0ULL);
+}
+
+IngestResult RegimeEngine::IngestObservations(const std::vector<SignalObservation>& observations,
+                                                bool replay_mode,
+                                                std::uint64_t reference_utc_ns) {
   std::lock_guard<std::mutex> lk(mu_);
   IngestResult res{};
   if (observations.empty()) {
+    if (replay_mode && reference_utc_ns > 0ULL && has_open_live_context_) {
+      RecomputeLiveFusionLocked(reference_utc_ns, NowMonoNs());
+    }
     res.state = live_state_;
     return res;
   }
@@ -777,7 +828,8 @@ IngestResult RegimeEngine::IngestObservations(const std::vector<SignalObservatio
   live_batch.reserve(observations.size());
   delayed_batch.reserve(observations.size());
 
-  const std::uint64_t fallback_now_ns = NowUtcNs();
+  const std::uint64_t fallback_now_ns =
+      (reference_utc_ns > 0ULL) ? reference_utc_ns : NowUtcNs();
   for (auto obs : observations) {
     if (obs.source_id.empty()) {
       res.ok = false;
@@ -787,7 +839,7 @@ IngestResult RegimeEngine::IngestObservations(const std::vector<SignalObservatio
       res.state = live_state_;
       return res;
     }
-    if (obs.ingested_at_utc_ns == 0ULL) {
+    if (obs.ingested_at_utc_ns == 0ULL || (replay_mode && reference_utc_ns > 0ULL)) {
       obs.ingested_at_utc_ns = fallback_now_ns;
     }
     if (obs.event_time_utc_ns == 0ULL) {
@@ -806,11 +858,15 @@ IngestResult RegimeEngine::IngestObservations(const std::vector<SignalObservatio
       }
     }
 
+    const std::uint64_t effective_now =
+        (replay_mode && reference_utc_ns > 0ULL) ? reference_utc_ns : obs.ingested_at_utc_ns;
     const std::uint64_t lag_ns =
-        (obs.ingested_at_utc_ns > obs.event_time_utc_ns)
-            ? (obs.ingested_at_utc_ns - obs.event_time_utc_ns)
-            : 0ULL;
-    if (lag_ns <= cfg_.max_live_lag_ns) {
+        (effective_now > obs.event_time_utc_ns) ? (effective_now - obs.event_time_utc_ns) : 0ULL;
+    if (lag_ns <= cfg_.max_live_lag_ns ||
+        (replay_mode && reference_utc_ns > 0ULL && obs.event_time_utc_ns <= reference_utc_ns &&
+         (obs.origin_tier == OriginTier::kOfficialLog ||
+          obs.origin_tier == OriginTier::kExternalSensor ||
+          obs.origin_tier == OriginTier::kMuonIntrinsic))) {
       live_batch.push_back(std::move(obs));
     } else {
       delayed_batch.push_back(std::move(obs));
@@ -1297,7 +1353,19 @@ void RegimeEngine::QueueBackfillRingLocked(const TbmRingInterval& ri,
   }
 }
 
-void RegimeEngine::Tick(std::uint64_t now_utc_ns, std::uint64_t now_mono_ns) {
+void RegimeEngine::ResetForReplay() {
+  std::lock_guard<std::mutex> lk(mu_);
+  official_extractor_ = OfficialLogExtractor();
+  vibration_extractor_ = VibrationRegimeExtractor(cfg_);
+  dqm_extractor_ = DqmIntrinsicExtractor(cfg_);
+  live_state_ = ContextState{};
+  has_open_live_context_ = false;
+  open_live_context_ = ContextInterval{};
+  has_open_live_ring_ = false;
+  open_live_ring_ = TbmRingInterval{};
+}
+
+void RegimeEngine::Tick(std::uint64_t now_utc_ns, std::uint64_t now_mono_ns, bool /*replay_mode*/) {
   std::lock_guard<std::mutex> lk(mu_);
   if (!has_open_live_context_) return;
   RecomputeLiveFusionLocked(now_utc_ns > 0ULL ? now_utc_ns : NowUtcNs(),
@@ -1342,6 +1410,61 @@ BackfillQueryResult RegimeEngine::DrainOrQueryBackfill(std::uint64_t since_id,
   }
   if (out.items.empty() && next_backfill_id_ > since_id && pending_backfill_.empty()) {
     out.next_id = next_backfill_id_;
+  }
+  return out;
+}
+
+BackfillWindowResult RegimeEngine::QueryBackfillWindow(std::uint64_t start_utc_ns,
+                                                       std::uint64_t end_utc_ns,
+                                                       std::size_t limit) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  BackfillWindowResult out{};
+  const std::size_t max_items = std::max<std::size_t>(1U, limit);
+
+  auto matches_window = [start_utc_ns, end_utc_ns](std::uint64_t s, std::uint64_t e) -> bool {
+    if (end_utc_ns > 0ULL) {
+      const bool after_start = (e == 0ULL) || (e >= start_utc_ns);
+      const bool before_end = (s <= end_utc_ns);
+      return after_start && before_end;
+    }
+    return (start_utc_ns == 0ULL) || (s >= start_utc_ns) || (e > 0ULL && e >= start_utc_ns);
+  };
+
+  if (store_ != nullptr && store_->is_open()) {
+    std::vector<ContextInterval> db_ctx;
+    std::vector<TbmRingInterval> db_rings;
+    std::string ignored_err;
+    if (store_->QueryContextIntervals(2U, 0ULL, db_ctx, ignored_err)) {
+      for (auto& ci : db_ctx) {
+        if (matches_window(ci.start_utc_ns, ci.end_utc_ns)) {
+          out.intervals.push_back(std::move(ci));
+          if (out.intervals.size() >= max_items) break;
+        }
+      }
+    }
+    if (store_->QueryTbmRingIntervals(2U, 0ULL, db_rings, ignored_err)) {
+      for (auto& ri : db_rings) {
+        if (matches_window(ri.start_utc_ns, ri.end_utc_ns)) {
+          out.ring_intervals.push_back(std::move(ri));
+          if (out.ring_intervals.size() >= max_items) break;
+        }
+      }
+    }
+    return out;
+  }
+
+  for (const auto& item : pending_backfill_) {
+    if (item.kind == BackfillKind::kContextInterval) {
+      if (out.intervals.size() < max_items &&
+          matches_window(item.context_interval.start_utc_ns, item.context_interval.end_utc_ns)) {
+        out.intervals.push_back(item.context_interval);
+      }
+    } else {
+      if (out.ring_intervals.size() < max_items &&
+          matches_window(item.ring_interval.start_utc_ns, item.ring_interval.end_utc_ns)) {
+        out.ring_intervals.push_back(item.ring_interval);
+      }
+    }
   }
   return out;
 }

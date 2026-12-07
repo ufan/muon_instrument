@@ -6,7 +6,12 @@
 #include "muon/hal/mbusd_server.hh"
 #include "muon/hal/modbus_client.hh"
 #include "muon/v1/common.pb.h"
-#include "muon/v1/domains.pb.h"
+#include "muon/v1/env.pb.h"
+#include "muon/v1/gas.pb.h"
+#include "muon/v1/hv.pb.h"
+#include "muon/v1/lv.pb.h"
+#include "muon/v1/pose.pb.h"
+#include "muon/v1/vibration.pb.h"
 
 #include <unistd.h>
 
@@ -409,9 +414,9 @@ void TestFrDom007BackboneServerAndModbusE2e() {
 
   muon::bb::RpcClient hv_rpc(cli_ctx, hv_srv->rpc_endpoint());
   {
-    muon::v1::CommandRequest req;
-    req.set_command("GetStatus");
-    const auto st_res = hv_rpc.call<muon::v1::CommandRequest, muon::v1::HvStatus>(
+    muon::v1::GetStatusRequest req;
+    req.set_request_id("hv-get");
+    const auto st_res = hv_rpc.call<muon::v1::GetStatusRequest, muon::v1::HvStatus>(
         "hv", "GetStatus", req, DefaultRpcOpts());
     assert(st_res.status.ok);
     assert(st_res.reply.identity().domain() == "hv");
@@ -419,25 +424,27 @@ void TestFrDom007BackboneServerAndModbusE2e() {
     assert(std::abs(st_res.reply.channels(0).voltage_v() - 520.0) < 0.2);
   }
 
-  // Acquire lease for operator_a
+  // Acquire lease for operator_a via typed ManageLeaseRequest
   std::string lease_a;
   {
-    muon::v1::CommandRequest lreq;
-    lreq.set_command("acquire");
-    lreq.set_json_params(R"({"action":"acquire","owner":"operator_a","ttl_seconds":60})");
-    const auto lres = hv_rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+    muon::v1::ManageLeaseRequest lreq;
+    lreq.set_action(muon::v1::LEASE_ACTION_ACQUIRE);
+    lreq.set_holder("operator_a");
+    lreq.set_ttl_seconds(60U);
+    const auto lres = hv_rpc.call<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>(
         "hv", "ManageLease", lreq, DefaultRpcOpts());
-    assert(lres.status.ok && lres.reply.accepted());
-    lease_a = Json::parse(lres.reply.action_summary())["lease_id"].get<std::string>();
+    assert(lres.status.ok && lres.reply.ok());
+    lease_a = lres.reply.lease().token();
     assert(!lease_a.empty());
   }
 
   // Competing lease acquire rejected with 423!
   {
-    muon::v1::CommandRequest lreq;
-    lreq.set_command("acquire");
-    lreq.set_json_params(R"({"action":"acquire","owner":"operator_b","ttl_seconds":60})");
-    const auto lres = hv_rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+    muon::v1::ManageLeaseRequest lreq;
+    lreq.set_action(muon::v1::LEASE_ACTION_ACQUIRE);
+    lreq.set_holder("operator_b");
+    lreq.set_ttl_seconds(60U);
+    const auto lres = hv_rpc.call<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>(
         "hv", "ManageLease", lreq, DefaultRpcOpts());
     assert(!lres.status.ok && lres.status.status == 423);
   }
@@ -482,6 +489,14 @@ void TestFrDom007BackboneServerAndModbusE2e() {
     const auto ares = hv_rpc.call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
         "hv", "SafetyCommand", sreq, DefaultRpcOpts());
     assert(ares.status.ok && ares.reply.accepted());
+
+    muon::v1::HvClearTripRequest creq;
+    creq.set_channel_id("all");
+    creq.set_lease_token(lease_a);
+    creq.set_reason("clear_after_abort_test");
+    const auto clr_res = hv_rpc.call<muon::v1::HvClearTripRequest, muon::v1::CommandResponse>(
+        "hv", "ClearTrip", creq, DefaultRpcOpts());
+    assert(clr_res.status.ok && clr_res.reply.accepted());
   }
 
   // 2. Pose Domain Server over MbusdServer + Gen1PoseModbusAdapter (guarded tare + StateBus LVC)
@@ -502,9 +517,9 @@ void TestFrDom007BackboneServerAndModbusE2e() {
 
   // Tare rejected without active maintenance bypass!
   {
-    muon::v1::CommandRequest treq;
-    treq.set_command("tare");
-    const auto tres = pose_rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+    muon::v1::PoseTareRequest treq;
+    treq.set_issued_by("test");
+    const auto tres = pose_rpc.call<muon::v1::PoseTareRequest, muon::v1::CommandResponse>(
         "pose", "Tare", treq, DefaultRpcOpts());
     assert(!tres.status.ok && tres.status.status == 409);
     assert(tres.status.error_code == "MAINTENANCE_BYPASS_REQUIRED");
@@ -512,17 +527,18 @@ void TestFrDom007BackboneServerAndModbusE2e() {
 
   // Activate TTL maintenance bypass, then Tare succeeds and writes 0xB588 unlock to unit 7!
   {
-    muon::v1::CommandRequest breq;
-    breq.set_command("set_bypass");
-    breq.set_json_params(R"({"ttl_seconds":120,"reason":"re-leveling frame"})");
-    const auto bres = pose_rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+    muon::v1::SetBypassRequest breq;
+    breq.set_enable(true);
+    breq.set_ttl_seconds(120U);
+    breq.set_reason("re-leveling frame");
+    breq.set_issued_by("test");
+    const auto bres = pose_rpc.call<muon::v1::SetBypassRequest, muon::v1::SetBypassResponse>(
         "pose", "SetBypass", breq, DefaultRpcOpts());
-    assert(bres.status.ok && bres.reply.accepted());
-    assert(Json::parse(bres.reply.action_summary())["active"] == true);
+    assert(bres.status.ok && bres.reply.ok() && bres.reply.bypass().active());
 
-    muon::v1::CommandRequest treq;
-    treq.set_command("tare");
-    const auto tres = pose_rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+    muon::v1::PoseTareRequest treq;
+    treq.set_issued_by("test");
+    const auto tres = pose_rpc.call<muon::v1::PoseTareRequest, muon::v1::CommandResponse>(
         "pose", "Tare", treq, DefaultRpcOpts());
     assert(tres.status.ok && tres.reply.accepted());
     assert(sim_bus->GetHoldingRegister(7U, 0x69U) == 0xB588U);
@@ -571,9 +587,9 @@ void TestFrDom007BackboneServerAndModbusE2e() {
     assert(rp_srv->TickOnce(0.1, err));
 
     muon::bb::RpcClient rp_rpc(cli_ctx, rp_srv->rpc_endpoint());
-    muon::v1::CommandRequest qreq;
-    qreq.set_command("GetStatus");
-    const auto r1 = rp_rpc.call<muon::v1::CommandRequest, muon::v1::PoseStatus>(
+    muon::v1::GetStatusRequest qreq;
+    qreq.set_request_id("pose-rp-get");
+    const auto r1 = rp_rpc.call<muon::v1::GetStatusRequest, muon::v1::PoseStatus>(
         "pose", "GetStatus", qreq, DefaultRpcOpts());
     assert(r1.status.ok);
     assert(r1.reply.attitude().observed_at().utc_ns() == 1781409600000000000ULL);
@@ -582,14 +598,15 @@ void TestFrDom007BackboneServerAndModbusE2e() {
     assert(!r1.reply.identity().git_sha().empty());
 
     // Activating bypass on Pose MUST NOT overwrite observed_at.utc_ns with wall clock!
-    muon::v1::CommandRequest breq;
-    breq.set_command("set_bypass");
-    breq.set_json_params(R"({"ttl_seconds":30,"reason":"pose bypass check"})");
-    const auto bp_r = rp_rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+    muon::v1::SetBypassRequest breq;
+    breq.set_enable(true);
+    breq.set_ttl_seconds(30U);
+    breq.set_reason("pose bypass check");
+    const auto bp_r = rp_rpc.call<muon::v1::SetBypassRequest, muon::v1::SetBypassResponse>(
         "pose", "SetBypass", breq, DefaultRpcOpts());
-    assert(bp_r.status.ok && bp_r.reply.accepted());
+    assert(bp_r.status.ok && bp_r.reply.ok());
 
-    const auto r2 = rp_rpc.call<muon::v1::CommandRequest, muon::v1::PoseStatus>(
+    const auto r2 = rp_rpc.call<muon::v1::GetStatusRequest, muon::v1::PoseStatus>(
         "pose", "GetStatus", qreq, DefaultRpcOpts());
     assert(r2.status.ok);
     assert(r2.reply.attitude().observed_at().utc_ns() == 1781409600000000000ULL);
@@ -660,9 +677,9 @@ void TestFrDom007BackboneServerAndModbusE2e() {
       assert(ro_srv->TickOnce(0.1, err));
 
       muon::bb::RpcClient ro_rpc(cli_ctx, ro_srv->rpc_endpoint());
-      muon::v1::CommandRequest qreq;
-      qreq.set_command("GetStatus");
-      const auto ro_st = ro_rpc.call<muon::v1::CommandRequest, muon::v1::HvStatus>(
+      muon::v1::GetStatusRequest qreq;
+      qreq.set_request_id("hv-ro-get");
+      const auto ro_st = ro_rpc.call<muon::v1::GetStatusRequest, muon::v1::HvStatus>(
           "hv", "GetStatus", qreq, DefaultRpcOpts());
       assert(ro_st.status.ok);
       assert(std::abs(ro_st.reply.channels(0).setpoint_v() - 880.0) < 0.1);
@@ -738,9 +755,9 @@ void TestFrDom007BackboneServerAndModbusE2e() {
       assert(hv_env_srv->TickOnce(0.1, err));
 
       muon::bb::RpcClient hv_env_rpc(cli_ctx, hv_env_srv->rpc_endpoint());
-      muon::v1::CommandRequest qreq;
-      qreq.set_command("GetStatus");
-      const auto hst = hv_env_rpc.call<muon::v1::CommandRequest, muon::v1::HvStatus>(
+      muon::v1::GetStatusRequest qreq;
+      qreq.set_request_id("hv-env-get");
+      const auto hst = hv_env_rpc.call<muon::v1::GetStatusRequest, muon::v1::HvStatus>(
           "hv", "GetStatus", qreq, DefaultRpcOpts());
       assert(hst.status.ok);
       assert(hst.reply.health() == muon::v1::HEALTH_FAULT);
@@ -764,14 +781,40 @@ void TestFrDom007BackboneServerAndModbusE2e() {
                            true));
     assert(bundle.DomainInstances().size() == 8U);
     muon::bb::RpcClient bundle_rpc(inproc_ctx, bundle.rpc_endpoint());
-    muon::v1::CommandRequest qreq;
-    qreq.set_command("GetStatus");
-    const auto gas_st = bundle_rpc.call<muon::v1::CommandRequest, muon::v1::GasStatus>(
+    muon::v1::GetStatusRequest qreq;
+    qreq.set_request_id("bundle-get");
+    const auto gas_st = bundle_rpc.call<muon::v1::GetStatusRequest, muon::v1::GasStatus>(
         "gas", "GetStatus", qreq, DefaultRpcOpts());
     assert(gas_st.status.ok && gas_st.reply.identity().domain() == "gas");
-    const auto env_ext_st = bundle_rpc.call<muon::v1::CommandRequest, muon::v1::EnvStatus>(
+    const auto env_ext_st = bundle_rpc.call<muon::v1::GetStatusRequest, muon::v1::EnvStatus>(
         "env/external", "GetStatus", qreq, DefaultRpcOpts());
     assert(env_ext_st.status.ok && env_ext_st.reply.zone() == "external");
+
+    // Verify Gas zero-flow ambiguity fix (mode + explicit flow_set_sccm=0.0) & SetFlow/StopFlow!
+    {
+      muon::v1::GasCommandRequest gcmd;
+      gcmd.set_mode(muon::v1::GAS_MODE_CONTINUOUS);
+      gcmd.set_flow_set_sccm(0.0);
+      const auto gr = bundle_rpc.call<muon::v1::GasCommandRequest, muon::v1::CommandResponse>(
+          "gas", "Command", gcmd, DefaultRpcOpts());
+      assert(gr.status.ok && gr.reply.accepted());
+      const auto gs1 = bundle_rpc.call<muon::v1::GetStatusRequest, muon::v1::GasStatus>(
+          "gas", "GetStatus", qreq, DefaultRpcOpts());
+      assert(gs1.status.ok && gs1.reply.mode() == muon::v1::GAS_MODE_CONTINUOUS);
+      assert(std::abs(gs1.reply.flow_set_sccm() - 0.0) < 1e-6);
+
+      muon::v1::GasSetFlowRequest sfr;
+      sfr.set_flow_set_sccm(25.0);
+      const auto sf = bundle_rpc.call<muon::v1::GasSetFlowRequest, muon::v1::CommandResponse>(
+          "gas", "SetFlow", sfr, DefaultRpcOpts());
+      assert(sf.status.ok && sf.reply.accepted());
+
+      muon::v1::GasStopFlowRequest stopr;
+      stopr.set_reason("test_stop_flow");
+      const auto stf = bundle_rpc.call<muon::v1::GasStopFlowRequest, muon::v1::CommandResponse>(
+          "gas", "StopFlow", stopr, DefaultRpcOpts());
+      assert(stf.status.ok && stf.reply.accepted());
+    }
     bundle.StopAll();
     inproc_ctx.shutdown();
   }

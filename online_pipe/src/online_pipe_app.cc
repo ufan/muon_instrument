@@ -1,12 +1,18 @@
 #include "muon/online_pipe/online_pipe_app.hh"
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
+#include <filesystem>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "muon/backbone/backbone.hh"
 #include "muon/calibration/calibration_stages.hh"
@@ -22,9 +28,488 @@
 #include "muon/preprocess/preprocess_stages.hh"
 #include "muon/recon/recon_stages.hh"
 #include "muon/v1/common.pb.h"
+#include "muon/v1/daq.pb.h"
 #include "muon/v1/telemetry.pb.h"
 
 namespace muon::online {
+
+namespace {
+
+std::string NormalizeRecFormat(std::string fmt, const std::string& path) {
+  if (fmt.empty()) {
+    fmt = std::filesystem::path(path).extension().string();
+  }
+  std::string out;
+  out.reserve(fmt.size());
+  for (const char ch : fmt) {
+    if (ch != '.') {
+      out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+  }
+  if (out.empty()) {
+    out = "edm";
+  }
+  return out;
+}
+
+std::string ResolveCompiledStageId(const muon::pipeline::CompiledPipeline& pipe,
+                                   std::string_view requested) {
+  const auto& order = pipe.execution_order();
+  for (const auto& id : order) {
+    if (id == requested) {
+      return id;
+    }
+  }
+  if (requested == "cluster_finder" || requested == "cluster") {
+    for (const auto& st : pipe.config().stages) {
+      if (st.type == "StripClusterFinder" &&
+          std::find(order.begin(), order.end(), st.id) != order.end()) {
+        return st.id;
+      }
+    }
+    for (const auto& id : order) {
+      if (id == "strip_cluster") {
+        return id;
+      }
+    }
+  }
+  return {};
+}
+
+std::uint64_t FileByteSizeOrZero(const std::string& path) {
+  std::error_code ec;
+  if (!path.empty() && std::filesystem::exists(path, ec)) {
+    const auto sz = std::filesystem::file_size(path, ec);
+    if (!ec) {
+      return static_cast<std::uint64_t>(sz);
+    }
+  }
+  return 0ULL;
+}
+
+struct StageRecordingSession {
+  std::mutex mu;
+  muon::v1::RecordStageStatus status;
+  std::string compiled_stage_id;
+  bool has_max_frames{false};
+  std::uint64_t max_frames{0};
+  std::shared_ptr<muon::pipeline::IDataSink> sink;
+  bool opened{false};
+};
+
+class StageRecordingManager {
+ public:
+  StageRecordingManager(muon::pipeline::CompiledPipeline& pipe,
+                        std::string run_id,
+                        BackboneTapBridge* tap_bridge,
+                        BackboneTelemetrySink* telemetry_sink,
+                        muon::bb::StatePublisher* state_pub)
+      : pipe_(pipe),
+        run_id_(std::move(run_id)),
+        tap_bridge_(tap_bridge),
+        telemetry_sink_(telemetry_sink),
+        state_pub_(state_pub) {}
+
+  ~StageRecordingManager() { ShutdownAll(); }
+
+  void OnTapFrame(std::string_view stage_id, const muon::edm::FrameLease& lease) {
+    if (!lease.valid()) {
+      return;
+    }
+    std::vector<std::shared_ptr<StageRecordingSession>> matched;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      for (const auto& id : session_order_) {
+        auto it = sessions_.find(id);
+        if (it != sessions_.end() && it->second &&
+            it->second->compiled_stage_id == stage_id &&
+            it->second->status.active()) {
+          matched.push_back(it->second);
+        }
+      }
+    }
+    for (const auto& sess : matched) {
+      bool became_inactive = false;
+      {
+        std::lock_guard<std::mutex> slk(sess->mu);
+        if (!sess->status.active() || !sess->sink || !sess->opened) {
+          continue;
+        }
+        std::string err;
+        if (!sess->sink->Consume(*lease, err)) {
+          sess->status.set_ok(false);
+          sess->status.set_active(false);
+          sess->status.set_message(err.empty() ? "Consume failed" : err);
+          std::string cerr;
+          (void)sess->sink->Close(cerr);
+          sess->opened = false;
+          sess->sink.reset();
+          became_inactive = true;
+        } else {
+          const auto fw = sess->status.frames_written() + 1ULL;
+          sess->status.set_frames_written(fw);
+          sess->status.set_bytes_written(
+              std::max(sess->status.bytes_written(),
+                       FileByteSizeOrZero(sess->status.output_path())));
+          if (sess->has_max_frames && fw >= sess->max_frames) {
+            std::string cerr;
+            if (!sess->sink->Close(cerr)) {
+              sess->status.set_ok(false);
+              sess->status.set_message(cerr);
+            } else {
+              sess->status.set_message("completed max_frames");
+            }
+            sess->opened = false;
+            sess->sink.reset();
+            sess->status.set_active(false);
+            sess->status.set_bytes_written(
+                std::max(sess->status.bytes_written(),
+                         FileByteSizeOrZero(sess->status.output_path())));
+            became_inactive = true;
+          }
+        }
+      }
+      if (became_inactive) {
+        {
+          std::lock_guard<std::mutex> lk(mu_);
+          pending_unpins_.push_back(sess->compiled_stage_id);
+        }
+        SyncActiveGauge();
+        status_dirty_.store(true, std::memory_order_release);
+      }
+    }
+  }
+
+  muon::v1::RecordStageStatus HandleRecordStage(const muon::v1::RecordStageRequest& req) {
+    muon::v1::RecordStageStatus out;
+    if (!req.enable()) {
+      std::shared_ptr<StageRecordingSession> target;
+      std::string unpin_stage;
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!req.recording_id().empty()) {
+          auto it = sessions_.find(req.recording_id());
+          if (it != sessions_.end()) {
+            target = it->second;
+          }
+        } else if (!req.stage_id().empty()) {
+          const std::string cid = ResolveCompiledStageId(pipe_, req.stage_id());
+          for (const auto& id : session_order_) {
+            auto it = sessions_.find(id);
+            if (it != sessions_.end() && it->second &&
+                it->second->status.active() &&
+                (it->second->status.stage_id() == req.stage_id() ||
+                 (!cid.empty() && it->second->compiled_stage_id == cid))) {
+              target = it->second;
+              break;
+            }
+          }
+        }
+      }
+      if (!target) {
+        out.set_ok(false);
+        out.set_message("recording not found");
+        out.set_recording_id(req.recording_id());
+        out.set_stage_id(req.stage_id());
+        out.set_active(false);
+        return out;
+      }
+      {
+        std::lock_guard<std::mutex> slk(target->mu);
+        if (target->status.active()) {
+          target->status.set_active(false);
+          if (target->sink && target->opened) {
+            std::string cerr;
+            if (!target->sink->Close(cerr)) {
+              target->status.set_ok(false);
+              target->status.set_message(cerr);
+            } else {
+              target->status.set_message("stopped");
+            }
+          }
+          target->opened = false;
+          target->sink.reset();
+          target->status.set_bytes_written(
+              std::max(target->status.bytes_written(),
+                       FileByteSizeOrZero(target->status.output_path())));
+          unpin_stage = target->compiled_stage_id;
+        }
+        out = target->status;
+      }
+      if (!unpin_stage.empty()) {
+        ReleasePin(unpin_stage);
+        SyncActiveGauge();
+        PublishRecordingsSnapshot();
+      }
+      return out;
+    }
+
+    const std::string compiled_stage = ResolveCompiledStageId(pipe_, req.stage_id());
+    if (compiled_stage.empty()) {
+      out.set_ok(false);
+      out.set_message("unknown or pruned stage '" + req.stage_id() + "'");
+      out.set_recording_id(req.recording_id());
+      out.set_stage_id(req.stage_id());
+      return out;
+    }
+    if (req.output_path().empty()) {
+      out.set_ok(false);
+      out.set_message("output_path is required when enable=true");
+      out.set_recording_id(req.recording_id());
+      out.set_stage_id(req.stage_id());
+      return out;
+    }
+    const std::string fmt = NormalizeRecFormat(req.format(), req.output_path());
+    if (fmt != "edm" && fmt != "mcap" && fmt != "jsonl") {
+      out.set_ok(false);
+      out.set_message("unsupported recording format '" + fmt + "' (expected edm|mcap|jsonl)");
+      out.set_recording_id(req.recording_id());
+      out.set_stage_id(req.stage_id());
+      return out;
+    }
+
+    std::vector<std::string> cols(req.columns().begin(), req.columns().end());
+    std::error_code fs_ec;
+    const auto parent = std::filesystem::path(req.output_path()).parent_path();
+    if (!parent.empty()) {
+      std::filesystem::create_directories(parent, fs_ec);
+    }
+    auto sink = MakePipelineFileSink(req.output_path(), fmt, run_id_, cols);
+    std::string open_err;
+    if (!sink || !sink->Open(pipe_.schema(), open_err)) {
+      out.set_ok(false);
+      out.set_message(open_err.empty() ? "failed to open stage recording sink" : open_err);
+      out.set_recording_id(req.recording_id());
+      out.set_stage_id(compiled_stage);
+      out.set_output_path(req.output_path());
+      out.set_format(fmt);
+      return out;
+    }
+
+    std::string rec_id = req.recording_id();
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (rec_id.empty()) {
+        rec_id = "rec_" + compiled_stage + "_" + std::to_string(next_seq_++);
+      } else {
+        auto existing = sessions_.find(rec_id);
+        if (existing != sessions_.end() && existing->second &&
+            existing->second->status.active()) {
+          std::string cerr;
+          (void)sink->Close(cerr);
+          out.set_ok(false);
+          out.set_message("recording_id '" + rec_id + "' is already active");
+          out.set_recording_id(rec_id);
+          out.set_stage_id(compiled_stage);
+          return out;
+        }
+      }
+    }
+
+    std::string pin_err;
+    if (!AcquirePin(compiled_stage, pin_err)) {
+      std::string cerr;
+      (void)sink->Close(cerr);
+      out.set_ok(false);
+      out.set_message(pin_err.empty() ? "failed to pin pipeline stage tap" : pin_err);
+      out.set_recording_id(rec_id);
+      out.set_stage_id(compiled_stage);
+      return out;
+    }
+
+    auto sess = std::make_shared<StageRecordingSession>();
+    sess->compiled_stage_id = compiled_stage;
+    sess->has_max_frames = req.has_max_frames() && req.max_frames() > 0U;
+    sess->max_frames = req.has_max_frames() ? req.max_frames() : 0U;
+    sess->sink = std::move(sink);
+    sess->opened = true;
+    sess->status.set_ok(true);
+    sess->status.set_message("recording");
+    sess->status.set_recording_id(rec_id);
+    sess->status.set_stage_id(compiled_stage);
+    sess->status.set_output_path(req.output_path());
+    sess->status.set_format(fmt);
+    sess->status.set_active(true);
+    sess->status.set_frames_written(0ULL);
+    sess->status.set_bytes_written(FileByteSizeOrZero(req.output_path()));
+
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (sessions_.find(rec_id) == sessions_.end()) {
+        session_order_.push_back(rec_id);
+      }
+      sessions_[rec_id] = sess;
+      out = sess->status;
+    }
+
+    SyncActiveGauge();
+    PublishRecordingsSnapshot();
+    return out;
+  }
+
+  muon::v1::GetRecordingsResponse SnapshotRecordings() const {
+    muon::v1::GetRecordingsResponse rep;
+    std::vector<std::shared_ptr<StageRecordingSession>> ordered;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      ordered.reserve(session_order_.size());
+      for (const auto& id : session_order_) {
+        auto it = sessions_.find(id);
+        if (it != sessions_.end() && it->second) {
+          ordered.push_back(it->second);
+        }
+      }
+    }
+    for (const auto& sess : ordered) {
+      std::lock_guard<std::mutex> slk(sess->mu);
+      if (sess->status.active()) {
+        sess->status.set_bytes_written(
+            std::max(sess->status.bytes_written(),
+                     FileByteSizeOrZero(sess->status.output_path())));
+      }
+      *rep.add_recordings() = sess->status;
+    }
+    return rep;
+  }
+
+  void ServicePeriodic() {
+    std::vector<std::string> to_unpin;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      to_unpin.swap(pending_unpins_);
+    }
+    for (const auto& st : to_unpin) {
+      ReleasePin(st);
+    }
+    if (!to_unpin.empty()) {
+      SyncActiveGauge();
+    }
+    if (status_dirty_.exchange(false, std::memory_order_acq_rel)) {
+      PublishRecordingsSnapshot();
+    }
+  }
+
+  void ShutdownAll() {
+    std::vector<std::shared_ptr<StageRecordingSession>> ordered;
+    std::vector<std::string> unpins;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      for (const auto& id : session_order_) {
+        auto it = sessions_.find(id);
+        if (it != sessions_.end() && it->second) {
+          ordered.push_back(it->second);
+        }
+      }
+      unpins.swap(pending_unpins_);
+    }
+    bool changed = false;
+    for (const auto& sess : ordered) {
+      std::lock_guard<std::mutex> slk(sess->mu);
+      if (sess->status.active()) {
+        sess->status.set_active(false);
+        if (sess->sink && sess->opened) {
+          std::string cerr;
+          if (!sess->sink->Close(cerr)) {
+            sess->status.set_ok(false);
+            sess->status.set_message(cerr);
+          }
+        }
+        sess->opened = false;
+        sess->sink.reset();
+        sess->status.set_bytes_written(
+            std::max(sess->status.bytes_written(),
+                     FileByteSizeOrZero(sess->status.output_path())));
+        unpins.push_back(sess->compiled_stage_id);
+        changed = true;
+      }
+    }
+    for (const auto& st : unpins) {
+      ReleasePin(st);
+    }
+    if (telemetry_sink_ != nullptr) {
+      telemetry_sink_->SetActiveRecordings(0U);
+    }
+    if (changed) {
+      PublishRecordingsSnapshot();
+    }
+  }
+
+ private:
+  bool AcquirePin(const std::string& compiled_stage, std::string& error_out) {
+    if (tap_bridge_ != nullptr) {
+      std::string unused;
+      return tap_bridge_->AcquireRecordingPin(compiled_stage, unused, error_out);
+    }
+    std::lock_guard<std::mutex> plk(pin_mu_);
+    auto& cnt = fallback_pins_[compiled_stage];
+    if (cnt == 0U) {
+      if (!pipe_.EnableTap(
+              compiled_stage, 1.0e7,
+              [](std::string_view, const muon::edm::FrameLease&) {},
+              error_out)) {
+        return false;
+      }
+    }
+    ++cnt;
+    return true;
+  }
+
+  void ReleasePin(const std::string& compiled_stage) {
+    if (tap_bridge_ != nullptr) {
+      tap_bridge_->ReleaseRecordingPin(compiled_stage);
+      return;
+    }
+    std::lock_guard<std::mutex> plk(pin_mu_);
+    auto it = fallback_pins_.find(compiled_stage);
+    if (it != fallback_pins_.end()) {
+      if (it->second <= 1U) {
+        fallback_pins_.erase(it);
+        (void)pipe_.DisableTap(compiled_stage);
+      } else {
+        --it->second;
+      }
+    }
+  }
+
+  void SyncActiveGauge() {
+    if (telemetry_sink_ == nullptr) {
+      return;
+    }
+    std::uint32_t cnt = 0U;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& kv : sessions_) {
+      if (kv.second && kv.second->status.active()) {
+        ++cnt;
+      }
+    }
+    telemetry_sink_->SetActiveRecordings(cnt);
+  }
+
+  void PublishRecordingsSnapshot() {
+    if (state_pub_ == nullptr || !state_pub_->is_running()) {
+      return;
+    }
+    (void)state_pub_->publish_proto("pipeline/recordings", SnapshotRecordings());
+  }
+
+  muon::pipeline::CompiledPipeline& pipe_;
+  std::string run_id_;
+  BackboneTapBridge* tap_bridge_{nullptr};
+  BackboneTelemetrySink* telemetry_sink_{nullptr};
+  muon::bb::StatePublisher* state_pub_{nullptr};
+
+  mutable std::mutex mu_;
+  std::vector<std::string> session_order_;
+  std::unordered_map<std::string, std::shared_ptr<StageRecordingSession>> sessions_;
+  std::vector<std::string> pending_unpins_;
+  std::uint64_t next_seq_{1};
+  std::atomic<bool> status_dirty_{false};
+
+  std::mutex pin_mu_;
+  std::unordered_map<std::string, std::uint32_t> fallback_pins_;
+};
+
+}  // namespace
 
 void RegisterOnlinePipeStages() {
   static const bool kRegistered = []() {
@@ -128,6 +613,8 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
   std::shared_ptr<BackboneTapBridge> tap_bridge;
   std::unique_ptr<BackboneTelemetrySink> telemetry_sink;
   std::shared_ptr<BackboneTrackSink> track_sink;
+  std::vector<std::shared_ptr<muon::pipeline::IDataSink>> extra_sinks;
+  std::unique_ptr<StageRecordingManager> recording_mgr;
   std::unique_ptr<muon::bb::NodeHost> rpc_host;
   std::unique_ptr<muon::bb::StateSubscriber> replay_state_sub;
   std::atomic<bool> stop_bg{false};
@@ -140,9 +627,11 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
     std::atomic<bool>& shutting_down;
     std::thread& bg_thread;
     std::shared_ptr<BackboneSlabSource>& slab_source;
+    std::unique_ptr<BackboneTelemetrySink>& telemetry_sink;
+    std::unique_ptr<StageRecordingManager>& recording_mgr;
+    std::unique_ptr<muon::bb::NodeHost>& rpc_host;
     std::shared_ptr<BackboneTapBridge>& tap_bridge;
     std::unique_ptr<muon::bb::StateSubscriber>& replay_state_sub;
-    std::unique_ptr<muon::bb::NodeHost>& rpc_host;
     std::unique_ptr<muon::bb::StatePublisher>& state_pub;
     muon::bb::BackboneContext& bb_ctx;
 
@@ -158,6 +647,12 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
       if (rpc_host) {
         rpc_host->stop_all();
       }
+      if (telemetry_sink) {
+        telemetry_sink->SetTapFrameHook({});
+      }
+      if (recording_mgr) {
+        recording_mgr->ShutdownAll();
+      }
       if (tap_bridge) {
         tap_bridge->DetachPipeline();
       }
@@ -169,8 +664,8 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
       }
       bb_ctx.shutdown();
     }
-  } guard{stop_bg, shutting_down, bg_thread, slab_source, tap_bridge, replay_state_sub, rpc_host,
-          state_pub, bb_ctx};
+  } guard{stop_bg, shutting_down, bg_thread, slab_source, telemetry_sink, recording_mgr,
+          rpc_host, tap_bridge, replay_state_sub, state_pub, bb_ctx};
 
   if (!cfg.state_pub_endpoint.empty() && cfg.state_pub_endpoint != "none") {
     state_pub = std::make_unique<muon::bb::StatePublisher>(bb_ctx, cfg.state_pub_endpoint);
@@ -210,22 +705,68 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
     }
   }
 
-  // Primary terminal output sink: StatePublisher ("pipeline/tracks") + optional file sink.
+  // Primary terminal output sink: StatePublisher ("pipeline/tracks") + optional file sink,
+  // followed by any extra outputs[1..N] configured in pipeline.toml.
+  const auto& poutputs = pipe->config().outputs;
   const std::string out_id =
-      pipe->config().outputs.empty() ? std::string("default") : pipe->config().outputs[0].id;
+      poutputs.empty() ? std::string("default") : poutputs[0].id;
   const std::string out_stage =
-      pipe->config().outputs.empty()
+      poutputs.empty()
           ? (pipe->execution_order().empty() ? std::string("pipeline")
                                              : pipe->execution_order().back())
-          : pipe->config().outputs[0].from;
+          : poutputs[0].from;
+  std::string out0_path = cfg.tracks_out_path;
+  std::vector<std::string> out0_cols;
+  std::string out0_fmt;
+  if (!poutputs.empty()) {
+    out0_cols = poutputs[0].columns;
+    if (out0_path.empty() && poutputs[0].kind != "memory" && !poutputs[0].path.empty()) {
+      out0_path = poutputs[0].path;
+      out0_fmt = poutputs[0].kind;
+    }
+  }
+  if (!out0_path.empty()) {
+    std::error_code fs_ec;
+    const auto parent = std::filesystem::path(out0_path).parent_path();
+    if (!parent.empty()) {
+      std::filesystem::create_directories(parent, fs_ec);
+    }
+  }
   track_sink = std::make_shared<BackboneTrackSink>(
-      state_pub.get(), out_stage, effective_run_id, cfg.tracks_out_path);
+      state_pub.get(), out_stage, effective_run_id, out0_path, out0_cols, out0_fmt);
   if (!pipe->AttachSink(out_id, track_sink, error_out)) {
     return 1;
   }
 
+  for (std::size_t oi = 1U; oi < poutputs.size(); ++oi) {
+    const auto& os = poutputs[oi];
+    if (os.kind == "memory" || os.path.empty()) {
+      continue;
+    }
+    std::error_code fs_ec;
+    const auto parent = std::filesystem::path(os.path).parent_path();
+    if (!parent.empty()) {
+      std::filesystem::create_directories(parent, fs_ec);
+    }
+    auto sink = MakePipelineFileSink(os.path, os.kind, effective_run_id, os.columns);
+    if (!pipe->AttachSink(os.id, sink, error_out)) {
+      return 1;
+    }
+    extra_sinks.push_back(std::move(sink));
+  }
+
   telemetry_sink = std::make_unique<BackboneTelemetrySink>(
       state_pub.get(), pipe->config().name, effective_run_id, cfg.metrics_out_path);
+  track_sink->SetCleanTrackCallback(
+      [&](std::uint64_t clean) { telemetry_sink->AddCleanTracks(clean); });
+  recording_mgr = std::make_unique<StageRecordingManager>(
+      *pipe, effective_run_id, tap_bridge.get(), telemetry_sink.get(), state_pub.get());
+  telemetry_sink->SetTapFrameHook(
+      [&](std::string_view stage_id, const muon::edm::FrameLease& lease) {
+        if (recording_mgr) {
+          recording_mgr->OnTapFrame(stage_id, lease);
+        }
+      });
   pipe->SetTelemetrySink(telemetry_sink.get());
 
   if (tap_bridge) {
@@ -235,10 +776,10 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
   if (!cfg.rpc_endpoint.empty() && cfg.rpc_endpoint != "none") {
     rpc_host = std::make_unique<muon::bb::NodeHost>(bb_ctx);
     auto& ep = rpc_host->add_endpoint("online_pipe_rpc", cfg.rpc_endpoint);
-    ep.register_handler<muon::v1::CommandRequest, muon::v1::PipelineMetricsSnapshot>(
+    ep.register_handler<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
         "pipeline", "GetStatus",
         [&](const muon::bb::RpcContext&,
-            const muon::v1::CommandRequest&,
+            const muon::v1::GetStatusRequest&,
             muon::v1::PipelineMetricsSnapshot& rep) {
           if (shutting_down.load(std::memory_order_acquire) || !telemetry_sink) {
             return muon::bb::RpcStatus::Error(503, "SHUTTING_DOWN", "online_pipe shutting down");
@@ -260,16 +801,40 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
           tap_bridge->ConfigureTap(req, rep);
           return muon::bb::RpcStatus::Ok();
         });
-    ep.register_handler<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+    ep.register_handler<muon::v1::RecordStageRequest, muon::v1::RecordStageStatus>(
+        "pipeline", "RecordStage",
+        [&](const muon::bb::RpcContext&,
+            const muon::v1::RecordStageRequest& req,
+            muon::v1::RecordStageStatus& rep) {
+          if (shutting_down.load(std::memory_order_acquire) || !recording_mgr) {
+            rep.set_ok(false);
+            rep.set_message("online_pipe shutting down");
+            return muon::bb::RpcStatus::Ok();
+          }
+          rep = recording_mgr->HandleRecordStage(req);
+          return muon::bb::RpcStatus::Ok();
+        });
+    ep.register_handler<muon::v1::GetStatusRequest, muon::v1::GetRecordingsResponse>(
+        "pipeline", "GetRecordings",
+        [&](const muon::bb::RpcContext&,
+            const muon::v1::GetStatusRequest&,
+            muon::v1::GetRecordingsResponse& rep) {
+          if (shutting_down.load(std::memory_order_acquire) || !recording_mgr) {
+            return muon::bb::RpcStatus::Error(503, "SHUTTING_DOWN", "online_pipe shutting down");
+          }
+          rep = recording_mgr->SnapshotRecordings();
+          return muon::bb::RpcStatus::Ok();
+        });
+    ep.register_handler<muon::v1::PipelineStopRequest, muon::v1::CommandResponse>(
         "pipeline", "Stop",
         [&](const muon::bb::RpcContext&,
-            const muon::v1::CommandRequest& req,
+            const muon::v1::PipelineStopRequest& req,
             muon::v1::CommandResponse& rep) {
           stop_bg.store(true, std::memory_order_release);
           slab_source->RequestStop();
-          rep.set_request_id(req.request_id());
           rep.set_accepted(true);
           rep.set_state("stopping");
+          rep.set_action_summary(req.has_reason() ? req.reason() : std::string("stop requested"));
           rep.set_health(muon::v1::HEALTH_OK);
           return muon::bb::RpcStatus::Ok();
         });
@@ -285,11 +850,11 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
   }
   if (!cfg.replay_rpc_endpoint.empty()) {
     muon::bb::RpcClient cli(bb_ctx, cfg.replay_rpc_endpoint);
-    muon::v1::CommandRequest req;
-    req.set_command("SubscribeReady");
+    muon::v1::ReplaySimpleRequest req;
+    req.set_reason("muon_online_pipe");
     muon::bb::RpcCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(1000);
-    (void)cli.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+    (void)cli.call<muon::v1::ReplaySimpleRequest, muon::v1::CommandResponse>(
         "replay", "SubscribeReady", req, ropts);
   }
 
@@ -300,6 +865,9 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
       if (external_stop_flag != nullptr && *external_stop_flag != 0) {
         slab_source->RequestStop();
         break;
+      }
+      if (recording_mgr) {
+        recording_mgr->ServicePeriodic();
       }
       const auto now = std::chrono::steady_clock::now();
       if (now >= next_pub) {
@@ -326,6 +894,12 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
     bg_thread.join();
   }
 
+  if (telemetry_sink) {
+    telemetry_sink->SetTapFrameHook({});
+  }
+  if (recording_mgr) {
+    recording_mgr->ShutdownAll();
+  }
   telemetry_sink->PublishSnapshot(*pipe);
   if (state_pub && state_pub->is_running()) {
     // Allow Backbone actor thread to flush final LVC metrics/tracks over ZMQ before teardown.

@@ -22,9 +22,16 @@
 #include <nlohmann/json.hpp>
 
 #include "muon/v1/common.pb.h"
-#include "muon/v1/domains.pb.h"
+#include "muon/v1/daq.pb.h"
+#include "muon/v1/env.pb.h"
+#include "muon/v1/gas.pb.h"
+#include "muon/v1/hv.pb.h"
 #include "muon/v1/instrument.pb.h"
+#include "muon/v1/lv.pb.h"
+#include "muon/v1/pose.pb.h"
+#include "muon/v1/regime.pb.h"
 #include "muon/v1/telemetry.pb.h"
+#include "muon/v1/vibration.pb.h"
 
 namespace muon::telem_tap {
 
@@ -296,10 +303,89 @@ bool ProjectStateBusMessage(const std::string& station_id,
     ApplyProtoTimestamp(snap.observed_at(), ingested_at_utc_ns, pt);
     pt.fields["total_frames"] = static_cast<std::int64_t>(snap.total_frames());
     pt.fields["total_events"] = static_cast<std::int64_t>(snap.total_events());
+    pt.fields["total_raw_digis"] = static_cast<std::int64_t>(snap.total_raw_digis());
     pt.fields["total_tracks"] = static_cast<std::int64_t>(snap.total_tracks());
     pt.fields["event_rate_hz"] = snap.event_rate_hz();
     pt.fields["track_rate_hz"] = snap.track_rate_hz();
+    pt.fields["clean_track_rate_hz"] = snap.clean_track_rate_hz();
+    pt.fields["active_recordings"] = static_cast<std::int64_t>(snap.active_recordings());
     if (!snap.run_id().empty()) pt.fields["run_id"] = snap.run_id();
+    out_points.push_back(std::move(pt));
+    return true;
+  }
+
+  if (t == "pipeline/recordings") {
+    muon::v1::GetRecordingsResponse recs;
+    if (!check_parse(recs.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
+                     "GetRecordingsResponse")) {
+      return false;
+    }
+    std::int64_t active_cnt = 0;
+    std::uint64_t total_frames = 0ULL;
+    std::uint64_t total_bytes = 0ULL;
+    for (const auto& r : recs.recordings()) {
+      if (r.active()) ++active_cnt;
+      total_frames += r.frames_written();
+      total_bytes += r.bytes_written();
+    }
+    TelemetryPoint pt = MakeBasePoint(station_id, "pipeline", "recordings",
+                                      "muon_pipeline_recordings", ingested_at_utc_ns);
+    pt.fields["total_recordings"] = static_cast<std::int64_t>(recs.recordings_size());
+    pt.fields["active_recordings"] = active_cnt;
+    pt.fields["frames_written"] = static_cast<std::int64_t>(total_frames);
+    pt.fields["bytes_written"] = static_cast<std::int64_t>(total_bytes);
+    out_points.push_back(std::move(pt));
+    return true;
+  }
+
+  if (t == "pipeline/tracks" || t.rfind("tap/pipeline/", 0U) == 0U || t == "tap") {
+    muon::v1::PipelineTapSample sample;
+    if (!check_parse(sample.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
+                     "PipelineTapSample")) {
+      return false;
+    }
+    const bool is_tracks = (t == "pipeline/tracks");
+    TelemetryPoint pt = MakeBasePoint(
+        station_id, is_tracks ? "pipeline" : "tap", sample.stage_id(),
+        is_tracks ? "muon_pipeline_tracks" : "muon_tap", ingested_at_utc_ns);
+    ApplyProtoTimestamp(sample.observed_at(), ingested_at_utc_ns, pt);
+    pt.fields["stage_id"] = sample.stage_id();
+    if (!sample.run_id().empty()) pt.fields["run_id"] = sample.run_id();
+    pt.fields["seq_id"] = static_cast<std::int64_t>(sample.seq_id());
+    pt.fields["frame_count_in_batch"] =
+        static_cast<std::int64_t>(sample.frame_count_in_batch());
+    pt.fields["total_rows_in_batch"] =
+        static_cast<std::int64_t>(sample.total_rows_in_batch());
+    pt.fields["digis_count"] = static_cast<std::int64_t>(sample.digis_size());
+    pt.fields["hits_count"] = static_cast<std::int64_t>(sample.hits_size());
+    pt.fields["clusters_count"] = static_cast<std::int64_t>(sample.clusters_size());
+    pt.fields["spacepoints_count"] = static_cast<std::int64_t>(sample.spacepoints_size());
+    pt.fields["tracks_count"] = static_cast<std::int64_t>(sample.tracks_size());
+    pt.fields["column_payloads_count"] =
+        static_cast<std::int64_t>(sample.column_payloads_size());
+    out_points.push_back(std::move(pt));
+    return true;
+  }
+
+  if (t == "scenario_replay/status") {
+    muon::v1::ScenarioReplayStatus rep;
+    if (!check_parse(rep.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
+                     "ScenarioReplayStatus")) {
+      return false;
+    }
+    TelemetryPoint pt = MakeBasePoint(station_id, "scenario_replay", "scenario_replay",
+                                      "muon_scenario_replay", ingested_at_utc_ns);
+    pt.fields["state"] = rep.state();
+    pt.fields["clock_policy"] = rep.clock_policy();
+    pt.fields["speedup"] = rep.speedup();
+    pt.fields["max_speed"] = rep.max_speed();
+    pt.fields["loop"] = rep.loop();
+    pt.fields["paused"] = rep.paused();
+    pt.fields["virtual_utc_ns"] = static_cast<std::int64_t>(rep.virtual_utc_ns());
+    pt.fields["progress_ratio"] = rep.progress_ratio();
+    pt.fields["daq_frames"] = static_cast<std::int64_t>(rep.daq_frames());
+    pt.fields["sensor_frames"] = static_cast<std::int64_t>(rep.sensor_frames());
+    pt.fields["tbm_events"] = static_cast<std::int64_t>(rep.tbm_events());
     out_points.push_back(std::move(pt));
     return true;
   }

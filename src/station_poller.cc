@@ -43,11 +43,12 @@ struct StationPoller::Slot {
   std::uint32_t consecutive_failures{0};
 
   // Performs the (blocking) client call outside the lock and returns a committer to run under it.
-  virtual std::function<void()> PollOnce() = 0;
+  virtual std::function<void(bool replay_frozen)> PollOnce() = 0;
   virtual void ExportInto(StationSnapshot& snap,
                           std::chrono::steady_clock::time_point now_mono,
                           std::int64_t now_utc_ns,
-                          const StationSafetyConfig& safety) const = 0;
+                          const StationSafetyConfig& safety,
+                          bool replay_frozen) const = 0;
 };
 
 namespace {
@@ -59,14 +60,14 @@ struct TypedSlot final : StationPoller::Slot {
   Dto last_good{};
   Dto last_dto{};
 
-  std::function<void()> PollOnce() override {
+  std::function<void(bool replay_frozen)> PollOnce() override {
     Dto dto = fetch();
     const auto now = std::chrono::steady_clock::now();
-    return [this, dto = std::move(dto), now]() mutable {
+    return [this, dto = std::move(dto), now](bool replay_frozen) mutable {
       last_dto = dto;
       if (dto.ok) {
         const std::int64_t obs = ObservedUtc(dto);
-        if (!ever_ok || obs != last_observed_utc_ns || obs == 0) {
+        if (!ever_ok || obs != last_observed_utc_ns || obs == 0 || replay_frozen) {
           last_advance_mono = now;
         }
         last_observed_utc_ns = obs;
@@ -85,7 +86,8 @@ struct TypedSlot final : StationPoller::Slot {
   void ExportInto(StationSnapshot& snap,
                   std::chrono::steady_clock::time_point now_mono,
                   std::int64_t now_utc_ns,
-                  const StationSafetyConfig& safety) const override {
+                  const StationSafetyConfig& safety,
+                  bool replay_frozen) const override {
     DomainView<Dto>& v = snap.*field;
     v.configured = true;
     v.required = required;
@@ -107,7 +109,7 @@ struct TypedSlot final : StationPoller::Slot {
     if (last_observed_utc_ns > 0) {
       const double since_advance =
           std::chrono::duration<double>(now_mono - last_advance_mono).count();
-      if (since_advance > max_age_s) {
+      if (!replay_frozen && since_advance > max_age_s) {
         v.fresh = false;
         v.stale_reason = "frozen_value";
         return;
@@ -218,6 +220,11 @@ StationPoller::StationPoller(const StationTopology& topology,
 
 StationPoller::~StationPoller() { Stop(); }
 
+void StationPoller::SetReplayClockFrozenFn(std::function<bool()> fn) {
+  std::lock_guard<std::mutex> lk(mu_);
+  replay_frozen_fn_ = std::move(fn);
+}
+
 bool StationPoller::has_any_source() const noexcept { return !slots_.empty(); }
 
 void StationPoller::Start(CycleCallback on_cycle) {
@@ -265,8 +272,15 @@ void StationPoller::PollLoop(Slot* slot) {
     }
     auto commit = slot->PollOnce();  // blocking client call happens WITHOUT holding mu_
     {
+      std::function<bool()> frozen_fn;
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        frozen_fn = replay_frozen_fn_;
+      }
+      const bool replay_frozen =
+          (safety_.time_source == StationTimeSource::kReplay && frozen_fn && frozen_fn());
       std::lock_guard<std::mutex> lk(mu_);
-      commit();
+      commit(replay_frozen);
     }
     if (slot->post_poll) {
       slot->post_poll();
@@ -282,10 +296,17 @@ StationSnapshot StationPoller::Snapshot() const {
   StationSnapshot snap{};
   snap.taken_mono = std::chrono::steady_clock::now();
   snap.taken_utc_ns = NowUtcNs();
+  std::function<bool()> frozen_fn;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    frozen_fn = replay_frozen_fn_;
+  }
+  const bool replay_frozen =
+      (safety_.time_source == StationTimeSource::kReplay && frozen_fn && frozen_fn());
   std::lock_guard<std::mutex> lk(mu_);
   snap.cycle = cycle_;
   for (const auto& s : slots_) {
-    s->ExportInto(snap, snap.taken_mono, snap.taken_utc_ns, safety_);
+    s->ExportInto(snap, snap.taken_mono, snap.taken_utc_ns, safety_, replay_frozen);
   }
   return snap;
 }

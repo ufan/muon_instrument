@@ -50,6 +50,13 @@ class BackboneTapBridge {
   /// Directly inspects an XPUB subscription event (also wired by InstallSubscriptionHook).
   void OnSubscriptionChanged(std::string_view topic_prefix, bool subscribed);
 
+  /// Pins a pipeline stage tap at unthrottled cadence while stage recording is active
+  /// so ITelemetrySink::OnTapFrame receives every batch without interrupting pubsub taps.
+  [[nodiscard]] bool AcquireRecordingPin(std::string_view requested_stage_id,
+                                         std::string& resolved_stage_id_out,
+                                         std::string& error_out);
+  void ReleaseRecordingPin(std::string_view resolved_stage_id);
+
   [[nodiscard]] TapBridgeStats Stats() const;
 
  private:

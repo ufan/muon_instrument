@@ -2,8 +2,15 @@
 #include "muon/hal/modbus_client.hh"
 #include "muon/instrument/station_host.hh"
 #include "muon/v1/common.pb.h"
-#include "muon/v1/domains.pb.h"
+#include "muon/v1/daq.pb.h"
+#include "muon/v1/env.pb.h"
+#include "muon/v1/gas.pb.h"
+#include "muon/v1/hv.pb.h"
 #include "muon/v1/instrument.pb.h"
+#include "muon/v1/lv.pb.h"
+#include "muon/v1/pose.pb.h"
+#include "muon/v1/regime.pb.h"
+#include "muon/v1/vibration.pb.h"
 
 #include <sys/wait.h>
 #include <unistd.h>
@@ -287,9 +294,9 @@ void TestZeroIoThreadInprocStationd() {
 
   // Start campaign over inproc:// RPC!
   {
-    muon::v1::CommandRequest req;
-    req.set_command("StartCampaign");
-    const auto res = rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+    muon::v1::CampaignControlRequest req;
+    req.set_issued_by("stationd_inproc_test");
+    const auto res = rpc.call<muon::v1::CampaignControlRequest, muon::v1::CommandResponse>(
         "station", "StartCampaign", req, ropts);
     EXPECT_TRUE(res.status.ok && res.reply.accepted());
   }
@@ -310,9 +317,9 @@ void TestZeroIoThreadInprocStationd() {
 
   // Verify GetOverview over inproc:// contains live HV + Gas + Regime protos!
   {
-    muon::v1::CommandRequest qreq;
-    qreq.set_command("GetOverview");
-    const auto ov = rpc.call<muon::v1::CommandRequest, muon::v1::StationOverview>(
+    muon::v1::GetStatusRequest qreq;
+    qreq.set_request_id("stationd-test-overview");
+    const auto ov = rpc.call<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
         "station", "GetOverview", qreq, ropts);
     EXPECT_TRUE(ov.status.ok);
     EXPECT_TRUE(ov.reply.hv().channels_size() == 4);
@@ -336,21 +343,21 @@ void TestZeroIoThreadInprocStationd() {
   SeedFloat100Env(*sim_box, 5U, 25.0, 40.0);
   EXPECT_TRUE(WaitUntil(
       [&]() {
-        muon::v1::CommandRequest clr;
-        clr.set_command("clear_trip");
-        clr.set_json_params(R"({"channel_id":"all"})");
-        const auto cr = rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
-            "hv", "Command", clr, ropts);
+        muon::v1::HvClearTripRequest clr;
+        clr.set_channel_id("all");
+        clr.set_reason("env_hazard_cleared");
+        const auto cr = rpc.call<muon::v1::HvClearTripRequest, muon::v1::CommandResponse>(
+            "hv", "ClearTrip", clr, ropts);
         return cr.status.ok && cr.reply.accepted();
       },
       4000));
   std::string last_ack_err;
   const bool ack_ok = WaitUntil(
       [&]() {
-        muon::v1::CommandRequest ack;
-        ack.set_command("SafetyAck");
-        ack.set_json_params(R"({"reason":"inproc_cleared"})");
-        const auto r = rpc.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+        muon::v1::SafetyAckRequest ack;
+        ack.set_reason("inproc_cleared");
+        ack.set_issued_by("stationd_inproc_test");
+        const auto r = rpc.call<muon::v1::SafetyAckRequest, muon::v1::CommandResponse>(
             "station", "SafetyAck", ack, ropts);
         if (r.status.ok && r.reply.accepted()) {
           return true;

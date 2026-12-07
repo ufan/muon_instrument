@@ -305,6 +305,9 @@ struct EnvPlantInputs {
   double temperature_c{25.0};
   double humidity_rh{45.0};
   std::optional<double> pressure_kpa;
+  std::optional<bool> hvac_running;
+  std::optional<double> hvac_set_temp_c;
+  std::optional<std::uint32_t> hvac_fault_code;
 };
 
 class EnvController {
@@ -322,6 +325,11 @@ class EnvController {
   [[nodiscard]] double humidity_rh() const noexcept { return humidity_rh_; }
   [[nodiscard]] double dewpoint_c() const noexcept { return dewpoint_c_; }
   [[nodiscard]] std::optional<double> pressure_kpa() const noexcept { return pressure_kpa_; }
+  [[nodiscard]] std::optional<bool> hvac_running() const noexcept { return hvac_running_; }
+  [[nodiscard]] std::optional<double> hvac_set_temp_c() const noexcept { return hvac_set_temp_c_; }
+  [[nodiscard]] std::optional<std::uint32_t> hvac_fault_code() const noexcept {
+    return hvac_fault_code_;
+  }
   [[nodiscard]] DomainHealth health() const noexcept { return health_; }
   [[nodiscard]] const std::vector<AlarmRecord>& alarms() const noexcept { return alarms_; }
   [[nodiscard]] std::uint64_t observed_utc_ns() const noexcept { return observed_at_.utc_ns; }
@@ -337,6 +345,9 @@ class EnvController {
   double humidity_rh_{45.0};
   double dewpoint_c_{12.2};
   std::optional<double> pressure_kpa_;
+  std::optional<bool> hvac_running_;
+  std::optional<double> hvac_set_temp_c_;
+  std::optional<std::uint32_t> hvac_fault_code_;
   HostTimestamp observed_at_;
   DomainHealth health_{DomainHealth::kOk};
   std::vector<AlarmRecord> alarms_;
@@ -482,6 +493,14 @@ class PoseController {
   bool Tare(bool maintenance_bypass_active,
             std::string& error_code,
             std::string& error_msg);
+
+  bool ConfigureTare(bool maintenance_bypass_active,
+                     bool clear_tare,
+                     std::optional<double> ref_roll_deg,
+                     std::optional<double> ref_pitch_deg,
+                     std::optional<double> ref_yaw_deg,
+                     std::string& error_code,
+                     std::string& error_msg);
 
   void SetOutdoorExtrinsics(StationExtrinsicsData extrinsics);
   void ClearOutdoorExtrinsics();

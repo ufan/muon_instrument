@@ -13,8 +13,8 @@ endif()
 
 option(MUON_ONLINE_PIPE_BUILD_TESTS "Build online pipeline unit and integration tests" ${BUILD_TESTING})
 
-if(NOT TARGET Muon::ContractsProto OR NOT TARGET Muon::WireFx3)
-  find_package(MuonContracts CONFIG REQUIRED COMPONENTS WireFx3 ContractsProto)
+if(NOT TARGET Muon::ContractsTelemetry OR NOT TARGET Muon::ContractsDaq OR NOT TARGET Muon::ContractsCommon OR NOT TARGET Muon::WireFx3)
+  find_package(MuonContracts CONFIG REQUIRED COMPONENTS WireFx3 ContractsTelemetry ContractsDaq ContractsCommon)
 endif()
 if(NOT TARGET Muon::Backbone)
   find_package(MuonBackbone CONFIG REQUIRED)
@@ -55,7 +55,9 @@ target_link_libraries(muon_online_pipe_lib
   PUBLIC
     Muon::Core
     Muon::Backbone
-    Muon::ContractsProto
+    Muon::ContractsTelemetry
+    Muon::ContractsDaq
+    Muon::ContractsCommon
     Muon::WireFx3
     nlohmann_json::nlohmann_json
     Threads::Threads
@@ -64,6 +66,7 @@ target_link_libraries(muon_online_pipe_lib
 muon_apply_compile_options(muon_online_pipe_lib PEDANTIC)
 
 add_executable(muon_online_pipe apps/muon_online_pipe_main.cc)
+target_include_directories(muon_online_pipe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 target_link_libraries(muon_online_pipe
   PRIVATE
     Muon::OnlinePipe
@@ -94,6 +97,12 @@ if(BUILD_TESTING AND MUON_ONLINE_PIPE_BUILD_TESTS)
   add_test(NAME online_tap_e2e_test COMMAND online_tap_e2e_test)
 
   add_executable(online_tap_probe tests/online_tap_probe.cc)
-  target_link_libraries(online_tap_probe PRIVATE Muon::Backbone Muon::ContractsProto CLI11::CLI11 Threads::Threads)
+  target_link_libraries(online_tap_probe PRIVATE
+    Muon::Backbone
+    Muon::ContractsTelemetry
+    Muon::ContractsCommon
+    CLI11::CLI11
+    Threads::Threads
+  )
   muon_apply_compile_options(online_tap_probe PEDANTIC)
 endif()

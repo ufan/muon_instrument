@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -10,6 +11,13 @@
 
 namespace muon::online {
 
+/// Instantiates a core file sink (.edm / .mcap / .jsonl) using explicit format or extension.
+[[nodiscard]] std::shared_ptr<muon::pipeline::IDataSink> MakePipelineFileSink(
+    const std::string& path,
+    const std::string& format,
+    const std::string& run_id,
+    const std::vector<std::string>& keep_cols);
+
 /// Terminal IDataSink publishing completed frames on Backbone StatePublisher ("pipeline/tracks")
 /// and optionally delegating to a deterministic offline sink (.jsonl / .edm / .mcap) for parity.
 class BackboneTrackSink final : public muon::pipeline::IDataSink {
@@ -18,11 +26,14 @@ class BackboneTrackSink final : public muon::pipeline::IDataSink {
                     std::string stage_id,
                     std::string run_id,
                     std::string tracks_out_path = {},
-                    std::vector<std::string> keep_cols = {});
+                    std::vector<std::string> keep_cols = {},
+                    std::string format_hint = {});
   ~BackboneTrackSink() override;
 
   BackboneTrackSink(const BackboneTrackSink&) = delete;
   BackboneTrackSink& operator=(const BackboneTrackSink&) = delete;
+
+  void SetCleanTrackCallback(std::function<void(std::uint64_t)> cb);
 
   [[nodiscard]] std::string_view Name() const noexcept override { return "BackboneTrackSink"; }
   [[nodiscard]] bool Open(const muon::edm::BatchSchema& schema,
@@ -33,6 +44,7 @@ class BackboneTrackSink final : public muon::pipeline::IDataSink {
 
   [[nodiscard]] std::uint64_t frames_consumed() const noexcept;
   [[nodiscard]] std::uint64_t published_count() const noexcept;
+  [[nodiscard]] std::uint64_t clean_tracks_count() const noexcept;
 
  private:
   struct Impl;

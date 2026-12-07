@@ -134,6 +134,9 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
   // ADR-018 P0-2: every domain/DQM/context endpoint is polled on its own thread; the strand only
   // consumes freshness-evaluated StationSnapshot copies and never blocks on domain HTTP.
   poller_ = std::make_unique<StationPoller>(options_.topology, dqm_client_.get(), domains_);
+  if (options_.replay_clock_frozen_fn) {
+    poller_->SetReplayClockFrozenFn(options_.replay_clock_frozen_fn);
+  }
   if (poller_->has_any_source()) {
     poller_->Start([this](const StationSnapshot& snap) { BridgeCycle(snap); });
   }
@@ -490,6 +493,93 @@ ControlActionResult InstrumentCoordinator::RequestSafetyBypass(const SafetyBypas
     RefreshSnapshot();
     res.ok = true;
     res.status_code = 200;
+    res.snapshot = SnapshotStatus();
+    prom.set_value(std::move(res));
+  });
+  return fut.get();
+}
+
+ControlActionResult InstrumentCoordinator::RequestRunCalibration(const CalibrationRunParams& req) {
+  std::promise<ControlActionResult> prom;
+  auto fut = prom.get_future();
+  asio::post(strand_, [this, req, &prom]() {
+    ControlActionResult res{};
+    if (shutting_down_) {
+      res.ok = false;
+      res.status_code = 409;
+      res.error_code = "SHUTTING_DOWN";
+      res.detail = "Coordinator is shutting down.";
+      res.snapshot = SnapshotStatus();
+      prom.set_value(std::move(res));
+      return;
+    }
+    if (fsm_.is_safety_tripped()) {
+      res.ok = false;
+      res.status_code = 409;
+      res.error_code = "SAFETY_INTERLOCKED";
+      res.detail = "Cannot run calibration while SafetySupervisor is interlocked (" +
+                   safety_reason_ + ").";
+      res.snapshot = SnapshotStatus();
+      prom.set_value(std::move(res));
+      return;
+    }
+    if (!fsm_.is_autonomous()) {
+      res.ok = false;
+      res.status_code = 409;
+      res.error_code = "INVALID_STATE_TRANSITION";
+      res.detail = "Cannot trigger calibration outside autonomous campaign mode.";
+      res.snapshot = SnapshotStatus();
+      prom.set_value(std::move(res));
+      return;
+    }
+    if (req.has_k_sigma && std::isfinite(req.k_sigma) && req.k_sigma > 0.0) {
+      config_.thresholds.k_sigma = req.k_sigma;
+    }
+    if (req.has_duration_s && req.duration_s > 0U) {
+      config_.baseline_schedule.duration_seconds = req.duration_s;
+    }
+    const std::string kind = req.kind.empty() ? std::string{"full"} : req.kind;
+    if (fsm_.lifecycle() == CampaignLifecycleState::kCalibrating ||
+        fsm_.lifecycle() == CampaignLifecycleState::kBootstrap) {
+      EmitEvent("muon.instrument.calibration_requested",
+                "info",
+                "Calibration cycle already in progress (" + kind + ")");
+      res.ok = true;
+      res.status_code = 200;
+      res.snapshot = SnapshotStatus();
+      prom.set_value(std::move(res));
+      return;
+    }
+    if (fsm_.lifecycle() == CampaignLifecycleState::kRunningPhysics) {
+      StopDaqIfRunning();
+      calib_capture_running_ = false;
+      const auto rec = fsm_.Handle(CampaignEvent::kCalibrationDue);
+      if (!rec.accepted) {
+        res.ok = false;
+        res.status_code = 409;
+        res.error_code = "INVALID_STATE_TRANSITION";
+        res.detail = "Failed to enter calibrating state";
+        res.snapshot = SnapshotStatus();
+        prom.set_value(std::move(res));
+        return;
+      }
+      RefreshSnapshot();
+      EmitEvent("muon.instrument.calibration_requested",
+                "info",
+                "Operator triggered on-demand calibration (" + kind + ")");
+      ScheduleTick(std::chrono::milliseconds(10));
+      res.ok = true;
+      res.status_code = 200;
+      res.snapshot = SnapshotStatus();
+      prom.set_value(std::move(res));
+      return;
+    }
+
+    res.ok = false;
+    res.status_code = 409;
+    res.error_code = "INVALID_STATE_TRANSITION";
+    res.detail = "Cannot trigger calibration from lifecycle state " +
+                 std::string(CampaignStateMachine::ToString(fsm_.lifecycle()));
     res.snapshot = SnapshotStatus();
     prom.set_value(std::move(res));
   });

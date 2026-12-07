@@ -33,6 +33,10 @@ struct StationHostConfig {
   std::string campaign_config_path{};
   std::string replay_csv_path{};
   double replay_speedup{1.0};
+  hal::ReplayClockMode replay_clock_mode{hal::ReplayClockMode::kRecorded};
+  bool replay_loop{false};
+  std::string replay_tbm_path{};
+  std::string replay_daq_rpc_endpoint{};
 
   // Transport: empty ipc_dir defaults to pure zero-I/O-thread inproc:// endpoints!
   // Setting ipc_dir binds external ipc://<ipc_dir>/station_{rpc,state}.ipc endpoints.

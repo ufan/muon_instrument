@@ -13,6 +13,7 @@
 
 #include "muon/backbone/backbone.hh"
 #include "muon/instrument/campaign_config.hh"
+#include "muon/instrument/cli_config_env.hh"
 #include "muon/instrument/domain_clients.hh"
 #include "muon/instrument/instrument_coordinator.hh"
 #include "muon/instrument/instrument_server.hh"
@@ -42,27 +43,49 @@ int main(int argc, char** argv) {
   bool auto_start = false;
 
   CLI::App app{"muon_instrumentd - Muon Instrument Campaign Coordinator (Backbone)"};
-  app.add_option("--config", config_path, "CampaignConfig profile (.toml | .json)");
-  app.add_option("--topology", topology_path, "StationTopology TOML file");
-  app.add_option("--rpc-endpoint", rpc_ep, "Backbone RPC bind endpoint");
-  app.add_option("--state-endpoint", state_ep, "Backbone StateBus XPUB endpoint");
-  app.add_option("--daq-rpc", daq_rpc_override, "Override DAQ Backbone RPC endpoint");
-  app.add_option("--daq-state", daq_state_override, "Override DAQ Backbone StateBus endpoint");
+  muon::instrument::ConfigureCliConfigFile(
+      app, "--cli-config", "MUON_INSTRUMENTD_CLI_CONFIG",
+      "Read CLI options from INI/TOML config file", argc, argv);
+  app.add_option("--config", config_path, "CampaignConfig profile (.toml | .json)")
+      ->envname("MUON_CAMPAIGN_CONFIG");
+  app.add_option("--topology", topology_path, "StationTopology TOML file")
+      ->envname("MUON_TOPOLOGY");
+  app.add_option("--rpc-endpoint", rpc_ep, "Backbone RPC bind endpoint")
+      ->envname("MUON_STATION_RPC");
+  app.add_option("--state-endpoint", state_ep, "Backbone StateBus XPUB endpoint")
+      ->envname("MUON_STATION_STATE");
+  app.add_option("--daq-rpc", daq_rpc_override, "Override DAQ Backbone RPC endpoint")
+      ->envname("MUON_DAQ_RPC");
+  app.add_option("--daq-state", daq_state_override, "Override DAQ Backbone StateBus endpoint")
+      ->envname("MUON_DAQ_STATE");
   app.add_option("--pipe-rpc,--dqm-rpc", pipe_rpc_override,
-                 "Override online pipeline / DQM RPC endpoint");
+                 "Override online pipeline / DQM RPC endpoint")
+      ->envname("MUON_PIPE_RPC");
   app.add_option("--pipe-state,--dqm-state", pipe_state_override,
-                 "Override online pipeline / DQM StateBus endpoint");
-  app.add_option("--regime-rpc", regime_rpc_override, "Override Regime RPC endpoint");
-  app.add_option("--regime-state", regime_state_override, "Override Regime StateBus endpoint");
-  app.add_option("--calib-bin", calib_bin, "Path to muon_calib executable");
-  app.add_option("--daq-output-dir", opts.daq_output_dir, "DAQ recording root directory");
-  app.add_option("--channel-map", opts.channel_map_path, "ChannelMap dir or CSV");
-  app.add_option("--conditions-db", opts.conditions_db_dir, "SQLite conditions store directory");
-  app.add_option("--contracts-dir", opts.contracts_dir, "Contracts dir for muon_calib validation");
-  app.add_option("--work-dir", opts.work_dir, "Working directory for calibration cycles");
-  app.add_option("--campaign-id", opts.campaign_id, "Campaign identifier");
-  app.add_option("--instance-id", opts.instance_id, "Service instance identifier");
-  app.add_flag("--auto-start", auto_start, "Start autonomous campaign immediately");
+                 "Override online pipeline / DQM StateBus endpoint")
+      ->envname("MUON_PIPE_STATE");
+  app.add_option("--regime-rpc", regime_rpc_override, "Override Regime RPC endpoint")
+      ->envname("MUON_REGIME_RPC");
+  app.add_option("--regime-state", regime_state_override, "Override Regime StateBus endpoint")
+      ->envname("MUON_REGIME_STATE");
+  app.add_option("--calib-bin", calib_bin, "Path to muon_calib executable")
+      ->envname("MUON_CALIB_BIN");
+  app.add_option("--daq-output-dir", opts.daq_output_dir, "DAQ recording root directory")
+      ->envname("MUON_DAQ_OUTPUT_DIR");
+  app.add_option("--channel-map", opts.channel_map_path, "ChannelMap dir or CSV")
+      ->envname("MUON_CHANNEL_MAP");
+  app.add_option("--conditions-db", opts.conditions_db_dir, "SQLite conditions store directory")
+      ->envname("MUON_CONDITIONS_DB");
+  app.add_option("--contracts-dir", opts.contracts_dir, "Contracts dir for muon_calib validation")
+      ->envname("MUON_CONTRACTS_DIR");
+  app.add_option("--work-dir", opts.work_dir, "Working directory for calibration cycles")
+      ->envname("MUON_WORK_DIR");
+  app.add_option("--campaign-id", opts.campaign_id, "Campaign identifier")
+      ->envname("MUON_CAMPAIGN_ID");
+  app.add_option("--instance-id", opts.instance_id, "Service instance identifier")
+      ->envname("MUON_INSTRUMENT_INSTANCE_ID");
+  app.add_flag("--auto-start", auto_start, "Start autonomous campaign immediately")
+      ->envname("MUON_AUTO_START");
 
   CLI11_PARSE(app, argc, argv);
 
@@ -219,6 +242,9 @@ int main(int argc, char** argv) {
   };
   cb.safety_bypass = [&coordinator](const muon::instrument::SafetyBypassRequest& req) {
     return coordinator.RequestSafetyBypass(req);
+  };
+  cb.run_calibration = [&coordinator](const muon::instrument::CalibrationRunParams& req) {
+    return coordinator.RequestRunCalibration(req);
   };
   cb.get_openmetrics = [&coordinator]() { return coordinator.RenderOpenMetrics(); };
 

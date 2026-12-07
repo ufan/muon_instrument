@@ -222,6 +222,11 @@ struct BackfillQueryResult {
   std::vector<PendingBackfillItem> items;
 };
 
+struct BackfillWindowResult {
+  std::vector<ContextInterval> intervals;
+  std::vector<TbmRingInterval> ring_intervals;
+};
+
 class IRegimeServer {
  public:
   virtual ~IRegimeServer() = default;

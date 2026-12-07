@@ -56,6 +56,10 @@ struct DomainServerConfig {
   // Observe-only / shadow commissioning mode: polls hardware telemetry, adopts state, never
   // writes Modbus actuator outputs, and rejects mutating commands with error_code=READ_ONLY_MODE.
   bool read_only{false};
+  // When true (standalone domaind), TickOnce() advances adapters.trace_cursor on every tick.
+  // StationDomainBundle disables per-server auto-advance so a shared cursor advances at most once
+  // per station tick instead of 8x across domains.
+  bool advance_trace_cursor_on_tick{true};
 };
 
 struct DomainAdaptersBinding {
@@ -118,7 +122,8 @@ class StationDomainBundle {
                 const std::string& rpc_endpoint = "inproc://muon/station/domains/rpc",
                 const std::string& state_endpoint = "inproc://muon/station/domains/state",
                 bool enable_background_loop = false,
-                bool sim_only = false);
+                bool sim_only = false,
+                bool advance_cursor_on_tick_all = true);
 
   void StopAll();
   void TickAll(double dt_s);
@@ -137,6 +142,8 @@ class StationDomainBundle {
   std::string rpc_endpoint_;
   std::string state_endpoint_;
   std::map<std::string, std::unique_ptr<IDomainServer>> servers_;
+  std::shared_ptr<hal::TraceReplayCursor> trace_cursor_;
+  bool advance_cursor_on_tick_all_{true};
 };
 
 }  // namespace muon::domains

@@ -7,11 +7,13 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "muon/backbone/backbone.hh"
+#include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/column_schema.hh"
 #include "muon/edm/planar_edm.hh"
 #include "muon/io/data_sources.hh"
@@ -20,6 +22,8 @@
 #include "muon/online_pipe/slab_source.hh"
 #include "muon/v1/common.pb.h"
 #include "muon/v1/telemetry.pb.h"
+
+#include <nlohmann/json.hpp>
 
 namespace {
 
@@ -271,6 +275,8 @@ bool TestRunOnlinePipeAppEndToEnd(const fs::path& tmp_dir, const fs::path& dat_p
   std::atomic<int> metrics_msgs{0};
   std::atomic<int> track_msgs{0};
   std::atomic<std::uint64_t> max_reported_frames{0};
+  std::mutex snap_mu;
+  muon::v1::PipelineMetricsSnapshot last_metrics_snap;
   mon_sub.set_handler([&](std::string_view topic, std::string_view payload) {
     if (topic == "pipeline/metrics") {
       muon::v1::PipelineMetricsSnapshot snap;
@@ -279,6 +285,8 @@ bool TestRunOnlinePipeAppEndToEnd(const fs::path& tmp_dir, const fs::path& dat_p
         if (snap.total_frames() > max_reported_frames.load()) {
           max_reported_frames.store(snap.total_frames(), std::memory_order_relaxed);
         }
+        std::lock_guard<std::mutex> lk(snap_mu);
+        last_metrics_snap = std::move(snap);
       }
     } else if (topic == "pipeline/tracks") {
       muon::v1::PipelineTapSample sample;
@@ -291,20 +299,44 @@ bool TestRunOnlinePipeAppEndToEnd(const fs::path& tmp_dir, const fs::path& dat_p
   mon_sub.start();
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
-  // Probe GetStatus RPC while running
+  // Probe GetStatus RPC, RecordStage, and GetRecordings while running
+  const fs::path rec_edm_path = tmp_dir / "recorded_clusters.edm";
+  std::uint64_t snapshot_total_events = 0U;
+  std::uint64_t snapshot_event_col_rows = 0U;
+  std::uint64_t snapshot_total_raw_digis = 0U;
+  bool saw_stage_output_columns = false;
+  bool rec_started = false;
   {
     muon::bb::RpcClient rpc_cli(mon_ctx, rpc_ep);
-    muon::v1::CommandRequest req;
-    req.set_command("GetStatus");
+    muon::v1::GetStatusRequest req;
     muon::bb::RpcCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(1500);
     const auto res =
-        rpc_cli.call<muon::v1::CommandRequest, muon::v1::PipelineMetricsSnapshot>(
+        rpc_cli.call<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
             "pipeline", "GetStatus", req, ropts);
     if (!res.status.ok) {
       stop_flag = 1;
       app_thread.join();
       std::cerr << "GetStatus RPC failed: " << res.status.detail << "\n";
+      return false;
+    }
+
+    muon::v1::RecordStageRequest rreq;
+    rreq.set_recording_id("rec_strip_01");
+    rreq.set_stage_id("strip_cluster");
+    rreq.set_enable(true);
+    rreq.set_output_path(rec_edm_path.string());
+    rreq.set_format("edm");
+    rreq.add_columns("clusters.1d");
+    const auto rres =
+        rpc_cli.call<muon::v1::RecordStageRequest, muon::v1::RecordStageStatus>(
+            "pipeline", "RecordStage", rreq, ropts);
+    rec_started = rres.status.ok && rres.reply.ok() && rres.reply.active();
+    if (!rec_started) {
+      stop_flag = 1;
+      app_thread.join();
+      std::cerr << "RecordStage start failed: " << rres.status.detail
+                << " / " << rres.reply.message() << "\n";
       return false;
     }
   }
@@ -330,29 +362,192 @@ bool TestRunOnlinePipeAppEndToEnd(const fs::path& tmp_dir, const fs::path& dat_p
     ++seq;
     off += step;
   }
+  // Verify typed GetStatus metrics parity (no 13.31x inflation!) & GetRecordings before EOS
+  std::uint64_t rec_frames = 0ULL;
+  {
+    // Wait briefly so frames finish processing through strip_cluster & sinks.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    muon::bb::RpcClient rpc_cli(mon_ctx, rpc_ep);
+    muon::bb::RpcCallOptions ropts{};
+    ropts.timeout = std::chrono::milliseconds(1500);
+    while (std::chrono::steady_clock::now() < deadline) {
+      muon::v1::GetStatusRequest greq;
+      const auto mres =
+          rpc_cli.call<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
+              "pipeline", "GetStatus", greq, ropts);
+      const auto rec_res =
+          rpc_cli.call<muon::v1::GetStatusRequest, muon::v1::GetRecordingsResponse>(
+              "pipeline", "GetRecordings", greq, ropts);
+      if (mres.status.ok) {
+        snapshot_total_events = mres.reply.total_events();
+        snapshot_total_raw_digis = mres.reply.total_raw_digis();
+        for (const auto& st : mres.reply.stages()) {
+          if (!st.output_columns().empty()) {
+            saw_stage_output_columns = true;
+          }
+          if (st.stage_id() == "event_builder") {
+            for (const auto& oc : st.output_columns()) {
+              if (oc.column_tag() == "events") {
+                snapshot_event_col_rows = oc.rows();
+              }
+            }
+          }
+        }
+      }
+      if (rec_res.status.ok && rec_res.reply.recordings_size() == 1) {
+        rec_frames = rec_res.reply.recordings(0).frames_written();
+      }
+      if (rec_frames > 0 && saw_stage_output_columns) {
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    muon::v1::RecordStageRequest stop_rec;
+    stop_rec.set_recording_id("rec_strip_01");
+    stop_rec.set_stage_id("strip_cluster");
+    stop_rec.set_enable(false);
+    const auto sres =
+        rpc_cli.call<muon::v1::RecordStageRequest, muon::v1::RecordStageStatus>(
+            "pipeline", "RecordStage", stop_rec, ropts);
+    if (!sres.status.ok || !sres.reply.ok() || sres.reply.active()) {
+      stop_flag = 1;
+      app_thread.join();
+      std::cerr << "RecordStage stop failed\n";
+      return false;
+    }
+  }
+
   auto eos = store.acquire();
   eos.set_size(0U);
   (void)pub.publish(std::move(eos), 1U, seq, seq * 1000ULL,
                     muon::online::kSlabFlagEndOfStream, 0x46583331U);
 
   app_thread.join();
-  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  const auto snap_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+  while (std::chrono::steady_clock::now() < snap_deadline) {
+    {
+      std::lock_guard<std::mutex> lk(snap_mu);
+      if (last_metrics_snap.total_events() > 0U) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
   mon_sub.stop();
   pub.stop();
   mon_ctx.shutdown();
   pub_ctx.shutdown();
 
+  {
+    std::lock_guard<std::mutex> lk(snap_mu);
+    snapshot_total_events = last_metrics_snap.total_events();
+    snapshot_total_raw_digis = last_metrics_snap.total_raw_digis();
+    snapshot_event_col_rows = 0U;
+    for (const auto& st : last_metrics_snap.stages()) {
+      if (!st.output_columns().empty()) {
+        saw_stage_output_columns = true;
+      }
+      if (st.stage_id() == "event_builder") {
+        for (const auto& oc : st.output_columns()) {
+          if (oc.column_tag() == "events") {
+            snapshot_event_col_rows = oc.rows();
+          }
+        }
+      }
+    }
+  }
+
+  std::error_code fs_ec;
+  const std::uint64_t rec_bytes =
+      fs::exists(rec_edm_path, fs_ec) ? fs::file_size(rec_edm_path, fs_ec) : 0ULL;
+
   if (app_rc.load() != 0 || !fs::exists(tracks_jsonl) || !fs::exists(metrics_csv) ||
       metrics_msgs.load() == 0 || track_msgs.load() == 0 ||
-      max_reported_frames.load() == 0U) {
+      max_reported_frames.load() == 0U || !saw_stage_output_columns ||
+      snapshot_total_events != 110U || snapshot_total_events != snapshot_event_col_rows ||
+      snapshot_total_raw_digis <= snapshot_total_events || !rec_started ||
+      rec_frames == 0U || rec_bytes == 0U) {
     std::cerr << "RunOnlinePipeApp e2e failed: rc=" << app_rc.load()
               << " err='" << app_err << "'"
               << " metrics_msgs=" << metrics_msgs.load()
               << " track_msgs=" << track_msgs.load()
-              << " max_frames=" << max_reported_frames.load() << "\n";
+              << " max_frames=" << max_reported_frames.load()
+              << " total_events=" << snapshot_total_events
+              << " event_col_rows=" << snapshot_event_col_rows
+              << " raw_digis=" << snapshot_total_raw_digis
+              << " rec_frames=" << rec_frames
+              << " rec_bytes=" << rec_bytes << "\n";
     return false;
   }
 
+  return true;
+}
+
+bool TestTapReflectionNoClobberAndMultiOutput(const fs::path& tmp_dir) {
+  muon::edm::RegisterBuiltinEdmColumns();
+  muon::edm::BatchSchema schema;
+  std::string err;
+  const muon::edm::SlotId tr_a =
+      schema.DeclareColumn("tracks", muon::edm::Track::kTypeName, "t1", &err);
+  const muon::edm::SlotId tr_b =
+      schema.DeclareColumn("tracks.ransac", muon::edm::Track::kTypeName, "t2", &err);
+  const muon::edm::SlotId sp_s =
+      schema.DeclareColumn("spacepoints", muon::edm::SpacePoint::kTypeName, "sp", &err);
+  if (tr_a == muon::edm::kInvalidSlotId || tr_b == muon::edm::kInvalidSlotId ||
+      sp_s == muon::edm::kInvalidSlotId) {
+    std::cerr << "DeclareColumn failed: " << err << "\n";
+    return false;
+  }
+  muon::edm::BatchFrame frame(schema);
+  for (int i = 0; i < 4; ++i) {
+    muon::edm::Track ta{};
+    ta.event_key = static_cast<std::uint64_t>(100 + i);
+    ta.t0_ns = static_cast<std::uint64_t>(5000 + i);
+    ta.rmse_x_mm = 1.2;
+    ta.rmse_y_mm = 0.9;
+    frame.MutableColumn<muon::edm::Track>(tr_a).push_back(ta);
+
+    muon::edm::Track tb{};
+    tb.event_key = static_cast<std::uint64_t>(200 + i);
+    tb.t0_ns = static_cast<std::uint64_t>(6000 + i);
+    tb.rmse_x_mm = 0.4;
+    tb.rmse_y_mm = 0.3;
+    frame.MutableColumn<muon::edm::Track>(tr_b).push_back(tb);
+
+    muon::edm::SpacePoint spt{};
+    spt.event_key = ta.event_key;
+    spt.layer = static_cast<std::int8_t>(i);
+    spt.x_mm = 10.0 * i;
+    spt.y_mm = -5.0 * i;
+    spt.z_mm = 120.0 * i;
+    spt.charge_fc = 42.0f;
+    frame.MutableColumn<muon::edm::SpacePoint>(sp_s).push_back(spt);
+  }
+  frame.MarkSlotWritten(tr_a);
+  frame.MarkSlotWritten(tr_b);
+  frame.MarkSlotWritten(sp_s);
+
+  muon::v1::PipelineTapSample sample;
+  muon::online::PopulateTapSampleFromFrame(frame, schema, "track_mux", "run-test", 7U, sample, 0U);
+  if (sample.column_payloads_size() != 3 || sample.spacepoints_size() != 4 ||
+      sample.tracks_size() != 4) {
+    std::cerr << "Tap reflection count mismatch: cols=" << sample.column_payloads_size()
+              << " sp=" << sample.spacepoints_size()
+              << " tracks=" << sample.tracks_size() << "\n";
+    return false;
+  }
+  if (sample.tracks(0).event_key() != 100U || sample.tracks(0).timestamp_ns() != 5000U ||
+      sample.tracks(0).rmse_mm() < 1.49 || sample.tracks(0).rmse_mm() > 1.51) {
+    std::cerr << "Primary tracks column clobbered or missing rmse_mm/timestamp_ns\n";
+    return false;
+  }
+  const auto j0 = nlohmann::json::parse(sample.column_payloads(0).rows_json());
+  const auto j1 = nlohmann::json::parse(sample.column_payloads(1).rows_json());
+  if (j0.size() != 4 || j1.size() != 4 || j1[0]["event_key"].get<int>() != 200) {
+    std::cerr << "TapColumnPayload rows_json invalid\n";
+    return false;
+  }
+  (void)tmp_dir;
   return true;
 }
 
@@ -373,6 +568,9 @@ int main() {
     return EXIT_FAILURE;
   }
   if (!TestRunOnlinePipeAppEndToEnd(tmp_dir.path, shentie_dat)) {
+    return EXIT_FAILURE;
+  }
+  if (!TestTapReflectionNoClobberAndMultiOutput(tmp_dir.path)) {
     return EXIT_FAILURE;
   }
 

@@ -18,11 +18,14 @@
 #include <nlohmann/json.hpp>
 
 #include "muon/backbone/backbone.hh"
+#include "muon/instrument/cli_config_env.hh"
 #include "muon/regime/regime_engine.hh"
 #include "muon/regime/regime_server.hh"
 #include "muon/regime/regime_store.hh"
-#include "muon/v1/domains.pb.h"
+#include "muon/v1/common.pb.h"
+#include "muon/v1/regime.pb.h"
 #include "muon/v1/telemetry.pb.h"
+#include "muon/v1/vibration.pb.h"
 
 namespace {
 
@@ -102,17 +105,30 @@ int main(int argc, char** argv) {
   muon::regime::RegimeServerConfig srv_cfg{};
 
   CLI::App app{"muon_regimed - Operational Context & TBM Ring Backfill Service (Backbone)"};
-  app.add_option("--db-dir", db_dir, "SQLite WAL directory for regime.db");
-  app.add_option("--rpc-endpoint", rpc_ep, "Backbone RPC bind endpoint");
-  app.add_option("--state-endpoint", state_ep, "Backbone StateBus XPUB endpoint");
-  app.add_option("--pipe-rpc", pipe_rpc_ep, "Optional muon_online_pipe RPC endpoint to poll");
-  app.add_option("--vib-ext-rpc", vib_ext_rpc_ep, "Optional external vibration domain RPC endpoint");
-  app.add_option("--vib-int-rpc", vib_int_rpc_ep, "Optional internal vibration domain RPC endpoint");
+  muon::instrument::ConfigureCliConfigFile(
+      app, "--config", "MUON_REGIMED_CONFIG", "Read CLI options from INI/TOML config file", argc,
+      argv);
+  app.add_option("--db-dir", db_dir, "SQLite WAL directory for regime.db")
+      ->envname("MUON_REGIME_DB_DIR");
+  app.add_option("--rpc-endpoint", rpc_ep, "Backbone RPC bind endpoint")
+      ->envname("MUON_REGIME_RPC");
+  app.add_option("--state-endpoint", state_ep, "Backbone StateBus XPUB endpoint")
+      ->envname("MUON_REGIME_STATE");
+  app.add_option("--pipe-rpc", pipe_rpc_ep, "Optional muon_online_pipe RPC endpoint to poll")
+      ->envname("MUON_PIPE_RPC");
+  app.add_option("--vib-ext-rpc", vib_ext_rpc_ep, "Optional external vibration domain RPC endpoint")
+      ->envname("MUON_VIB_EXT_RPC");
+  app.add_option("--vib-int-rpc", vib_int_rpc_ep, "Optional internal vibration domain RPC endpoint")
+      ->envname("MUON_VIB_INT_RPC");
   app.add_option("--state-sub", state_sub_eps,
-                 "Optional StateBus XPUB endpoint(s) to subscribe (repeatable)");
-  app.add_option("--campaign-id", eng_cfg.campaign_id, "Active campaign ID");
-  app.add_option("--instance-id", eng_cfg.instance_id, "Service instance ID");
-  app.add_option("--poll-ms", poll_ms, "Standalone Asio polling/holdover interval (ms)");
+                 "Optional StateBus XPUB endpoint(s) to subscribe (repeatable)")
+      ->envname("MUON_REGIME_STATE_SUB");
+  app.add_option("--campaign-id", eng_cfg.campaign_id, "Active campaign ID")
+      ->envname("MUON_CAMPAIGN_ID");
+  app.add_option("--instance-id", eng_cfg.instance_id, "Service instance ID")
+      ->envname("MUON_REGIME_INSTANCE_ID");
+  app.add_option("--poll-ms", poll_ms, "Standalone Asio polling/holdover interval (ms)")
+      ->envname("MUON_REGIME_POLL_MS");
 
   CLI11_PARSE(app, argc, argv);
 
@@ -135,9 +151,19 @@ int main(int argc, char** argv) {
   cb.ingest_observations = [&engine](const std::vector<muon::regime::SignalObservation>& batch) {
     return engine.IngestObservations(batch);
   };
+  cb.ingest_observations_with_mode =
+      [&engine](const std::vector<muon::regime::SignalObservation>& batch,
+                bool replay_mode,
+                std::uint64_t ref_utc_ns) {
+        return engine.IngestObservations(batch, replay_mode, ref_utc_ns);
+      };
   cb.get_backfill = [&engine](std::uint64_t since_id, std::size_t limit) {
     return engine.DrainOrQueryBackfill(since_id, limit);
   };
+  cb.query_backfill =
+      [&engine](std::uint64_t start_utc_ns, std::uint64_t end_utc_ns, std::size_t limit) {
+        return engine.QueryBackfillWindow(start_utc_ns, end_utc_ns, limit);
+      };
   cb.get_openmetrics = [&engine]() { return engine.RenderOpenMetrics(); };
 
   auto server = muon::regime::MakeBackboneRegimeServer(srv_cfg, std::move(cb));
@@ -216,20 +242,20 @@ int main(int argc, char** argv) {
         polled.swap(sub_buffer);
       }
 
-      muon::v1::CommandRequest req;
-      req.set_command("GetStatus");
+      muon::v1::GetStatusRequest req;
+      req.set_request_id("regimed-poll");
       muon::bb::RpcCallOptions ropts{};
       ropts.timeout = std::chrono::milliseconds(250);
 
       if (vib_ext_cli) {
-        const auto res = vib_ext_cli->call<muon::v1::CommandRequest, muon::v1::VibrationStatus>(
+        const auto res = vib_ext_cli->call<muon::v1::GetStatusRequest, muon::v1::VibrationStatus>(
             "vibration/external", "GetStatus", req, ropts);
         if (res.status.ok) {
           polled.push_back(VibProtoToObservation(res.reply, "vibration/external", now_utc));
         }
       }
       if (vib_int_cli) {
-        const auto res = vib_int_cli->call<muon::v1::CommandRequest, muon::v1::VibrationStatus>(
+        const auto res = vib_int_cli->call<muon::v1::GetStatusRequest, muon::v1::VibrationStatus>(
             "vibration/internal", "GetStatus", req, ropts);
         if (res.status.ok) {
           polled.push_back(VibProtoToObservation(res.reply, "vibration/internal", now_utc));
@@ -237,7 +263,7 @@ int main(int argc, char** argv) {
       }
       if (pipe_cli) {
         const auto res =
-            pipe_cli->call<muon::v1::CommandRequest, muon::v1::PipelineMetricsSnapshot>(
+            pipe_cli->call<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
                 "pipeline", "GetStatus", req, ropts);
         if (res.status.ok) {
           polled.push_back(PipeProtoToObservation(res.reply, now_utc));

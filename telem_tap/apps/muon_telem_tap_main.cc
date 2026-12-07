@@ -1,3 +1,4 @@
+#include "muon/instrument/cli_config_env.hh"
 #include "muon/telem_tap/telem_tap.hh"
 
 #include <CLI/CLI.hpp>
@@ -21,21 +22,35 @@ int main(int argc, char** argv) {
   std::uint32_t poll_ms = 1000U;
 
   CLI::App app{"muon_telem_tap - Backbone StateBus Telemetry Projector & Bounded WAL Spool"};
-  app.add_option("--station-id", cfg.station_id, "Station identifier tag");
+  muon::instrument::ConfigureCliConfigFile(
+      app, "--config", "MUON_TELEM_TAP_CONFIG", "Read CLI options from INI/TOML config file", argc,
+      argv);
+  app.add_option("--station-id", cfg.station_id, "Station identifier tag")
+      ->envname("MUON_STATION_ID");
   app.add_option("--state", cfg.state_endpoints,
-                 "Backbone XPUB StatePublisher endpoint(s) (repeatable: DAQ, pipe, domains, regime, coordinator)");
+                 "Backbone XPUB StatePublisher endpoint(s) (repeatable: DAQ, pipe, domains, regime, coordinator)")
+      ->envname("MUON_TELEM_TAP_STATE");
   app.add_option("--prefix", cfg.state_prefixes,
-                 "Optional StateBus topic prefix filter(s) (repeatable)");
-  app.add_option("--rcvhwm", cfg.subscriber_rcvhwm, "StateSubscriber ZMQ_RCVHWM");
-  app.add_option("--spool-path", cfg.spool_path, "Rotating append spool file path");
-  app.add_option("--max-spool-bytes", cfg.max_spool_bytes, "Max rotating spool file size (bytes)");
-  app.add_option("--sqlite-spool", cfg.sqlite_spool_path, "Bounded SQLite3 WAL spool path");
+                 "Optional StateBus topic prefix filter(s) (repeatable)")
+      ->envname("MUON_TELEM_TAP_PREFIX");
+  app.add_option("--rcvhwm", cfg.subscriber_rcvhwm, "StateSubscriber ZMQ_RCVHWM")
+      ->envname("MUON_TELEM_TAP_RCVHWM");
+  app.add_option("--spool-path", cfg.spool_path, "Rotating append spool file path")
+      ->envname("MUON_TELEM_TAP_SPOOL_PATH");
+  app.add_option("--max-spool-bytes", cfg.max_spool_bytes, "Max rotating spool file size (bytes)")
+      ->envname("MUON_TELEM_TAP_MAX_SPOOL_BYTES");
+  app.add_option("--sqlite-spool", cfg.sqlite_spool_path, "Bounded SQLite3 WAL spool path")
+      ->envname("MUON_TELEM_TAP_SQLITE_SPOOL");
   app.add_option("--max-sqlite-rows", cfg.max_sqlite_spool_rows,
-                 "Max retained rows in SQLite spool");
+                 "Max retained rows in SQLite spool")
+      ->envname("MUON_TELEM_TAP_MAX_SQLITE_ROWS");
   app.add_option("--unix-socket", cfg.unix_socket_path,
-                 "Non-blocking AF_UNIX stream socket path");
-  app.add_option("--format", format_str, "Output format: lp | jsonl | both");
-  app.add_option("--poll-ms", poll_ms, "Maintenance poll interval (ms)");
+                 "Non-blocking AF_UNIX stream socket path")
+      ->envname("MUON_TELEM_TAP_UNIX_SOCKET");
+  app.add_option("--format", format_str, "Output format: lp | jsonl | both")
+      ->envname("MUON_TELEM_TAP_FORMAT");
+  app.add_option("--poll-ms", poll_ms, "Maintenance poll interval (ms)")
+      ->envname("MUON_TELEM_TAP_POLL_MS");
 
   CLI11_PARSE(app, argc, argv);
 

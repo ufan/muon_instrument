@@ -333,6 +333,13 @@ bool LoadShentieCsvTrace(const std::string& csv_path,
   const int c_box_temp =
       FindCol(hdr, {"box_tempture", "in_tempture", "box_temp", "env_internal_temp_c"});
   const int c_box_rh = FindCol(hdr, {"box_humidity", "in_humidity", "env_internal_rh"});
+  const int c_air_run_status =
+      FindCol(hdr, {"air_run_status", "air_status", "hvac_running"});
+  const int c_air_inside_temp =
+      FindCol(hdr, {"air_inside_temp", "air_tempture", "air_temp", "hvac_inside_temp_c"});
+  const int c_air_outside_temp = FindCol(hdr, {"air_outside_temp", "hvac_outside_temp_c"});
+  const int c_air_set_temp = FindCol(hdr, {"air_set_temp", "hvac_set_temp_c"});
+  const int c_air_fault_code = FindCol(hdr, {"air_fault_code", "hvac_fault_code"});
 
   const int c_flow_in = FindCol(hdr, {"flow", "flow_in", "flow_in_sccm"});
   const int c_flow_set = FindCol(hdr, {"flow_set", "flow_set_sccm"});
@@ -421,6 +428,30 @@ bool LoadShentieCsvTrace(const std::string& csv_path,
     (void)ParseDoubleCell(row, c_ext_rh, f.env_external_rh);
     (void)ParseDoubleCell(row, c_box_temp, f.env_internal_temp_c);
     (void)ParseDoubleCell(row, c_box_rh, f.env_internal_rh);
+
+    if (c_air_run_status >= 0) {
+      bool bval = false;
+      double dval = 0.0;
+      if (ParseBoolCell(row, c_air_run_status, bval)) {
+        f.hvac_running = bval;
+      } else if (ParseDoubleCell(row, c_air_run_status, dval)) {
+        f.hvac_running = (dval != 0.0);
+      }
+    }
+    double hvac_val = 0.0;
+    if (ParseDoubleCell(row, c_air_inside_temp, hvac_val)) {
+      f.hvac_inside_temp_c = hvac_val;
+    }
+    if (ParseDoubleCell(row, c_air_outside_temp, hvac_val)) {
+      f.hvac_outside_temp_c = hvac_val;
+    }
+    if (ParseDoubleCell(row, c_air_set_temp, hvac_val)) {
+      f.hvac_set_temp_c = hvac_val;
+    }
+    if (ParseDoubleCell(row, c_air_fault_code, hvac_val)) {
+      f.hvac_fault_code =
+          static_cast<std::uint32_t>(std::max<long long>(0LL, std::llround(hvac_val)));
+    }
 
     (void)ParseDoubleCell(row, c_flow_in, f.flow_in_sccm);
     (void)ParseDoubleCell(row, c_flow_set, f.flow_set_sccm);
@@ -544,11 +575,13 @@ void TraceReplayCursor::SetFrames(std::vector<HistoricalStationFrame> frames) {
   current_index_ = 0U;
   cursor_utc_ns_ = frames_.empty() ? 0U : frames_.front().event_time_utc_ns;
   monotonic_active_ = false;
+  at_eof_ = false;
+  initial_frame_emitted_ = false;
+  frames_emitted_ = 0U;
 }
 
 void TraceReplayCursor::SetSpeedupFactor(double speedup_factor) {
-  std::lock_guard<std::mutex> lk(mu_);
-  speedup_factor_ = (std::isfinite(speedup_factor) && speedup_factor > 0.0) ? speedup_factor : 1.0;
+  SetSpeedup(speedup_factor);
 }
 
 void TraceReplayCursor::SetClockMode(ReplayClockMode clock_mode,
@@ -588,19 +621,56 @@ std::size_t TraceReplayCursor::current_index() const noexcept {
   return current_index_;
 }
 
+std::uint64_t TraceReplayCursor::EffectiveRebaseOriginLocked() const noexcept {
+  if (rebase_origin_utc_ns_ > 0ULL) {
+    return rebase_origin_utc_ns_;
+  }
+  return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::system_clock::now().time_since_epoch())
+                                        .count());
+}
+
 std::uint64_t TraceReplayCursor::MapTimestampLocked(std::uint64_t recorded_utc_ns) const noexcept {
   if (clock_mode_ != ReplayClockMode::kRebased || frames_.empty()) {
     return recorded_utc_ns;
   }
   const std::uint64_t base = frames_.front().event_time_utc_ns;
   const std::uint64_t delta = (recorded_utc_ns >= base) ? (recorded_utc_ns - base) : 0ULL;
-  const std::uint64_t origin =
-      (rebase_origin_utc_ns_ > 0ULL)
-          ? rebase_origin_utc_ns_
-          : static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                           std::chrono::system_clock::now().time_since_epoch())
-                                           .count());
-  return origin + delta;
+  return EffectiveRebaseOriginLocked() + delta;
+}
+
+std::size_t TraceReplayCursor::IndexForRecordedUtcLocked(
+    std::uint64_t recorded_utc_ns) const noexcept {
+  if (frames_.empty()) {
+    return 0U;
+  }
+  auto it = std::upper_bound(
+      frames_.begin(), frames_.end(), recorded_utc_ns,
+      [](std::uint64_t t, const HistoricalStationFrame& f) {
+        return t < f.event_time_utc_ns;
+      });
+  if (it == frames_.begin()) {
+    return 0U;
+  }
+  return static_cast<std::size_t>(std::distance(frames_.begin(), it) - 1);
+}
+
+void TraceReplayCursor::SeekRecordedUtcLocked(std::uint64_t recorded_utc_ns) {
+  if (frames_.empty()) {
+    return;
+  }
+  const std::uint64_t first = frames_.front().event_time_utc_ns;
+  const std::uint64_t last = frames_.back().event_time_utc_ns;
+  const std::uint64_t clamped = std::clamp(recorded_utc_ns, first, last);
+  cursor_utc_ns_ = clamped;
+  current_index_ = IndexForRecordedUtcLocked(clamped);
+  anchor_utc_ns_ = clamped;
+  anchor_mono_ = std::chrono::steady_clock::now();
+  at_eof_ = false;
+  if (!initial_frame_emitted_) {
+    initial_frame_emitted_ = true;
+  }
+  ++frames_emitted_;
 }
 
 std::uint64_t TraceReplayCursor::cursor_utc_ns() const noexcept {
@@ -608,11 +678,198 @@ std::uint64_t TraceReplayCursor::cursor_utc_ns() const noexcept {
   return MapTimestampLocked(cursor_utc_ns_);
 }
 
+std::uint64_t TraceReplayCursor::virtual_utc_ns() const noexcept {
+  return cursor_utc_ns();
+}
+
+std::uint64_t TraceReplayCursor::recorded_cursor_utc_ns() const noexcept {
+  std::lock_guard<std::mutex> lk(mu_);
+  return cursor_utc_ns_;
+}
+
+std::uint64_t TraceReplayCursor::start_utc_ns() const noexcept {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (frames_.empty()) return 0ULL;
+  return MapTimestampLocked(frames_.front().event_time_utc_ns);
+}
+
+std::uint64_t TraceReplayCursor::end_utc_ns() const noexcept {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (frames_.empty()) return 0ULL;
+  return MapTimestampLocked(frames_.back().event_time_utc_ns);
+}
+
+std::uint64_t TraceReplayCursor::recorded_start_utc_ns() const noexcept {
+  std::lock_guard<std::mutex> lk(mu_);
+  return frames_.empty() ? 0ULL : frames_.front().event_time_utc_ns;
+}
+
+std::uint64_t TraceReplayCursor::recorded_end_utc_ns() const noexcept {
+  std::lock_guard<std::mutex> lk(mu_);
+  return frames_.empty() ? 0ULL : frames_.back().event_time_utc_ns;
+}
+
+double TraceReplayCursor::progress_ratio() const noexcept {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (frames_.empty()) return 0.0;
+  const std::uint64_t start = frames_.front().event_time_utc_ns;
+  const std::uint64_t end = frames_.back().event_time_utc_ns;
+  if (end <= start) {
+    return (frames_.size() <= 1U)
+               ? (at_eof_ ? 1.0 : 0.0)
+               : static_cast<double>(current_index_) / static_cast<double>(frames_.size() - 1U);
+  }
+  if (cursor_utc_ns_ <= start) return 0.0;
+  if (cursor_utc_ns_ >= end) return 1.0;
+  return static_cast<double>(cursor_utc_ns_ - start) / static_cast<double>(end - start);
+}
+
+std::uint64_t TraceReplayCursor::frames_emitted() const noexcept {
+  std::lock_guard<std::mutex> lk(mu_);
+  return frames_emitted_;
+}
+
+bool TraceReplayCursor::is_paused() const noexcept {
+  std::lock_guard<std::mutex> lk(mu_);
+  return paused_;
+}
+
+bool TraceReplayCursor::is_at_eof() const noexcept {
+  std::lock_guard<std::mutex> lk(mu_);
+  return at_eof_;
+}
+
+bool TraceReplayCursor::is_max_speed() const noexcept {
+  std::lock_guard<std::mutex> lk(mu_);
+  return max_speed_;
+}
+
+bool TraceReplayCursor::is_loop() const noexcept {
+  std::lock_guard<std::mutex> lk(mu_);
+  return loop_;
+}
+
+void TraceReplayCursor::Pause() {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (!paused_ && monotonic_active_ && !frames_.empty() && !max_speed_ && !at_eof_) {
+    const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - anchor_mono_)
+                                .count();
+    const auto scaled_delta_ns = static_cast<std::uint64_t>(
+        std::max(0.0, static_cast<double>(elapsed_ns) * speedup_factor_));
+    cursor_utc_ns_ = std::min(frames_.back().event_time_utc_ns,
+                              anchor_utc_ns_ + scaled_delta_ns);
+    current_index_ = IndexForRecordedUtcLocked(cursor_utc_ns_);
+  }
+  paused_ = true;
+  anchor_utc_ns_ = cursor_utc_ns_;
+  anchor_mono_ = std::chrono::steady_clock::now();
+}
+
+void TraceReplayCursor::Resume() {
+  std::lock_guard<std::mutex> lk(mu_);
+  paused_ = false;
+  if (!frames_.empty() && at_eof_ && loop_) {
+    current_index_ = 0U;
+    cursor_utc_ns_ = frames_.front().event_time_utc_ns;
+    at_eof_ = false;
+  }
+  anchor_utc_ns_ = cursor_utc_ns_;
+  anchor_mono_ = std::chrono::steady_clock::now();
+  monotonic_active_ = true;
+}
+
+bool TraceReplayCursor::SeekToUtcNs(std::uint64_t target_utc_ns) {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (frames_.empty()) return false;
+  std::uint64_t rec = target_utc_ns;
+  if (clock_mode_ == ReplayClockMode::kRebased) {
+    const std::uint64_t first = frames_.front().event_time_utc_ns;
+    const std::uint64_t last = frames_.back().event_time_utc_ns;
+    const std::uint64_t origin = EffectiveRebaseOriginLocked();
+    const std::uint64_t span = (last >= first) ? (last - first) : 0ULL;
+    if (target_utc_ns >= origin && target_utc_ns <= origin + span) {
+      rec = first + (target_utc_ns - origin);
+    } else if (target_utc_ns >= first && target_utc_ns <= last) {
+      rec = target_utc_ns;
+    } else {
+      rec = (target_utc_ns < origin) ? first : last;
+    }
+  }
+  SeekRecordedUtcLocked(rec);
+  return true;
+}
+
+bool TraceReplayCursor::SeekToProgress(double progress_ratio_val) {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (frames_.empty()) return false;
+  const double r = std::clamp(
+      std::isfinite(progress_ratio_val) ? progress_ratio_val : 0.0, 0.0, 1.0);
+  const std::uint64_t first = frames_.front().event_time_utc_ns;
+  const std::uint64_t last = frames_.back().event_time_utc_ns;
+  if (last > first) {
+    const double span = static_cast<double>(last - first);
+    const auto rec = first + static_cast<std::uint64_t>(std::llround(span * r));
+    SeekRecordedUtcLocked(rec);
+  } else {
+    const std::size_t idx =
+        frames_.size() <= 1U
+            ? 0U
+            : static_cast<std::size_t>(
+                  std::llround(r * static_cast<double>(frames_.size() - 1U)));
+    current_index_ = std::min(idx, frames_.size() - 1U);
+    cursor_utc_ns_ = frames_[current_index_].event_time_utc_ns;
+    anchor_utc_ns_ = cursor_utc_ns_;
+    anchor_mono_ = std::chrono::steady_clock::now();
+    at_eof_ = false;
+    initial_frame_emitted_ = true;
+    ++frames_emitted_;
+  }
+  return true;
+}
+
+void TraceReplayCursor::SetSpeedup(double speedup_factor) {
+  std::lock_guard<std::mutex> lk(mu_);
+  const double next =
+      (std::isfinite(speedup_factor) && speedup_factor > 0.0) ? speedup_factor : 1.0;
+  if (monotonic_active_ && !paused_ && !max_speed_ && !frames_.empty() && !at_eof_) {
+    const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - anchor_mono_)
+                                .count();
+    const auto scaled_delta_ns = static_cast<std::uint64_t>(
+        std::max(0.0, static_cast<double>(elapsed_ns) * speedup_factor_));
+    cursor_utc_ns_ = std::min(frames_.back().event_time_utc_ns,
+                              anchor_utc_ns_ + scaled_delta_ns);
+    current_index_ = IndexForRecordedUtcLocked(cursor_utc_ns_);
+  }
+  speedup_factor_ = next;
+  anchor_utc_ns_ = cursor_utc_ns_;
+  anchor_mono_ = std::chrono::steady_clock::now();
+}
+
+void TraceReplayCursor::SetMaxSpeed(bool max_speed) {
+  std::lock_guard<std::mutex> lk(mu_);
+  max_speed_ = max_speed;
+  anchor_utc_ns_ = cursor_utc_ns_;
+  anchor_mono_ = std::chrono::steady_clock::now();
+}
+
+void TraceReplayCursor::SetLoop(bool loop) {
+  std::lock_guard<std::mutex> lk(mu_);
+  loop_ = loop;
+  if (loop_ && at_eof_ && !frames_.empty()) {
+    at_eof_ = false;
+  }
+}
+
 bool TraceReplayCursor::StepToIndex(std::size_t index) {
   std::lock_guard<std::mutex> lk(mu_);
   if (index >= frames_.size()) return false;
   current_index_ = index;
   cursor_utc_ns_ = frames_[index].event_time_utc_ns;
+  at_eof_ = false;
+  initial_frame_emitted_ = true;
+  ++frames_emitted_;
   if (monotonic_active_) {
     anchor_mono_ = std::chrono::steady_clock::now();
     anchor_utc_ns_ = cursor_utc_ns_;
@@ -624,9 +881,27 @@ bool TraceReplayCursor::StepByNs(std::uint64_t dt_ns) {
   std::lock_guard<std::mutex> lk(mu_);
   if (frames_.empty()) return false;
   cursor_utc_ns_ += dt_ns;
-  while (current_index_ + 1U < frames_.size() &&
-         frames_[current_index_ + 1U].event_time_utc_ns <= cursor_utc_ns_) {
-    ++current_index_;
+  const std::size_t prev_idx = current_index_;
+  current_index_ = IndexForRecordedUtcLocked(cursor_utc_ns_);
+  if (frames_.size() > 1U && cursor_utc_ns_ >= frames_.back().event_time_utc_ns) {
+    if (loop_ && frames_.back().event_time_utc_ns > frames_.front().event_time_utc_ns) {
+      const auto first = frames_.front().event_time_utc_ns;
+      const auto span = frames_.back().event_time_utc_ns - first;
+      cursor_utc_ns_ = first + ((cursor_utc_ns_ - first) % span);
+      current_index_ = IndexForRecordedUtcLocked(cursor_utc_ns_);
+      at_eof_ = false;
+      ++frames_emitted_;
+    } else {
+      cursor_utc_ns_ = frames_.back().event_time_utc_ns;
+      current_index_ = frames_.size() - 1U;
+      at_eof_ = true;
+    }
+  }
+  if (!initial_frame_emitted_) {
+    initial_frame_emitted_ = true;
+    ++frames_emitted_;
+  } else if (current_index_ > prev_idx) {
+    frames_emitted_ += (current_index_ - prev_idx);
   }
   return true;
 }
@@ -643,11 +918,15 @@ void TraceReplayCursor::StartMonotonicPlayback(double speedup_factor) {
   anchor_mono_ = std::chrono::steady_clock::now();
   anchor_utc_ns_ = cursor_utc_ns_;
   monotonic_active_ = true;
+  at_eof_ = false;
+  paused_ = false;
 }
 
 bool TraceReplayCursor::AdvanceFromMonotonic() {
   std::lock_guard<std::mutex> lk(mu_);
   if (frames_.empty()) return false;
+  if (paused_) return false;
+  if (at_eof_ && !loop_) return false;
   if (!monotonic_active_) {
     if (clock_mode_ == ReplayClockMode::kRebased && rebase_origin_utc_ns_ == 0ULL) {
       rebase_origin_utc_ns_ = static_cast<std::uint64_t>(
@@ -658,17 +937,89 @@ bool TraceReplayCursor::AdvanceFromMonotonic() {
     anchor_mono_ = std::chrono::steady_clock::now();
     anchor_utc_ns_ = cursor_utc_ns_;
     monotonic_active_ = true;
+    if (!initial_frame_emitted_) {
+      initial_frame_emitted_ = true;
+      ++frames_emitted_;
+    }
+    if (frames_.size() == 1U && !loop_) {
+      at_eof_ = true;
+    }
     return true;
   }
-  const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                              std::chrono::steady_clock::now() - anchor_mono_)
-                              .count();
+  if (!initial_frame_emitted_) {
+    initial_frame_emitted_ = true;
+    ++frames_emitted_;
+    anchor_mono_ = std::chrono::steady_clock::now();
+    anchor_utc_ns_ = cursor_utc_ns_;
+    if (frames_.size() == 1U && !loop_) {
+      at_eof_ = true;
+    }
+    return true;
+  }
+  if (max_speed_) {
+    if (current_index_ + 1U < frames_.size()) {
+      ++current_index_;
+      cursor_utc_ns_ = frames_[current_index_].event_time_utc_ns;
+      anchor_utc_ns_ = cursor_utc_ns_;
+      anchor_mono_ = std::chrono::steady_clock::now();
+      ++frames_emitted_;
+      return true;
+    }
+    if (loop_) {
+      current_index_ = 0U;
+      cursor_utc_ns_ = frames_.front().event_time_utc_ns;
+      anchor_utc_ns_ = cursor_utc_ns_;
+      anchor_mono_ = std::chrono::steady_clock::now();
+      at_eof_ = false;
+      ++frames_emitted_;
+      return true;
+    }
+    at_eof_ = true;
+    return false;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  const auto elapsed_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(now - anchor_mono_).count();
   const auto scaled_delta_ns =
       static_cast<std::uint64_t>(std::max(0.0, static_cast<double>(elapsed_ns) * speedup_factor_));
-  cursor_utc_ns_ = anchor_utc_ns_ + scaled_delta_ns;
-  while (current_index_ + 1U < frames_.size() &&
-         frames_[current_index_ + 1U].event_time_utc_ns <= cursor_utc_ns_) {
-    ++current_index_;
+  const std::uint64_t next_utc = anchor_utc_ns_ + scaled_delta_ns;
+  const std::uint64_t first = frames_.front().event_time_utc_ns;
+  const std::uint64_t last = frames_.back().event_time_utc_ns;
+  if (frames_.size() == 1U || last <= first) {
+    if (!loop_) {
+      at_eof_ = true;
+    } else {
+      ++frames_emitted_;
+    }
+    return true;
+  }
+  if (next_utc >= last) {
+    if (loop_) {
+      const std::uint64_t span = last - first;
+      cursor_utc_ns_ = first + ((next_utc - first) % span);
+      current_index_ = IndexForRecordedUtcLocked(cursor_utc_ns_);
+      anchor_utc_ns_ = cursor_utc_ns_;
+      anchor_mono_ = now;
+      at_eof_ = false;
+      ++frames_emitted_;
+    } else {
+      const std::size_t prev_idx = current_index_;
+      cursor_utc_ns_ = last;
+      current_index_ = frames_.size() - 1U;
+      if (current_index_ > prev_idx) {
+        frames_emitted_ += (current_index_ - prev_idx);
+      }
+      at_eof_ = true;
+    }
+    return true;
+  }
+
+  const std::size_t prev_idx = current_index_;
+  cursor_utc_ns_ = next_utc;
+  current_index_ = IndexForRecordedUtcLocked(cursor_utc_ns_);
+  if (current_index_ > prev_idx) {
+    frames_emitted_ += (current_index_ - prev_idx);
   }
   return true;
 }

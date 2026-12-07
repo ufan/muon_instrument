@@ -957,6 +957,9 @@ void EnvController::Step(double /*dt_s*/, const EnvPlantInputs* plant_in) {
     temperature_c_ = plant_in->temperature_c;
     humidity_rh_ = std::clamp(plant_in->humidity_rh, 0.0, 100.0);
     pressure_kpa_ = plant_in->pressure_kpa;
+    hvac_running_ = plant_in->hvac_running;
+    hvac_set_temp_c_ = plant_in->hvac_set_temp_c;
+    hvac_fault_code_ = plant_in->hvac_fault_code;
   }
   dewpoint_c_ = ComputeMagnusDewpointC(temperature_c_, humidity_rh_);
 
@@ -1219,16 +1222,60 @@ PosePlantOutputs PoseController::ConsumePendingOutputs() noexcept {
 bool PoseController::Tare(bool maintenance_bypass_active,
                           std::string& error_code,
                           std::string& error_msg) {
+  return ConfigureTare(maintenance_bypass_active, false, std::nullopt, std::nullopt, std::nullopt,
+                       error_code, error_msg);
+}
+
+bool PoseController::ConfigureTare(bool maintenance_bypass_active,
+                                   bool clear_tare,
+                                   std::optional<double> ref_roll_deg,
+                                   std::optional<double> ref_pitch_deg,
+                                   std::optional<double> ref_yaw_deg,
+                                   std::string& error_code,
+                                   std::string& error_msg) {
   if (!maintenance_bypass_active) {
     error_code = "MAINTENANCE_BYPASS_REQUIRED";
     error_msg = "Active maintenance_bypass TTL is required to tare detector pose";
     return false;
   }
-  tare_roll_deg_ = raw_roll_deg_;
-  tare_pitch_deg_ = raw_pitch_deg_;
-  tare_yaw_deg_ = raw_yaw_deg_;
-  ref_roll_deg_ = 0.0;
-  ref_pitch_deg_ = 0.0;
+  if (clear_tare) {
+    tare_roll_deg_ = 0.0;
+    tare_pitch_deg_ = 0.0;
+    tare_yaw_deg_ = 0.0;
+    ref_roll_deg_ = 0.0;
+    ref_pitch_deg_ = 0.0;
+    has_reference_ = false;
+    ref_samples_.clear();
+    pending_hw_tare_ = false;
+    RecomputeAttitude(maintenance_bypass_active);
+    return true;
+  }
+  if (!ref_roll_deg.has_value() && !ref_pitch_deg.has_value() && !ref_yaw_deg.has_value()) {
+    tare_roll_deg_ = raw_roll_deg_;
+    tare_pitch_deg_ = raw_pitch_deg_;
+    tare_yaw_deg_ = raw_yaw_deg_;
+    ref_roll_deg_ = 0.0;
+    ref_pitch_deg_ = 0.0;
+    has_reference_ = true;
+    ref_samples_.clear();
+    pending_hw_tare_ = true;
+    RecomputeAttitude(maintenance_bypass_active);
+    return true;
+  }
+  if (ref_roll_deg.has_value()) {
+    const double r = WrapAngleDeg180(*ref_roll_deg);
+    tare_roll_deg_ = WrapAngleDeg180(raw_roll_deg_ - r);
+    ref_roll_deg_ = r;
+  }
+  if (ref_pitch_deg.has_value()) {
+    const double p = WrapAngleDeg180(*ref_pitch_deg);
+    tare_pitch_deg_ = WrapAngleDeg180(raw_pitch_deg_ - p);
+    ref_pitch_deg_ = p;
+  }
+  if (ref_yaw_deg.has_value()) {
+    const double y = WrapAngleDeg180(*ref_yaw_deg);
+    tare_yaw_deg_ = WrapAngleDeg180(raw_yaw_deg_ - y);
+  }
   has_reference_ = true;
   ref_samples_.clear();
   pending_hw_tare_ = true;
@@ -1434,6 +1481,9 @@ EnvPlantInputs MakeEnvInputsFromTrace(const hal::HistoricalStationFrame& frame,
   } else {
     in.temperature_c = frame.env_internal_temp_c;
     in.humidity_rh = frame.env_internal_rh;
+    in.hvac_running = frame.hvac_running;
+    in.hvac_set_temp_c = frame.hvac_set_temp_c;
+    in.hvac_fault_code = frame.hvac_fault_code;
   }
   return in;
 }

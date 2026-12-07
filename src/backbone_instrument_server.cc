@@ -74,6 +74,25 @@ void FillDomainSummary(muon::v1::StationOverview& ov,
   ds->set_observed_utc_ns(NowUtcNs());
 }
 
+muon::v1::ScenarioReplayStatus ToScenarioReplayProto(const ScenarioReplaySnapshot& s) {
+  muon::v1::ScenarioReplayStatus out;
+  out.set_state(s.state);
+  out.set_clock_policy(s.clock_policy);
+  out.set_speedup(s.speedup);
+  out.set_max_speed(s.max_speed);
+  out.set_loop(s.loop);
+  out.set_paused(s.paused);
+  out.set_virtual_utc_ns(s.virtual_utc_ns);
+  out.set_start_utc_ns(s.start_utc_ns);
+  out.set_end_utc_ns(s.end_utc_ns);
+  out.set_progress_ratio(s.progress_ratio);
+  out.set_daq_frames(s.daq_frames);
+  out.set_sensor_frames(s.sensor_frames);
+  out.set_tbm_events(s.tbm_events);
+  out.set_last_error(s.last_error);
+  return out;
+}
+
 muon::v1::CoordinatorStatus SnapshotToCoordinatorProto(const InstrumentStatusSnapshot& s) {
   muon::v1::CoordinatorStatus out;
   auto* id = out.mutable_identity();
@@ -163,6 +182,8 @@ void FillControlReply(const std::string& req_id,
       {"lifecycle", CampaignStateMachine::ToString(r.snapshot.lifecycle)},
       {"lease_held", r.snapshot.lease_held},
       {"lease_id", r.snapshot.lease_id},
+      {"token", r.snapshot.lease_id},
+      {"holder", r.snapshot.lease_held ? r.snapshot.instance_id : std::string{"manual"}},
       {"threshold_epoch_id", r.snapshot.threshold_epoch_id},
   };
   rep.set_action_summary(summary.dump());
@@ -272,6 +293,11 @@ class BackboneInstrumentServer final : public IInstrumentServer {
     const auto proto = SnapshotToCoordinatorProto(snap);
     state_pub_->publish_proto("coordinator/status", proto);
 
+    if (cb_.get_scenario_replay_status) {
+      state_pub_->publish_proto("scenario_replay/status",
+                                ToScenarioReplayProto(cb_.get_scenario_replay_status()));
+    }
+
     if (cb_.fill_overview_proto_bytes) {
       std::string bytes = cb_.fill_overview_proto_bytes();
       if (!bytes.empty()) {
@@ -307,14 +333,15 @@ class BackboneInstrumentServer final : public IInstrumentServer {
         "station",
         "coordinator",
         "instrument",
+        "StationService",
         "muon.v1.StationService",
         "muon.v1.CoordinatorService",
     };
 
     for (const char* svc : services) {
-      ep.register_handler<muon::v1::CommandRequest, muon::v1::CoordinatorStatus>(
+      ep.register_handler<muon::v1::GetStatusRequest, muon::v1::CoordinatorStatus>(
           svc, "GetStatus",
-          [this](const muon::bb::RpcContext&, const muon::v1::CommandRequest&,
+          [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
                  muon::v1::CoordinatorStatus& rep) {
             if (!cb_.get_status) {
               return MakeRpcError(500, "NO_CALLBACK", "get_status missing");
@@ -323,9 +350,9 @@ class BackboneInstrumentServer final : public IInstrumentServer {
             return muon::bb::RpcStatus::Ok();
           });
 
-      ep.register_handler<muon::v1::CommandRequest, muon::v1::StationOverview>(
+      ep.register_handler<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
           svc, "GetOverview",
-          [this](const muon::bb::RpcContext&, const muon::v1::CommandRequest&,
+          [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
                  muon::v1::StationOverview& rep) {
             if (!cb_.get_status) {
               return MakeRpcError(500, "NO_CALLBACK", "get_status missing");
@@ -340,11 +367,12 @@ class BackboneInstrumentServer final : public IInstrumentServer {
             return muon::bb::RpcStatus::Ok();
           });
 
-      ep.register_handler<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+      ep.register_handler<muon::v1::CampaignControlRequest, muon::v1::CommandResponse>(
           svc, "StartCampaign",
-          [this](const muon::bb::RpcContext& rctx, const muon::v1::CommandRequest& req,
+          [this](const muon::bb::RpcContext& rctx,
+                 const muon::v1::CampaignControlRequest&,
                  muon::v1::CommandResponse& rep) {
-            const std::string rid = !req.request_id().empty() ? req.request_id() : rctx.request_id;
+            const std::string rid = rctx.request_id;
             if (!cb_.start_campaign) {
               return MakeRpcError(500, "NO_CALLBACK", "start_campaign missing", rid);
             }
@@ -354,11 +382,12 @@ class BackboneInstrumentServer final : public IInstrumentServer {
             return StatusFromControlAction(r, rid);
           });
 
-      ep.register_handler<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+      ep.register_handler<muon::v1::CampaignControlRequest, muon::v1::CommandResponse>(
           svc, "StopCampaign",
-          [this](const muon::bb::RpcContext& rctx, const muon::v1::CommandRequest& req,
+          [this](const muon::bb::RpcContext& rctx,
+                 const muon::v1::CampaignControlRequest&,
                  muon::v1::CommandResponse& rep) {
-            const std::string rid = !req.request_id().empty() ? req.request_id() : rctx.request_id;
+            const std::string rid = rctx.request_id;
             if (!cb_.stop_campaign) {
               return MakeRpcError(500, "NO_CALLBACK", "stop_campaign missing", rid);
             }
@@ -368,29 +397,46 @@ class BackboneInstrumentServer final : public IInstrumentServer {
             return StatusFromControlAction(r, rid);
           });
 
-      ep.register_handler<muon::v1::CommandRequest, muon::v1::CommandResponse>(
-          svc, "SetMode",
-          [this](const muon::bb::RpcContext& rctx, const muon::v1::CommandRequest& req,
+      ep.register_handler<muon::v1::CalibrationRunRequest, muon::v1::CommandResponse>(
+          svc, "RunCalibration",
+          [this](const muon::bb::RpcContext& rctx,
+                 const muon::v1::CalibrationRunRequest& req,
                  muon::v1::CommandResponse& rep) {
-            const std::string rid = !req.request_id().empty() ? req.request_id() : rctx.request_id;
+            const std::string rid = rctx.request_id;
+            if (!cb_.run_calibration) {
+              return MakeRpcError(501, "NOT_IMPLEMENTED", "run_calibration callback missing", rid);
+            }
+            CalibrationRunParams params{};
+            if (req.has_kind() && !req.kind().empty()) {
+              params.kind = req.kind();
+            }
+            if (req.has_k_sigma()) {
+              params.has_k_sigma = true;
+              params.k_sigma = req.k_sigma();
+            }
+            if (req.has_duration_s()) {
+              params.has_duration_s = true;
+              params.duration_s = req.duration_s();
+            }
+            const auto r = cb_.run_calibration(params);
+            PublishCurrentState();
+            FillControlReply(rid, r, rep);
+            return StatusFromControlAction(r, rid);
+          });
+
+      ep.register_handler<muon::v1::SetCoordinatorModeRequest, muon::v1::CommandResponse>(
+          svc, "SetMode",
+          [this](const muon::bb::RpcContext& rctx,
+                 const muon::v1::SetCoordinatorModeRequest& req,
+                 muon::v1::CommandResponse& rep) {
+            const std::string rid = rctx.request_id;
             if (!cb_.set_mode) {
               return MakeRpcError(500, "NO_CALLBACK", "set_mode missing", rid);
             }
             ModeChangeRequest mreq{};
-            try {
-              const Json j = req.json_params().empty() ? Json::object()
-                                                       : Json::parse(req.json_params());
-              if (!j.is_object()) {
-                return MakeRpcError(400, "INVALID_PARAMETERS", "json_params must be object", rid);
-              }
-              mreq.mode = j.value("mode", req.command());
-              mreq.reason = j.value("reason", std::string{});
-              if (j.contains("auto_revert_seconds") && j["auto_revert_seconds"].is_number()) {
-                mreq.has_auto_revert_override = true;
-                mreq.auto_revert_seconds = j["auto_revert_seconds"].get<std::uint32_t>();
-              }
-            } catch (const std::exception& ex) {
-              return MakeRpcError(400, "INVALID_JSON", ex.what(), rid);
+            mreq.mode = req.mode();
+            if (req.has_reason()) {
+              mreq.reason = req.reason();
             }
             const auto r = cb_.set_mode(mreq);
             PublishCurrentState();
@@ -398,56 +444,37 @@ class BackboneInstrumentServer final : public IInstrumentServer {
             return StatusFromControlAction(r, rid);
           });
 
-      ep.register_handler<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+      ep.register_handler<muon::v1::SafetyAckRequest, muon::v1::CommandResponse>(
           svc, "SafetyAck",
-          [this](const muon::bb::RpcContext& rctx, const muon::v1::CommandRequest& req,
+          [this](const muon::bb::RpcContext& rctx,
+                 const muon::v1::SafetyAckRequest& req,
                  muon::v1::CommandResponse& rep) {
-            const std::string rid = !req.request_id().empty() ? req.request_id() : rctx.request_id;
+            const std::string rid = rctx.request_id;
             if (!cb_.safety_ack) {
               return MakeRpcError(500, "NO_CALLBACK", "safety_ack missing", rid);
             }
-            SafetyAckRequest sreq{};
-            try {
-              const Json j = req.json_params().empty() ? Json::object()
-                                                       : Json::parse(req.json_params());
-              if (j.is_object()) {
-                sreq.reason = j.value("reason", std::string{"operator_ack"});
-              }
-            } catch (const std::exception& ex) {
-              return MakeRpcError(400, "INVALID_JSON", ex.what(), rid);
-            }
+            muon::instrument::SafetyAckRequest sreq{};
+            sreq.reason = req.has_reason() && !req.reason().empty() ? req.reason()
+                                                                    : std::string{"operator_ack"};
             const auto r = cb_.safety_ack(sreq);
             PublishCurrentState();
             FillControlReply(rid, r, rep);
             return StatusFromControlAction(r, rid);
           });
 
-      ep.register_handler<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+      ep.register_handler<muon::v1::SetBypassRequest, muon::v1::CommandResponse>(
           svc, "SafetyBypass",
-          [this](const muon::bb::RpcContext& rctx, const muon::v1::CommandRequest& req,
+          [this](const muon::bb::RpcContext& rctx,
+                 const muon::v1::SetBypassRequest& req,
                  muon::v1::CommandResponse& rep) {
-            const std::string rid = !req.request_id().empty() ? req.request_id() : rctx.request_id;
+            const std::string rid = rctx.request_id;
             if (!cb_.safety_bypass) {
               return MakeRpcError(500, "NO_CALLBACK", "safety_bypass missing", rid);
             }
             SafetyBypassRequest breq{};
-            try {
-              const Json j = req.json_params().empty() ? Json::object()
-                                                       : Json::parse(req.json_params());
-              if (!j.is_object()) {
-                return MakeRpcError(400, "INVALID_PARAMETERS", "json_params must be object", rid);
-              }
-              breq.ttl_seconds = j.value("ttl_seconds", std::uint32_t{0});
-              breq.reason = j.value("reason", std::string{});
-              breq.operator_id = j.value("operator_id", req.issued_by());
-              if (j.contains("scope") && j["scope"].is_array()) {
-                for (const auto& s : j["scope"]) {
-                  if (s.is_string()) breq.scope.push_back(s.get<std::string>());
-                }
-              }
-            } catch (const std::exception& ex) {
-              return MakeRpcError(400, "INVALID_JSON", ex.what(), rid);
-            }
+            breq.ttl_seconds = req.enable() ? req.ttl_seconds() : 0U;
+            breq.reason = req.reason();
+            breq.operator_id = !req.issued_by().empty() ? req.issued_by() : rctx.caller;
             const auto r = cb_.safety_bypass(breq);
             PublishCurrentState();
             FillControlReply(rid, r, rep);
@@ -474,47 +501,55 @@ class BackboneInstrumentServer final : public IInstrumentServer {
             return StatusFromControlAction(r, rctx.request_id);
           });
 
-      ep.register_handler<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+      ep.register_handler<muon::v1::ManageLeaseRequest, muon::v1::CommandResponse>(
           svc, "ManageLease",
-          [this](const muon::bb::RpcContext& rctx, const muon::v1::CommandRequest& req,
+          [this](const muon::bb::RpcContext& rctx, const muon::v1::ManageLeaseRequest& req,
                  muon::v1::CommandResponse& rep) {
-            const std::string rid = !req.request_id().empty() ? req.request_id() : rctx.request_id;
+            const std::string rid = rctx.request_id;
             if (!cb_.get_status) {
               return MakeRpcError(500, "NO_CALLBACK", "get_status missing", rid);
             }
-            std::string action = "status";
-            std::uint32_t ttl = 0U;
-            std::string reason = "lease_manage";
-            if (!req.json_params().empty()) {
-              try {
-                const Json j = Json::parse(req.json_params());
-                if (j.is_object()) {
-                  action = j.value("action", action);
-                  ttl = j.value("ttl_seconds", ttl);
-                  reason = j.value("reason", reason);
-                }
-              } catch (const std::exception& ex) {
-                return MakeRpcError(400, "INVALID_JSON", ex.what(), rid);
-              }
-            }
-            if (action == "status") {
-              const auto s = cb_.get_status();
+            const auto cur = cb_.get_status();
+            const bool action_get = (req.action() == muon::v1::LEASE_ACTION_GET ||
+                                     req.action() == muon::v1::LEASE_ACTION_UNSPECIFIED);
+            if (action_get) {
               ControlActionResult ok{};
               ok.ok = true;
               ok.status_code = 200;
-              ok.snapshot = s;
+              ok.snapshot = cur;
               FillControlReply(rid, ok, rep);
               return muon::bb::RpcStatus::Ok();
             }
             if (!cb_.set_mode) {
               return MakeRpcError(500, "NO_CALLBACK", "set_mode missing", rid);
             }
+            if ((req.action() == muon::v1::LEASE_ACTION_RENEW ||
+                 req.action() == muon::v1::LEASE_ACTION_RELEASE) &&
+                !req.token().empty() && cur.lease_held && !cur.lease_id.empty() &&
+                req.token() != cur.lease_id) {
+              ControlActionResult conflict{};
+              conflict.ok = false;
+              conflict.status_code = 409;
+              conflict.error_code = "LEASE_CONFLICT";
+              conflict.detail = "Lease token mismatch for action";
+              conflict.snapshot = cur;
+              FillControlReply(rid, conflict, rep);
+              return StatusFromControlAction(conflict, rid);
+            }
             ModeChangeRequest mreq{};
-            mreq.mode = (action == "release") ? "manual" : "autonomous";
-            mreq.reason = reason;
-            if (ttl > 0U && mreq.mode == "manual") {
+            if (req.action() == muon::v1::LEASE_ACTION_RELEASE) {
+              mreq.mode = "manual";
+            } else {
+              mreq.mode = req.manual_override() ? "manual" : "autonomous";
+            }
+            const std::string holder = !req.holder().empty() ? req.holder() : rctx.caller;
+            mreq.reason = !req.reason().empty()
+                              ? req.reason()
+                              : (std::string(muon::v1::LeaseAction_Name(req.action())) + " by " +
+                                 holder);
+            if (req.ttl_seconds() > 0U && mreq.mode == "manual") {
               mreq.has_auto_revert_override = true;
-              mreq.auto_revert_seconds = ttl;
+              mreq.auto_revert_seconds = req.ttl_seconds();
             }
             const auto r = cb_.set_mode(mreq);
             PublishCurrentState();
@@ -543,6 +578,58 @@ class BackboneInstrumentServer final : public IInstrumentServer {
           svc, "SafetyPreempt", handle_safety);
       ep.register_handler<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
           svc, "SafetyCommand", handle_safety);
+    }
+
+    for (const char* sr_svc :
+         {"scenario_replay", "ScenarioReplayService", "muon.v1.ScenarioReplayService"}) {
+      ep.register_handler<muon::v1::GetStatusRequest, muon::v1::ScenarioReplayStatus>(
+          sr_svc, "GetStatus",
+          [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+                 muon::v1::ScenarioReplayStatus& rep) {
+            if (cb_.get_scenario_replay_status) {
+              rep = ToScenarioReplayProto(cb_.get_scenario_replay_status());
+            } else {
+              rep.set_state("idle");
+            }
+            return muon::bb::RpcStatus::Ok();
+          });
+      ep.register_handler<muon::v1::ScenarioReplayControlRequest, muon::v1::ScenarioReplayStatus>(
+          sr_svc, "Control",
+          [this](const muon::bb::RpcContext& rctx,
+                 const muon::v1::ScenarioReplayControlRequest& req,
+                 muon::v1::ScenarioReplayStatus& rep) {
+            if (!cb_.control_scenario_replay) {
+              return MakeRpcError(501, "NOT_CONFIGURED", "scenario_replay callback missing",
+                                  rctx.request_id);
+            }
+            ScenarioReplayCommand cmd{};
+            cmd.action = req.action();
+            if (req.has_speedup()) {
+              cmd.has_speedup = true;
+              cmd.speedup = req.speedup();
+            }
+            if (req.has_max_speed()) {
+              cmd.has_max_speed = true;
+              cmd.max_speed = req.max_speed();
+            }
+            if (req.has_seek_utc_ns()) {
+              cmd.has_seek_utc_ns = true;
+              cmd.seek_utc_ns = req.seek_utc_ns();
+            }
+            if (req.has_seek_progress_ratio()) {
+              cmd.has_seek_progress_ratio = true;
+              cmd.seek_progress_ratio = req.seek_progress_ratio();
+            }
+            if (req.has_loop()) {
+              cmd.has_loop = true;
+              cmd.loop = req.loop();
+            }
+            rep = ToScenarioReplayProto(cb_.control_scenario_replay(cmd));
+            if (state_pub_ && running_.load(std::memory_order_acquire)) {
+              state_pub_->publish_proto("scenario_replay/status", rep);
+            }
+            return muon::bb::RpcStatus::Ok();
+          });
     }
   }
 

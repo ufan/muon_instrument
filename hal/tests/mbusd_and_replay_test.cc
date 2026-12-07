@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -476,6 +477,58 @@ void TestFrHal006RtuOverTcpWireFraming() {
   ::close(lfd);
 }
 
+void TestFrHal007HvacFieldsAndCursorReplayControls() {
+  const std::string csv_path = "/tmp/muon_hal_hvac_cursor_test.csv";
+  {
+    std::ofstream ofs(csv_path, std::ios::out | std::ios::trunc);
+    ofs << "time,out_tempture,box_tempture,air_run_status,air_inside_temp,air_outside_temp,"
+           "air_set_temp,air_fault_code,shield_state,ring_number,chainage_m\n";
+    ofs << "2026-06-14 10:00:00,26.5,24.0,1,23.2,27.1,22.0,0,掘进,1367,102.5\n";
+    ofs << "2026-06-14 10:00:10,26.7,24.2,0,24.1,27.3,22.5,3,拼装,1367,103.0\n";
+    ofs << "2026-06-14 10:00:20,26.9,24.5,1,23.5,27.4,22.0,0,停止,1368,103.5\n";
+  }
+
+  std::vector<muon::hal::HistoricalStationFrame> frames;
+  std::string err;
+  assert(muon::hal::LoadShentieCsvTrace(csv_path, frames, err));
+  std::filesystem::remove(csv_path);
+  assert(frames.size() == 3U);
+  assert(frames[0].hvac_running.has_value() && *frames[0].hvac_running == true);
+  assert(frames[0].hvac_inside_temp_c.has_value() &&
+         std::abs(*frames[0].hvac_inside_temp_c - 23.2) < 1e-6);
+  assert(frames[0].hvac_outside_temp_c.has_value() &&
+         std::abs(*frames[0].hvac_outside_temp_c - 27.1) < 1e-6);
+  assert(frames[0].hvac_set_temp_c.has_value() &&
+         std::abs(*frames[0].hvac_set_temp_c - 22.0) < 1e-6);
+  assert(frames[1].hvac_running.has_value() && *frames[1].hvac_running == false);
+  assert(frames[1].hvac_fault_code.has_value() && *frames[1].hvac_fault_code == 3U);
+
+  muon::hal::TraceReplayCursor cursor(frames, 1.0, muon::hal::ReplayClockMode::kRecorded);
+  cursor.StartMonotonicPlayback(1.0);
+  cursor.SetMaxSpeed(true);
+  assert(cursor.AdvanceFromMonotonic());
+  assert(cursor.current_index() == 0U);
+  assert(cursor.frames_emitted() == 1U);
+  assert(cursor.AdvanceFromMonotonic());
+  assert(cursor.current_index() == 1U);
+  cursor.Pause();
+  assert(cursor.is_paused());
+  assert(!cursor.AdvanceFromMonotonic());
+  assert(cursor.current_index() == 1U);
+  cursor.Resume();
+  assert(cursor.SeekToProgress(1.0));
+  assert(cursor.current_index() == 2U);
+  assert(cursor.AdvanceFromMonotonic() == false);
+  assert(cursor.is_at_eof());
+  cursor.SetLoop(true);
+  assert(cursor.AdvanceFromMonotonic());
+  assert(cursor.current_index() == 0U);
+  assert(!cursor.is_at_eof());
+  assert(cursor.SeekToUtcNs(frames[1].event_time_utc_ns));
+  assert(cursor.current_index() == 1U);
+  assert(cursor.virtual_utc_ns() == frames[1].event_time_utc_ns);
+}
+
 }  // namespace
 
 int main() {
@@ -485,6 +538,7 @@ int main() {
   TestFrHal004BjtTimestampAndShentieCsvReplay();
   TestFrHal005NodeRedLocalCsvExport();
   TestFrHal006RtuOverTcpWireFraming();
+  TestFrHal007HvacFieldsAndCursorReplayControls();
   std::cout << "All hal mbusd & trace replay tests passed.\n";
   return 0;
 }

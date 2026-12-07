@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <map>
 #include <mutex>
@@ -16,10 +17,18 @@
 
 #include <nlohmann/json.hpp>
 
+#include "muon/regime/tbm_replay.hh"
 #include "muon/v1/common.pb.h"
-#include "muon/v1/domains.pb.h"
+#include "muon/v1/daq.pb.h"
+#include "muon/v1/env.pb.h"
+#include "muon/v1/gas.pb.h"
+#include "muon/v1/hv.pb.h"
 #include "muon/v1/instrument.pb.h"
+#include "muon/v1/lv.pb.h"
+#include "muon/v1/pose.pb.h"
+#include "muon/v1/regime.pb.h"
 #include "muon/v1/telemetry.pb.h"
+#include "muon/v1/vibration.pb.h"
 
 namespace muon::instrument {
 
@@ -66,6 +75,15 @@ struct StationHost::Impl {
   hal::DeviceMap device_map;
   bool has_device_map{false};
   std::shared_ptr<hal::TraceReplayCursor> trace_cursor;
+  std::unique_ptr<regime::TbmReplaySource> tbm_replay;
+  std::mutex replay_mu;
+  bool replay_stopped{false};
+  bool has_prev_replay_rec_utc{false};
+  std::uint64_t prev_replay_rec_utc_ns{0};
+  std::string last_csv_tbm_sig;
+  std::uint64_t replay_tbm_events_fed{0};
+  std::uint64_t replay_daq_frames{0};
+  std::string replay_last_error;
 
   std::map<std::string, std::unique_ptr<domains::IDomainServer>> domain_servers;
   regime::RegimeStore regime_store;
@@ -83,6 +101,9 @@ struct StationHost::Impl {
   std::vector<std::unique_ptr<muon::bb::StateSubscriber>> overview_subs;
   std::mutex cache_mu;
   std::map<std::string, std::string> cached_topic_bytes;
+  muon::v1::PipelineMetricsSnapshot cached_pipe_metrics;
+  std::uint64_t pipe_metrics_seq{0};
+  std::uint64_t last_fed_pipe_metrics_seq{0};
 
   std::thread io_thread;
   std::atomic<bool> running{false};
@@ -93,6 +114,13 @@ struct StationHost::Impl {
   void CacheTopicBytes(std::string_view topic, std::string_view payload) {
     std::lock_guard<std::mutex> lk(cache_mu);
     cached_topic_bytes[std::string(topic)] = std::string(payload);
+    if (topic == "pipeline/metrics") {
+      muon::v1::PipelineMetricsSnapshot pm;
+      if (pm.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        cached_pipe_metrics = std::move(pm);
+        ++pipe_metrics_seq;
+      }
+    }
   }
 
   std::string BuildOverviewProtoBytes(InstrumentCoordinator* c) {
@@ -169,43 +197,396 @@ struct StationHost::Impl {
     return out;
   }
 
-  void FeedRegimeFromCachedVibrations() {
+  ScenarioReplaySnapshot BuildScenarioReplaySnapshot() {
+    ScenarioReplaySnapshot out{};
+    if (trace_cursor && !trace_cursor->empty()) {
+      out.clock_policy =
+          (trace_cursor->clock_mode() == hal::ReplayClockMode::kRebased) ? "rebased" : "recorded";
+      out.speedup = trace_cursor->speedup_factor();
+      out.max_speed = trace_cursor->is_max_speed();
+      out.loop = trace_cursor->is_loop();
+      out.paused = trace_cursor->is_paused();
+      out.virtual_utc_ns = trace_cursor->virtual_utc_ns();
+      out.start_utc_ns = trace_cursor->start_utc_ns();
+      out.end_utc_ns = trace_cursor->end_utc_ns();
+      out.progress_ratio = trace_cursor->progress_ratio();
+      out.sensor_frames = trace_cursor->frames_emitted();
+      std::lock_guard<std::mutex> rlk(replay_mu);
+      if (replay_stopped) {
+        out.state = "idle";
+      } else if (out.paused) {
+        out.state = "paused";
+      } else if (trace_cursor->is_at_eof()) {
+        out.state = "ended";
+      } else {
+        out.state = "playing";
+      }
+      out.tbm_events = replay_tbm_events_fed;
+      out.daq_frames = replay_daq_frames;
+      out.last_error = replay_last_error;
+    } else {
+      out.clock_policy =
+          (cfg.replay_clock_mode == hal::ReplayClockMode::kRebased) ? "rebased" : "recorded";
+      out.speedup = cfg.replay_speedup;
+      out.loop = cfg.replay_loop;
+      std::lock_guard<std::mutex> rlk(replay_mu);
+      out.tbm_events = replay_tbm_events_fed;
+      out.daq_frames = replay_daq_frames;
+      out.last_error = replay_last_error;
+    }
+    if (out.daq_frames == 0U) {
+      std::lock_guard<std::mutex> lk(cache_mu);
+      auto dit = cached_topic_bytes.find("daq/status");
+      if (dit != cached_topic_bytes.end()) {
+        muon::v1::DaqStatus ds;
+        if (ds.ParseFromString(dit->second)) {
+          out.daq_frames = ds.valid_frames();
+        }
+      }
+    }
+    return out;
+  }
+
+  void PollDaqReplayStatusBestEffort() {
+    if (cfg.replay_daq_rpc_endpoint.empty() || cfg.replay_daq_rpc_endpoint == "none" || !bb_ctx) {
+      return;
+    }
+    muon::bb::RpcClient cli(*bb_ctx, cfg.replay_daq_rpc_endpoint);
+    muon::v1::GetStatusRequest req;
+    req.set_request_id("scenario-replay-poll");
+    muon::bb::RpcCallOptions ropts{};
+    ropts.timeout = std::chrono::milliseconds(150);
+    const auto res = cli.call<muon::v1::GetStatusRequest, muon::v1::ReplayStatus>(
+        "replay", "GetReplayStatus", req, ropts);
+    std::lock_guard<std::mutex> rlk(replay_mu);
+    if (res.status.ok) {
+      replay_daq_frames = res.reply.frames_published();
+    }
+  }
+
+  void ForwardDaqReplayControlBestEffort(const ScenarioReplayCommand& cmd) {
+    if (cfg.replay_daq_rpc_endpoint.empty() || cfg.replay_daq_rpc_endpoint == "none" || !bb_ctx) {
+      return;
+    }
+    muon::bb::RpcClient cli(*bb_ctx, cfg.replay_daq_rpc_endpoint);
+    muon::bb::RpcCallOptions ropts{};
+    ropts.timeout = std::chrono::milliseconds(500);
+    std::string sync_err;
+    if (cmd.action == "start") {
+      muon::v1::ReplayStartRequest req;
+      if (cmd.has_speedup) req.set_speedup(cmd.speedup);
+      if (cmd.has_max_speed) req.set_pacing_mode(cmd.max_speed ? "max_speed" : "realtime");
+      if (cmd.has_loop) req.set_loop(cmd.loop);
+      if (trace_cursor) {
+        req.set_clock_policy(
+            trace_cursor->clock_mode() == hal::ReplayClockMode::kRebased ? "rebased" : "recorded");
+      }
+      const auto res = cli.call<muon::v1::ReplayStartRequest, muon::v1::CommandResponse>(
+          "replay", "Start", req, ropts);
+      if (!res.status.ok) sync_err = "daq replay Start: " + res.status.detail;
+    } else if (cmd.action == "pause") {
+      muon::v1::ReplaySimpleRequest req;
+      req.set_reason("scenario_replay_pause");
+      const auto res = cli.call<muon::v1::ReplaySimpleRequest, muon::v1::CommandResponse>(
+          "replay", "Pause", req, ropts);
+      if (!res.status.ok) sync_err = "daq replay Pause: " + res.status.detail;
+    } else if (cmd.action == "resume") {
+      muon::v1::ReplaySimpleRequest req;
+      req.set_reason("scenario_replay_resume");
+      const auto res = cli.call<muon::v1::ReplaySimpleRequest, muon::v1::CommandResponse>(
+          "replay", "Resume", req, ropts);
+      if (!res.status.ok) sync_err = "daq replay Resume: " + res.status.detail;
+    } else if (cmd.action == "stop") {
+      muon::v1::ReplaySimpleRequest req;
+      req.set_reason("scenario_replay_stop");
+      const auto res = cli.call<muon::v1::ReplaySimpleRequest, muon::v1::CommandResponse>(
+          "replay", "Stop", req, ropts);
+      if (!res.status.ok) sync_err = "daq replay Stop: " + res.status.detail;
+    } else if (cmd.action == "seek") {
+      muon::v1::ReplaySeekRequest req;
+      if (cmd.has_seek_utc_ns) req.set_utc_ns(cmd.seek_utc_ns);
+      if (cmd.has_seek_progress_ratio) req.set_progress_ratio(cmd.seek_progress_ratio);
+      const auto res = cli.call<muon::v1::ReplaySeekRequest, muon::v1::CommandResponse>(
+          "replay", "Seek", req, ropts);
+      if (!res.status.ok) sync_err = "daq replay Seek: " + res.status.detail;
+    } else if (cmd.action == "set_speedup") {
+      muon::v1::ReplaySpeedupRequest req;
+      if (cmd.has_speedup) req.set_speedup(cmd.speedup);
+      if (cmd.has_max_speed) req.set_pacing_mode(cmd.max_speed ? "max_speed" : "realtime");
+      const auto res = cli.call<muon::v1::ReplaySpeedupRequest, muon::v1::CommandResponse>(
+          "replay", "SetSpeedup", req, ropts);
+      if (!res.status.ok) sync_err = "daq replay SetSpeedup: " + res.status.detail;
+    }
+    PollDaqReplayStatusBestEffort();
+    std::lock_guard<std::mutex> rlk(replay_mu);
+    replay_last_error = sync_err;
+  }
+
+  void FeedRegimeFromStationState(std::uint64_t ref_utc_ns,
+                                  const std::optional<hal::HistoricalStationFrame>& cur_frame,
+                                  std::vector<regime::SignalObservation> extra_tbm_obs) {
     if (!regime_engine) return;
-    std::vector<std::string> payloads;
+    std::vector<std::string> vib_payloads;
+    bool have_new_pipe = false;
+    muon::v1::PipelineMetricsSnapshot pipe_snap;
     {
       std::lock_guard<std::mutex> lk(cache_mu);
       for (const char* vt :
            {"domains/vibration/external/status", "domains/vibration/internal/status"}) {
         auto it = cached_topic_bytes.find(vt);
         if (it != cached_topic_bytes.end()) {
-          payloads.push_back(it->second);
+          vib_payloads.push_back(it->second);
         }
       }
-    }
-    const std::uint64_t now_utc = regime::RegimeEngine::NowUtcNs();
-    const std::uint64_t now_mono = regime::RegimeEngine::NowMonoNs();
-    std::vector<regime::SignalObservation> batch;
-    for (const auto& bytes : payloads) {
-      muon::v1::VibrationStatus vs;
-      if (vs.ParseFromString(bytes)) {
-        batch.push_back(VibProtoToObs(vs, now_utc));
+      if (pipe_metrics_seq != last_fed_pipe_metrics_seq) {
+        pipe_snap = cached_pipe_metrics;
+        last_fed_pipe_metrics_seq = pipe_metrics_seq;
+        have_new_pipe = true;
       }
     }
+
+    const std::uint64_t now_mono = regime::RegimeEngine::NowMonoNs();
+    const bool replay_mode = static_cast<bool>(trace_cursor);
+    const std::uint64_t eff_ref_utc =
+        (ref_utc_ns != 0ULL) ? ref_utc_ns : regime::RegimeEngine::NowUtcNs();
+
+    std::vector<regime::SignalObservation> batch;
+    batch.reserve(vib_payloads.size() + extra_tbm_obs.size() + 2U);
+    for (auto& tobs : extra_tbm_obs) {
+      batch.push_back(std::move(tobs));
+    }
+
+    if (cur_frame.has_value() &&
+        (cur_frame->tbm_shield_state.has_value() || cur_frame->tbm_ring_no.has_value() ||
+         cur_frame->tbm_chainage_m.has_value())) {
+      const std::string sig =
+          cur_frame->tbm_shield_state.value_or("") + "|" +
+          (cur_frame->tbm_ring_no.has_value() ? std::to_string(*cur_frame->tbm_ring_no) : "") +
+          "|" +
+          (cur_frame->tbm_chainage_m.has_value() ? std::to_string(*cur_frame->tbm_chainage_m)
+                                                 : "");
+      bool should_emit = false;
+      {
+        std::lock_guard<std::mutex> rlk(replay_mu);
+        if (sig != last_csv_tbm_sig) {
+          last_csv_tbm_sig = sig;
+          should_emit = true;
+          ++replay_tbm_events_fed;
+        }
+      }
+      if (should_emit) {
+        Json pj = Json::object();
+        if (cur_frame->tbm_shield_state.has_value()) {
+          pj["shield_state"] = *cur_frame->tbm_shield_state;
+        }
+        if (cur_frame->tbm_ring_no.has_value()) {
+          pj["ring_no"] = *cur_frame->tbm_ring_no;
+        }
+        if (cur_frame->tbm_chainage_m.has_value()) {
+          pj["chainage_m"] = *cur_frame->tbm_chainage_m;
+        }
+        regime::SignalObservation cobs{};
+        cobs.source_id = "trace-csv-tbm";
+        cobs.origin_tier = regime::OriginTier::kOfficialLog;
+        cobs.event_time_utc_ns = eff_ref_utc;
+        cobs.ingested_at_utc_ns = eff_ref_utc;
+        cobs.payload_json = pj.dump(-1, ' ', false, Json::error_handler_t::replace);
+        batch.push_back(std::move(cobs));
+      }
+    }
+
+    for (const auto& bytes : vib_payloads) {
+      muon::v1::VibrationStatus vs;
+      if (vs.ParseFromString(bytes)) {
+        auto obs = VibProtoToObs(vs, eff_ref_utc);
+        if (replay_mode) {
+          obs.event_time_utc_ns = eff_ref_utc;
+          obs.ingested_at_utc_ns = eff_ref_utc;
+        }
+        batch.push_back(std::move(obs));
+      }
+    }
+
+    if (have_new_pipe) {
+      regime::SignalObservation pobs{};
+      pobs.source_id =
+          !pipe_snap.pipeline_name().empty() ? pipe_snap.pipeline_name() : "muon_online_pipe";
+      pobs.origin_tier = regime::OriginTier::kMuonIntrinsic;
+      pobs.event_time_utc_ns =
+          (!replay_mode && pipe_snap.observed_at().utc_ns() != 0ULL)
+              ? pipe_snap.observed_at().utc_ns()
+              : eff_ref_utc;
+      pobs.ingested_at_utc_ns = eff_ref_utc;
+      pobs.payload_json = Json{
+          {"coherent_burst_rate_hz", pipe_snap.event_rate_hz()},
+          {"event_rate_hz", pipe_snap.event_rate_hz()},
+          {"track_rate_hz", pipe_snap.track_rate_hz()},
+          {"clean_track_rate_hz", pipe_snap.clean_track_rate_hz()},
+          {"total_events", pipe_snap.total_events()},
+          {"total_raw_digis", pipe_snap.total_raw_digis()},
+          {"total_tracks", pipe_snap.total_tracks()},
+      }.dump();
+      batch.push_back(std::move(pobs));
+    }
+
     if (!batch.empty()) {
-      (void)regime_engine->IngestObservations(batch);
+      (void)regime_engine->IngestObservations(batch, replay_mode, eff_ref_utc);
       if (regime_server) regime_server->PublishCurrentStatus();
     } else {
-      regime_engine->Tick(now_utc, now_mono);
+      regime_engine->Tick(eff_ref_utc, now_mono, replay_mode);
     }
   }
 
-  void TickDomains(double dt_s) {
-    for (auto& kv : domain_servers) {
-      if (kv.second) {
-        (void)kv.second->TickOnce(dt_s);
+  void TickDomains(double dt_s, bool advance_cursor = true) {
+    double domain_dt_s = dt_s;
+    std::uint64_t ref_utc_ns = 0ULL;
+    std::optional<hal::HistoricalStationFrame> cur_frame;
+    std::vector<regime::SignalObservation> due_tbm_obs;
+
+    if (trace_cursor && !trace_cursor->empty()) {
+      bool cursor_reset_needed = false;
+      bool is_paused = trace_cursor->is_paused();
+      if (advance_cursor && !is_paused) {
+        (void)trace_cursor->AdvanceFromMonotonic();
+      }
+      domain_dt_s = is_paused
+                        ? 0.0
+                        : std::clamp(dt_s * trace_cursor->speedup_factor(), 0.0, 30.0);
+      cur_frame = trace_cursor->CurrentFrame();
+      ref_utc_ns = trace_cursor->virtual_utc_ns();
+      const std::uint64_t rec_now = trace_cursor->recorded_cursor_utc_ns();
+      const bool rebased = (trace_cursor->clock_mode() == hal::ReplayClockMode::kRebased);
+      const std::uint64_t rec_origin = trace_cursor->recorded_start_utc_ns();
+      const std::uint64_t reb_origin = trace_cursor->start_utc_ns();
+      {
+        std::lock_guard<std::mutex> rlk(replay_mu);
+        if (has_prev_replay_rec_utc && rec_now < prev_replay_rec_utc_ns) {
+          cursor_reset_needed = true;
+          last_csv_tbm_sig.clear();
+          if (tbm_replay) {
+            tbm_replay->SeekToRecordedUtcNs(rec_now);
+          }
+        }
+        has_prev_replay_rec_utc = true;
+        prev_replay_rec_utc_ns = rec_now;
+        if (tbm_replay && !is_paused) {
+          due_tbm_obs =
+              tbm_replay->CollectUpTo(rec_now, rebased, rec_origin, reb_origin);
+          replay_tbm_events_fed += due_tbm_obs.size();
+        }
+      }
+      if (cursor_reset_needed && regime_engine) {
+        regime_engine->ResetForReplay();
       }
     }
-    FeedRegimeFromCachedVibrations();
+
+    for (auto& kv : domain_servers) {
+      if (kv.second) {
+        (void)kv.second->TickOnce(domain_dt_s);
+      }
+    }
+    FeedRegimeFromStationState(ref_utc_ns, cur_frame, std::move(due_tbm_obs));
+    if (trace_cursor && state_pub && state_pub->is_running()) {
+      PollDaqReplayStatusBestEffort();
+      (void)state_pub->publish_proto("scenario_replay/status", BuildScenarioReplaySnapshotProto());
+    }
+  }
+
+  muon::v1::ScenarioReplayStatus BuildScenarioReplaySnapshotProto() {
+    const auto s = BuildScenarioReplaySnapshot();
+    muon::v1::ScenarioReplayStatus out;
+    out.set_state(s.state);
+    out.set_clock_policy(s.clock_policy);
+    out.set_speedup(s.speedup);
+    out.set_max_speed(s.max_speed);
+    out.set_loop(s.loop);
+    out.set_paused(s.paused);
+    out.set_virtual_utc_ns(s.virtual_utc_ns);
+    out.set_start_utc_ns(s.start_utc_ns);
+    out.set_end_utc_ns(s.end_utc_ns);
+    out.set_progress_ratio(s.progress_ratio);
+    out.set_daq_frames(s.daq_frames);
+    out.set_sensor_frames(s.sensor_frames);
+    out.set_tbm_events(s.tbm_events);
+    out.set_last_error(s.last_error);
+    return out;
+  }
+
+  ScenarioReplaySnapshot HandleScenarioReplayControl(const ScenarioReplayCommand& cmd) {
+    if (!trace_cursor || trace_cursor->empty()) {
+      if (cmd.action == "pause" || cmd.action == "resume" || cmd.action == "stop" ||
+          cmd.action == "start" || cmd.action == "seek" || cmd.action == "set_speedup") {
+        ForwardDaqReplayControlBestEffort(cmd);
+      }
+      return BuildScenarioReplaySnapshot();
+    }
+
+    if (cmd.has_loop) {
+      trace_cursor->SetLoop(cmd.loop);
+    }
+    if (cmd.has_speedup) {
+      trace_cursor->SetSpeedup(cmd.speedup);
+    }
+    if (cmd.has_max_speed) {
+      trace_cursor->SetMaxSpeed(cmd.max_speed);
+    }
+
+    bool do_reset = false;
+    if (cmd.action == "start") {
+      {
+        std::lock_guard<std::mutex> rlk(replay_mu);
+        replay_stopped = false;
+      }
+      if (trace_cursor->is_at_eof()) {
+        (void)trace_cursor->SeekToProgress(0.0);
+        do_reset = true;
+      }
+      trace_cursor->StartMonotonicPlayback(trace_cursor->speedup_factor());
+    } else if (cmd.action == "pause") {
+      trace_cursor->Pause();
+    } else if (cmd.action == "resume") {
+      {
+        std::lock_guard<std::mutex> rlk(replay_mu);
+        replay_stopped = false;
+      }
+      trace_cursor->Resume();
+    } else if (cmd.action == "stop") {
+      trace_cursor->Pause();
+      (void)trace_cursor->SeekToProgress(0.0);
+      {
+        std::lock_guard<std::mutex> rlk(replay_mu);
+        replay_stopped = true;
+      }
+      do_reset = true;
+    } else if (cmd.action == "seek") {
+      if (cmd.has_seek_utc_ns) {
+        (void)trace_cursor->SeekToUtcNs(cmd.seek_utc_ns);
+      } else if (cmd.has_seek_progress_ratio) {
+        (void)trace_cursor->SeekToProgress(cmd.seek_progress_ratio);
+      }
+      do_reset = true;
+    }
+
+    if (do_reset) {
+      const std::uint64_t rec_now = trace_cursor->recorded_cursor_utc_ns();
+      {
+        std::lock_guard<std::mutex> rlk(replay_mu);
+        last_csv_tbm_sig.clear();
+        has_prev_replay_rec_utc = true;
+        prev_replay_rec_utc_ns = rec_now;
+        if (tbm_replay) {
+          tbm_replay->SeekToRecordedUtcNs(rec_now);
+        }
+      }
+      if (regime_engine) {
+        regime_engine->ResetForReplay();
+      }
+    }
+
+    // Re-sync domains + regime immediately without advancing beyond the sought point.
+    TickDomains(0.0, /*advance_cursor=*/false);
+    ForwardDaqReplayControlBestEffort(cmd);
+    return BuildScenarioReplaySnapshot();
   }
 
   void ScheduleDomainTick() {
@@ -258,7 +639,8 @@ bool StationHost::Start(std::string& error_out) {
                             IsInprocEndpoint(c.daq_rpc_endpoint) &&
                             IsInprocEndpoint(c.daq_state_endpoint) &&
                             IsInprocEndpoint(c.pipe_rpc_endpoint) &&
-                            IsInprocEndpoint(c.pipe_state_endpoint);
+                            IsInprocEndpoint(c.pipe_state_endpoint) &&
+                            IsInprocEndpoint(c.replay_daq_rpc_endpoint);
 
     // Prepare configs BEFORE starting Backbone endpoints.
     hal::TraceLoadOptions trace_opts{};
@@ -285,9 +667,19 @@ bool StationHost::Start(std::string& error_out) {
       if (!hal::LoadShentieCsvTrace(c.replay_csv_path, frames, error_out, trace_opts)) {
         return false;
       }
-      impl_->trace_cursor =
-          std::make_shared<hal::TraceReplayCursor>(std::move(frames), c.replay_speedup);
+      impl_->trace_cursor = std::make_shared<hal::TraceReplayCursor>(
+          std::move(frames), c.replay_speedup, c.replay_clock_mode);
+      impl_->trace_cursor->SetLoop(c.replay_loop);
       impl_->trace_cursor->StartMonotonicPlayback(c.replay_speedup);
+    }
+    if (!c.replay_tbm_path.empty()) {
+      impl_->tbm_replay = std::make_unique<regime::TbmReplaySource>();
+      if (!impl_->tbm_replay->LoadFromFile(c.replay_tbm_path, error_out)) {
+        return false;
+      }
+      if (impl_->trace_cursor && !impl_->trace_cursor->empty()) {
+        impl_->tbm_replay->SeekToRecordedUtcNs(impl_->trace_cursor->recorded_start_utc_ns());
+      }
     }
 
     CoordinatorOptions coord_opts{};
@@ -320,6 +712,13 @@ bool StationHost::Start(std::string& error_out) {
 
     if (c.mode == StationMode::kReplay) {
       coord_opts.topology.safety.time_source = StationTimeSource::kReplay;
+      auto cursor_weak = std::weak_ptr<hal::TraceReplayCursor>(impl_->trace_cursor);
+      coord_opts.replay_clock_frozen_fn = [cursor_weak]() {
+        if (auto cur = cursor_weak.lock()) {
+          return cur->is_paused() || cur->is_at_eof();
+        }
+        return false;
+      };
     }
     if (!c.daq_rpc_endpoint.empty()) {
       if (c.daq_rpc_endpoint == "none") {
@@ -383,6 +782,7 @@ bool StationHost::Start(std::string& error_out) {
       dcfg.require_lease_for_commands = c.require_lease_for_domains;
       dcfg.enable_background_loop = false;
       dcfg.read_only = c.read_only;
+      dcfg.advance_trace_cursor_on_tick = false;
       dcfg.publish_base_topic_alias = (dom == "env/internal" || dom == "vibration/internal");
       if (dom == "hv") {
         dcfg.local_env_rpc_endpoint = impl_->rpc_ep;
@@ -489,12 +889,23 @@ bool StationHost::Start(std::string& error_out) {
       return p ? p->RequestSafetyBypass(r)
                : ControlActionResult{false, 503, "STARTING", "coordinator starting", {}};
     };
+    icb.run_calibration = [safe_coord](const CalibrationRunParams& r) {
+      auto* p = safe_coord();
+      return p ? p->RequestRunCalibration(r)
+               : ControlActionResult{false, 503, "STARTING", "coordinator starting", {}};
+    };
     icb.get_openmetrics = [safe_coord]() {
       auto* p = safe_coord();
       return p ? p->RenderOpenMetrics() : std::string{};
     };
     icb.fill_overview_proto_bytes = [this, safe_coord]() {
       return impl_->BuildOverviewProtoBytes(safe_coord());
+    };
+    icb.get_scenario_replay_status = [this]() {
+      return impl_->BuildScenarioReplaySnapshot();
+    };
+    icb.control_scenario_replay = [this](const ScenarioReplayCommand& cmd) {
+      return impl_->HandleScenarioReplayControl(cmd);
     };
 
     impl_->inst_server = MakeBackboneInstrumentServer(isrv_cfg, std::move(icb));
@@ -518,6 +929,9 @@ bool StationHost::Start(std::string& error_out) {
       sub->start();
       impl_->overview_subs.push_back(std::move(sub));
     }
+
+    // Populate initial LVC domain/regime states immediately.
+    impl_->TickDomains(0.05);
     if (!c.daq_state_endpoint.empty() && c.daq_state_endpoint != "none") {
       auto sub =
           std::make_unique<muon::bb::StateSubscriber>(*impl_->bb_ctx, c.daq_state_endpoint);
@@ -531,6 +945,17 @@ bool StationHost::Start(std::string& error_out) {
 
     // Populate initial LVC domain/regime states immediately.
     impl_->TickDomains(0.05);
+
+    if (!c.pipe_state_endpoint.empty() && c.pipe_state_endpoint != "none") {
+      auto sub =
+          std::make_unique<muon::bb::StateSubscriber>(*impl_->bb_ctx, c.pipe_state_endpoint);
+      sub->subscribe("pipeline/metrics");
+      sub->set_handler([this](std::string_view topic, std::string_view payload) {
+        impl_->CacheTopicBytes(topic, payload);
+      });
+      sub->start();
+      impl_->overview_subs.push_back(std::move(sub));
+    }
 
     // 7. Wire InstrumentCoordinator clients pointing at shared rpc_ep + optional external DAQ/Pipe.
     coord_opts.topology.lv.rpc_endpoint = impl_->rpc_ep;

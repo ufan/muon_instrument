@@ -2,6 +2,7 @@
 #include "muon/hal/device_map.hh"
 #include "muon/hal/modbus_client.hh"
 #include "muon/hal/trace_replay.hh"
+#include "muon/instrument/cli_config_env.hh"
 
 #include <CLI/CLI.hpp>
 
@@ -64,33 +65,55 @@ int main(int argc, char** argv) {
   bool no_lease = false;
 
   CLI::App app{"muon_domaind - Muon Slow-Control & Sensor Domain Daemon (Backbone)"};
+  muon::instrument::ConfigureCliConfigFile(
+      app, "--config", "MUON_DOMAIND_CONFIG", "Read CLI options from INI/TOML config file", argc,
+      argv);
   app.add_option("--domain", cfg.domain_instance,
                  "Domain instance: lv | hv | gas | env/internal | env/external | "
                  "vibration/internal | vibration/external | pose")
+      ->envname("MUON_DOMAIN")
       ->required();
-  app.add_option("--mode", mode, "Driver mode: auto | sim | gen1 | replay");
-  app.add_option("--target-id", cfg.target_id, "Instrument/machine target ID");
-  app.add_option("--rpc-endpoint", cfg.rpc_endpoint, "Backbone RPC bind URI");
-  app.add_option("--state-endpoint", cfg.state_endpoint, "Backbone StateBus XPUB URI");
-  app.add_option("--device-map", device_map_path, "Station Modbus device_map.toml path");
-  app.add_option("--modbus-host", modbus_host, "Direct Modbus-TCP / mbusd host (when no device-map)");
-  app.add_option("--modbus-port", modbus_port, "Direct Modbus-TCP / mbusd port");
-  app.add_option("--unit-id", unit_id_override, "Override Modbus unit/slave ID");
-  app.add_option("--replay-csv", replay_csv_path, "Historical CSV trace replay file");
-  app.add_option("--speedup", speedup, "Replay playback speedup multiplier");
-  app.add_option("--replay-clock", replay_clock_str, "Replay clock mode: recorded | rebased");
+  app.add_option("--mode", mode, "Driver mode: auto | sim | gen1 | replay")
+      ->envname("MUON_DOMAIN_MODE");
+  app.add_option("--target-id", cfg.target_id, "Instrument/machine target ID")
+      ->envname("MUON_TARGET_ID");
+  app.add_option("--rpc-endpoint", cfg.rpc_endpoint, "Backbone RPC bind URI")
+      ->envname("MUON_DOMAIN_RPC");
+  app.add_option("--state-endpoint", cfg.state_endpoint, "Backbone StateBus XPUB URI")
+      ->envname("MUON_DOMAIN_STATE");
+  app.add_option("--device-map", device_map_path, "Station Modbus device_map.toml path")
+      ->envname("MUON_DEVICE_MAP");
+  app.add_option("--modbus-host", modbus_host, "Direct Modbus-TCP / mbusd host (when no device-map)")
+      ->envname("MUON_MODBUS_HOST");
+  app.add_option("--modbus-port", modbus_port, "Direct Modbus-TCP / mbusd port")
+      ->envname("MUON_MODBUS_PORT");
+  app.add_option("--unit-id", unit_id_override, "Override Modbus unit/slave ID")
+      ->envname("MUON_MODBUS_UNIT_ID");
+  app.add_option("--replay-csv", replay_csv_path, "Historical CSV trace replay file")
+      ->envname("MUON_REPLAY_CSV");
+  app.add_option("--speedup", speedup, "Replay playback speedup multiplier")
+      ->envname("MUON_REPLAY_SPEEDUP");
+  app.add_option("--replay-clock", replay_clock_str, "Replay clock mode: recorded | rebased")
+      ->envname("MUON_REPLAY_CLOCK");
   app.add_option("--replay-rebase-origin-ns", replay_rebase_origin_ns,
-                 "Replay rebase UTC origin nanoseconds");
+                 "Replay rebase UTC origin nanoseconds")
+      ->envname("MUON_REPLAY_REBASE_ORIGIN_NS");
   app.add_option("--velocity-scale", velocity_scale_override,
-                 "Override vibration velocity LSB scale (mm/s)");
-  app.add_option("--tick-ms", cfg.background_tick_ms, "Background polling period (ms)");
+                 "Override vibration velocity LSB scale (mm/s)")
+      ->envname("MUON_VELOCITY_SCALE");
+  app.add_option("--tick-ms", cfg.background_tick_ms, "Background polling period (ms)")
+      ->envname("MUON_DOMAIN_TICK_MS");
   app.add_option("--local-env-rpc", cfg.local_env_rpc_endpoint,
-                 "Backbone RPC endpoint for env/internal (used by hv local env interlock)");
+                 "Backbone RPC endpoint for env/internal (used by hv local env interlock)")
+      ->envname("MUON_LOCAL_ENV_RPC");
   app.add_flag("--require-lease", cfg.require_lease_for_commands,
-               "Require ControlLease token for mutating RPC commands");
-  app.add_flag("--no-lease", no_lease, "Disable ControlLease check for mutating commands");
+               "Require ControlLease token for mutating RPC commands")
+      ->envname("MUON_REQUIRE_LEASE");
+  app.add_flag("--no-lease", no_lease, "Disable ControlLease check for mutating commands")
+      ->envname("MUON_NO_LEASE");
   app.add_flag("--read-only", cfg.read_only,
-               "Commissioning observe-only mode (forbids Modbus actuator writes)");
+               "Commissioning observe-only mode (forbids Modbus actuator writes)")
+      ->envname("MUON_READ_ONLY");
 
   CLI11_PARSE(app, argc, argv);
 
