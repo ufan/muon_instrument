@@ -1,10 +1,12 @@
 #include "muon/online_pipe/track_sink.hh"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cmath>
 #include <filesystem>
+#include <mutex>
 
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/planar_edm.hh"
@@ -56,12 +58,16 @@ std::shared_ptr<muon::pipeline::IDataSink> MakePipelineFileSink(
 struct BackboneTrackSink::Impl {
   muon::bb::StatePublisher* state_pub{nullptr};
   std::string stage_id;
+  mutable std::mutex run_mu;
   std::string run_id;
   std::shared_ptr<muon::pipeline::IDataSink> file_sink;
   const muon::edm::BatchSchema* schema{nullptr};
   muon::edm::SlotId clean_track_slot{muon::edm::kInvalidSlotId};
+  muon::edm::SlotId cluster_slot{muon::edm::kInvalidSlotId};
   bool clean_slot_is_fused{false};
   std::function<void(std::uint64_t)> on_clean_tracks;
+  std::function<void(std::uint64_t)> on_six_plane_tracks;
+  std::function<void(std::uint64_t, std::uint64_t, std::uint64_t)> on_layer_clusters;
   std::atomic<std::uint64_t> frames_consumed{0};
   std::atomic<std::uint64_t> published_count{0};
   std::atomic<std::uint64_t> clean_tracks{0};
@@ -93,19 +99,40 @@ BackboneTrackSink::BackboneTrackSink(muon::bb::StatePublisher* state_pub,
 
 BackboneTrackSink::~BackboneTrackSink() = default;
 
+void BackboneTrackSink::SetRunId(std::string run_id) {
+  if (run_id.empty()) return;
+  std::lock_guard<std::mutex> lk(impl_->run_mu);
+  impl_->run_id = std::move(run_id);
+}
+
 void BackboneTrackSink::SetCleanTrackCallback(std::function<void(std::uint64_t)> cb) {
   impl_->on_clean_tracks = std::move(cb);
+}
+
+void BackboneTrackSink::SetSixPlaneTrackCallback(std::function<void(std::uint64_t)> cb) {
+  impl_->on_six_plane_tracks = std::move(cb);
+}
+
+void BackboneTrackSink::SetLayerClusterCallback(
+    std::function<void(std::uint64_t, std::uint64_t, std::uint64_t)> cb) {
+  impl_->on_layer_clusters = std::move(cb);
 }
 
 bool BackboneTrackSink::Open(const muon::edm::BatchSchema& schema, std::string& error_out) {
   impl_->schema = &schema;
   impl_->clean_track_slot = muon::edm::kInvalidSlotId;
+  impl_->cluster_slot = muon::edm::kInvalidSlotId;
   impl_->clean_slot_is_fused = false;
   for (const auto& sp : schema.specs()) {
     if (sp.type_name == muon::edm::Track::kTypeName) {
       if (sp.tag == "tracks" || impl_->clean_track_slot == muon::edm::kInvalidSlotId) {
         impl_->clean_track_slot = sp.slot;
         impl_->clean_slot_is_fused = false;
+      }
+    } else if (sp.type_name == muon::edm::Cluster1D::kTypeName) {
+      if (sp.tag == "event.clusters" || sp.tag == "clusters" ||
+          impl_->cluster_slot == muon::edm::kInvalidSlotId) {
+        impl_->cluster_slot = sp.slot;
       }
     } else if (sp.type_name == muon::edm::FusedEvent::kTypeName &&
                impl_->clean_track_slot == muon::edm::kInvalidSlotId) {
@@ -124,14 +151,31 @@ bool BackboneTrackSink::Consume(const muon::edm::BatchFrame& frame, std::string&
   if (impl_->file_sink && !impl_->file_sink->Consume(frame, error_out)) {
     return false;
   }
+  if (impl_->cluster_slot != muon::edm::kInvalidSlotId &&
+      frame.SlotWritten(impl_->cluster_slot) && impl_->on_layer_clusters) {
+    const auto& cl_col = frame.ConstColumn<muon::edm::Cluster1D>(impl_->cluster_slot);
+    std::array<std::uint64_t, 3> lc{0ULL, 0ULL, 0ULL};
+    for (const auto& c : cl_col.rows()) {
+      if (c.layer >= 0 && c.layer < 3) {
+        ++lc[static_cast<std::size_t>(c.layer)];
+      }
+    }
+    if (lc[0] > 0ULL || lc[1] > 0ULL || lc[2] > 0ULL) {
+      impl_->on_layer_clusters(lc[0], lc[1], lc[2]);
+    }
+  }
   if (impl_->clean_track_slot != muon::edm::kInvalidSlotId &&
       frame.SlotWritten(impl_->clean_track_slot)) {
     std::uint64_t clean = 0ULL;
+    std::uint64_t six_p = 0ULL;
     if (!impl_->clean_slot_is_fused) {
       const auto& col = frame.ConstColumn<muon::edm::Track>(impl_->clean_track_slot);
       for (const auto& tr : col.rows()) {
         if (std::hypot(tr.rmse_x_mm, tr.rmse_y_mm) <= kCleanTrackRmseMm) {
           ++clean;
+        }
+        if (tr.n_layers_x >= 3U && tr.n_layers_y >= 3U) {
+          ++six_p;
         }
       }
     } else {
@@ -148,11 +192,19 @@ bool BackboneTrackSink::Consume(const muon::edm::BatchFrame& frame, std::string&
         impl_->on_clean_tracks(clean);
       }
     }
+    if (six_p > 0ULL && impl_->on_six_plane_tracks) {
+      impl_->on_six_plane_tracks(six_p);
+    }
   }
   if (impl_->state_pub != nullptr && impl_->state_pub->is_running() && impl_->schema != nullptr) {
+    std::string rid_copy;
+    {
+      std::lock_guard<std::mutex> lk(impl_->run_mu);
+      rid_copy = impl_->run_id;
+    }
     muon::v1::PipelineTapSample msg;
     PopulateTapSampleFromFrame(
-        frame, *impl_->schema, impl_->stage_id, impl_->run_id, idx, msg, 128U);
+        frame, *impl_->schema, impl_->stage_id, rid_copy, idx, msg, 128U);
     if (impl_->state_pub->publish_proto(kTopicPipelineTracks, msg)) {
       impl_->published_count.fetch_add(1U, std::memory_order_relaxed);
     }

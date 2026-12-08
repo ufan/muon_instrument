@@ -33,7 +33,11 @@ class BackboneTrackSink final : public muon::pipeline::IDataSink {
   BackboneTrackSink(const BackboneTrackSink&) = delete;
   BackboneTrackSink& operator=(const BackboneTrackSink&) = delete;
 
+  void SetRunId(std::string run_id);
   void SetCleanTrackCallback(std::function<void(std::uint64_t)> cb);
+  void SetSixPlaneTrackCallback(std::function<void(std::uint64_t)> cb);
+  void SetLayerClusterCallback(
+      std::function<void(std::uint64_t, std::uint64_t, std::uint64_t)> cb);
 
   [[nodiscard]] std::string_view Name() const noexcept override { return "BackboneTrackSink"; }
   [[nodiscard]] bool Open(const muon::edm::BatchSchema& schema,

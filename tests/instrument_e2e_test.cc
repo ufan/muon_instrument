@@ -599,8 +599,29 @@ void RunConditionsBridgeAppendOnlyAndMonotonicTest() {
   EXPECT_TRUE(!emitted);
   EXPECT_TRUE(bridge.gas_gain_iovs_written() == 2U);
 
+  // Verify zero disk files written under blobs/ (inline payload_blob BLOB) and <5 pose IOVs
+  // across 1,000 noisy +-0.08 deg attitude samples at 1 Hz (EMA + 0.25 deg deadband).
+  for (int k = 0; k < 1000; ++k) {
+    AttitudeInput att{};
+    att.observed_utc_ns = 1781410000000000000LL + static_cast<std::int64_t>(k) * 1000000000LL;
+    const double jitter = ((k % 2 == 0) ? 0.08 : -0.08);
+    att.roll_deg = -144.66 + jitter;
+    att.pitch_deg = 87.40 - jitter;
+    att.yaw_deg = 93.41 + jitter * 0.5;
+    EXPECT_TRUE(bridge.MaybeRecordDetectorAttitude(att, "camp-m", "run-1", emitted, sha, err));
+  }
+  EXPECT_TRUE(bridge.attitude_iovs_written() < 5U);
+  {
+    std::error_code ec;
+    std::size_t disk_blob_files = 0U;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(dir + "/blobs", ec)) {
+      if (entry.is_regular_file(ec)) ++disk_blob_files;
+    }
+    EXPECT_TRUE(disk_blob_files == 0U);
+  }
+
   bridge.Close();
-  std::cout << "  [PASS] ConditionsBridge append-only & monotonic valid_from_ns enforcement\n";
+  std::cout << "  [PASS] ConditionsBridge append-only, inline BLOBs & EMA attitude hysteresis\n";
 }
 
 void RunV2SafetyBridgeAndFrozenPolicyScenarios() {

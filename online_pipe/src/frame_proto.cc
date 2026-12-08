@@ -4,6 +4,9 @@
 #include <chrono>
 #include <cmath>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/timex.h>
+#endif
 
 #include <nlohmann/json.hpp>
 
@@ -85,7 +88,15 @@ void FillHostTimestamp(muon::v1::Timestamp& out) noexcept {
   out.set_mono_ns(mono > 0 ? static_cast<std::uint64_t>(mono) : 0ULL);
   out.set_boot_id(HostBootId());
   out.set_uncertainty_ns(5000000U);
-  out.set_sync_state(muon::v1::SYNC_STATE_UNSYNCED);
+  muon::v1::SyncState ss = muon::v1::SYNC_STATE_UNSYNCED;
+#if defined(__linux__)
+  struct timex tx{};
+  const int rc = ::adjtimex(&tx);
+  if (rc >= 0 && rc != TIME_ERROR && (tx.status & STA_UNSYNC) == 0) {
+    ss = muon::v1::SYNC_STATE_NTP;
+  }
+#endif
+  out.set_sync_state(ss);
 }
 
 void PopulateTapSampleFromFrame(const muon::edm::BatchFrame& frame,

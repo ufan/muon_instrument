@@ -37,7 +37,10 @@ class BackboneTelemetrySink final : public muon::pipeline::ITelemetrySink {
   [[nodiscard]] bool Flush(const muon::pipeline::CompiledPipeline* pipe,
                            std::string& error_out);
 
+  void SetRunId(std::string run_id);
   void AddCleanTracks(std::uint64_t count) noexcept;
+  void AddSixPlaneTracks(std::uint64_t count) noexcept;
+  void AddLayerClusters(std::uint64_t l0, std::uint64_t l1, std::uint64_t l2) noexcept;
   void SetActiveRecordings(std::uint32_t count) noexcept;
   void SetTapFrameHook(
       std::function<void(std::string_view stage_id, const muon::edm::FrameLease& lease)> cb);

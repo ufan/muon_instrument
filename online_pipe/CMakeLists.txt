@@ -26,6 +26,7 @@ endif()
 muon_provide_threads()
 muon_provide_nlohmann_json()
 muon_provide_cli11()
+muon_provide_quill()
 
 # ADR-019: online pipeline must NEVER link libhv or libusb directly.
 if(TARGET PkgConfig::LIBUSB)
@@ -60,6 +61,7 @@ target_link_libraries(muon_online_pipe_lib
     Muon::ContractsCommon
     Muon::WireFx3
     nlohmann_json::nlohmann_json
+    Muon::Quill
     Threads::Threads
 )
 
@@ -70,6 +72,7 @@ target_include_directories(muon_online_pipe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(muon_online_pipe
   PRIVATE
     Muon::OnlinePipe
+    Muon::Quill
     CLI11::CLI11
 )
 muon_apply_compile_options(muon_online_pipe PEDANTIC)

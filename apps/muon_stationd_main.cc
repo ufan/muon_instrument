@@ -7,6 +7,8 @@
 #include <string>
 #include <thread>
 
+#include "muon/backbone/logging.hh"
+#include "muon/backbone/sd_notify.hh"
 #include "muon/instrument/cli_config_env.hh"
 #include "muon/instrument/station_host.hh"
 
@@ -22,6 +24,9 @@ int main(int argc, char** argv) {
   muon::instrument::StationHostConfig cfg{};
   std::string mode_str = "sim";
   std::string replay_clock_str = "recorded";
+  std::string log_file;
+  std::string log_level = "INFO";
+  bool quiet = false;
 
   CLI::App app{"muon_stationd - Consolidated v3 Muon Station Host (Domains + Regime + Coordinator)"};
   muon::instrument::ConfigureCliConfigFile(
@@ -91,6 +96,11 @@ int main(int argc, char** argv) {
       ->envname("MUON_REQUIRE_LEASE");
   app.add_flag("--auto-start", cfg.auto_start, "Start autonomous campaign on boot")
       ->envname("MUON_AUTO_START");
+  app.add_option("--log-file", log_file, "Optional rotating log file path")
+      ->envname("MUON_STATIOND_LOG_FILE");
+  app.add_option("--log-level", log_level, "Quill log level (INFO|WARN|ERROR|DEBUG)")
+      ->envname("MUON_LOG_LEVEL");
+  app.add_flag("--quiet", quiet, "Suppress stderr log output");
 
   CLI11_PARSE(app, argc, argv);
 
@@ -122,15 +132,39 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  std::cout << "muon_stationd started (mode=" << mode_str
-            << ", io_threads=" << host.backbone_io_threads()
-            << ", rpc=" << host.rpc_endpoint()
-            << ", state=" << host.state_endpoint() << ")" << std::endl;
+  muon::backbone::DaemonLogOptions log_opts{};
+  log_opts.log_file = log_file;
+  log_opts.level = log_level;
+  log_opts.quiet = quiet;
+  auto* logger = muon::backbone::InitDaemonLogging("muon_stationd", log_opts);
+  LOG_INFO(logger, "muon_stationd started mode={} io_threads={} rpc={} state={}", mode_str,
+           host.backbone_io_threads(), host.rpc_endpoint(), host.state_endpoint());
+  (void)muon::backbone::SdNotifyReady("running");
+  const long wd_ms = muon::backbone::SdWatchdogIntervalMs();
+  const long ping_every_ms = (wd_ms > 0L) ? std::max(500L, wd_ms / 2L) : 0L;
+  auto last_wd_ping = std::chrono::steady_clock::now();
+
+  if (!quiet) {
+    std::cout << "muon_stationd started (mode=" << mode_str
+              << ", io_threads=" << host.backbone_io_threads()
+              << ", rpc=" << host.rpc_endpoint()
+              << ", state=" << host.state_endpoint() << ")" << std::endl;
+  }
 
   while (!g_stop_requested.load(std::memory_order_acquire)) {
+    if (ping_every_ms > 0L) {
+      const auto now = std::chrono::steady_clock::now();
+      if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_wd_ping).count() >=
+          ping_every_ms) {
+        (void)muon::backbone::SdNotifyWatchdog();
+        last_wd_ping = now;
+      }
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
 
+  LOG_INFO(logger, "muon_stationd shutting down");
+  (void)muon::backbone::SdNotifyStopping("stopping");
   host.Stop();
   return 0;
 }

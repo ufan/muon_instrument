@@ -238,6 +238,18 @@ void TestBackboneStateBusAndBoundedSqliteSpool() {
     EXPECT_TRUE(::sqlite3_step(st) == SQLITE_ROW);
     EXPECT_TRUE(::sqlite3_column_int64(st, 0) <= 5);
     ::sqlite3_finalize(st);
+    sqlite3_stmt* r1m = nullptr;
+    EXPECT_TRUE(::sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM telem_rollup_1m;", -1, &r1m,
+                                     nullptr) == SQLITE_OK);
+    EXPECT_TRUE(::sqlite3_step(r1m) == SQLITE_ROW);
+    EXPECT_TRUE(::sqlite3_column_int64(r1m, 0) >= 1);
+    ::sqlite3_finalize(r1m);
+    sqlite3_stmt* r10m = nullptr;
+    EXPECT_TRUE(::sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM telem_rollup_10m;", -1, &r10m,
+                                     nullptr) == SQLITE_OK);
+    EXPECT_TRUE(::sqlite3_step(r10m) == SQLITE_ROW);
+    EXPECT_TRUE(::sqlite3_column_int64(r10m, 0) >= 1);
+    ::sqlite3_finalize(r10m);
     ::sqlite3_close(db);
   }
 

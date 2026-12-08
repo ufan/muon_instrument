@@ -1,3 +1,5 @@
+#include "muon/backbone/logging.hh"
+#include "muon/backbone/sd_notify.hh"
 #include "muon/instrument/cli_config_env.hh"
 #include "muon/telem_tap/telem_tap.hh"
 
@@ -20,6 +22,9 @@ int main(int argc, char** argv) {
   muon::telem_tap::TelemTapConfig cfg{};
   std::string format_str = "jsonl";
   std::uint32_t poll_ms = 1000U;
+  std::string log_file;
+  std::string log_level = "INFO";
+  bool quiet = false;
 
   CLI::App app{"muon_telem_tap - Backbone StateBus Telemetry Projector & Bounded WAL Spool"};
   muon::instrument::ConfigureCliConfigFile(
@@ -51,6 +56,11 @@ int main(int argc, char** argv) {
       ->envname("MUON_TELEM_TAP_FORMAT");
   app.add_option("--poll-ms", poll_ms, "Maintenance poll interval (ms)")
       ->envname("MUON_TELEM_TAP_POLL_MS");
+  app.add_option("--log-file", log_file, "Optional rotating log file path")
+      ->envname("MUON_TELEM_TAP_LOG_FILE");
+  app.add_option("--log-level", log_level, "Quill log level (INFO|WARN|ERROR|DEBUG)")
+      ->envname("MUON_LOG_LEVEL");
+  app.add_flag("--quiet", quiet, "Suppress stderr log output");
 
   CLI11_PARSE(app, argc, argv);
 
@@ -73,12 +83,23 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  std::cout << "muon_telem_tap started (station=" << cfg.station_id
-            << ", state_endpoints=" << cfg.state_endpoints.size()
-            << ", sqlite=" << (cfg.sqlite_spool_path.empty() ? "none" : cfg.sqlite_spool_path)
-            << ", spool=" << (cfg.spool_path.empty() ? "none" : cfg.spool_path)
-            << ", unix_sock=" << (cfg.unix_socket_path.empty() ? "none" : cfg.unix_socket_path)
-            << ")" << std::endl;
+  muon::backbone::DaemonLogOptions log_opts{};
+  log_opts.log_file = log_file;
+  log_opts.level = log_level;
+  log_opts.quiet = quiet;
+  auto* logger = muon::backbone::InitDaemonLogging("muon_telem_tap", log_opts);
+  LOG_INFO(logger, "muon_telem_tap started station={} endpoints={}", cfg.station_id,
+           cfg.state_endpoints.size());
+  (void)muon::backbone::SdNotifyReady("running");
+
+  if (!quiet) {
+    std::cout << "muon_telem_tap started (station=" << cfg.station_id
+              << ", state_endpoints=" << cfg.state_endpoints.size()
+              << ", sqlite=" << (cfg.sqlite_spool_path.empty() ? "none" : cfg.sqlite_spool_path)
+              << ", spool=" << (cfg.spool_path.empty() ? "none" : cfg.spool_path)
+              << ", unix_sock=" << (cfg.unix_socket_path.empty() ? "none" : cfg.unix_socket_path)
+              << ")" << std::endl;
+  }
 
   asio::io_context io_ctx;
   asio::steady_timer timer(io_ctx);
@@ -87,6 +108,7 @@ int main(int argc, char** argv) {
     timer.expires_after(std::chrono::milliseconds(poll_ms));
     timer.async_wait([&](const asio::error_code& ec) {
       if (ec) return;
+      (void)muon::backbone::SdNotifyWatchdog();
       tap.PollOnce();
       arm_timer();
     });
@@ -101,6 +123,8 @@ int main(int argc, char** argv) {
   });
 
   io_ctx.run();
+  LOG_INFO(logger, "muon_telem_tap shutting down");
+  (void)muon::backbone::SdNotifyStopping("stopping");
   tap.Stop();
   return 0;
 }

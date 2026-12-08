@@ -53,8 +53,12 @@ struct ConditionsBridgeDeadbands {
   double temperature_c{0.25};
   double pressure_kpa{0.05};
   double mesh_voltage_v{1.0};
-  double attitude_deg{0.02};
+  double attitude_deg{0.25};
   double position_m{0.05};
+  double attitude_ema_alpha{0.2};
+  double attitude_min_emit_interval_s{30.0};
+  double attitude_step_bypass_deg{1.0};
+  double attitude_heartbeat_s{3600.0};
 };
 
 // Single-writer Slow-Control & Operational-Context -> conditions.db bridge (ADR-018 §D3, §D8).

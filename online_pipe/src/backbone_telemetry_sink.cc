@@ -1,8 +1,10 @@
 #include "muon/online_pipe/telemetry_sink.hh"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <deque>
 #include <fstream>
 #include <mutex>
 #include <unordered_map>
@@ -38,7 +40,20 @@ struct BackboneTelemetrySink::Impl {
   std::function<void(std::string_view, const muon::edm::FrameLease&)> tap_frame_hook;
   std::atomic<std::uint64_t> published_count{0};
   std::atomic<std::uint64_t> clean_tracks_count{0};
+  std::atomic<std::uint64_t> six_plane_tracks_count{0};
+  std::array<std::atomic<std::uint64_t>, 3> layer_clusters_count{};
   std::atomic<std::uint32_t> active_recordings{0};
+
+  struct WindowSample {
+    std::chrono::steady_clock::time_point tp;
+    std::uint64_t events{0};
+    std::uint64_t tracks{0};
+    std::uint64_t tracks_6p{0};
+    std::uint64_t bursts{0};
+    std::array<std::uint64_t, 3> layer_clusters{};
+  };
+  mutable std::mutex win_mu;
+  mutable std::deque<WindowSample> window_samples;
 
   Impl(muon::bb::StatePublisher* pub,
        std::string pname,
@@ -98,7 +113,10 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
     const muon::pipeline::CompiledPipeline& pipe) const {
   muon::v1::PipelineMetricsSnapshot out;
   out.set_pipeline_name(impl_->pipeline_name);
-  out.set_run_id(impl_->run_id);
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    out.set_run_id(impl_->run_id);
+  }
   FillHostTimestamp(*out.mutable_observed_at());
 
   const auto now = std::chrono::steady_clock::now();
@@ -122,6 +140,7 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
   std::uint64_t fallback_frames = 0ULL;
   std::uint64_t fallback_events = 0ULL;
   std::uint64_t fallback_tracks = 0ULL;
+  std::uint64_t total_coherent_bursts = 0ULL;
   std::unordered_map<std::string, std::uint64_t> frames_by_tag;
   std::unordered_map<std::string, std::uint64_t> events_by_tag;
   std::unordered_map<std::string, std::uint64_t> raw_digis_by_tag;
@@ -138,6 +157,8 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
         s.frames_in > 0U
             ? (static_cast<double>(s.latency_ns_sum) / static_cast<double>(s.frames_in)) / 1000.0
             : 0.0);
+    ps->set_p50_exec_us(s.p50_exec_us > 0.0 ? s.p50_exec_us : s.PercentileExecUs(0.50));
+    ps->set_p95_exec_us(s.p95_exec_us > 0.0 ? s.p95_exec_us : s.PercentileExecUs(0.95));
     ps->set_p99_exec_us(EstimateP99ExecUs(s));
     ps->set_rate_hz(static_cast<double>(s.frames_in) / elapsed_s);
 
@@ -148,6 +169,12 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
     (*cg)["tap_received"] = static_cast<double>(ts.received);
     (*cg)["tap_delivered"] = static_cast<double>(ts.delivered);
     (*cg)["tap_dropped"] = static_cast<double>(ts.dropped);
+    for (const auto& g : s.custom_gauges) {
+      (*cg)[g.name] = g.value;
+      if (g.name == "coherent_burst_count" && g.value > 0.0) {
+        total_coherent_bursts += static_cast<std::uint64_t>(g.value);
+      }
+    }
     for (const auto& hist : s.physics_hists) {
       (*cg)["hist." + hist.name + ".entries"] = static_cast<double>(hist.entries);
     }
@@ -214,6 +241,59 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
   const std::uint64_t total_tracks = resolve_col_sum(tracks_by_tag, "tracks", fallback_tracks);
   const std::uint64_t clean_tracks =
       impl_->clean_tracks_count.load(std::memory_order_relaxed);
+  const std::uint64_t six_p_tracks =
+      impl_->six_plane_tracks_count.load(std::memory_order_relaxed);
+  const std::array<std::uint64_t, 3> l_clusters{
+      impl_->layer_clusters_count[0].load(std::memory_order_relaxed),
+      impl_->layer_clusters_count[1].load(std::memory_order_relaxed),
+      impl_->layer_clusters_count[2].load(std::memory_order_relaxed),
+  };
+
+  double win_ev_hz = static_cast<double>(total_events) / elapsed_s;
+  double win_tr_hz = static_cast<double>(total_tracks) / elapsed_s;
+  double win_burst_hz = static_cast<double>(total_coherent_bursts) / elapsed_s;
+  double win_6p_frac =
+      (total_tracks > 0ULL) ? static_cast<double>(six_p_tracks) / static_cast<double>(total_tracks)
+                            : 0.0;
+  std::array<double, 3> win_layer_hz{
+      static_cast<double>(l_clusters[0]) / elapsed_s,
+      static_cast<double>(l_clusters[1]) / elapsed_s,
+      static_cast<double>(l_clusters[2]) / elapsed_s,
+  };
+  {
+    std::lock_guard<std::mutex> wlk(impl_->win_mu);
+    impl_->window_samples.push_back(Impl::WindowSample{
+        now, total_events, total_tracks, six_p_tracks, total_coherent_bursts, l_clusters});
+    while (impl_->window_samples.size() > 2U &&
+           std::chrono::duration<double>(now - impl_->window_samples.front().tp).count() > 60.0) {
+      impl_->window_samples.pop_front();
+    }
+    if (impl_->window_samples.size() >= 2U) {
+      const auto& oldest = impl_->window_samples.front();
+      const double dt_win = std::chrono::duration<double>(now - oldest.tp).count();
+      if (dt_win >= 0.5) {
+        const auto d_ev = (total_events >= oldest.events) ? (total_events - oldest.events) : 0ULL;
+        const auto d_tr = (total_tracks >= oldest.tracks) ? (total_tracks - oldest.tracks) : 0ULL;
+        const auto d_6p =
+            (six_p_tracks >= oldest.tracks_6p) ? (six_p_tracks - oldest.tracks_6p) : 0ULL;
+        const auto d_bu =
+            (total_coherent_bursts >= oldest.bursts) ? (total_coherent_bursts - oldest.bursts)
+                                                     : 0ULL;
+        win_ev_hz = static_cast<double>(d_ev) / dt_win;
+        win_tr_hz = static_cast<double>(d_tr) / dt_win;
+        win_burst_hz = static_cast<double>(d_bu) / dt_win;
+        if (d_tr >= 5ULL) {
+          win_6p_frac = static_cast<double>(d_6p) / static_cast<double>(d_tr);
+        }
+        for (std::size_t l = 0; l < 3U; ++l) {
+          const auto d_lc = (l_clusters[l] >= oldest.layer_clusters[l])
+                                ? (l_clusters[l] - oldest.layer_clusters[l])
+                                : 0ULL;
+          win_layer_hz[l] = static_cast<double>(d_lc) / dt_win;
+        }
+      }
+    }
+  }
 
   out.set_total_frames(total_frames);
   out.set_total_events(total_events);
@@ -223,6 +303,13 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
   out.set_track_rate_hz(static_cast<double>(total_tracks) / elapsed_s);
   out.set_clean_track_rate_hz(static_cast<double>(clean_tracks) / elapsed_s);
   out.set_active_recordings(impl_->active_recordings.load(std::memory_order_relaxed));
+  out.set_coherent_burst_rate_hz(win_burst_hz);
+  out.set_window_event_rate_hz(win_ev_hz);
+  out.set_window_track_rate_hz(win_tr_hz);
+  out.set_six_plane_fraction(win_6p_frac);
+  for (std::size_t l = 0; l < 3U; ++l) {
+    out.add_layer_cluster_rate_hz(win_layer_hz[l]);
+  }
   return out;
 }
 
@@ -289,8 +376,26 @@ bool BackboneTelemetrySink::Flush(const muon::pipeline::CompiledPipeline* pipe,
   return true;
 }
 
+void BackboneTelemetrySink::SetRunId(std::string run_id) {
+  if (run_id.empty()) return;
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  impl_->run_id = std::move(run_id);
+}
+
 void BackboneTelemetrySink::AddCleanTracks(std::uint64_t count) noexcept {
   impl_->clean_tracks_count.fetch_add(count, std::memory_order_relaxed);
+}
+
+void BackboneTelemetrySink::AddSixPlaneTracks(std::uint64_t count) noexcept {
+  impl_->six_plane_tracks_count.fetch_add(count, std::memory_order_relaxed);
+}
+
+void BackboneTelemetrySink::AddLayerClusters(std::uint64_t l0,
+                                             std::uint64_t l1,
+                                             std::uint64_t l2) noexcept {
+  if (l0 > 0ULL) impl_->layer_clusters_count[0].fetch_add(l0, std::memory_order_relaxed);
+  if (l1 > 0ULL) impl_->layer_clusters_count[1].fetch_add(l1, std::memory_order_relaxed);
+  if (l2 > 0ULL) impl_->layer_clusters_count[2].fetch_add(l2, std::memory_order_relaxed);
 }
 
 void BackboneTelemetrySink::SetActiveRecordings(std::uint32_t count) noexcept {

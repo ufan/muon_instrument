@@ -61,6 +61,9 @@ int main(int argc, char** argv) {
       ->envname("MUON_REPLAY_RPC");
   app.add_option("--replay-state", cfg.replay_state_endpoint, "Optional muon_replay StatePublisher URI")
       ->envname("MUON_REPLAY_STATE");
+  app.add_option("--daq-state", cfg.daq_state_endpoint,
+                 "Optional muon_daqd StatePublisher URI for run_id provenance ('none' disables)")
+      ->envname("MUON_DAQ_STATE");
   app.add_option("--tracks-out,-o", cfg.tracks_out_path, "Output file path (.jsonl, .edm, .mcap)")
       ->envname("MUON_PIPE_TRACKS_OUT");
   app.add_option("--metrics-out", cfg.metrics_out_path, "Per-stage NodeMetrics output (.csv or .json)")
@@ -73,6 +76,10 @@ int main(int argc, char** argv) {
       ->envname("MUON_PIPE_TELEMETRY_PERIOD_MS");
   app.add_flag("--quiet", cfg.quiet, "Suppress stderr runtime banner")
       ->envname("MUON_PIPE_QUIET");
+  app.add_option("--log-file", cfg.log_file, "Optional rotating log file path")
+      ->envname("MUON_ONLINE_PIPE_LOG_FILE");
+  app.add_option("--log-level", cfg.log_level, "Quill log level (INFO|WARN|ERROR|DEBUG)")
+      ->envname("MUON_LOG_LEVEL");
 
   CLI11_PARSE(app, argc, argv);
 

@@ -15,6 +15,8 @@
 #include <vector>
 
 #include "muon/backbone/backbone.hh"
+#include "muon/backbone/logging.hh"
+#include "muon/backbone/sd_notify.hh"
 #include "muon/calibration/calibration_stages.hh"
 #include "muon/edm/column_schema.hh"
 #include "muon/io/data_sources.hh"
@@ -617,6 +619,7 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
   std::unique_ptr<StageRecordingManager> recording_mgr;
   std::unique_ptr<muon::bb::NodeHost> rpc_host;
   std::unique_ptr<muon::bb::StateSubscriber> replay_state_sub;
+  std::unique_ptr<muon::bb::StateSubscriber> daq_state_sub;
   std::atomic<bool> stop_bg{false};
   std::atomic<bool> shutting_down{false};
   std::thread bg_thread;
@@ -632,6 +635,7 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
     std::unique_ptr<muon::bb::NodeHost>& rpc_host;
     std::shared_ptr<BackboneTapBridge>& tap_bridge;
     std::unique_ptr<muon::bb::StateSubscriber>& replay_state_sub;
+    std::unique_ptr<muon::bb::StateSubscriber>& daq_state_sub;
     std::unique_ptr<muon::bb::StatePublisher>& state_pub;
     muon::bb::BackboneContext& bb_ctx;
 
@@ -659,13 +663,16 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
       if (replay_state_sub) {
         replay_state_sub->stop();
       }
+      if (daq_state_sub) {
+        daq_state_sub->stop();
+      }
       if (state_pub) {
         state_pub->stop();
       }
       bb_ctx.shutdown();
     }
   } guard{stop_bg, shutting_down, bg_thread, slab_source, telemetry_sink, recording_mgr,
-          rpc_host, tap_bridge, replay_state_sub, state_pub, bb_ctx};
+          rpc_host, tap_bridge, replay_state_sub, daq_state_sub, state_pub, bb_ctx};
 
   if (!cfg.state_pub_endpoint.empty() && cfg.state_pub_endpoint != "none") {
     state_pub = std::make_unique<muon::bb::StatePublisher>(bb_ctx, cfg.state_pub_endpoint);
@@ -759,6 +766,12 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
       state_pub.get(), pipe->config().name, effective_run_id, cfg.metrics_out_path);
   track_sink->SetCleanTrackCallback(
       [&](std::uint64_t clean) { telemetry_sink->AddCleanTracks(clean); });
+  track_sink->SetSixPlaneTrackCallback(
+      [&](std::uint64_t six_p) { telemetry_sink->AddSixPlaneTracks(six_p); });
+  track_sink->SetLayerClusterCallback(
+      [&](std::uint64_t l0, std::uint64_t l1, std::uint64_t l2) {
+        telemetry_sink->AddLayerClusters(l0, l1, l2);
+      });
   recording_mgr = std::make_unique<StageRecordingManager>(
       *pipe, effective_run_id, tap_bridge.get(), telemetry_sink.get(), state_pub.get());
   telemetry_sink->SetTapFrameHook(
@@ -848,6 +861,23 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
     replay_state_sub->start();
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
   }
+  std::string daq_state_ep = cfg.daq_state_endpoint;
+  if (daq_state_ep.empty() && cfg.slab_endpoint == "ipc:///tmp/muon_daq_raw.ipc") {
+    daq_state_ep = "ipc:///tmp/muon_daq_state.ipc";
+  }
+  if (!daq_state_ep.empty() && daq_state_ep != "none" && cfg.run_id.empty()) {
+    daq_state_sub = std::make_unique<muon::bb::StateSubscriber>(bb_ctx, daq_state_ep);
+    daq_state_sub->subscribe("daq/status");
+    daq_state_sub->set_handler([&](std::string_view topic, std::string_view payload) {
+      if (topic != "daq/status") return;
+      muon::v1::DaqStatus ds;
+      if (muon::bb::StateSubscriber::parse_proto(payload, ds) && !ds.run_id().empty()) {
+        if (telemetry_sink) telemetry_sink->SetRunId(ds.run_id());
+        if (track_sink) track_sink->SetRunId(ds.run_id());
+      }
+    });
+    daq_state_sub->start();
+  }
   if (!cfg.replay_rpc_endpoint.empty()) {
     muon::bb::RpcClient cli(bb_ctx, cfg.replay_rpc_endpoint);
     muon::v1::ReplaySimpleRequest req;
@@ -857,6 +887,18 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
     (void)cli.call<muon::v1::ReplaySimpleRequest, muon::v1::CommandResponse>(
         "replay", "SubscribeReady", req, ropts);
   }
+
+  muon::backbone::DaemonLogOptions log_opts{};
+  log_opts.log_file = cfg.log_file;
+  log_opts.level = cfg.log_level;
+  log_opts.quiet = cfg.quiet;
+  auto* logger = muon::backbone::InitDaemonLogging("muon_online_pipe", log_opts);
+  LOG_INFO(logger, "muon_online_pipe running topology={} slab={} run_id={}",
+           pipe->config().name, cfg.slab_endpoint, effective_run_id);
+  (void)muon::backbone::SdNotifyReady("running");
+  const long wd_ms = muon::backbone::SdWatchdogIntervalMs();
+  const long ping_every_ms = (wd_ms > 0L) ? std::max(500L, wd_ms / 2L) : 0L;
+  auto last_wd_ping = std::chrono::steady_clock::now();
 
   bg_thread = std::thread([&]() {
     auto next_pub = std::chrono::steady_clock::now() +
@@ -875,6 +917,12 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
         next_pub = now + std::chrono::milliseconds(
                              std::max<std::uint32_t>(cfg.telemetry_period_ms, 50U));
       }
+      if (ping_every_ms > 0L &&
+          std::chrono::duration_cast<std::chrono::milliseconds>(now - last_wd_ping).count() >=
+              ping_every_ms) {
+        (void)muon::backbone::SdNotifyWatchdog();
+        last_wd_ping = now;
+      }
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
   });
@@ -888,6 +936,8 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
   }
 
   const bool run_ok = pipe->Run(error_out);
+  LOG_INFO(logger, "muon_online_pipe stopping run_ok={}", run_ok);
+  (void)muon::backbone::SdNotifyStopping("stopping");
 
   stop_bg.store(true, std::memory_order_release);
   if (bg_thread.joinable()) {

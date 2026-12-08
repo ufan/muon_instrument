@@ -192,6 +192,41 @@ struct StationHost::Impl {
       }
     }
 
+    if (ov.has_daq() && ov.daq().state() == muon::v1::DAQ_STATE_RUNNING &&
+        ov.daq().mode() == muon::v1::DAQ_MODE_COSMIC) {
+      bool low_gain = false;
+      std::string detail;
+      if (ov.has_hv() && ov.hv().channels_size() > 0) {
+        for (const auto& ch : ov.hv().channels()) {
+          const std::string& cid = ch.channel_id();
+          const bool is_mesh = (cid.find("mesh") != std::string::npos) || cid == "0" ||
+                               cid == "1" || cid == "2";
+          if (is_mesh && ch.voltage_v() < 700.0) {
+            low_gain = true;
+            detail = "DEGRADED_LAYER_LOW_GAIN(" + cid + "=" +
+                     std::to_string(static_cast<long>(std::llround(ch.voltage_v()))) + "V)";
+            break;
+          }
+        }
+      }
+      if (!low_gain && cached_pipe_metrics.total_tracks() >= 20ULL &&
+          cached_pipe_metrics.window_track_rate_hz() > 0.1 &&
+          cached_pipe_metrics.six_plane_fraction() > 0.0 &&
+          cached_pipe_metrics.six_plane_fraction() < 0.45) {
+        low_gain = true;
+        detail = "DEGRADED_LAYER_LOW_GAIN(6P=" +
+                 std::to_string(static_cast<long>(
+                     std::llround(cached_pipe_metrics.six_plane_fraction() * 100.0))) +
+                 "%)";
+      }
+      if (low_gain) {
+        if (ov.coordinator().health() == muon::v1::HEALTH_OK) {
+          ov.mutable_coordinator()->set_health(muon::v1::HEALTH_DEGRADED);
+        }
+        ov.mutable_coordinator()->add_degraded_domains(detail);
+      }
+    }
+
     std::string out;
     (void)ov.SerializeToString(&out);
     return out;
@@ -418,7 +453,7 @@ struct StationHost::Impl {
               : eff_ref_utc;
       pobs.ingested_at_utc_ns = eff_ref_utc;
       pobs.payload_json = Json{
-          {"coherent_burst_rate_hz", pipe_snap.event_rate_hz()},
+          {"coherent_burst_rate_hz", pipe_snap.coherent_burst_rate_hz()},
           {"event_rate_hz", pipe_snap.event_rate_hz()},
           {"track_rate_hz", pipe_snap.track_rate_hz()},
           {"clean_track_rate_hz", pipe_snap.clean_track_rate_hz()},

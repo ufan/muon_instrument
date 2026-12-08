@@ -12,6 +12,8 @@
 #include <thread>
 
 #include "muon/backbone/backbone.hh"
+#include "muon/backbone/logging.hh"
+#include "muon/backbone/sd_notify.hh"
 #include "muon/instrument/campaign_config.hh"
 #include "muon/instrument/cli_config_env.hh"
 #include "muon/instrument/domain_clients.hh"
@@ -41,6 +43,9 @@ int main(int argc, char** argv) {
   std::string calib_bin = "muon_calib";
   muon::instrument::CoordinatorOptions opts{};
   bool auto_start = false;
+  std::string log_file;
+  std::string log_level = "INFO";
+  bool quiet = false;
 
   CLI::App app{"muon_instrumentd - Muon Instrument Campaign Coordinator (Backbone)"};
   muon::instrument::ConfigureCliConfigFile(
@@ -86,6 +91,11 @@ int main(int argc, char** argv) {
       ->envname("MUON_INSTRUMENT_INSTANCE_ID");
   app.add_flag("--auto-start", auto_start, "Start autonomous campaign immediately")
       ->envname("MUON_AUTO_START");
+  app.add_option("--log-file", log_file, "Optional rotating log file path")
+      ->envname("MUON_INSTRUMENTD_LOG_FILE");
+  app.add_option("--log-level", log_level, "Quill log level (INFO|WARN|ERROR|DEBUG)")
+      ->envname("MUON_LOG_LEVEL");
+  app.add_flag("--quiet", quiet, "Suppress stderr log output");
 
   CLI11_PARSE(app, argc, argv);
 
@@ -257,12 +267,23 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  std::cout << "muon_instrumentd rpc=" << server->rpc_endpoint()
-            << " state=" << server->state_endpoint()
-            << " machine=" << opts.topology.machine_id
-            << " daq=" << opts.topology.daq.effective_rpc_endpoint()
-            << " pipe=" << opts.topology.dqm.effective_rpc_endpoint()
-            << " campaign=" << opts.campaign_id << std::endl;
+  muon::backbone::DaemonLogOptions log_opts{};
+  log_opts.log_file = log_file;
+  log_opts.level = log_level;
+  log_opts.quiet = quiet;
+  auto* logger = muon::backbone::InitDaemonLogging("muon_instrumentd", log_opts);
+  LOG_INFO(logger, "muon_instrumentd started rpc={} state={} machine={}", server->rpc_endpoint(),
+           server->state_endpoint(), opts.topology.machine_id);
+  (void)muon::backbone::SdNotifyReady("running");
+
+  if (!quiet) {
+    std::cout << "muon_instrumentd rpc=" << server->rpc_endpoint()
+              << " state=" << server->state_endpoint()
+              << " machine=" << opts.topology.machine_id
+              << " daq=" << opts.topology.daq.effective_rpc_endpoint()
+              << " pipe=" << opts.topology.dqm.effective_rpc_endpoint()
+              << " campaign=" << opts.campaign_id << std::endl;
+  }
 
   asio::signal_set signals(io_ctx, SIGINT, SIGTERM);
   signals.async_wait([&](const asio::error_code&, int) {
@@ -280,6 +301,9 @@ int main(int argc, char** argv) {
   }
 
   io_thread.join();
+
+  LOG_INFO(logger, "muon_instrumentd shutting down");
+  (void)muon::backbone::SdNotifyStopping("stopping");
 
   io_ctx.restart();
   auto shutdown_guard = asio::make_work_guard(io_ctx);

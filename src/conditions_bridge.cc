@@ -261,6 +261,11 @@ struct ConditionsBridge::Impl {
 
   bool has_last_attitude{false};
   AttitudeInput last_attitude{};
+  bool has_ema_attitude{false};
+  double ema_roll_deg{0.0};
+  double ema_pitch_deg{0.0};
+  double ema_yaw_deg{0.0};
+  std::int64_t last_attitude_emit_utc_ns{0};
 
   bool has_last_extrinsics{false};
   SynthesizedExtrinsics last_extrinsics{};
@@ -291,8 +296,12 @@ struct ConditionsBridge::Impl {
       return false;
     }
     sha256_out = ComputeSha256Hex(bytes);
-    if (!AtomicWriteBlob(blobs_dir + "/" + kind, sha256_out, bytes, err)) {
-      return false;
+    constexpr std::size_t kInlineBlobLimitBytes = 4U * 1024U * 1024U;
+    const bool store_inline = (bytes.size() <= kInlineBlobLimitBytes);
+    if (!store_inline) {
+      if (!AtomicWriteBlob(blobs_dir + "/" + kind, sha256_out, bytes, err)) {
+        return false;
+      }
     }
     const std::int64_t now_ns = NowUtcNs();
     const std::int64_t vfrom = (valid_from_ns > 0) ? valid_from_ns : now_ns;
@@ -304,8 +313,8 @@ struct ConditionsBridge::Impl {
     sqlite3_stmt* bstmt = nullptr;
     const char* bsql =
         "INSERT OR IGNORE INTO conditions_blobs "
-        "(sha256, kind, payload_format, byte_size, meta_json, created_utc_ns) "
-        "VALUES (?, ?, ?, ?, ?, ?);";
+        "(sha256, kind, payload_format, byte_size, meta_json, created_utc_ns, payload_blob) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?);";
     if (::sqlite3_prepare_v2(db, bsql, -1, &bstmt, nullptr) != SQLITE_OK) {
       err = ::sqlite3_errmsg(db);
       std::string dummy;
@@ -318,6 +327,11 @@ struct ConditionsBridge::Impl {
     ::sqlite3_bind_int64(bstmt, 4, static_cast<sqlite3_int64>(bytes.size()));
     ::sqlite3_bind_text(bstmt, 5, meta_json.c_str(), -1, SQLITE_TRANSIENT);
     ::sqlite3_bind_int64(bstmt, 6, static_cast<sqlite3_int64>(now_ns));
+    if (store_inline) {
+      ::sqlite3_bind_blob(bstmt, 7, bytes.data(), static_cast<int>(bytes.size()), SQLITE_TRANSIENT);
+    } else {
+      ::sqlite3_bind_null(bstmt, 7);
+    }
     const int brc = ::sqlite3_step(bstmt);
     ::sqlite3_finalize(bstmt);
     if (brc != SQLITE_DONE) {
@@ -444,7 +458,8 @@ bool ConditionsBridge::Open(const std::string& store_dir, std::string& error_out
       payload_format TEXT NOT NULL,
       byte_size INTEGER NOT NULL,
       meta_json TEXT NOT NULL,
-      created_utc_ns INTEGER NOT NULL
+      created_utc_ns INTEGER NOT NULL,
+      payload_blob BLOB
     );
     CREATE TABLE IF NOT EXISTS conditions_iov (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -474,6 +489,24 @@ bool ConditionsBridge::Open(const std::string& store_dir, std::string& error_out
   if (!ExecSql(raw, ddl, error_out)) {
     ::sqlite3_close(raw);
     return false;
+  }
+  {
+    sqlite3_stmt* cstmt = nullptr;
+    bool has_payload_blob = false;
+    if (::sqlite3_prepare_v2(raw, "PRAGMA table_info(conditions_blobs);", -1, &cstmt, nullptr) ==
+        SQLITE_OK) {
+      while (::sqlite3_step(cstmt) == SQLITE_ROW) {
+        const auto* col_name = reinterpret_cast<const char*>(::sqlite3_column_text(cstmt, 1));
+        if (col_name != nullptr && std::string_view(col_name) == "payload_blob") {
+          has_payload_blob = true;
+          break;
+        }
+      }
+      ::sqlite3_finalize(cstmt);
+    }
+    if (!has_payload_blob) {
+      (void)ExecSql(raw, "ALTER TABLE conditions_blobs ADD COLUMN payload_blob BLOB;", error_out);
+    }
   }
   impl_->store_dir = store_dir;
   impl_->blobs_dir = blobs;
@@ -571,36 +604,64 @@ bool ConditionsBridge::MaybeRecordDetectorAttitude(const AttitudeInput& attitude
   error_out.clear();
 
   std::lock_guard<std::mutex> lk(impl_->mu);
+  const double alpha = std::clamp(impl_->deadbands.attitude_ema_alpha, 0.01, 1.0);
+  if (!impl_->has_ema_attitude) {
+    impl_->ema_roll_deg = attitude.roll_deg;
+    impl_->ema_pitch_deg = attitude.pitch_deg;
+    impl_->ema_yaw_deg = attitude.yaw_deg;
+    impl_->has_ema_attitude = true;
+  } else {
+    impl_->ema_roll_deg = (1.0 - alpha) * impl_->ema_roll_deg + alpha * attitude.roll_deg;
+    impl_->ema_pitch_deg = (1.0 - alpha) * impl_->ema_pitch_deg + alpha * attitude.pitch_deg;
+    impl_->ema_yaw_deg = (1.0 - alpha) * impl_->ema_yaw_deg + alpha * attitude.yaw_deg;
+  }
+
   if (impl_->has_last_attitude) {
-    const double dr = std::fabs(attitude.roll_deg - impl_->last_attitude.roll_deg);
-    const double dp = std::fabs(attitude.pitch_deg - impl_->last_attitude.pitch_deg);
-    const double dy = std::fabs(attitude.yaw_deg - impl_->last_attitude.yaw_deg);
-    if (dr < impl_->deadbands.attitude_deg && dp < impl_->deadbands.attitude_deg &&
-        dy < impl_->deadbands.attitude_deg &&
-        attitude.tilt_shifted == impl_->last_attitude.tilt_shifted) {
+    const double dr = std::fabs(impl_->ema_roll_deg - impl_->last_attitude.roll_deg);
+    const double dp = std::fabs(impl_->ema_pitch_deg - impl_->last_attitude.pitch_deg);
+    const double dy = std::fabs(impl_->ema_yaw_deg - impl_->last_attitude.yaw_deg);
+    const double max_delta = std::max(dr, std::max(dp, dy));
+    const double dt_s =
+        (attitude.observed_utc_ns > impl_->last_attitude_emit_utc_ns)
+            ? static_cast<double>(attitude.observed_utc_ns - impl_->last_attitude_emit_utc_ns) / 1e9
+            : 0.0;
+    const bool heartbeat_due =
+        (impl_->deadbands.attitude_heartbeat_s > 0.0) &&
+        (dt_s >= impl_->deadbands.attitude_heartbeat_s);
+    const bool large_step = (max_delta >= impl_->deadbands.attitude_step_bypass_deg);
+    const bool under_deadband = (max_delta < impl_->deadbands.attitude_deg);
+    const bool in_cooldown = (dt_s < impl_->deadbands.attitude_min_emit_interval_s);
+    if (attitude.tilt_shifted == impl_->last_attitude.tilt_shifted && !heartbeat_due &&
+        !large_step && (under_deadband || in_cooldown)) {
       return true;
     }
   }
 
+  AttitudeInput smoothed = attitude;
+  smoothed.roll_deg = impl_->ema_roll_deg;
+  smoothed.pitch_deg = impl_->ema_pitch_deg;
+  smoothed.yaw_deg = impl_->ema_yaw_deg;
+
   const Json payload = {
-      {"observed_utc_ns", attitude.observed_utc_ns},
-      {"roll_deg", attitude.roll_deg},
-      {"pitch_deg", attitude.pitch_deg},
-      {"yaw_deg", attitude.yaw_deg},
-      {"tare_locked", attitude.tare_locked},
-      {"tilt_shifted", attitude.tilt_shifted},
+      {"observed_utc_ns", smoothed.observed_utc_ns},
+      {"roll_deg", smoothed.roll_deg},
+      {"pitch_deg", smoothed.pitch_deg},
+      {"yaw_deg", smoothed.yaw_deg},
+      {"tare_locked", smoothed.tare_locked},
+      {"tilt_shifted", smoothed.tilt_shifted},
   };
   const std::string bytes = payload.dump();
   const std::string meta =
       Json{{"schema", "detector_attitude.v1"}, {"campaign_id", campaign_id}}.dump();
 
   if (!impl_->PutBlobAndIovLocked("detector_attitude", "json.v1", bytes, meta, "detector_attitude",
-                                  "default", attitude.observed_utc_ns, std::nullopt, run_id,
+                                  "default", smoothed.observed_utc_ns, std::nullopt, run_id,
                                   campaign_id, 1, "online_causal", sha256_out, error_out)) {
     return false;
   }
   impl_->has_last_attitude = true;
-  impl_->last_attitude = attitude;
+  impl_->last_attitude = smoothed;
+  impl_->last_attitude_emit_utc_ns = smoothed.observed_utc_ns;
   ++impl_->attitude_written;
   emitted_out = true;
   return true;
@@ -747,19 +808,31 @@ bool ConditionsBridge::LoadLatestThresholdEpoch(const std::string& campaign_id,
   const std::string tag = campaign_id.empty() ? std::string("default") : campaign_id;
   sqlite3_stmt* stmt = nullptr;
   const char* sql =
-      "SELECT blob_sha256 FROM conditions_iov "
-      "WHERE subsystem = 'trigger_threshold_epoch' AND tag = ? "
-      "ORDER BY revision DESC, valid_from_ns DESC, id DESC LIMIT 1;";
+      "SELECT i.blob_sha256, b.payload_blob "
+      "FROM conditions_iov i "
+      "JOIN conditions_blobs b ON b.sha256 = i.blob_sha256 "
+      "WHERE i.subsystem = 'trigger_threshold_epoch' AND i.tag = ? "
+      "ORDER BY i.revision DESC, i.valid_from_ns DESC, i.id DESC LIMIT 1;";
   if (::sqlite3_prepare_v2(impl_->db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
     error_out = ::sqlite3_errmsg(impl_->db);
     return false;
   }
   ::sqlite3_bind_text(stmt, 1, tag.c_str(), -1, SQLITE_TRANSIENT);
   std::string sha256;
+  bool has_inline_blob = false;
+  std::string bytes;
   if (::sqlite3_step(stmt) == SQLITE_ROW) {
     const unsigned char* txt = ::sqlite3_column_text(stmt, 0);
     if (txt != nullptr) {
       sha256 = reinterpret_cast<const char*>(txt);
+    }
+    if (::sqlite3_column_type(stmt, 1) != SQLITE_NULL) {
+      const void* raw_blob = ::sqlite3_column_blob(stmt, 1);
+      const int raw_bytes = ::sqlite3_column_bytes(stmt, 1);
+      has_inline_blob = true;
+      if (raw_blob != nullptr && raw_bytes > 0) {
+        bytes.assign(static_cast<const char*>(raw_blob), static_cast<std::size_t>(raw_bytes));
+      }
     }
   }
   ::sqlite3_finalize(stmt);
@@ -767,15 +840,17 @@ bool ConditionsBridge::LoadLatestThresholdEpoch(const std::string& campaign_id,
     return true;
   }
 
-  const std::string blob_path = impl_->blobs_dir + "/trigger_threshold_epoch/" + sha256;
-  std::ifstream ifs(blob_path, std::ios::binary);
-  if (!ifs.is_open()) {
-    error_out = "failed to open trigger_threshold_epoch blob: " + blob_path;
-    return false;
+  if (!has_inline_blob) {
+    const std::string blob_path = impl_->blobs_dir + "/trigger_threshold_epoch/" + sha256;
+    std::ifstream ifs(blob_path, std::ios::binary);
+    if (!ifs.is_open()) {
+      error_out = "failed to open trigger_threshold_epoch blob: " + blob_path;
+      return false;
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    bytes = oss.str();
   }
-  std::ostringstream oss;
-  oss << ifs.rdbuf();
-  const std::string bytes = oss.str();
   if (ComputeSha256Hex(bytes) != sha256) {
     error_out = "corrupt trigger_threshold_epoch blob SHA-256: " + sha256;
     return false;

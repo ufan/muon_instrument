@@ -676,7 +676,31 @@ bool TelemTap::Start(std::string& error_out) {
         "instance_id TEXT NOT NULL,"
         "json_line TEXT NOT NULL"
         ");"
-        "CREATE INDEX IF NOT EXISTS idx_telem_spool_ts ON telem_spool(event_time_utc_ns);";
+        "CREATE INDEX IF NOT EXISTS idx_telem_spool_ts ON telem_spool(event_time_utc_ns);"
+        "CREATE TABLE IF NOT EXISTS telem_rollup_1m ("
+        "bucket_utc_s INTEGER NOT NULL,"
+        "measurement TEXT NOT NULL,"
+        "domain TEXT NOT NULL,"
+        "instance_id TEXT NOT NULL,"
+        "field_key TEXT NOT NULL,"
+        "min_val REAL NOT NULL,"
+        "max_val REAL NOT NULL,"
+        "sum_val REAL NOT NULL,"
+        "sample_count INTEGER NOT NULL,"
+        "PRIMARY KEY(bucket_utc_s, measurement, domain, instance_id, field_key)"
+        ");"
+        "CREATE TABLE IF NOT EXISTS telem_rollup_10m ("
+        "bucket_utc_s INTEGER NOT NULL,"
+        "measurement TEXT NOT NULL,"
+        "domain TEXT NOT NULL,"
+        "instance_id TEXT NOT NULL,"
+        "field_key TEXT NOT NULL,"
+        "min_val REAL NOT NULL,"
+        "max_val REAL NOT NULL,"
+        "sum_val REAL NOT NULL,"
+        "sample_count INTEGER NOT NULL,"
+        "PRIMARY KEY(bucket_utc_s, measurement, domain, instance_id, field_key)"
+        ");";
     char* errmsg = nullptr;
     if (::sqlite3_exec(sqlite_db_, ddl, nullptr, nullptr, &errmsg) != SQLITE_OK) {
       error_out = errmsg ? errmsg : "sqlite DDL failed";
@@ -894,6 +918,77 @@ bool TelemTap::WriteToSqliteLocked(const TelemetryPoint& pt, const std::string& 
 
   sqlite_rows_written_.fetch_add(1U, std::memory_order_relaxed);
   ++sqlite_row_count_;
+
+  // Update 1-minute (7 d retention) and 10-minute (90 d retention) numeric rollup tables.
+  const std::int64_t ts_s = static_cast<std::int64_t>(pt.event_time_utc_ns / 1000000000ULL);
+  if (ts_s > 0 && !pt.fields.empty()) {
+    const std::int64_t bucket_1m = (ts_s / 60LL) * 60LL;
+    const std::int64_t bucket_10m = (ts_s / 600LL) * 600LL;
+    auto upsert_rollup = [&](const char* sql, std::int64_t bucket_s) {
+      sqlite3_stmt* rstmt = nullptr;
+      if (::sqlite3_prepare_v2(sqlite_db_, sql, -1, &rstmt, nullptr) != SQLITE_OK) return;
+      for (const auto& kv : pt.fields) {
+        double num_val = 0.0;
+        bool is_num = false;
+        if (const auto* dv = std::get_if<double>(&kv.second)) {
+          if (std::isfinite(*dv)) {
+            num_val = *dv;
+            is_num = true;
+          }
+        } else if (const auto* iv = std::get_if<std::int64_t>(&kv.second)) {
+          num_val = static_cast<double>(*iv);
+          is_num = true;
+        }
+        if (!is_num) continue;
+        ::sqlite3_reset(rstmt);
+        ::sqlite3_bind_int64(rstmt, 1, static_cast<sqlite3_int64>(bucket_s));
+        ::sqlite3_bind_text(rstmt, 2, pt.measurement.c_str(),
+                            static_cast<int>(pt.measurement.size()), SQLITE_TRANSIENT);
+        ::sqlite3_bind_text(rstmt, 3, pt.domain.c_str(), static_cast<int>(pt.domain.size()),
+                            SQLITE_TRANSIENT);
+        ::sqlite3_bind_text(rstmt, 4, pt.instance_id.c_str(),
+                            static_cast<int>(pt.instance_id.size()), SQLITE_TRANSIENT);
+        ::sqlite3_bind_text(rstmt, 5, kv.first.c_str(), static_cast<int>(kv.first.size()),
+                            SQLITE_TRANSIENT);
+        ::sqlite3_bind_double(rstmt, 6, num_val);
+        ::sqlite3_bind_double(rstmt, 7, num_val);
+        ::sqlite3_bind_double(rstmt, 8, num_val);
+        (void)::sqlite3_step(rstmt);
+      }
+      ::sqlite3_finalize(rstmt);
+    };
+    upsert_rollup(
+        "INSERT INTO telem_rollup_1m("
+        "bucket_utc_s,measurement,domain,instance_id,field_key,min_val,max_val,sum_val,"
+        "sample_count) VALUES(?,?,?,?,?,?,?,?,1) "
+        "ON CONFLICT(bucket_utc_s,measurement,domain,instance_id,field_key) DO UPDATE SET "
+        "min_val=MIN(telem_rollup_1m.min_val,excluded.min_val),"
+        "max_val=MAX(telem_rollup_1m.max_val,excluded.max_val),"
+        "sum_val=telem_rollup_1m.sum_val+excluded.sum_val,"
+        "sample_count=telem_rollup_1m.sample_count+1;",
+        bucket_1m);
+    upsert_rollup(
+        "INSERT INTO telem_rollup_10m("
+        "bucket_utc_s,measurement,domain,instance_id,field_key,min_val,max_val,sum_val,"
+        "sample_count) VALUES(?,?,?,?,?,?,?,?,1) "
+        "ON CONFLICT(bucket_utc_s,measurement,domain,instance_id,field_key) DO UPDATE SET "
+        "min_val=MIN(telem_rollup_10m.min_val,excluded.min_val),"
+        "max_val=MAX(telem_rollup_10m.max_val,excluded.max_val),"
+        "sum_val=telem_rollup_10m.sum_val+excluded.sum_val,"
+        "sample_count=telem_rollup_10m.sample_count+1;",
+        bucket_10m);
+    if ((sqlite_row_count_ % 256U) == 0U) {
+      char* perr = nullptr;
+      const std::string p1 = "DELETE FROM telem_rollup_1m WHERE bucket_utc_s < " +
+                             std::to_string(ts_s - 7LL * 86400LL) + ";";
+      const std::string p10 = "DELETE FROM telem_rollup_10m WHERE bucket_utc_s < " +
+                              std::to_string(ts_s - 90LL * 86400LL) + ";";
+      (void)::sqlite3_exec(sqlite_db_, p1.c_str(), nullptr, nullptr, &perr);
+      if (perr != nullptr) { ::sqlite3_free(perr); perr = nullptr; }
+      (void)::sqlite3_exec(sqlite_db_, p10.c_str(), nullptr, nullptr, &perr);
+      if (perr != nullptr) { ::sqlite3_free(perr); }
+    }
+  }
 
   if (cfg_.max_sqlite_spool_rows > 0U && sqlite_row_count_ > cfg_.max_sqlite_spool_rows) {
     const std::size_t excess = sqlite_row_count_ - cfg_.max_sqlite_spool_rows;

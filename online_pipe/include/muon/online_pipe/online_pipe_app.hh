@@ -31,12 +31,15 @@ struct OnlinePipeConfig {
   std::string rpc_endpoint{"ipc:///tmp/muon_pipe_rpc.ipc"};
   std::string replay_rpc_endpoint{};
   std::string replay_state_endpoint{};
+  std::string daq_state_endpoint{};
 
   std::string tracks_out_path{};
   std::string metrics_out_path{};
   double tap_default_max_hz{30.0};
   double tap_max_mbps{0.0};
   bool quiet{false};
+  std::string log_file{};
+  std::string log_level{"INFO"};
 };
 
 /// Registers all MuonCore built-in EDM columns and processing stages cleanly.

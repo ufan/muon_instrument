@@ -18,6 +18,7 @@ endif()
 
 option(MUON_INSTRUMENT_BUILD_ONLINE_PIPE "Build integrated online_pipe targets when MuonCore is available" ON)
 option(MUON_INSTRUMENT_BUILD_TESTS "Build instrument unit and integration tests" ${BUILD_TESTING})
+muon_provide_quill()
 
 set(_muon_stage_cfg "${CMAKE_BUILD_TYPE}")
 if(NOT _muon_stage_cfg)
@@ -423,6 +424,7 @@ target_include_directories(muon_telem_tap PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/in
 target_link_libraries(muon_telem_tap PRIVATE
   muon_telem_tap_lib
   Muon::Asio
+  Muon::Quill
   CLI11::CLI11
   Threads::Threads
 )
@@ -517,6 +519,7 @@ add_executable(muon_instrumentd
 )
 target_link_libraries(muon_instrumentd PRIVATE
   muon_instrument_adapters
+  Muon::Quill
   CLI11::CLI11
 )
 muon_apply_compile_options(muon_instrumentd PEDANTIC)
@@ -526,6 +529,7 @@ add_executable(muon_stationd
 )
 target_link_libraries(muon_stationd PRIVATE
   muon_station_host
+  Muon::Quill
   CLI11::CLI11
 )
 muon_apply_compile_options(muon_stationd PEDANTIC)
