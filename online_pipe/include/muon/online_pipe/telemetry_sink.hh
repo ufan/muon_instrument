@@ -6,9 +6,12 @@
 #include <string>
 #include <string_view>
 
+#include <vector>
+
 #include "muon/backbone/backbone.hh"
 #include "muon/pipeline/node_metrics.hh"
 #include "muon/pipeline/pipeline_compiler.hh"
+#include "muon/qc/qc_engine.hh"
 #include "muon/v1/telemetry.pb.h"
 
 namespace muon::online {
@@ -38,9 +41,12 @@ class BackboneTelemetrySink final : public muon::pipeline::ITelemetrySink {
                            std::string& error_out);
 
   void SetRunId(std::string run_id);
+  void SetLayerCount(std::size_t n_layers);
+  void SetQcEngine(std::shared_ptr<muon::qc::QcEngine> qc_engine);
   void AddCleanTracks(std::uint64_t count) noexcept;
   void AddSixPlaneTracks(std::uint64_t count) noexcept;
   void AddLayerClusters(std::uint64_t l0, std::uint64_t l1, std::uint64_t l2) noexcept;
+  void AddLayerClustersVec(const std::vector<std::uint64_t>& counts);
   void SetActiveRecordings(std::uint32_t count) noexcept;
   void SetTapFrameHook(
       std::function<void(std::string_view stage_id, const muon::edm::FrameLease& lease)> cb);

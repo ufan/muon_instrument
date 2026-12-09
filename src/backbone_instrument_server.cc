@@ -116,9 +116,9 @@ muon::v1::CoordinatorStatus SnapshotToCoordinatorProto(const InstrumentStatusSna
           : (std::string(CampaignStateMachine::ToString(s.noise_level)) + ":" +
              std::string(CampaignStateMachine::ToString(s.motion_state))));
   out.set_campaign_id(s.campaign_id);
-  out.set_current_run_id(s.last_baseline_run_id);
+  out.set_current_run_id(!s.current_run_id.empty() ? s.current_run_id : s.last_baseline_run_id);
   out.set_threshold_epoch_id(s.threshold_epoch_id);
-  out.set_geometry_epoch_id(1U);
+  out.set_geometry_epoch_id(std::max<std::uint64_t>(1U, s.geometry_epoch_id));
 
   auto* lease = out.mutable_lease();
   lease->set_holder(s.lease_held ? s.instance_id : std::string{"manual"});

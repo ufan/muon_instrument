@@ -86,6 +86,10 @@ struct InstrumentStatusSnapshot {
   // Provenance of active & last-known-good thresholds + epoch tracking.
   HardwareThresholdPolicy hardware_threshold_policy{HardwareThresholdPolicy::kFrozen};
   std::uint64_t threshold_epoch_id{0};
+  std::uint64_t geometry_epoch_id{1};
+  std::string current_run_id{};
+  bool alignment_recalib_needed{false};
+  std::string alignment_recalib_reason{};
   std::string active_threshold_sha256{};
   std::string active_threshold_file{};
   std::string lkg_threshold_sha256{};

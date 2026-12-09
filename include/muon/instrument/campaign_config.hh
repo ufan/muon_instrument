@@ -45,6 +45,12 @@ enum class MotionPolicy {
   kPauseRunsWhileMoving,
 };
 
+enum class AlignmentPolicy {
+  kStageForApproval,
+  kAutoShadowCanary,
+  kManualOnly,
+};
+
 enum class ThresholdPreset {
   kLab3Sigma,
   kFieldTbm4Sigma,
@@ -140,6 +146,7 @@ struct CampaignConfig {
   RethresholdPolicy rethreshold_policy{RethresholdPolicy::kFrozen};
   HotStripPolicy hot_strip_policy{HotStripPolicy::kBoundedMaskOverlay};
   MotionPolicy motion_policy{MotionPolicy::kRecordWithPoseIov};
+  AlignmentPolicy alignment_policy{AlignmentPolicy::kStageForApproval};
   TriggerPolicy trigger{};
   ThresholdPolicy thresholds{};
   BaselineSchedulePolicy baseline_schedule{};
@@ -156,6 +163,7 @@ struct CampaignConfig {
 [[nodiscard]] const char* ToString(RethresholdPolicy v) noexcept;
 [[nodiscard]] const char* ToString(HotStripPolicy v) noexcept;
 [[nodiscard]] const char* ToString(MotionPolicy v) noexcept;
+[[nodiscard]] const char* ToString(AlignmentPolicy v) noexcept;
 [[nodiscard]] const char* ToString(ThresholdPreset v) noexcept;
 [[nodiscard]] const char* ToString(MicrophonicsMode v) noexcept;
 

@@ -20,7 +20,7 @@ if(NOT TARGET Muon::Backbone)
   find_package(MuonBackbone CONFIG REQUIRED)
 endif()
 if(NOT TARGET Muon::Core)
-  find_package(MuonCore CONFIG REQUIRED COMPONENTS Edm Conditions Pipeline Preprocess Recon Calibration Monitoring Io Core)
+  find_package(MuonCore CONFIG REQUIRED COMPONENTS Edm Conditions Pipeline Preprocess Recon Calibration Monitoring Qc Io Core)
 endif()
 
 muon_provide_threads()
@@ -50,6 +50,10 @@ target_include_directories(muon_online_pipe_lib
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
+)
+target_compile_definitions(muon_online_pipe_lib
+  PRIVATE
+    MUON_DEFAULT_QC_CONFIGS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../core/configs/qc"
 )
 
 target_link_libraries(muon_online_pipe_lib

@@ -8,6 +8,7 @@
 
 #include "muon/backbone/backbone.hh"
 #include "muon/pipeline/data_endpoint.hh"
+#include "muon/qc/qc_engine.hh"
 
 namespace muon::online {
 
@@ -34,10 +35,13 @@ class BackboneTrackSink final : public muon::pipeline::IDataSink {
   BackboneTrackSink& operator=(const BackboneTrackSink&) = delete;
 
   void SetRunId(std::string run_id);
+  void SetExpectedLayers(std::size_t n_layers) noexcept;
+  void SetQcEngine(std::shared_ptr<muon::qc::QcEngine> qc_engine);
   void SetCleanTrackCallback(std::function<void(std::uint64_t)> cb);
   void SetSixPlaneTrackCallback(std::function<void(std::uint64_t)> cb);
   void SetLayerClusterCallback(
       std::function<void(std::uint64_t, std::uint64_t, std::uint64_t)> cb);
+  void SetLayerClusterVecCallback(std::function<void(const std::vector<std::uint64_t>&)> cb);
 
   [[nodiscard]] std::string_view Name() const noexcept override { return "BackboneTrackSink"; }
   [[nodiscard]] bool Open(const muon::edm::BatchSchema& schema,

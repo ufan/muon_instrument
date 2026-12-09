@@ -571,15 +571,18 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
     opts.override_metrics = mode;
   }
 
-  const bool need_cond_override = !cfg.site_config_dir.empty() || !cfg.detector.empty() ||
-                                  !cfg.pedestal_csv.empty() || !cfg.gain_csv.empty() ||
-                                  !cfg.run_id.empty();
+  const bool need_cond_override = !cfg.site_config_dir.empty() || !cfg.conditions_db_dir.empty() ||
+                                  !cfg.detector.empty() || !cfg.pedestal_csv.empty() ||
+                                  !cfg.gain_csv.empty() || !cfg.run_id.empty();
   if (need_cond_override) {
     auto cb = pcfg.conditions;
     if (!cfg.site_config_dir.empty()) {
       cb.site_config_dir = cfg.site_config_dir;
       cb.geometry.reset();
       cb.channel_map.reset();
+    }
+    if (!cfg.conditions_db_dir.empty()) {
+      cb.conditions_db_path = cfg.conditions_db_dir;
     }
     if (!cfg.detector.empty()) {
       cb.detector_model = cfg.detector;
@@ -762,15 +765,44 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
     extra_sinks.push_back(std::move(sink));
   }
 
+  const std::size_t n_layers =
+      (pipe->resolved_conditions().geometry &&
+       pipe->resolved_conditions().geometry->layer_count() > 0U)
+          ? pipe->resolved_conditions().geometry->layer_count()
+          : 3U;
+
+  auto qc_engine = std::make_shared<muon::qc::QcEngine>();
+  {
+    muon::qc::QcProfile qprof{};
+    std::string qerr;
+    if (!muon::qc::LoadQcProfile(cfg.qc_profile, qprof, qerr, MUON_DEFAULT_QC_CONFIGS_DIR)) {
+      qprof = muon::qc::QcProfile{};
+    }
+    if (qc_engine->Configure(qprof, pipe->resolved_conditions(), pipe->schema(), qerr)) {
+      const std::uint64_t geom_epoch =
+          pipe->resolved_conditions().layer_tuning
+              ? std::max<std::uint64_t>(
+                    1U, pipe->resolved_conditions().layer_tuning->tuning_epoch_id)
+              : 1U;
+      qc_engine->SetRunMetadata(effective_run_id, "", 0U, geom_epoch);
+    } else {
+      qc_engine.reset();
+    }
+  }
+
   telemetry_sink = std::make_unique<BackboneTelemetrySink>(
       state_pub.get(), pipe->config().name, effective_run_id, cfg.metrics_out_path);
+  telemetry_sink->SetLayerCount(n_layers);
+  telemetry_sink->SetQcEngine(qc_engine);
+  track_sink->SetExpectedLayers(n_layers);
+  track_sink->SetQcEngine(qc_engine);
   track_sink->SetCleanTrackCallback(
       [&](std::uint64_t clean) { telemetry_sink->AddCleanTracks(clean); });
   track_sink->SetSixPlaneTrackCallback(
       [&](std::uint64_t six_p) { telemetry_sink->AddSixPlaneTracks(six_p); });
-  track_sink->SetLayerClusterCallback(
-      [&](std::uint64_t l0, std::uint64_t l1, std::uint64_t l2) {
-        telemetry_sink->AddLayerClusters(l0, l1, l2);
+  track_sink->SetLayerClusterVecCallback(
+      [&](const std::vector<std::uint64_t>& counts) {
+        telemetry_sink->AddLayerClustersVec(counts);
       });
   recording_mgr = std::make_unique<StageRecordingManager>(
       *pipe, effective_run_id, tap_bridge.get(), telemetry_sink.get(), state_pub.get());

@@ -33,6 +33,11 @@ int main(int argc, char** argv) {
       ->envname("MUON_PIPE_DETECTOR");
   app.add_option("--site-config", cfg.site_config_dir, "Override detector config directory")
       ->envname("MUON_PIPE_SITE_CONFIG");
+  app.add_option("--conditions-db", cfg.conditions_db_dir, "Conditions SQLite store directory")
+      ->envname("MUON_CONDITIONS_DB");
+  app.add_option("--qc-profile", cfg.qc_profile,
+                 "Live QC profile preset or TOML path (open_sky_bench|tunnel_quiet|tunnel_excavating|canary_fast|mixed_testbench)")
+      ->envname("MUON_QC_PROFILE");
   app.add_option("--pedestal", cfg.pedestal_csv, "Override pedestal calibration CSV path")
       ->envname("MUON_PIPE_PEDESTAL");
   app.add_option("--gain", cfg.gain_csv, "Override gas-gain calibration CSV path")

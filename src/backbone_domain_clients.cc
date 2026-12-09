@@ -1257,6 +1257,54 @@ class SubprocessCalibrationRunner final : public ICalibrationRunner {
     return res;
   }
 
+  AlignmentCalibResult RunAlignment(const AlignmentCalibRequest& req) override {
+    AlignmentCalibResult res{};
+    std::vector<std::string> args = {
+        calib_bin_,
+        "align",
+        "--input",
+        req.input_path,
+        "--trigger-reason",
+        req.trigger_reason.empty() ? std::string("manual_calibration") : req.trigger_reason,
+    };
+    if (!req.site_config_dir.empty()) {
+      args.push_back("--site-config");
+      args.push_back(req.site_config_dir);
+    }
+    if (!req.conditions_db_dir.empty()) {
+      args.push_back("--conditions-db");
+      args.push_back(req.conditions_db_dir);
+    }
+    if (!req.contracts_dir.empty()) {
+      args.push_back("--contracts-dir");
+      args.push_back(req.contracts_dir);
+    }
+    if (req.publish_conditions) {
+      args.push_back("--publish-conditions");
+    }
+    int rc = -1;
+    std::string out_json;
+    if (!RunSubprocessCaptureStdout(args, rc, out_json, res.error)) {
+      return res;
+    }
+    try {
+      const Json j = Json::parse(out_json);
+      res.shadow_canary_passed = j.value("shadow_canary_passed", false);
+      res.published = j.value("published", false);
+      res.geometry_epoch_id =
+          std::max<std::uint64_t>(1U, j.value("geometry_epoch_id", std::uint64_t{1U}));
+      res.blob_sha256 = j.value("blob_sha256", std::string{});
+      res.ok = (rc == 0 && j.value("ok", false));
+      if (!res.ok) {
+        res.error = j.value("error", "muon_calib align exited " + std::to_string(rc));
+      }
+    } catch (const std::exception& e) {
+      res.ok = false;
+      res.error = std::string("failed to parse muon_calib align output: ") + e.what();
+    }
+    return res;
+  }
+
  private:
   static bool ResolveRawInputForCalib(const BaselineExtractRequest& req,
                                      std::string& effective_input_out,

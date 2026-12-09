@@ -192,7 +192,7 @@ if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND NOT TARGET Muon::Core)
 
   if(NOT _stage_core_from_sibling)
     find_package(MuonCore CONFIG QUIET COMPONENTS
-      Edm Conditions Pipeline Preprocess Recon Calibration Monitoring Io Core)
+      Edm Conditions Pipeline Preprocess Recon Calibration Monitoring Qc Io Core)
     if(NOT MuonCore_FOUND)
       set(_stage_core_from_sibling TRUE)
     endif()
@@ -200,7 +200,8 @@ if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND NOT TARGET Muon::Core)
 
   if(_stage_core_from_sibling AND NOT CMAKE_CROSSCOMPILING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../core/CMakeLists.txt")
     if(NOT EXISTS "${_core_build_dir}/CMakeCache.txt" OR
-       NOT EXISTS "${_core_stage_dir}/lib/cmake/MuonCore/MuonCoreConfig.cmake")
+       NOT EXISTS "${_core_stage_dir}/lib/cmake/MuonCore/MuonCoreConfig.cmake" OR
+       NOT EXISTS "${_core_stage_dir}/lib/libmuon_core_qc.so")
       message(STATUS "muon_instrument: configuring sibling ../core into ${_core_stage_dir}")
       execute_process(
         COMMAND "${CMAKE_COMMAND}"
@@ -243,7 +244,7 @@ if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND NOT TARGET Muon::Core)
 
   if(NOT TARGET Muon::Core)
     find_package(MuonCore CONFIG REQUIRED COMPONENTS
-      Edm Conditions Pipeline Preprocess Recon Calibration Monitoring Io Core)
+      Edm Conditions Pipeline Preprocess Recon Calibration Monitoring Qc Io Core)
   endif()
 endif()
 

@@ -184,7 +184,7 @@ int main(int argc, char** argv) {
   double cal_k_sigma = 0.0;
   std::uint32_t cal_duration_s = 0U;
   auto* sc_cal = app.add_subcommand("run-calibration", "Trigger on-demand baseline/threshold calibration");
-  auto* opt_cal_kind = sc_cal->add_option("--kind", cal_kind, "baseline | thresholds | full");
+  auto* opt_cal_kind = sc_cal->add_option("--kind", cal_kind, "baseline | thresholds | full | alignment");
   auto* opt_cal_ksig = sc_cal->add_option("--k-sigma", cal_k_sigma, "Override threshold k_sigma");
   auto* opt_cal_dur = sc_cal->add_option("--duration-s", cal_duration_s, "Override baseline duration (s)");
 

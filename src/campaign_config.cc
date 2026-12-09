@@ -158,6 +158,19 @@ bool ParseCampaignJson(const Json& j, CampaignConfig& out, std::string& error_ou
       return false;
     }
   }
+  if (j.contains("alignment_policy") && j["alignment_policy"].is_string()) {
+    const std::string v = j["alignment_policy"].get<std::string>();
+    if (v == "stage_for_approval") {
+      cfg.alignment_policy = AlignmentPolicy::kStageForApproval;
+    } else if (v == "auto_shadow_canary") {
+      cfg.alignment_policy = AlignmentPolicy::kAutoShadowCanary;
+    } else if (v == "monitor_only" || v == "manual_only") {
+      cfg.alignment_policy = AlignmentPolicy::kManualOnly;
+    } else {
+      error_out = "unknown alignment_policy: " + v;
+      return false;
+    }
+  }
 
   if (j.contains("trigger") && j["trigger"].is_object()) {
     const auto& t = j["trigger"];
@@ -556,6 +569,15 @@ const char* ToString(MotionPolicy v) noexcept {
   return "track_continuous_iov";
 }
 
+const char* ToString(AlignmentPolicy v) noexcept {
+  switch (v) {
+    case AlignmentPolicy::kStageForApproval: return "stage_for_approval";
+    case AlignmentPolicy::kAutoShadowCanary: return "auto_shadow_canary";
+    case AlignmentPolicy::kManualOnly: return "monitor_only";
+  }
+  return "stage_for_approval";
+}
+
 const char* ToString(ThresholdPreset v) noexcept {
   switch (v) {
     case ThresholdPreset::kLab3Sigma: return "lab_3sigma";
@@ -633,6 +655,7 @@ std::string SerializeCampaignConfigToJson(const CampaignConfig& cfg) {
       {"rethreshold_policy", ToString(cfg.rethreshold_policy)},
       {"hot_strip_policy", ToString(cfg.hot_strip_policy)},
       {"motion_policy", ToString(cfg.motion_policy)},
+      {"alignment_policy", ToString(cfg.alignment_policy)},
       {"trigger",
        {
            {"fired_strips", cfg.trigger.fired_strips},

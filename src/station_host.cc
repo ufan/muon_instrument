@@ -139,9 +139,9 @@ struct StationHost::Impl {
       cs->set_lifecycle_state(std::string(CampaignStateMachine::ToString(s.lifecycle)));
       cs->set_context_state(s.regime_label);
       cs->set_campaign_id(s.campaign_id);
-      cs->set_current_run_id(s.last_baseline_run_id);
+      cs->set_current_run_id(!s.current_run_id.empty() ? s.current_run_id : s.last_baseline_run_id);
       cs->set_threshold_epoch_id(s.threshold_epoch_id);
-      cs->set_geometry_epoch_id(1U);
+      cs->set_geometry_epoch_id(std::max<std::uint64_t>(1U, s.geometry_epoch_id));
       cs->mutable_lease()->set_holder(s.lease_held ? s.instance_id : std::string{"manual"});
       cs->mutable_lease()->set_token(s.lease_id);
       cs->mutable_lease()->set_manual_override(s.mode == "manual");

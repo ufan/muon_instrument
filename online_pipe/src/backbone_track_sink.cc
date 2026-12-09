@@ -65,9 +65,12 @@ struct BackboneTrackSink::Impl {
   muon::edm::SlotId clean_track_slot{muon::edm::kInvalidSlotId};
   muon::edm::SlotId cluster_slot{muon::edm::kInvalidSlotId};
   bool clean_slot_is_fused{false};
+  std::size_t expected_layers{3U};
+  std::shared_ptr<muon::qc::QcEngine> qc_engine{};
   std::function<void(std::uint64_t)> on_clean_tracks;
   std::function<void(std::uint64_t)> on_six_plane_tracks;
   std::function<void(std::uint64_t, std::uint64_t, std::uint64_t)> on_layer_clusters;
+  std::function<void(const std::vector<std::uint64_t>&)> on_layer_clusters_vec;
   std::atomic<std::uint64_t> frames_consumed{0};
   std::atomic<std::uint64_t> published_count{0};
   std::atomic<std::uint64_t> clean_tracks{0};
@@ -113,9 +116,22 @@ void BackboneTrackSink::SetSixPlaneTrackCallback(std::function<void(std::uint64_
   impl_->on_six_plane_tracks = std::move(cb);
 }
 
+void BackboneTrackSink::SetExpectedLayers(std::size_t n_layers) noexcept {
+  impl_->expected_layers = std::max<std::size_t>(1U, n_layers);
+}
+
+void BackboneTrackSink::SetQcEngine(std::shared_ptr<muon::qc::QcEngine> qc_engine) {
+  impl_->qc_engine = std::move(qc_engine);
+}
+
 void BackboneTrackSink::SetLayerClusterCallback(
     std::function<void(std::uint64_t, std::uint64_t, std::uint64_t)> cb) {
   impl_->on_layer_clusters = std::move(cb);
+}
+
+void BackboneTrackSink::SetLayerClusterVecCallback(
+    std::function<void(const std::vector<std::uint64_t>&)> cb) {
+  impl_->on_layer_clusters_vec = std::move(cb);
 }
 
 bool BackboneTrackSink::Open(const muon::edm::BatchSchema& schema, std::string& error_out) {
@@ -151,17 +167,29 @@ bool BackboneTrackSink::Consume(const muon::edm::BatchFrame& frame, std::string&
   if (impl_->file_sink && !impl_->file_sink->Consume(frame, error_out)) {
     return false;
   }
+  if (impl_->qc_engine) {
+    impl_->qc_engine->Observe(frame);
+  }
   if (impl_->cluster_slot != muon::edm::kInvalidSlotId &&
-      frame.SlotWritten(impl_->cluster_slot) && impl_->on_layer_clusters) {
+      frame.SlotWritten(impl_->cluster_slot) &&
+      (impl_->on_layer_clusters_vec || impl_->on_layer_clusters)) {
     const auto& cl_col = frame.ConstColumn<muon::edm::Cluster1D>(impl_->cluster_slot);
-    std::array<std::uint64_t, 3> lc{0ULL, 0ULL, 0ULL};
+    std::vector<std::uint64_t> lc(impl_->expected_layers, 0ULL);
+    bool any = false;
     for (const auto& c : cl_col.rows()) {
-      if (c.layer >= 0 && c.layer < 3) {
+      if (c.layer >= 0 && static_cast<std::size_t>(c.layer) < lc.size()) {
         ++lc[static_cast<std::size_t>(c.layer)];
+        any = true;
       }
     }
-    if (lc[0] > 0ULL || lc[1] > 0ULL || lc[2] > 0ULL) {
-      impl_->on_layer_clusters(lc[0], lc[1], lc[2]);
+    if (any) {
+      if (impl_->on_layer_clusters_vec) {
+        impl_->on_layer_clusters_vec(lc);
+      } else if (impl_->on_layer_clusters) {
+        impl_->on_layer_clusters(lc.size() > 0 ? lc[0] : 0ULL,
+                                 lc.size() > 1 ? lc[1] : 0ULL,
+                                 lc.size() > 2 ? lc[2] : 0ULL);
+      }
     }
   }
   if (impl_->clean_track_slot != muon::edm::kInvalidSlotId &&
@@ -174,7 +202,7 @@ bool BackboneTrackSink::Consume(const muon::edm::BatchFrame& frame, std::string&
         if (std::hypot(tr.rmse_x_mm, tr.rmse_y_mm) <= kCleanTrackRmseMm) {
           ++clean;
         }
-        if (tr.n_layers_x >= 3U && tr.n_layers_y >= 3U) {
+        if (tr.n_layers_x >= impl_->expected_layers && tr.n_layers_y >= impl_->expected_layers) {
           ++six_p;
         }
       }

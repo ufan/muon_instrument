@@ -880,6 +880,66 @@ bool ConditionsBridge::LoadLatestThresholdEpoch(const std::string& campaign_id,
   }
 }
 
+bool ConditionsBridge::LoadLatestDetectorAlignmentEpoch(std::uint64_t& epoch_id_out,
+                                                        std::string& error_out) const {
+  epoch_id_out = 1U;
+  error_out.clear();
+
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  if (impl_->db == nullptr) {
+    error_out = "ConditionsBridge is not open";
+    return false;
+  }
+
+  sqlite3_stmt* stmt = nullptr;
+  const char* sql =
+      "SELECT i.blob_sha256, b.payload_blob "
+      "FROM conditions_iov i "
+      "JOIN conditions_blobs b ON b.sha256 = i.blob_sha256 "
+      "WHERE i.subsystem = 'detector_alignment' "
+      "ORDER BY i.revision DESC, i.valid_from_ns DESC, i.id DESC LIMIT 1;";
+  if (::sqlite3_prepare_v2(impl_->db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+    error_out = ::sqlite3_errmsg(impl_->db);
+    return false;
+  }
+  std::string sha256;
+  bool has_inline_blob = false;
+  std::string bytes;
+  if (::sqlite3_step(stmt) == SQLITE_ROW) {
+    const unsigned char* txt = ::sqlite3_column_text(stmt, 0);
+    if (txt != nullptr) sha256 = reinterpret_cast<const char*>(txt);
+    if (::sqlite3_column_type(stmt, 1) != SQLITE_NULL) {
+      const void* raw_blob = ::sqlite3_column_blob(stmt, 1);
+      const int raw_bytes = ::sqlite3_column_bytes(stmt, 1);
+      has_inline_blob = true;
+      if (raw_blob != nullptr && raw_bytes > 0) {
+        bytes.assign(static_cast<const char*>(raw_blob), static_cast<std::size_t>(raw_bytes));
+      }
+    }
+  }
+  ::sqlite3_finalize(stmt);
+  if (sha256.empty()) {
+    return true;
+  }
+  if (!has_inline_blob) {
+    const std::string blob_path = impl_->blobs_dir + "/detector_alignment/" + sha256;
+    std::ifstream ifs(blob_path, std::ios::binary);
+    if (ifs.is_open()) {
+      std::ostringstream oss;
+      oss << ifs.rdbuf();
+      bytes = oss.str();
+    }
+  }
+  if (!bytes.empty()) {
+    try {
+      const Json j = Json::parse(bytes);
+      epoch_id_out = std::max<std::uint64_t>(1U, j.value("geometry_epoch_id", std::uint64_t{1U}));
+    } catch (...) {
+    }
+  }
+  return true;
+}
+
 std::uint64_t ConditionsBridge::gas_gain_iovs_written() const noexcept {
   std::lock_guard<std::mutex> lk(impl_->mu);
   return impl_->gas_gain_written;

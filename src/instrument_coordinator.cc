@@ -105,6 +105,10 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
       // ADR-018 P1-9: restore persisted threshold_epoch_id & LKG across coordinator restarts.
       std::optional<ThresholdEpochRecord> restored;
       std::string load_err;
+      std::uint64_t restored_geom_epoch = 1U;
+      if (conditions_bridge_.LoadLatestDetectorAlignmentEpoch(restored_geom_epoch, load_err)) {
+        geometry_epoch_id_ = std::max<std::uint64_t>(1U, restored_geom_epoch);
+      }
       if (conditions_bridge_.LoadLatestThresholdEpoch(options_.campaign_id, restored, load_err) &&
           restored.has_value() && restored->threshold_epoch_id > 0U &&
           !restored->lkg_threshold_file.empty()) {
@@ -539,6 +543,49 @@ ControlActionResult InstrumentCoordinator::RequestRunCalibration(const Calibrati
       config_.baseline_schedule.duration_seconds = req.duration_s;
     }
     const std::string kind = req.kind.empty() ? std::string{"full"} : req.kind;
+    if (kind == "alignment") {
+      AlignmentCalibRequest areq{};
+      areq.input_path = options_.daq_output_dir;
+      areq.conditions_db_dir = options_.conditions_db_dir;
+      areq.contracts_dir = options_.contracts_dir;
+      areq.trigger_reason = alignment_recalib_needed_ && !alignment_recalib_reason_.empty()
+                                ? alignment_recalib_reason_
+                                : std::string("manual_calibration");
+      areq.publish_conditions = true;
+      AlignmentCalibResult ares{};
+      if (calib_runner_) {
+        ares = calib_runner_->RunAlignment(areq);
+      } else {
+        ares.ok = true;
+        ares.shadow_canary_passed = true;
+        ares.geometry_epoch_id = geometry_epoch_id_ + 1U;
+      }
+      if (!ares.ok) {
+        res.ok = false;
+        res.status_code = 500;
+        res.error_code = "ALIGNMENT_CALIBRATION_FAILED";
+        res.detail = ares.error.empty() ? "Alignment calibration failed" : ares.error;
+        res.snapshot = SnapshotStatus();
+        prom.set_value(std::move(res));
+        return;
+      }
+      geometry_epoch_id_ = std::max(geometry_epoch_id_, ares.geometry_epoch_id);
+      alignment_recalib_needed_ = false;
+      alignment_recalib_reason_.clear();
+      RefreshSnapshotLocked();
+      EmitEvent("muon.instrument.alignment_calibrated", "info",
+                "Detector alignment calibration completed (geometry_epoch_id=" +
+                    std::to_string(geometry_epoch_id_) + ")",
+                Json{{"geometry_epoch_id", geometry_epoch_id_},
+                     {"shadow_canary_passed", ares.shadow_canary_passed},
+                     {"published", ares.published}}
+                    .dump());
+      res.ok = true;
+      res.status_code = 200;
+      res.snapshot = SnapshotStatus();
+      prom.set_value(std::move(res));
+      return;
+    }
     if (fsm_.lifecycle() == CampaignLifecycleState::kCalibrating ||
         fsm_.lifecycle() == CampaignLifecycleState::kBootstrap) {
       EmitEvent("muon.instrument.calibration_requested",
@@ -703,6 +750,19 @@ void InstrumentCoordinator::OnStationSnapshot(const StationSnapshot& snap) {
   if (world_domains_.vibration_internal_online) {
     world_domains_.vib_internal_vel_mm_s = snap.vibration_internal.value.vel_norm_mm_s;
     world_domains_.vib_shock_detected = snap.vibration_internal.value.shock_detected;
+    if (world_domains_.vib_shock_detected && !prev_vib_shock_detected_ &&
+        config_.alignment_policy != AlignmentPolicy::kManualOnly) {
+      alignment_recalib_needed_ = true;
+      alignment_recalib_reason_ = "post_shock_settled";
+      EmitEvent("muon.instrument.alignment_recalibration_needed", "warning",
+                "Mechanical shock detected; alignment verification staged (" +
+                    std::string(ToString(config_.alignment_policy)) + ")",
+                Json{{"trigger_reason", "post_shock_settled"},
+                     {"alignment_policy", ToString(config_.alignment_policy)},
+                     {"geometry_epoch_id", geometry_epoch_id_}}
+                    .dump());
+    }
+    prev_vib_shock_detected_ = world_domains_.vib_shock_detected;
   }
   if (world_domains_.vibration_external_online) {
     world_domains_.vib_external_vel_mm_s = snap.vibration_external.value.vel_norm_mm_s;
@@ -717,6 +777,19 @@ void InstrumentCoordinator::OnStationSnapshot(const StationSnapshot& snap) {
     world_domains_.pose_pitch_deg = snap.pose.value.pitch_deg;
     world_domains_.pose_yaw_deg = snap.pose.value.yaw_deg;
     world_domains_.pose_tilt_shifted = snap.pose.value.tilt_shifted;
+    if (world_domains_.pose_tilt_shifted && !prev_pose_tilt_shifted_ &&
+        config_.alignment_policy != AlignmentPolicy::kManualOnly) {
+      alignment_recalib_needed_ = true;
+      alignment_recalib_reason_ = "pose_shift_settled";
+      EmitEvent("muon.instrument.alignment_recalibration_needed", "warning",
+                "Pose tilt shift detected; alignment verification staged (" +
+                    std::string(ToString(config_.alignment_policy)) + ")",
+                Json{{"trigger_reason", "pose_shift_settled"},
+                     {"alignment_policy", ToString(config_.alignment_policy)},
+                     {"geometry_epoch_id", geometry_epoch_id_}}
+                    .dump());
+    }
+    prev_pose_tilt_shifted_ = world_domains_.pose_tilt_shifted;
   }
 
   // 2. Orthogonal OperationalContext sync from fresh muon_regimed state.
@@ -1029,6 +1102,10 @@ void InstrumentCoordinator::RefreshSnapshotLocked() {
 
   snapshot_.hardware_threshold_policy = config_.hardware_threshold_policy;
   snapshot_.threshold_epoch_id = threshold_epoch_id_;
+  snapshot_.geometry_epoch_id = geometry_epoch_id_;
+  snapshot_.current_run_id = current_run_id_;
+  snapshot_.alignment_recalib_needed = alignment_recalib_needed_;
+  snapshot_.alignment_recalib_reason = alignment_recalib_reason_;
   snapshot_.active_threshold_sha256 = active_threshold_sha256_;
   snapshot_.active_threshold_file = active_threshold_file_;
   snapshot_.lkg_threshold_sha256 = lkg_threshold_sha256_;

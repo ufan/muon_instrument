@@ -41,7 +41,9 @@ struct BackboneTelemetrySink::Impl {
   std::atomic<std::uint64_t> published_count{0};
   std::atomic<std::uint64_t> clean_tracks_count{0};
   std::atomic<std::uint64_t> six_plane_tracks_count{0};
-  std::array<std::atomic<std::uint64_t>, 3> layer_clusters_count{};
+  std::size_t layer_count{3U};
+  std::vector<std::uint64_t> layer_clusters_count{0ULL, 0ULL, 0ULL};
+  std::shared_ptr<muon::qc::QcEngine> qc_engine{};
   std::atomic<std::uint32_t> active_recordings{0};
 
   struct WindowSample {
@@ -50,7 +52,7 @@ struct BackboneTelemetrySink::Impl {
     std::uint64_t tracks{0};
     std::uint64_t tracks_6p{0};
     std::uint64_t bursts{0};
-    std::array<std::uint64_t, 3> layer_clusters{};
+    std::vector<std::uint64_t> layer_clusters{};
   };
   mutable std::mutex win_mu;
   mutable std::deque<WindowSample> window_samples;
@@ -243,11 +245,13 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
       impl_->clean_tracks_count.load(std::memory_order_relaxed);
   const std::uint64_t six_p_tracks =
       impl_->six_plane_tracks_count.load(std::memory_order_relaxed);
-  const std::array<std::uint64_t, 3> l_clusters{
-      impl_->layer_clusters_count[0].load(std::memory_order_relaxed),
-      impl_->layer_clusters_count[1].load(std::memory_order_relaxed),
-      impl_->layer_clusters_count[2].load(std::memory_order_relaxed),
-  };
+  std::vector<std::uint64_t> l_clusters;
+  std::shared_ptr<muon::qc::QcEngine> qc_eng;
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    l_clusters = impl_->layer_clusters_count;
+    qc_eng = impl_->qc_engine;
+  }
 
   double win_ev_hz = static_cast<double>(total_events) / elapsed_s;
   double win_tr_hz = static_cast<double>(total_tracks) / elapsed_s;
@@ -255,11 +259,10 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
   double win_6p_frac =
       (total_tracks > 0ULL) ? static_cast<double>(six_p_tracks) / static_cast<double>(total_tracks)
                             : 0.0;
-  std::array<double, 3> win_layer_hz{
-      static_cast<double>(l_clusters[0]) / elapsed_s,
-      static_cast<double>(l_clusters[1]) / elapsed_s,
-      static_cast<double>(l_clusters[2]) / elapsed_s,
-  };
+  std::vector<double> win_layer_hz(l_clusters.size(), 0.0);
+  for (std::size_t l = 0; l < l_clusters.size(); ++l) {
+    win_layer_hz[l] = static_cast<double>(l_clusters[l]) / elapsed_s;
+  }
   {
     std::lock_guard<std::mutex> wlk(impl_->win_mu);
     impl_->window_samples.push_back(Impl::WindowSample{
@@ -285,10 +288,10 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
         if (d_tr >= 5ULL) {
           win_6p_frac = static_cast<double>(d_6p) / static_cast<double>(d_tr);
         }
-        for (std::size_t l = 0; l < 3U; ++l) {
-          const auto d_lc = (l_clusters[l] >= oldest.layer_clusters[l])
-                                ? (l_clusters[l] - oldest.layer_clusters[l])
-                                : 0ULL;
+        for (std::size_t l = 0; l < l_clusters.size(); ++l) {
+          const std::uint64_t old_lc =
+              (l < oldest.layer_clusters.size()) ? oldest.layer_clusters[l] : 0ULL;
+          const auto d_lc = (l_clusters[l] >= old_lc) ? (l_clusters[l] - old_lc) : 0ULL;
           win_layer_hz[l] = static_cast<double>(d_lc) / dt_win;
         }
       }
@@ -307,8 +310,59 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
   out.set_window_event_rate_hz(win_ev_hz);
   out.set_window_track_rate_hz(win_tr_hz);
   out.set_six_plane_fraction(win_6p_frac);
-  for (std::size_t l = 0; l < 3U; ++l) {
-    out.add_layer_cluster_rate_hz(win_layer_hz[l]);
+  for (double r : win_layer_hz) {
+    out.add_layer_cluster_rate_hz(r);
+  }
+
+  if (qc_eng) {
+    const auto rep = qc_eng->BuildReport();
+    auto fill_axis = [](const muon::pipeline::HistogramAxisDto& src,
+                        muon::v1::HistogramAxisSpec* dst) {
+      dst->set_name(src.name);
+      dst->set_unit(src.unit);
+      dst->set_n_bins(src.n_bins);
+      dst->set_min_val(src.min_val);
+      dst->set_max_val(src.max_val);
+      dst->set_circular(src.circular);
+      dst->set_log_scale(src.log_scale);
+    };
+    for (const auto& h1 : rep.histograms_1d) {
+      auto* ph = out.add_histograms_1d();
+      ph->set_id(h1.id);
+      fill_axis(h1.axis, ph->mutable_axis());
+      ph->set_entries(h1.entries);
+      ph->set_underflow(h1.underflow);
+      ph->set_overflow(h1.overflow);
+      for (double c : h1.counts) ph->add_counts(c);
+      for (double m : h1.means) ph->add_means(m);
+      for (double v : h1.variances) ph->add_variances(v);
+    }
+    for (const auto& h2 : rep.histograms_2d) {
+      auto* ph = out.add_histograms_2d();
+      ph->set_id(h2.id);
+      fill_axis(h2.x_axis, ph->mutable_x_axis());
+      fill_axis(h2.y_axis, ph->mutable_y_axis());
+      ph->set_entries(h2.entries);
+      for (double c : h2.counts) ph->add_counts(c);
+      for (double m : h2.means) ph->add_means(m);
+    }
+    auto* lqc = out.mutable_live_qc();
+    lqc->set_profile_id(rep.profile_id);
+    lqc->set_run_id(out.run_id());
+    lqc->set_usability_status(muon::qc::UsabilityStatusName(rep.usability_status));
+    lqc->set_overall_pass(rep.overall_pass);
+    lqc->set_events_evaluated(rep.events_evaluated);
+    lqc->set_tracks_evaluated(rep.tracks_total);
+    lqc->set_geometry_epoch_id(rep.geometry_epoch_id);
+    for (const auto& f : rep.findings) {
+      auto* pf = lqc->add_findings();
+      pf->set_component_id(f.component_id);
+      pf->set_check_id(f.check_id);
+      pf->set_severity(muon::qc::QcSeverityName(f.severity));
+      pf->set_observed_value(f.observed_value);
+      pf->set_threshold_expr(f.threshold_expr);
+      pf->set_message(f.message);
+    }
   }
   return out;
 }
@@ -390,12 +444,32 @@ void BackboneTelemetrySink::AddSixPlaneTracks(std::uint64_t count) noexcept {
   impl_->six_plane_tracks_count.fetch_add(count, std::memory_order_relaxed);
 }
 
+void BackboneTelemetrySink::SetLayerCount(std::size_t n_layers) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  impl_->layer_count = std::max<std::size_t>(1U, n_layers);
+  impl_->layer_clusters_count.assign(impl_->layer_count, 0ULL);
+}
+
+void BackboneTelemetrySink::SetQcEngine(std::shared_ptr<muon::qc::QcEngine> qc_engine) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  impl_->qc_engine = std::move(qc_engine);
+}
+
 void BackboneTelemetrySink::AddLayerClusters(std::uint64_t l0,
                                              std::uint64_t l1,
                                              std::uint64_t l2) noexcept {
-  if (l0 > 0ULL) impl_->layer_clusters_count[0].fetch_add(l0, std::memory_order_relaxed);
-  if (l1 > 0ULL) impl_->layer_clusters_count[1].fetch_add(l1, std::memory_order_relaxed);
-  if (l2 > 0ULL) impl_->layer_clusters_count[2].fetch_add(l2, std::memory_order_relaxed);
+  AddLayerClustersVec({l0, l1, l2});
+}
+
+void BackboneTelemetrySink::AddLayerClustersVec(const std::vector<std::uint64_t>& counts) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  if (impl_->layer_clusters_count.size() < counts.size()) {
+    impl_->layer_clusters_count.resize(counts.size(), 0ULL);
+    impl_->layer_count = counts.size();
+  }
+  for (std::size_t i = 0; i < counts.size(); ++i) {
+    impl_->layer_clusters_count[i] += counts[i];
+  }
 }
 
 void BackboneTelemetrySink::SetActiveRecordings(std::uint32_t count) noexcept {

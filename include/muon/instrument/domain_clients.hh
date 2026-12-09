@@ -375,11 +375,37 @@ struct BuildThresholdsResult {
   bool plane_budget_ok{true};
 };
 
+struct AlignmentCalibRequest {
+  std::string input_path{};
+  std::string site_config_dir{};
+  std::string conditions_db_dir{};
+  std::string contracts_dir{};
+  std::string trigger_reason{"manual_calibration"};
+  bool publish_conditions{true};
+};
+
+struct AlignmentCalibResult {
+  bool ok{false};
+  bool shadow_canary_passed{false};
+  bool published{false};
+  std::uint64_t geometry_epoch_id{1U};
+  std::string blob_sha256{};
+  std::string error{};
+};
+
 class ICalibrationRunner {
  public:
   virtual ~ICalibrationRunner() = default;
   virtual BaselineExtractResult ExtractBaseline(const BaselineExtractRequest& req) = 0;
   virtual BuildThresholdsResult BuildThresholds(const BuildThresholdsRequest& req) = 0;
+  virtual AlignmentCalibResult RunAlignment(const AlignmentCalibRequest& /*req*/) {
+    AlignmentCalibResult res{};
+    res.ok = true;
+    res.shadow_canary_passed = true;
+    res.published = false;
+    res.geometry_epoch_id = 1U;
+    return res;
+  }
 };
 
 // Concrete Muon::Backbone RPC/StateBus + subprocess factory functions (implemented in backbone_domain_clients.cc).

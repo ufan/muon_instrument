@@ -14,6 +14,8 @@ struct OnlinePipeConfig {
   std::vector<std::string> plugins{};
   std::string detector{};
   std::string site_config_dir{};
+  std::string conditions_db_dir{};
+  std::string qc_profile{"open_sky_bench"};
   std::string pedestal_csv{};
   std::string gain_csv{};
   std::string aux_input_csv{};

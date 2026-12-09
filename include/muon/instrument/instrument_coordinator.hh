@@ -163,6 +163,11 @@ class InstrumentCoordinator {
   bool lease_held_{false};
   std::string lease_id_{};
   std::string current_run_id_{};
+  std::uint64_t geometry_epoch_id_{1};
+  bool alignment_recalib_needed_{false};
+  std::string alignment_recalib_reason_{};
+  bool prev_pose_tilt_shifted_{false};
+  bool prev_vib_shock_detected_{false};
 
   // Safety & TTL maintenance bypass state.
   bool maintenance_bypass_active_{false};

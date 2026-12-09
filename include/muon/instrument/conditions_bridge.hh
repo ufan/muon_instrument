@@ -112,6 +112,9 @@ class ConditionsBridge {
                                               std::optional<ThresholdEpochRecord>& out,
                                               std::string& error_out) const;
 
+  [[nodiscard]] bool LoadLatestDetectorAlignmentEpoch(std::uint64_t& epoch_id_out,
+                                                      std::string& error_out) const;
+
   [[nodiscard]] std::uint64_t gas_gain_iovs_written() const noexcept;
   [[nodiscard]] std::uint64_t attitude_iovs_written() const noexcept;
   [[nodiscard]] std::uint64_t extrinsics_iovs_written() const noexcept;
