@@ -27,6 +27,11 @@ LOGS="${ROOT}/logs"
 
 mkdir -p "${IPC}" "${DB}/conditions" "${DB}/regime" "${OUT}" "${LOGS}"
 
+COND_SEED="${MUON_CONDITIONS_SEED_DIR:-${CONF}/conditions_seed}"
+if [[ -f "${COND_SEED}/conditions.db" ]] && [[ ! -s "${DB}/conditions/conditions.db" ]]; then
+  cp "${COND_SEED}/conditions.db" "${DB}/conditions/conditions.db"
+fi
+
 DEV_MAP="${CONF}/device_map.toml"
 TOPO="${CONF}/station_topology.toml"
 
