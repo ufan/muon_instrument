@@ -604,6 +604,40 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
     opts.override_conditions = cb;
   }
 
+  std::vector<std::string> effective_out0_cols;
+  if (!cfg.tracks_out_cols.empty()) {
+    if (!(cfg.tracks_out_cols.size() == 1U && cfg.tracks_out_cols[0] == "all")) {
+      effective_out0_cols = cfg.tracks_out_cols;
+    }
+  } else if (!pcfg.outputs.empty() && !pcfg.outputs[0].columns.empty()) {
+    effective_out0_cols = pcfg.outputs[0].columns;
+  } else {
+    effective_out0_cols = {"events", "tracks", "tracks.world"};
+  }
+
+  auto has_col = [](const std::vector<std::string>& cols, std::string_view target) {
+    return std::find(cols.begin(), cols.end(), target) != cols.end();
+  };
+  bool need_sp_world = cfg.transform_spacepoints || effective_out0_cols.empty() ||
+                       has_col(effective_out0_cols, "spacepoints.world");
+  if (!need_sp_world) {
+    for (std::size_t oi = 1U; oi < pcfg.outputs.size(); ++oi) {
+      if (pcfg.outputs[oi].kind != "memory" && !pcfg.outputs[oi].path.empty() &&
+          (pcfg.outputs[oi].columns.empty() ||
+           has_col(pcfg.outputs[oi].columns, "spacepoints.world"))) {
+        need_sp_world = true;
+        break;
+      }
+    }
+  }
+  if (!need_sp_world) {
+    for (auto& st : pcfg.stages) {
+      if (st.type == "SiteFrameTransformer" && !st.params.Has("transform_spacepoints")) {
+        st.params.Set("transform_spacepoints", "false");
+      }
+    }
+  }
+
   std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
   if (!muon::pipeline::PipelineCompiler::Compile(pcfg, opts, pipe, error_out)) {
     return 1;
@@ -692,6 +726,8 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
   scfg.rcvhwm = cfg.rcvhwm;
   scfg.frames_per_batch = pipe->config().sources[0].batch_frames;
   scfg.stop_on_eos = cfg.stop_on_eos;
+  scfg.max_queued_bytes = cfg.max_slab_queue_mb * 1024ULL * 1024ULL;
+  scfg.drop_oldest_on_overflow = (cfg.pattern == muon::bb::SlabTransportPattern::PubSub);
   scfg.run_id = effective_run_id;
   if (!pipe->config().sources[0].column_tag.empty()) {
     scfg.column_tag = pipe->config().sources[0].column_tag;
@@ -726,10 +762,8 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
                                              : pipe->execution_order().back())
           : poutputs[0].from;
   std::string out0_path = cfg.tracks_out_path;
-  std::vector<std::string> out0_cols;
   std::string out0_fmt;
   if (!poutputs.empty()) {
-    out0_cols = poutputs[0].columns;
     if (out0_path.empty() && poutputs[0].kind != "memory" && !poutputs[0].path.empty()) {
       out0_path = poutputs[0].path;
       out0_fmt = poutputs[0].kind;
@@ -743,7 +777,8 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
     }
   }
   track_sink = std::make_shared<BackboneTrackSink>(
-      state_pub.get(), out_stage, effective_run_id, out0_path, out0_cols, out0_fmt);
+      state_pub.get(), out_stage, effective_run_id, out0_path, effective_out0_cols, out0_fmt);
+  track_sink->SetPublishMinIntervalMs(cfg.telemetry_period_ms);
   if (!pipe->AttachSink(out_id, track_sink, error_out)) {
     return 1;
   }
@@ -794,6 +829,8 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
       state_pub.get(), pipe->config().name, effective_run_id, cfg.metrics_out_path);
   telemetry_sink->SetLayerCount(n_layers);
   telemetry_sink->SetQcEngine(qc_engine);
+  telemetry_sink->SetSlabStatsCallback(
+      [slab_source]() { return slab_source ? slab_source->Stats() : SlabSourceStats{}; });
   track_sink->SetExpectedLayers(n_layers);
   track_sink->SetQcEngine(qc_engine);
   track_sink->SetCleanTrackCallback(

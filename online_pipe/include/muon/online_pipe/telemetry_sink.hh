@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "muon/backbone/backbone.hh"
+#include "muon/online_pipe/slab_source.hh"
 #include "muon/pipeline/node_metrics.hh"
 #include "muon/pipeline/pipeline_compiler.hh"
 #include "muon/qc/qc_engine.hh"
@@ -43,6 +44,7 @@ class BackboneTelemetrySink final : public muon::pipeline::ITelemetrySink {
   void SetRunId(std::string run_id);
   void SetLayerCount(std::size_t n_layers);
   void SetQcEngine(std::shared_ptr<muon::qc::QcEngine> qc_engine);
+  void SetSlabStatsCallback(std::function<SlabSourceStats()> cb);
   void AddCleanTracks(std::uint64_t count) noexcept;
   void AddSixPlaneTracks(std::uint64_t count) noexcept;
   void AddLayerClusters(std::uint64_t l0, std::uint64_t l1, std::uint64_t l2) noexcept;

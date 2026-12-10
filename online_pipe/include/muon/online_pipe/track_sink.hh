@@ -35,6 +35,7 @@ class BackboneTrackSink final : public muon::pipeline::IDataSink {
   BackboneTrackSink& operator=(const BackboneTrackSink&) = delete;
 
   void SetRunId(std::string run_id);
+  void SetPublishMinIntervalMs(std::uint32_t interval_ms) noexcept;
   void SetExpectedLayers(std::size_t n_layers) noexcept;
   void SetQcEngine(std::shared_ptr<muon::qc::QcEngine> qc_engine);
   void SetCleanTrackCallback(std::function<void(std::uint64_t)> cb);

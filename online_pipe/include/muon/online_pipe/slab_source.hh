@@ -21,6 +21,8 @@ struct SlabSourceConfig {
   bool stop_on_eos{true};
   std::string run_id{"online-run"};
   std::string column_tag{"raw.bytes"};
+  std::size_t max_queued_bytes{64ULL * 1024ULL * 1024ULL};
+  bool drop_oldest_on_overflow{true};
 };
 
 struct SlabSourceStats {
@@ -32,6 +34,9 @@ struct SlabSourceStats {
   std::uint64_t fx3_frames_demuxed{0};
   std::uint64_t status_frames_skipped{0};
   std::uint64_t batches_emitted{0};
+  std::uint64_t slabs_dropped_overflow{0};
+  std::uint64_t bytes_dropped_overflow{0};
+  std::uint64_t queued_slab_bytes{0};
   bool eos_reached{false};
 };
 

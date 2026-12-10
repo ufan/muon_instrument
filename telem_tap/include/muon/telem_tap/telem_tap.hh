@@ -2,6 +2,7 @@
 #define MUON_TELEM_TAP_TELEM_TAP_HH_
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -15,6 +16,7 @@
 #include "muon/backbone/backbone.hh"
 
 struct sqlite3;
+struct sqlite3_stmt;
 
 namespace muon::telem_tap {
 
@@ -115,10 +117,16 @@ class TelemTap {
   void OnStateMessage(std::string_view topic, std::string_view payload);
   bool WriteRawLineNonBlocking(const std::string& line_with_nl);
   bool WriteToSpoolLocked(const std::string& line_with_nl);
-  bool WriteToSqliteLocked(const TelemetryPoint& pt, const std::string& json_line);
+  bool WriteSingleToSqliteLocked(const TelemetryPoint& pt, const std::string& json_line);
+  bool FlushSqliteLocked();
   bool WriteToUnixSocketLocked(const std::string& line_with_nl);
   bool EnsureUnixSocketConnectedLocked();
   void CloseSinksLocked() noexcept;
+
+  struct PendingSqliteRecord {
+    TelemetryPoint pt;
+    std::string json_line;
+  };
 
   TelemTapConfig cfg_;
   std::unique_ptr<muon::bb::BackboneContext> owned_ctx_;
@@ -126,11 +134,16 @@ class TelemTap {
   std::vector<std::unique_ptr<muon::bb::StateSubscriber>> subs_;
   std::atomic<bool> running_{false};
 
-  std::mutex sink_mu_;
+  mutable std::mutex sink_mu_;
   int spool_fd_{-1};
   std::size_t spool_bytes_written_{0};
   ::sqlite3* sqlite_db_{nullptr};
+  ::sqlite3_stmt* stmt_insert_spool_{nullptr};
+  ::sqlite3_stmt* stmt_rollup_1m_{nullptr};
+  ::sqlite3_stmt* stmt_rollup_10m_{nullptr};
   std::size_t sqlite_row_count_{0};
+  std::vector<PendingSqliteRecord> pending_sqlite_;
+  std::chrono::steady_clock::time_point last_sqlite_flush_tp_{std::chrono::steady_clock::now()};
   int unix_fd_{-1};
 
   std::atomic<std::uint64_t> records_emitted_{0};

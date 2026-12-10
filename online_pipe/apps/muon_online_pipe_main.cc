@@ -56,6 +56,9 @@ int main(int argc, char** argv) {
       ->envname("MUON_PIPE_PATTERN");
   app.add_option("--rcvhwm", cfg.rcvhwm, "SlabSubscriber ZMQ_RCVHWM")
       ->envname("MUON_PIPE_RCVHWM");
+  app.add_option("--max-slab-queue-mb", cfg.max_slab_queue_mb,
+                 "Bounded slab queue memory ceiling in MiB (0 = unlimited)")
+      ->envname("MUON_PIPE_MAX_SLAB_QUEUE_MB");
   app.add_flag("--stop-on-eos", cfg.stop_on_eos, "Stop and flush cleanly upon DAQ EOS slab")
       ->envname("MUON_PIPE_STOP_ON_EOS");
   app.add_option("--state-pub", cfg.state_pub_endpoint, "StatePublisher XPUB URI ('none' disables)")
@@ -71,6 +74,12 @@ int main(int argc, char** argv) {
       ->envname("MUON_DAQ_STATE");
   app.add_option("--tracks-out,-o", cfg.tracks_out_path, "Output file path (.jsonl, .edm, .mcap)")
       ->envname("MUON_PIPE_TRACKS_OUT");
+  app.add_option("--tracks-cols", cfg.tracks_out_cols,
+                 "Columns persisted to --tracks-out ('all' keeps every column)")
+      ->envname("MUON_PIPE_TRACKS_COLS");
+  app.add_flag("--transform-spacepoints", cfg.transform_spacepoints,
+               "Transform all candidate SpacePoints into world coordinates")
+      ->envname("MUON_PIPE_TRANSFORM_SPACEPOINTS");
   app.add_option("--metrics-out", cfg.metrics_out_path, "Per-stage NodeMetrics output (.csv or .json)")
       ->envname("MUON_PIPE_METRICS_OUT");
   app.add_option("--tap-max-hz", cfg.tap_default_max_hz, "Default dynamic tap rate limit (Hz)")

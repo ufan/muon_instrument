@@ -716,6 +716,39 @@ bool TelemTap::Start(std::string& error_out) {
       }
       ::sqlite3_finalize(cnt_stmt);
     }
+
+    static constexpr const char* kInsertSql =
+        "INSERT INTO telem_spool(event_time_utc_ns,ingested_at_utc_ns,measurement,domain,"
+        "instance_id,json_line) VALUES(?,?,?,?,?,?);";
+    static constexpr const char* kRollup1mSql =
+        "INSERT INTO telem_rollup_1m("
+        "bucket_utc_s,measurement,domain,instance_id,field_key,min_val,max_val,sum_val,"
+        "sample_count) VALUES(?,?,?,?,?,?,?,?,1) "
+        "ON CONFLICT(bucket_utc_s,measurement,domain,instance_id,field_key) DO UPDATE SET "
+        "min_val=MIN(telem_rollup_1m.min_val,excluded.min_val),"
+        "max_val=MAX(telem_rollup_1m.max_val,excluded.max_val),"
+        "sum_val=telem_rollup_1m.sum_val+excluded.sum_val,"
+        "sample_count=telem_rollup_1m.sample_count+1;";
+    static constexpr const char* kRollup10mSql =
+        "INSERT INTO telem_rollup_10m("
+        "bucket_utc_s,measurement,domain,instance_id,field_key,min_val,max_val,sum_val,"
+        "sample_count) VALUES(?,?,?,?,?,?,?,?,1) "
+        "ON CONFLICT(bucket_utc_s,measurement,domain,instance_id,field_key) DO UPDATE SET "
+        "min_val=MIN(telem_rollup_10m.min_val,excluded.min_val),"
+        "max_val=MAX(telem_rollup_10m.max_val,excluded.max_val),"
+        "sum_val=telem_rollup_10m.sum_val+excluded.sum_val,"
+        "sample_count=telem_rollup_10m.sample_count+1;";
+    if (::sqlite3_prepare_v2(sqlite_db_, kInsertSql, -1, &stmt_insert_spool_, nullptr) !=
+            SQLITE_OK ||
+        ::sqlite3_prepare_v2(sqlite_db_, kRollup1mSql, -1, &stmt_rollup_1m_, nullptr) !=
+            SQLITE_OK ||
+        ::sqlite3_prepare_v2(sqlite_db_, kRollup10mSql, -1, &stmt_rollup_10m_, nullptr) !=
+            SQLITE_OK) {
+      error_out = ::sqlite3_errmsg(sqlite_db_);
+      CloseSinksLocked();
+      return false;
+    }
+    last_sqlite_flush_tp_ = std::chrono::steady_clock::now();
   }
 
   if (!cfg_.state_endpoints.empty()) {
@@ -735,7 +768,8 @@ bool TelemTap::Start(std::string& error_out) {
 
     std::vector<std::string> prefixes = cfg_.state_prefixes;
     if (prefixes.empty()) {
-      prefixes = {"daq/", "pipeline/", "domains/", "regime/", "coordinator/", "station/", "telemetry/"};
+      prefixes = {"daq/", "pipeline/metrics", "pipeline/recordings", "domains/",
+                  "regime/", "coordinator/", "station/", "telemetry/"};
     }
 
     for (const auto& ep : cfg_.state_endpoints) {
@@ -779,9 +813,26 @@ void TelemTap::Stop() {
 }
 
 void TelemTap::CloseSinksLocked() noexcept {
+  try {
+    (void)FlushSqliteLocked();
+  } catch (...) {
+  }
+  pending_sqlite_.clear();
   if (spool_fd_ >= 0) {
     ::close(spool_fd_);
     spool_fd_ = -1;
+  }
+  if (stmt_insert_spool_ != nullptr) {
+    ::sqlite3_finalize(stmt_insert_spool_);
+    stmt_insert_spool_ = nullptr;
+  }
+  if (stmt_rollup_1m_ != nullptr) {
+    ::sqlite3_finalize(stmt_rollup_1m_);
+    stmt_rollup_1m_ = nullptr;
+  }
+  if (stmt_rollup_10m_ != nullptr) {
+    ::sqlite3_finalize(stmt_rollup_10m_);
+    stmt_rollup_10m_ = nullptr;
   }
   if (sqlite_db_ != nullptr) {
     ::sqlite3_close(sqlite_db_);
@@ -810,6 +861,9 @@ void TelemTap::OnStateMessage(std::string_view topic, std::string_view payload) 
 
 void TelemTap::PollOnce() {
   std::lock_guard<std::mutex> lk(sink_mu_);
+  if (sqlite_db_ != nullptr && !pending_sqlite_.empty()) {
+    (void)FlushSqliteLocked();
+  }
   if (!cfg_.unix_socket_path.empty() && unix_fd_ < 0) {
     (void)EnsureUnixSocketConnectedLocked();
   }
@@ -826,7 +880,12 @@ bool TelemTap::EmitPoint(const TelemetryPoint& pt) {
   }
   if (!cfg_.sqlite_spool_path.empty()) {
     std::lock_guard<std::mutex> lk(sink_mu_);
-    (void)WriteToSqliteLocked(pt, json_line);
+    pending_sqlite_.push_back(PendingSqliteRecord{pt, json_line});
+    const auto now = std::chrono::steady_clock::now();
+    if (pending_sqlite_.size() >= 32U ||
+        (now - last_sqlite_flush_tp_) >= std::chrono::milliseconds(1000)) {
+      (void)FlushSqliteLocked();
+    }
   }
   return ok;
 }
@@ -893,40 +952,34 @@ bool TelemTap::WriteToSpoolLocked(const std::string& line_with_nl) {
   return false;
 }
 
-bool TelemTap::WriteToSqliteLocked(const TelemetryPoint& pt, const std::string& json_line) {
-  if (sqlite_db_ == nullptr) return false;
-  static constexpr const char* kInsertSql =
-      "INSERT INTO telem_spool(event_time_utc_ns,ingested_at_utc_ns,measurement,domain,"
-      "instance_id,json_line) VALUES(?,?,?,?,?,?);";
-  sqlite3_stmt* stmt = nullptr;
-  if (::sqlite3_prepare_v2(sqlite_db_, kInsertSql, -1, &stmt, nullptr) != SQLITE_OK) {
-    return false;
-  }
-  ::sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(pt.event_time_utc_ns));
-  ::sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(pt.ingested_at_utc_ns));
-  ::sqlite3_bind_text(stmt, 3, pt.measurement.c_str(), static_cast<int>(pt.measurement.size()),
+bool TelemTap::WriteSingleToSqliteLocked(const TelemetryPoint& pt,
+                                         const std::string& json_line) {
+  if (sqlite_db_ == nullptr || stmt_insert_spool_ == nullptr) return false;
+  ::sqlite3_reset(stmt_insert_spool_);
+  ::sqlite3_clear_bindings(stmt_insert_spool_);
+  ::sqlite3_bind_int64(stmt_insert_spool_, 1, static_cast<sqlite3_int64>(pt.event_time_utc_ns));
+  ::sqlite3_bind_int64(stmt_insert_spool_, 2, static_cast<sqlite3_int64>(pt.ingested_at_utc_ns));
+  ::sqlite3_bind_text(stmt_insert_spool_, 3, pt.measurement.c_str(),
+                      static_cast<int>(pt.measurement.size()), SQLITE_TRANSIENT);
+  ::sqlite3_bind_text(stmt_insert_spool_, 4, pt.domain.c_str(), static_cast<int>(pt.domain.size()),
                       SQLITE_TRANSIENT);
-  ::sqlite3_bind_text(stmt, 4, pt.domain.c_str(), static_cast<int>(pt.domain.size()),
+  ::sqlite3_bind_text(stmt_insert_spool_, 5, pt.instance_id.c_str(),
+                      static_cast<int>(pt.instance_id.size()), SQLITE_TRANSIENT);
+  ::sqlite3_bind_text(stmt_insert_spool_, 6, json_line.c_str(), static_cast<int>(json_line.size()),
                       SQLITE_TRANSIENT);
-  ::sqlite3_bind_text(stmt, 5, pt.instance_id.c_str(), static_cast<int>(pt.instance_id.size()),
-                      SQLITE_TRANSIENT);
-  ::sqlite3_bind_text(stmt, 6, json_line.c_str(), static_cast<int>(json_line.size()),
-                      SQLITE_TRANSIENT);
-  const bool inserted = (::sqlite3_step(stmt) == SQLITE_DONE);
-  ::sqlite3_finalize(stmt);
+  const bool inserted = (::sqlite3_step(stmt_insert_spool_) == SQLITE_DONE);
+  ::sqlite3_reset(stmt_insert_spool_);
   if (!inserted) return false;
 
   sqlite_rows_written_.fetch_add(1U, std::memory_order_relaxed);
   ++sqlite_row_count_;
 
-  // Update 1-minute (7 d retention) and 10-minute (90 d retention) numeric rollup tables.
   const std::int64_t ts_s = static_cast<std::int64_t>(pt.event_time_utc_ns / 1000000000ULL);
   if (ts_s > 0 && !pt.fields.empty()) {
     const std::int64_t bucket_1m = (ts_s / 60LL) * 60LL;
     const std::int64_t bucket_10m = (ts_s / 600LL) * 600LL;
-    auto upsert_rollup = [&](const char* sql, std::int64_t bucket_s) {
-      sqlite3_stmt* rstmt = nullptr;
-      if (::sqlite3_prepare_v2(sqlite_db_, sql, -1, &rstmt, nullptr) != SQLITE_OK) return;
+    auto upsert_rollup = [&](::sqlite3_stmt* rstmt, std::int64_t bucket_s) {
+      if (rstmt == nullptr) return;
       for (const auto& kv : pt.fields) {
         double num_val = 0.0;
         bool is_num = false;
@@ -941,6 +994,7 @@ bool TelemTap::WriteToSqliteLocked(const TelemetryPoint& pt, const std::string& 
         }
         if (!is_num) continue;
         ::sqlite3_reset(rstmt);
+        ::sqlite3_clear_bindings(rstmt);
         ::sqlite3_bind_int64(rstmt, 1, static_cast<sqlite3_int64>(bucket_s));
         ::sqlite3_bind_text(rstmt, 2, pt.measurement.c_str(),
                             static_cast<int>(pt.measurement.size()), SQLITE_TRANSIENT);
@@ -955,39 +1009,40 @@ bool TelemTap::WriteToSqliteLocked(const TelemetryPoint& pt, const std::string& 
         ::sqlite3_bind_double(rstmt, 8, num_val);
         (void)::sqlite3_step(rstmt);
       }
-      ::sqlite3_finalize(rstmt);
+      ::sqlite3_reset(rstmt);
     };
-    upsert_rollup(
-        "INSERT INTO telem_rollup_1m("
-        "bucket_utc_s,measurement,domain,instance_id,field_key,min_val,max_val,sum_val,"
-        "sample_count) VALUES(?,?,?,?,?,?,?,?,1) "
-        "ON CONFLICT(bucket_utc_s,measurement,domain,instance_id,field_key) DO UPDATE SET "
-        "min_val=MIN(telem_rollup_1m.min_val,excluded.min_val),"
-        "max_val=MAX(telem_rollup_1m.max_val,excluded.max_val),"
-        "sum_val=telem_rollup_1m.sum_val+excluded.sum_val,"
-        "sample_count=telem_rollup_1m.sample_count+1;",
-        bucket_1m);
-    upsert_rollup(
-        "INSERT INTO telem_rollup_10m("
-        "bucket_utc_s,measurement,domain,instance_id,field_key,min_val,max_val,sum_val,"
-        "sample_count) VALUES(?,?,?,?,?,?,?,?,1) "
-        "ON CONFLICT(bucket_utc_s,measurement,domain,instance_id,field_key) DO UPDATE SET "
-        "min_val=MIN(telem_rollup_10m.min_val,excluded.min_val),"
-        "max_val=MAX(telem_rollup_10m.max_val,excluded.max_val),"
-        "sum_val=telem_rollup_10m.sum_val+excluded.sum_val,"
-        "sample_count=telem_rollup_10m.sample_count+1;",
-        bucket_10m);
-    if ((sqlite_row_count_ % 256U) == 0U) {
-      char* perr = nullptr;
-      const std::string p1 = "DELETE FROM telem_rollup_1m WHERE bucket_utc_s < " +
-                             std::to_string(ts_s - 7LL * 86400LL) + ";";
-      const std::string p10 = "DELETE FROM telem_rollup_10m WHERE bucket_utc_s < " +
-                              std::to_string(ts_s - 90LL * 86400LL) + ";";
-      (void)::sqlite3_exec(sqlite_db_, p1.c_str(), nullptr, nullptr, &perr);
-      if (perr != nullptr) { ::sqlite3_free(perr); perr = nullptr; }
-      (void)::sqlite3_exec(sqlite_db_, p10.c_str(), nullptr, nullptr, &perr);
-      if (perr != nullptr) { ::sqlite3_free(perr); }
-    }
+    upsert_rollup(stmt_rollup_1m_, bucket_1m);
+    upsert_rollup(stmt_rollup_10m_, bucket_10m);
+  }
+  return true;
+}
+
+bool TelemTap::FlushSqliteLocked() {
+  if (sqlite_db_ == nullptr || pending_sqlite_.empty()) {
+    return true;
+  }
+  char* errmsg = nullptr;
+  if (::sqlite3_exec(sqlite_db_, "BEGIN IMMEDIATE;", nullptr, nullptr, &errmsg) != SQLITE_OK) {
+    if (errmsg != nullptr) ::sqlite3_free(errmsg);
+    return false;
+  }
+
+  std::int64_t latest_ts_s = 0;
+  for (const auto& rec : pending_sqlite_) {
+    (void)WriteSingleToSqliteLocked(rec.pt, rec.json_line);
+    const auto ts_s = static_cast<std::int64_t>(rec.pt.event_time_utc_ns / 1000000000ULL);
+    if (ts_s > latest_ts_s) latest_ts_s = ts_s;
+  }
+
+  if (latest_ts_s > 0 && (sqlite_row_count_ % 256U) < pending_sqlite_.size()) {
+    const std::string p1 = "DELETE FROM telem_rollup_1m WHERE bucket_utc_s < " +
+                           std::to_string(latest_ts_s - 7LL * 86400LL) + ";";
+    const std::string p10 = "DELETE FROM telem_rollup_10m WHERE bucket_utc_s < " +
+                            std::to_string(latest_ts_s - 90LL * 86400LL) + ";";
+    (void)::sqlite3_exec(sqlite_db_, p1.c_str(), nullptr, nullptr, &errmsg);
+    if (errmsg != nullptr) { ::sqlite3_free(errmsg); errmsg = nullptr; }
+    (void)::sqlite3_exec(sqlite_db_, p10.c_str(), nullptr, nullptr, &errmsg);
+    if (errmsg != nullptr) { ::sqlite3_free(errmsg); errmsg = nullptr; }
   }
 
   if (cfg_.max_sqlite_spool_rows > 0U && sqlite_row_count_ > cfg_.max_sqlite_spool_rows) {
@@ -995,7 +1050,6 @@ bool TelemTap::WriteToSqliteLocked(const TelemetryPoint& pt, const std::string& 
     const std::string del_sql =
         "DELETE FROM telem_spool WHERE id IN (SELECT id FROM telem_spool ORDER BY id ASC LIMIT " +
         std::to_string(excess) + ");";
-    char* errmsg = nullptr;
     if (::sqlite3_exec(sqlite_db_, del_sql.c_str(), nullptr, nullptr, &errmsg) == SQLITE_OK) {
       const int changed = ::sqlite3_changes(sqlite_db_);
       if (changed > 0) {
@@ -1008,8 +1062,18 @@ bool TelemTap::WriteToSqliteLocked(const TelemetryPoint& pt, const std::string& 
       }
     } else if (errmsg != nullptr) {
       ::sqlite3_free(errmsg);
+      errmsg = nullptr;
     }
   }
+
+  if (::sqlite3_exec(sqlite_db_, "COMMIT;", nullptr, nullptr, &errmsg) != SQLITE_OK) {
+    if (errmsg != nullptr) { ::sqlite3_free(errmsg); errmsg = nullptr; }
+    (void)::sqlite3_exec(sqlite_db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+    return false;
+  }
+
+  pending_sqlite_.clear();
+  last_sqlite_flush_tp_ = std::chrono::steady_clock::now();
   return true;
 }
 
@@ -1055,6 +1119,13 @@ bool TelemTap::WriteToUnixSocketLocked(const std::string& line_with_nl) {
 }
 
 TelemTapCounters TelemTap::SnapshotCounters() const noexcept {
+  try {
+    std::lock_guard<std::mutex> lk(sink_mu_);
+    if (sqlite_db_ != nullptr && !pending_sqlite_.empty()) {
+      (void)const_cast<TelemTap*>(this)->FlushSqliteLocked();
+    }
+  } catch (...) {
+  }
   TelemTapCounters c{};
   c.records_emitted = records_emitted_.load(std::memory_order_relaxed);
   c.records_dropped_backpressure = records_dropped_backpressure_.load(std::memory_order_relaxed);

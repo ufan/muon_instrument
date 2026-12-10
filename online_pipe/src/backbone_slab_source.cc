@@ -51,7 +51,9 @@ struct BackboneSlabSource::Impl {
 
   std::mutex mu;
   std::condition_variable cv;
+  std::condition_variable space_cv;
   std::deque<PendingSlab> slab_queue;
+  std::size_t current_queued_bytes{0};
   std::atomic<bool> eos_reached_flag{false};
   bool stop_requested{false};
   bool eos_reached{false};
@@ -67,6 +69,9 @@ struct BackboneSlabSource::Impl {
   std::atomic<std::uint64_t> fx3_frames_demuxed{0};
   std::atomic<std::uint64_t> status_frames_skipped{0};
   std::atomic<std::uint64_t> batches_emitted{0};
+  std::atomic<std::uint64_t> slabs_dropped_overflow{0};
+  std::atomic<std::uint64_t> bytes_dropped_overflow{0};
+  std::atomic<std::uint64_t> queued_slab_bytes_atomic{0};
 
   // Single-consumer framing state used exclusively by NextBatch / Close
   muon::edm::SlotId slot{muon::edm::kInvalidSlotId};
@@ -114,9 +119,31 @@ struct BackboneSlabSource::Impl {
     }
 
     {
-      std::lock_guard<std::mutex> lk(mu);
+      std::unique_lock<std::mutex> lk(mu);
       if (!open) {
         return;
+      }
+      if (cfg.max_queued_bytes > 0U && item.byte_len > 0U) {
+        if (cfg.drop_oldest_on_overflow) {
+          while (!slab_queue.empty() && current_queued_bytes + item.byte_len > cfg.max_queued_bytes) {
+            const auto& oldest = slab_queue.front();
+            if ((oldest.flags & kSlabFlagEndOfStream) != 0U) {
+              break;
+            }
+            current_queued_bytes -= oldest.byte_len;
+            slabs_dropped_overflow.fetch_add(1U, std::memory_order_relaxed);
+            bytes_dropped_overflow.fetch_add(oldest.byte_len, std::memory_order_relaxed);
+            slab_queue.pop_front();
+          }
+        } else {
+          space_cv.wait(lk, [&]() {
+            return !open || stop_requested || slab_queue.empty() ||
+                   current_queued_bytes + item.byte_len <= cfg.max_queued_bytes;
+          });
+          if (!open || stop_requested) {
+            return;
+          }
+        }
       }
       const std::uint64_t seq = view.seq();
       if (seq > 0U) {
@@ -125,6 +152,8 @@ struct BackboneSlabSource::Impl {
         }
         last_seq = seq;
       }
+      current_queued_bytes += item.byte_len;
+      queued_slab_bytes_atomic.store(current_queued_bytes, std::memory_order_relaxed);
       slab_queue.push_back(std::move(item));
       if (is_eos) {
         eos_reached = true;
@@ -173,11 +202,14 @@ bool BackboneSlabSource::Open(const muon::edm::BatchSchema& schema, std::string&
   {
     std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->slab_queue.clear();
+    impl_->current_queued_bytes = 0U;
+    impl_->queued_slab_bytes_atomic.store(0U, std::memory_order_relaxed);
     impl_->stop_requested = false;
     impl_->eos_reached = false;
     impl_->last_seq = 0U;
     impl_->open = true;
   }
+  impl_->space_cv.notify_all();
   impl_->demuxer.Reset();
   impl_->batch_queue.clear();
   impl_->current_batch = FramedBatch{};
@@ -247,10 +279,19 @@ bool BackboneSlabSource::NextBatch(muon::edm::BatchFrame& frame_out,
       if (!impl_->slab_queue.empty()) {
         slab = std::move(impl_->slab_queue.front());
         impl_->slab_queue.pop_front();
+        impl_->current_queued_bytes =
+            (impl_->current_queued_bytes >= slab.byte_len)
+                ? (impl_->current_queued_bytes - slab.byte_len)
+                : 0U;
+        impl_->queued_slab_bytes_atomic.store(impl_->current_queued_bytes,
+                                              std::memory_order_relaxed);
         has_slab = true;
       } else if (impl_->stop_requested) {
         finish_now = true;
       }
+    }
+    if (has_slab) {
+      impl_->space_cv.notify_one();
     }
 
     if (has_slab) {
@@ -319,6 +360,7 @@ void BackboneSlabSource::RequestStop() noexcept {
     impl_->stop_requested = true;
   }
   impl_->cv.notify_all();
+  impl_->space_cv.notify_all();
 }
 
 void BackboneSlabSource::Close() noexcept {
@@ -330,6 +372,8 @@ void BackboneSlabSource::Close() noexcept {
   std::lock_guard<std::mutex> lk(impl_->mu);
   impl_->open = false;
   impl_->slab_queue.clear();
+  impl_->current_queued_bytes = 0U;
+  impl_->queued_slab_bytes_atomic.store(0U, std::memory_order_relaxed);
 }
 
 std::uint64_t BackboneSlabSource::TotalBatchesRead() const noexcept {
@@ -346,6 +390,9 @@ SlabSourceStats BackboneSlabSource::Stats() const noexcept {
   s.fx3_frames_demuxed = impl_->fx3_frames_demuxed.load(std::memory_order_relaxed);
   s.status_frames_skipped = impl_->status_frames_skipped.load(std::memory_order_relaxed);
   s.batches_emitted = impl_->batches_emitted.load(std::memory_order_relaxed);
+  s.slabs_dropped_overflow = impl_->slabs_dropped_overflow.load(std::memory_order_relaxed);
+  s.bytes_dropped_overflow = impl_->bytes_dropped_overflow.load(std::memory_order_relaxed);
+  s.queued_slab_bytes = impl_->queued_slab_bytes_atomic.load(std::memory_order_relaxed);
   s.eos_reached = impl_->eos_reached_flag.load(std::memory_order_acquire);
   return s;
 }

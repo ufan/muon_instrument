@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <mutex>
@@ -74,6 +75,9 @@ struct BackboneTrackSink::Impl {
   std::atomic<std::uint64_t> frames_consumed{0};
   std::atomic<std::uint64_t> published_count{0};
   std::atomic<std::uint64_t> clean_tracks{0};
+  std::atomic<std::uint32_t> min_publish_interval_ms{0};
+  std::chrono::steady_clock::time_point last_pub_tp{
+      std::chrono::steady_clock::time_point::min()};
 
   Impl(muon::bb::StatePublisher* pub,
        std::string sid,
@@ -106,6 +110,10 @@ void BackboneTrackSink::SetRunId(std::string run_id) {
   if (run_id.empty()) return;
   std::lock_guard<std::mutex> lk(impl_->run_mu);
   impl_->run_id = std::move(run_id);
+}
+
+void BackboneTrackSink::SetPublishMinIntervalMs(std::uint32_t interval_ms) noexcept {
+  impl_->min_publish_interval_ms.store(interval_ms, std::memory_order_relaxed);
 }
 
 void BackboneTrackSink::SetCleanTrackCallback(std::function<void(std::uint64_t)> cb) {
@@ -192,12 +200,14 @@ bool BackboneTrackSink::Consume(const muon::edm::BatchFrame& frame, std::string&
       }
     }
   }
+  bool has_tracks_in_frame = false;
   if (impl_->clean_track_slot != muon::edm::kInvalidSlotId &&
       frame.SlotWritten(impl_->clean_track_slot)) {
     std::uint64_t clean = 0ULL;
     std::uint64_t six_p = 0ULL;
     if (!impl_->clean_slot_is_fused) {
       const auto& col = frame.ConstColumn<muon::edm::Track>(impl_->clean_track_slot);
+      has_tracks_in_frame = !col.rows().empty();
       for (const auto& tr : col.rows()) {
         if (std::hypot(tr.rmse_x_mm, tr.rmse_y_mm) <= kCleanTrackRmseMm) {
           ++clean;
@@ -208,6 +218,7 @@ bool BackboneTrackSink::Consume(const muon::edm::BatchFrame& frame, std::string&
       }
     } else {
       const auto& col = frame.ConstColumn<muon::edm::FusedEvent>(impl_->clean_track_slot);
+      has_tracks_in_frame = !col.rows().empty();
       for (const auto& fe : col.rows()) {
         if (fe.rmse_mm <= kCleanTrackRmseMm) {
           ++clean;
@@ -225,16 +236,36 @@ bool BackboneTrackSink::Consume(const muon::edm::BatchFrame& frame, std::string&
     }
   }
   if (impl_->state_pub != nullptr && impl_->state_pub->is_running() && impl_->schema != nullptr) {
+    const std::uint32_t min_ivl =
+        impl_->min_publish_interval_ms.load(std::memory_order_relaxed);
+    const auto now = std::chrono::steady_clock::now();
     std::string rid_copy;
+    bool should_publish = false;
     {
       std::lock_guard<std::mutex> lk(impl_->run_mu);
-      rid_copy = impl_->run_id;
+      if (min_ivl == 0U || impl_->last_pub_tp == std::chrono::steady_clock::time_point::min()) {
+        should_publish = true;
+      } else {
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - impl_->last_pub_tp).count();
+        const std::uint32_t track_gate_ms = std::min<std::uint32_t>(min_ivl, 100U);
+        if (elapsed_ms >= static_cast<long long>(min_ivl) ||
+            (has_tracks_in_frame && elapsed_ms >= static_cast<long long>(track_gate_ms))) {
+          should_publish = true;
+        }
+      }
+      if (should_publish) {
+        impl_->last_pub_tp = now;
+        rid_copy = impl_->run_id;
+      }
     }
-    muon::v1::PipelineTapSample msg;
-    PopulateTapSampleFromFrame(
-        frame, *impl_->schema, impl_->stage_id, rid_copy, idx, msg, 128U);
-    if (impl_->state_pub->publish_proto(kTopicPipelineTracks, msg)) {
-      impl_->published_count.fetch_add(1U, std::memory_order_relaxed);
+    if (should_publish) {
+      muon::v1::PipelineTapSample msg;
+      PopulateTapSampleFromFrame(
+          frame, *impl_->schema, impl_->stage_id, rid_copy, idx, msg, 32U);
+      if (impl_->state_pub->publish_proto(kTopicPipelineTracks, msg)) {
+        impl_->published_count.fetch_add(1U, std::memory_order_relaxed);
+      }
     }
   }
   return true;

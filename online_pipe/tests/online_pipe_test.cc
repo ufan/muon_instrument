@@ -551,6 +551,116 @@ bool TestTapReflectionNoClobberAndMultiOutput(const fs::path& tmp_dir) {
   return true;
 }
 
+bool TestSlabSourceBoundedOverflowDropOldest(const fs::path& tmp_dir, const fs::path& dat_path) {
+  muon::edm::RegisterBuiltinEdmColumns();
+  const std::vector<std::byte> raw_bytes = ReadFileBytes(dat_path);
+  if (raw_bytes.size() < 4096U) {
+    std::cerr << "fixture too small for overflow test\n";
+    return false;
+  }
+
+  const std::string ep = "ipc://" + (tmp_dir / "slab_overflow.ipc").string();
+  muon::bb::BackboneContext pub_ctx(1);
+  muon::bb::SlabStore store(64U, 16384U);
+  muon::bb::SlabPublisherOptions popts{};
+  popts.pattern = muon::bb::SlabTransportPattern::PubSub;
+  popts.sndhwm = 512;
+  muon::bb::SlabPublisher pub(pub_ctx, store, ep, popts);
+  pub.start();
+
+  muon::bb::BackboneContext sub_ctx(1);
+  muon::online::SlabSourceConfig scfg{};
+  scfg.endpoint = ep;
+  scfg.pattern = muon::bb::SlabTransportPattern::PubSub;
+  scfg.frames_per_batch = 64U;
+  scfg.stop_on_eos = true;
+  scfg.max_queued_bytes = 64U * 1024U;
+  scfg.drop_oldest_on_overflow = true;
+  muon::online::BackboneSlabSource src(sub_ctx, scfg);
+
+  std::string err;
+  muon::edm::BatchSchema schema;
+  if (!src.DeclareOutputColumns(schema, "primary", err) || !src.Open(schema, err)) {
+    std::cerr << "overflow test Open failed: " << err << "\n";
+    return false;
+  }
+
+  // Wait for PubSub subscriber handshake before flooding slabs
+  for (int i = 0; i < 200; ++i) {
+    auto s = store.acquire();
+    s.set_size(0U);
+    if (pub.publish(std::move(s), 1U, 0U, 0U, muon::online::kSlabFlagSync, 0x46583331U)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      if (src.Stats().sync_slabs_ignored > 0U) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+
+  // Publish > 512 KiB of 16 KiB slabs without draining NextBatch()
+  std::uint64_t seq = 1U;
+  const std::size_t chunk_sz = 16384U;
+  for (int round = 0; round < 36; ++round) {
+    auto slab = store.acquire();
+    while (!slab) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      slab = store.acquire();
+    }
+    std::memcpy(slab.data(), raw_bytes.data(), std::min(chunk_sz, raw_bytes.size()));
+    slab.set_size(std::min(chunk_sz, raw_bytes.size()));
+    (void)pub.publish(std::move(slab), 1U, seq, seq * 1000ULL,
+                      muon::online::kSlabFlagNone, 0x46583331U);
+    ++seq;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+
+  auto eos = store.acquire();
+  while (!eos) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    eos = store.acquire();
+  }
+  eos.set_size(0U);
+  (void)pub.publish(std::move(eos), 1U, seq, seq * 1000ULL,
+                    muon::online::kSlabFlagEndOfStream, 0x46583331U);
+
+  for (int i = 0; i < 200 && !src.Stats().eos_reached; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  const auto mid_stats = src.Stats();
+
+  std::size_t batches = 0U;
+  while (true) {
+    muon::edm::BatchFrame fr(schema);
+    std::uint64_t bid = 0, s_no = 0, key = 0;
+    bool eof = false;
+    if (!src.NextBatch(fr, bid, s_no, key, eof, err)) {
+      std::cerr << "overflow NextBatch failed: " << err << "\n";
+      return false;
+    }
+    if (eof) {
+      break;
+    }
+    ++batches;
+  }
+
+  src.Close();
+  pub.stop();
+  sub_ctx.shutdown();
+  pub_ctx.shutdown();
+
+  if (mid_stats.slabs_dropped_overflow == 0U ||
+      mid_stats.queued_slab_bytes > 64U * 1024U ||
+      !mid_stats.eos_reached) {
+    std::cerr << "Bounded overflow check failed: dropped=" << mid_stats.slabs_dropped_overflow
+              << " queued_bytes=" << mid_stats.queued_slab_bytes
+              << " eos=" << mid_stats.eos_reached
+              << " batches=" << batches << "\n";
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -565,6 +675,9 @@ int main() {
       fs::path("/tmp") / ("muon_online_pipe_test_" + std::to_string(static_cast<long>(::getpid()))));
 
   if (!TestSlabSourceFramingParity(tmp_dir.path, shentie_dat)) {
+    return EXIT_FAILURE;
+  }
+  if (!TestSlabSourceBoundedOverflowDropOldest(tmp_dir.path, shentie_dat)) {
     return EXIT_FAILURE;
   }
   if (!TestRunOnlinePipeAppEndToEnd(tmp_dir.path, shentie_dat)) {

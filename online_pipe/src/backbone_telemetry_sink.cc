@@ -44,6 +44,7 @@ struct BackboneTelemetrySink::Impl {
   std::size_t layer_count{3U};
   std::vector<std::uint64_t> layer_clusters_count{0ULL, 0ULL, 0ULL};
   std::shared_ptr<muon::qc::QcEngine> qc_engine{};
+  std::function<SlabSourceStats()> slab_stats_cb{};
   std::atomic<std::uint32_t> active_recordings{0};
 
   struct WindowSample {
@@ -247,10 +248,19 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
       impl_->six_plane_tracks_count.load(std::memory_order_relaxed);
   std::vector<std::uint64_t> l_clusters;
   std::shared_ptr<muon::qc::QcEngine> qc_eng;
+  std::function<SlabSourceStats()> slab_cb;
   {
     std::lock_guard<std::mutex> lk(impl_->mu);
     l_clusters = impl_->layer_clusters_count;
     qc_eng = impl_->qc_engine;
+    slab_cb = impl_->slab_stats_cb;
+  }
+  if (slab_cb && out.stages_size() > 0) {
+    const auto ss = slab_cb();
+    auto* cg0 = out.mutable_stages(0)->mutable_custom_gauges();
+    (*cg0)["slab_queue_bytes"] = static_cast<double>(ss.queued_slab_bytes);
+    (*cg0)["slabs_dropped_overflow"] = static_cast<double>(ss.slabs_dropped_overflow);
+    (*cg0)["bytes_dropped_overflow"] = static_cast<double>(ss.bytes_dropped_overflow);
   }
 
   double win_ev_hz = static_cast<double>(total_events) / elapsed_s;
@@ -453,6 +463,11 @@ void BackboneTelemetrySink::SetLayerCount(std::size_t n_layers) {
 void BackboneTelemetrySink::SetQcEngine(std::shared_ptr<muon::qc::QcEngine> qc_engine) {
   std::lock_guard<std::mutex> lk(impl_->mu);
   impl_->qc_engine = std::move(qc_engine);
+}
+
+void BackboneTelemetrySink::SetSlabStatsCallback(std::function<SlabSourceStats()> cb) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  impl_->slab_stats_cb = std::move(cb);
 }
 
 void BackboneTelemetrySink::AddLayerClusters(std::uint64_t l0,

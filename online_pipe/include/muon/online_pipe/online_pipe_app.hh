@@ -27,6 +27,7 @@ struct OnlinePipeConfig {
   std::string slab_endpoint{"ipc:///tmp/muon_daq_raw.ipc"};
   muon::bb::SlabTransportPattern pattern{muon::bb::SlabTransportPattern::PubSub};
   int rcvhwm{2048};
+  std::size_t max_slab_queue_mb{64U};
   bool stop_on_eos{false};
 
   std::string state_pub_endpoint{"ipc:///tmp/muon_pipe_state.ipc"};
@@ -36,6 +37,8 @@ struct OnlinePipeConfig {
   std::string daq_state_endpoint{};
 
   std::string tracks_out_path{};
+  std::vector<std::string> tracks_out_cols{};
+  bool transform_spacepoints{false};
   std::string metrics_out_path{};
   double tap_default_max_hz{30.0};
   double tap_max_mbps{0.0};
