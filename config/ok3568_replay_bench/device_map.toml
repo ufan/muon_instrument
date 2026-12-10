@@ -1,0 +1,108 @@
+# Phase 3 OK3568-C live replay bench device_map.toml (shentie-device-3 topology).
+# All 5 Gen-1 Modbus-TCP plant buses are served by muon_plant_replayd on jw-srv-dev (192.168.101.200).
+# Three shared buses route through local muon_mbusd multiplexers on ok3568-device-1 (127.0.0.1).
+
+schema_version = 1
+machine_id = "shentie-device-3"
+
+[buses.bus_pwr_rtu]
+uri = "tcp://192.168.101.200:15505"
+shared = true
+mux_listen_uri = "tcp://127.0.0.1:25505"
+command_delay_ms = 2
+timeout_ms = 500
+
+[buses.bus_box_tcp]
+uri = "tcp://192.168.101.200:15330"
+shared = true
+mux_listen_uri = "tcp://127.0.0.1:25330"
+command_delay_ms = 2
+timeout_ms = 500
+
+[buses.bus_mfc_rtu]
+uri = "tcp://192.168.101.200:15501"
+shared = false
+command_delay_ms = 2
+timeout_ms = 500
+
+[buses.bus_ext_tcp]
+uri = "tcp://192.168.101.200:15331"
+shared = true
+mux_listen_uri = "tcp://127.0.0.1:25331"
+command_delay_ms = 2
+timeout_ms = 500
+
+[buses.bus_usrio_rtu]
+uri = "tcp://192.168.101.200:15503"
+shared = false
+command_delay_ms = 2
+timeout_ms = 500
+
+[[devices]]
+component_id = "lv_pdu"
+domain_instance = "lv"
+bus_id = "bus_pwr_rtu"
+unit_id = 1
+driver_model = "gen1_lv_pdu"
+
+[[devices]]
+component_id = "hv_bias_4ch"
+domain_instance = "hv"
+bus_id = "bus_pwr_rtu"
+unit_id = 8
+driver_model = "gen1_hv_4ch"
+
+[[devices]]
+component_id = "box_th_sensor"
+domain_instance = "env/internal"
+bus_id = "bus_box_tcp"
+unit_id = 5
+driver_model = "gen1_env_float100"
+
+[[devices]]
+component_id = "box_inclinometer"
+domain_instance = "pose"
+bus_id = "bus_box_tcp"
+unit_id = 7
+driver_model = "gen1_pose_inclinometer"
+pose_axis_map = [0, 1, 2]
+pose_axis_sign = [1.0, 1.0, 1.0]
+pose_tilt_warn_deg = 0.5
+
+[[devices]]
+component_id = "box_vibration_sensor"
+domain_instance = "vibration/internal"
+bus_id = "bus_box_tcp"
+unit_id = 8
+driver_model = "gen1_vib_witsensor"
+velocity_scale = 0.01
+
+[[devices]]
+component_id = "gas_mfc"
+domain_instance = "gas"
+bus_id = "bus_mfc_rtu"
+unit_id = 4
+driver_model = "gen1_gas_mfc"
+
+[[devices]]
+component_id = "ext_th_sensor"
+domain_instance = "env/external"
+bus_id = "bus_ext_tcp"
+unit_id = 6
+driver_model = "gen1_env_float100"
+
+[[devices]]
+component_id = "ext_vibration_sensor"
+domain_instance = "vibration/external"
+bus_id = "bus_ext_tcp"
+unit_id = 9
+driver_model = "gen1_vib_witsensor"
+velocity_scale = 0.01
+
+[[devices]]
+component_id = "gas_usrio"
+domain_instance = "gas"
+bus_id = "bus_usrio_rtu"
+unit_id = 10
+driver_model = "gen1_gas_usrio"
+flow_out_gas_factor = 0.63

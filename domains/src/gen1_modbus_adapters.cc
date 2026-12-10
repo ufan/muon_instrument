@@ -469,6 +469,19 @@ void Gen1EnvModbusAdapter::SeedSimTh10sbRegisters(hal::SimModbusBus& bus,
   bus.SetHoldingRegisters(unit_id, 0U, {raw_t, raw_rh});
 }
 
+void Gen1EnvModbusAdapter::SeedSimFloat100Registers(hal::SimModbusBus& bus,
+                                                    std::uint8_t unit_id,
+                                                    double temperature_c,
+                                                    double humidity_rh) {
+  std::uint16_t t_hi = 0U;
+  std::uint16_t t_lo = 0U;
+  std::uint16_t rh_hi = 0U;
+  std::uint16_t rh_lo = 0U;
+  EncodeFloatAbcd(static_cast<float>(temperature_c), t_hi, t_lo);
+  EncodeFloatAbcd(static_cast<float>(humidity_rh), rh_hi, rh_lo);
+  bus.SetHoldingRegisters(unit_id, 100U, {t_hi, t_lo, rh_hi, rh_lo});
+}
+
 // ============================================================================
 // 5. Gen1VibrationModbusAdapter (uid=8/9, FC03 addr=0x34 count=19)
 // ============================================================================

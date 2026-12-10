@@ -103,6 +103,11 @@ class Gen1EnvModbusAdapter {
                                      double temperature_c,
                                      double humidity_rh);
 
+  static void SeedSimFloat100Registers(hal::SimModbusBus& bus,
+                                       std::uint8_t unit_id,
+                                       double temperature_c,
+                                       double humidity_rh);
+
  private:
   std::shared_ptr<hal::IModbusClient> client_;
   std::uint8_t unit_id_;

@@ -819,6 +819,18 @@ void TestFrDom007BackboneServerAndModbusE2e() {
     inproc_ctx.shutdown();
   }
 
+  // Verify Gen1EnvModbusAdapter::SeedSimFloat100Registers round-trips over Modbus-TCP.
+  {
+    muon::domains::Gen1EnvModbusAdapter::SeedSimFloat100Registers(*sim_bus, 6U, -4.25, 67.5);
+    muon::domains::Gen1EnvModbusAdapter env_float_ad(
+        std::shared_ptr<muon::hal::IModbusClient>(muon::hal::MakeModbusClient(mux_uri, 500)), 6U,
+        "gen1_env_float100");
+    muon::domains::EnvPlantInputs epin{};
+    assert(env_float_ad.PollInputs(epin, err));
+    assert(std::abs(epin.temperature_c - (-4.25)) < 1e-4);
+    assert(std::abs(epin.humidity_rh - 67.5) < 1e-4);
+  }
+
   // Verify Gen1VibrationModbusAdapter applies 0.01 mm/s velocity scaling.
   {
     muon::hal::VibrationSnapshot vs{};

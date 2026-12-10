@@ -535,6 +535,26 @@ target_link_libraries(muon_stationd PRIVATE
 )
 muon_apply_compile_options(muon_stationd PEDANTIC)
 
+add_executable(muon_plant_replayd
+  apps/muon_plant_replayd_main.cc
+)
+target_include_directories(muon_plant_replayd PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(muon_plant_replayd PRIVATE
+  muon_domains
+  muon_hal
+  muon_regime_core
+  Muon::Backbone
+  Muon::ContractsInstrument
+  Muon::ContractsRegime
+  Muon::ContractsDaq
+  Muon::ContractsCommon
+  Muon::Quill
+  CLI11::CLI11
+  nlohmann_json::nlohmann_json
+  Threads::Threads
+)
+muon_apply_compile_options(muon_plant_replayd PEDANTIC)
+
 add_executable(muonctl
   apps/muonctl_main.cc
 )
@@ -582,6 +602,7 @@ install(TARGETS
   muon_telem_tap
   muon_instrumentd
   muon_stationd
+  muon_plant_replayd
   muonctl
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
@@ -700,4 +721,25 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
   )
   muon_apply_compile_options(instrument_telem_tap_test PEDANTIC)
   add_test(NAME instrument.telem_tap_test COMMAND instrument_telem_tap_test)
+
+  add_executable(plant_replayd_test
+    tests/plant_replayd_test.cc
+  )
+  target_link_libraries(plant_replayd_test PRIVATE
+    muon_domains
+    muon_hal
+    Muon::Backbone
+    Muon::ContractsInstrument
+    Muon::ContractsRegime
+    Muon::ContractsDaq
+    Muon::ContractsCommon
+    nlohmann_json::nlohmann_json
+    Threads::Threads
+  )
+  muon_apply_compile_options(plant_replayd_test PEDANTIC)
+  target_compile_definitions(plant_replayd_test PRIVATE
+    MUON_PLANT_REPLAYD_BIN="$<TARGET_FILE:muon_plant_replayd>"
+  )
+  add_dependencies(plant_replayd_test muon_plant_replayd)
+  add_test(NAME instrument.plant_replayd_test COMMAND plant_replayd_test)
 endif()

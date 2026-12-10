@@ -1,0 +1,80 @@
+# Phase 3 OK3568-C live replay bench station_topology.toml (shentie-device-3).
+# Runs consolidated muon_stationd + local muon_online_pipe + remote muon_replay on jw-srv-dev (192.168.101.200).
+
+schema_version = 1
+machine_id = "shentie-device-3"
+site_origin_id = "shentie-line-1"
+
+[site]
+site_origin_id = "shentie-line-1"
+geometry_epoch_id = 1
+origin_lat_deg = 22.543096
+origin_lon_deg = 114.057865
+origin_height_m = -18.5
+ring_pitch_m = 1.50
+lever_arm_x_m = 0.0
+lever_arm_y_m = 0.0
+lever_arm_z_m = 0.45
+
+[safety]
+time_source = "live"
+poll_interval_ms = 500
+default_max_age_s = 10.0
+max_clock_skew_s = 5.0
+domain_connect_timeout_ms = 1000
+domain_read_timeout_ms = 2000
+
+[domains.daq]
+presence = "required"
+rpc_endpoint = "tcp://192.168.101.200:5562"
+state_endpoint = "tcp://192.168.101.200:5561"
+
+[domains.dqm]
+presence = "optional"
+rpc_endpoint = "ipc:///tmp/muon-v3-replay/ipc/pipe_rpc.ipc"
+state_endpoint = "ipc:///tmp/muon-v3-replay/ipc/pipe_state.ipc"
+
+[domains.regimed]
+presence = "optional"
+rpc_endpoint = "tcp://127.0.0.1:5570"
+state_endpoint = "tcp://127.0.0.1:5571"
+
+[domains.lv]
+presence = "optional"
+rpc_endpoint = "tcp://127.0.0.1:5570"
+state_endpoint = "tcp://127.0.0.1:5571"
+
+[domains.hv]
+presence = "required"
+rpc_endpoint = "tcp://127.0.0.1:5570"
+state_endpoint = "tcp://127.0.0.1:5571"
+
+[domains.gas]
+presence = "required"
+rpc_endpoint = "tcp://127.0.0.1:5570"
+state_endpoint = "tcp://127.0.0.1:5571"
+
+[domains."env/internal"]
+presence = "required"
+rpc_endpoint = "tcp://127.0.0.1:5570"
+state_endpoint = "tcp://127.0.0.1:5571"
+
+[domains."env/external"]
+presence = "optional"
+rpc_endpoint = "tcp://127.0.0.1:5570"
+state_endpoint = "tcp://127.0.0.1:5571"
+
+[domains."vibration/internal"]
+presence = "optional"
+rpc_endpoint = "tcp://127.0.0.1:5570"
+state_endpoint = "tcp://127.0.0.1:5571"
+
+[domains."vibration/external"]
+presence = "optional"
+rpc_endpoint = "tcp://127.0.0.1:5570"
+state_endpoint = "tcp://127.0.0.1:5571"
+
+[domains.pose]
+presence = "optional"
+rpc_endpoint = "tcp://127.0.0.1:5570"
+state_endpoint = "tcp://127.0.0.1:5571"
