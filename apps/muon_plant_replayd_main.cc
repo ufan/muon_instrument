@@ -346,6 +346,8 @@ struct ReplayEngineState {
   bool anchor_valid{false};
 
   std::optional<muon::hal::HistoricalStationFrame> active_frame;
+  std::uint64_t sensor_records_received{0ULL};
+  std::uint64_t tbm_records_received{0ULL};
   std::uint64_t sensor_frames_emitted{0ULL};
   std::uint64_t daq_frames_reported{0ULL};
   std::uint64_t tbm_events_emitted{0ULL};
@@ -572,6 +574,7 @@ void IngestJsonLine(const std::string& line, ReplayEngineState& st) {
     muon::regime::TbmReplayRecord rec;
     if (!ParseTbmJson(j, rec)) return;
     std::lock_guard<std::mutex> lk(st.mu);
+    ++st.tbm_records_received;
     st.stream_tbms.push_back(std::move(rec));
     return;
   }
@@ -584,6 +587,7 @@ void IngestJsonLine(const std::string& line, ReplayEngineState& st) {
     if (st.recorded_origin_utc_ns == 0ULL) {
       st.recorded_origin_utc_ns = f.event_time_utc_ns;
     }
+    ++st.sensor_records_received;
     st.stream_sensors.push_back(std::move(f));
   }
 }
@@ -678,6 +682,8 @@ int main(int argc, char** argv) {
   std::uint32_t tick_ms = 100U;
   std::size_t max_buffer_frames = 4096U;
   std::string ready_file;
+  std::string summary_file;
+  bool exit_on_eof = false;
   std::string log_file;
   std::string log_level = "INFO";
   bool quiet = false;
@@ -711,6 +717,8 @@ int main(int argc, char** argv) {
   app.add_option("--tick-ms", tick_ms, "Modbus/TBM replay tick period (ms)");
   app.add_option("--max-buffer-frames", max_buffer_frames, "Max buffered JSONL sensor frames in RAM");
   app.add_option("--ready-file", ready_file, "Optional JSON file written with bound ports on startup");
+  app.add_option("--summary-file", summary_file, "Optional JSON file written with drain/completeness metrics on exit");
+  app.add_flag("--exit-on-eof", exit_on_eof, "Exit cleanly once input stream reaches EOF and drains");
   app.add_option("--log-file", log_file, "Optional rotating log file path");
   app.add_option("--log-level", log_level, "Quill log level (INFO|WARN|ERROR|DEBUG)");
   app.add_flag("--quiet", quiet, "Suppress stderr status logs");
@@ -747,6 +755,7 @@ int main(int argc, char** argv) {
       return 1;
     }
     engine.offline_mode = true;
+    engine.sensor_records_received = engine.all_sensors.size();
     if (!engine.all_sensors.empty()) {
       engine.recorded_origin_utc_ns = engine.all_sensors.front().event_time_utc_ns;
       engine.current_recorded_utc_ns = engine.recorded_origin_utc_ns;
@@ -1206,7 +1215,60 @@ int main(int argc, char** argv) {
       if (!err.empty()) engine.last_error = err;
     }
 
+    if (exit_on_eof) {
+      std::lock_guard<std::mutex> lk(engine.mu);
+      if (engine.at_eof && engine.stream_sensors.empty() && engine.stream_tbms.empty()) {
+        break;
+      }
+    }
+
     std::this_thread::sleep_for(tick_dur);
+  }
+
+  // Final DAQ replay status snapshot before writing drain/completeness summary.
+  if (daq_rpc_cli) {
+    muon::v1::GetStatusRequest greq;
+    muon::bb::RpcCallOptions ropts{};
+    ropts.timeout = std::chrono::milliseconds(500);
+    const auto dr = daq_rpc_cli->call<muon::v1::GetStatusRequest, muon::v1::ReplayStatus>(
+        "replay", "GetReplayStatus", greq, ropts);
+    if (dr.status.ok) {
+      std::lock_guard<std::mutex> lk(engine.mu);
+      engine.daq_frames_reported = dr.reply.frames_published();
+    }
+  }
+  {
+    Json summary;
+    {
+      std::lock_guard<std::mutex> lk(engine.mu);
+      const auto proto = engine.ToStatusProtoLocked();
+      summary = {
+          {"state", proto.state()},
+          {"clock_policy", proto.clock_policy()},
+          {"speedup", proto.speedup()},
+          {"loop", proto.loop()},
+          {"stream_eof", engine.stream_eof},
+          {"at_eof", engine.at_eof},
+          {"progress_ratio", proto.progress_ratio()},
+          {"start_utc_ns", proto.start_utc_ns()},
+          {"end_utc_ns", proto.end_utc_ns()},
+          {"virtual_utc_ns", proto.virtual_utc_ns()},
+          {"sensor_records_received", engine.sensor_records_received},
+          {"sensor_frames_emitted", engine.sensor_frames_emitted},
+          {"tbm_records_received", engine.tbm_records_received},
+          {"tbm_events_emitted", engine.tbm_events_emitted},
+          {"daq_frames_reported", engine.daq_frames_reported},
+          {"last_error", engine.last_error},
+      };
+    }
+    LOG_INFO(logger, "PLANT_REPLAYD_SUMMARY {}", summary.dump());
+    if (!summary_file.empty()) {
+      const std::string tmp_path = summary_file + ".tmp";
+      std::ofstream sfs(tmp_path);
+      sfs << summary.dump(2) << "\n";
+      sfs.close();
+      std::filesystem::rename(tmp_path, summary_file);
+    }
   }
 
   (void)muon::backbone::SdNotifyStopping("stopping");

@@ -168,6 +168,7 @@ class InstrumentCoordinator {
   std::string alignment_recalib_reason_{};
   bool prev_pose_tilt_shifted_{false};
   bool prev_vib_shock_detected_{false};
+  bool prev_dqm_recalib_needed_{false};
 
   // Safety & TTL maintenance bypass state.
   bool maintenance_bypass_active_{false};

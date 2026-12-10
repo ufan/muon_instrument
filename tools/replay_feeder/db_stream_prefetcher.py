@@ -90,6 +90,12 @@ def parse_dt_to_utc_ns(val: Any, assume_bjt: bool) -> int | None:
     return None
 
 
+def natural_path_key(path: Path) -> tuple[Any, ...]:
+    """Natural numeric + lexicographic sort key (run-2.dat < run-10.dat)."""
+    parts = re.split(r"(\d+)", str(path))
+    return tuple((0, int(tok)) if tok.isdigit() else (1, tok) for tok in parts)
+
+
 def discover_archive_window(
     archive_root: Path, device_id: int, run_id: str, session: str | None
 ) -> tuple[int, int, Path]:
@@ -99,7 +105,7 @@ def discover_archive_window(
 
     pat = re.compile(r"^(\d{8})_(\d{4})$")
     sessions: list[tuple[int, Path]] = []
-    for child in sorted(run_dir.iterdir()):
+    for child in sorted(run_dir.iterdir(), key=natural_path_key):
         if not child.is_dir():
             continue
         m = pat.match(child.name)
@@ -119,7 +125,7 @@ def discover_archive_window(
             raise FileNotFoundError(f"Session '{session}' not found under {run_dir}")
         idx = next(i for i, (_, p) in enumerate(sessions) if p.name == session)
         start_ns, target_dir = sessions[idx]
-        dats = sorted(target_dir.glob("run-*.dat"))
+        dats = sorted(target_dir.glob("run-*.dat"), key=natural_path_key)
         max_mtime_ns = max(
             (int(d.stat().st_mtime * 1_000_000_000) for d in dats),
             default=start_ns + CHUNK_SECONDS * 1_000_000_000,
@@ -134,25 +140,23 @@ def discover_archive_window(
     if session == "all":
         start_ns = sessions[0][0]
         last_dir = sessions[-1][1]
-        dats = sorted(last_dir.glob("run-*.dat"))
+        dats = sorted(last_dir.glob("run-*.dat"), key=natural_path_key)
         end_ns = max(
             (int(d.stat().st_mtime * 1_000_000_000) for d in dats),
             default=sessions[-1][0] + CHUNK_SECONDS * 1_000_000_000,
         )
         return start_ns, max(end_ns, start_ns + 60_000_000_000), run_dir
 
-    # Default "auto": prefer session near large cosmic files with rich data (or largest run-0.dat)
+    # Default "auto": prefer session with largest total .dat capture bytes
     best_idx = 0
     best_size = -1
     for i, (_, p) in enumerate(sessions):
-        r0 = p / "run-0.dat"
-        if r0.is_file():
-            sz = r0.stat().st_size
-            if sz > best_size:
-                best_size = sz
-                best_idx = i
+        sz = sum(d.stat().st_size for d in p.glob("run-*.dat") if d.is_file())
+        if sz > best_size:
+            best_size = sz
+            best_idx = i
     start_ns, target_dir = sessions[best_idx]
-    dats = sorted(target_dir.glob("run-*.dat"))
+    dats = sorted(target_dir.glob("run-*.dat"), key=natural_path_key)
     end_ns = max(
         (int(d.stat().st_mtime * 1_000_000_000) for d in dats),
         default=start_ns + CHUNK_SECONDS * 1_000_000_000,
@@ -283,29 +287,37 @@ def mysql_row_to_sensor_msg(
     }
 
 
+def _col_is_datetime_type(data_type: str) -> bool:
+    dt_low = data_type.lower()
+    return any(k in dt_low for k in ("date", "time", "char", "text"))
+
+
 def discover_mysql_tables(
-    conn: pymysql.connections.Connection, device_id: int
-) -> tuple[str | None, str, bool, str | None, str | None]:
-    """Return (sensor_table, sensor_time_col, sensor_has_device_id, api_table, api_time_col)."""
+    conn: pymysql.connections.Connection,
+    device_id: int,
+    win_start_ns: int = 0,
+    win_end_ns: int = 0,
+) -> tuple[list[tuple[str, str, bool, bool]], str | None, str, bool, bool]:
+    """Return (sensor_tables[(tbl, tcol, has_did, is_dt)], api_table, api_tcol, api_has_did, api_is_dt)."""
     with conn.cursor() as cur:
         cur.execute(
             """
-            SELECT TABLE_NAME, COLUMN_NAME
+            SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE
             FROM INFORMATION_SCHEMA.COLUMNS
             WHERE TABLE_SCHEMA = DATABASE()
             """
         )
-        cols_by_table: dict[str, set[str]] = {}
+        cols_by_table: dict[str, dict[str, str]] = {}
         for r in cur.fetchall():
             tbl = str(r.get("TABLE_NAME") or r.get("table_name") or "")
             col = str(r.get("COLUMN_NAME") or r.get("column_name") or "").lower()
+            dtype = str(r.get("DATA_TYPE") or r.get("data_type") or "").lower()
             if tbl and col:
-                cols_by_table.setdefault(tbl, set()).add(col)
+                cols_by_table.setdefault(tbl, {})[col] = dtype
 
     dev_pat = re.compile(rf"^device_{device_id}(?:_|$)")
-    sensor_table = None
-    sensor_time_col = "time"
-    sensor_has_did = False
+    other_dev_pat = re.compile(r"^device_\d+(?:_|$)")
+    sensor_candidates: list[tuple[str, str, bool, bool]] = []
     candidates = sorted(
         cols_by_table.keys(),
         key=lambda t: (
@@ -317,30 +329,60 @@ def discover_mysql_tables(
     for tbl in candidates:
         if "detector_api" in tbl or "rate_cache" in tbl:
             continue
+        if other_dev_pat.match(tbl) and not dev_pat.match(tbl):
+            continue
         cols = cols_by_table[tbl]
         has_sensor_cols = any(
             c in cols for c in ("box_tempture", "hv_1_voltage", "hv_1_v_measure", "vibrate_vx")
         )
         tcol = next((c for c in ("timestamp", "time", "created_at") if c in cols), None)
         if has_sensor_cols and tcol:
-            sensor_table = tbl
-            sensor_time_col = tcol
             # Per-device tables (e.g. device_3_26_03_03) sometimes carry legacy device_id values;
             # only filter WHERE device_id = %s on shared multi-device tables.
-            sensor_has_did = (not dev_pat.match(tbl)) and ("device_id" in cols)
-            break
+            has_did = (not dev_pat.match(tbl)) and ("device_id" in cols)
+            is_dt = _col_is_datetime_type(cols[tcol])
+            sensor_candidates.append((tbl, tcol, has_did, is_dt))
+
+    # When multiple per-device tables exist across months (device_1..device_5), keep tables
+    # whose timestamp span overlaps [win_start_ns, win_end_ns).
+    selected_sensors: list[tuple[str, str, bool, bool]] = []
+    if len(sensor_candidates) > 1 and win_start_ns > 0 and win_end_ns > win_start_ns:
+        with conn.cursor() as cur:
+            for entry in sensor_candidates:
+                tbl, tcol, has_did, is_dt = entry
+                try:
+                    q = f"SELECT MIN(`{tcol}`) AS mn, MAX(`{tcol}`) AS mx FROM `{tbl}`"
+                    params: list[Any] = []
+                    if has_did:
+                        q += " WHERE `device_id` = %s"
+                        params.append(device_id)
+                    cur.execute(q, params)
+                    row = cur.fetchone() or {}
+                    mn_ns = parse_dt_to_utc_ns(row.get("mn"), assume_bjt=is_dt)
+                    mx_ns = parse_dt_to_utc_ns(row.get("mx"), assume_bjt=is_dt)
+                    if mn_ns is not None and mx_ns is not None:
+                        if mx_ns >= win_start_ns and mn_ns <= win_end_ns:
+                            selected_sensors.append(entry)
+                except Exception:
+                    continue
+    if not selected_sensors and sensor_candidates:
+        selected_sensors = [sensor_candidates[0]]
 
     api_table = None
     api_time_col = "timestamp"
+    api_has_did = False
+    api_is_dt = False
     for tbl in (f"device_{device_id}_detector_api", "detector_api"):
         if tbl in cols_by_table:
             cols = cols_by_table[tbl]
             if "shield_raw" in cols or "state" in cols:
                 api_table = tbl
                 api_time_col = next((c for c in ("timestamp", "time", "created_at") if c in cols), "timestamp")
+                api_has_did = (not dev_pat.match(tbl)) and ("device_id" in cols)
+                api_is_dt = _col_is_datetime_type(cols.get(api_time_col, "bigint"))
                 break
 
-    return sensor_table, sensor_time_col, sensor_has_did, api_table, api_time_col
+    return selected_sensors, api_table, api_time_col, api_has_did, api_is_dt
 
 
 def connect_mysql(env: dict[str, str], db_override: str | None) -> pymysql.connections.Connection:
@@ -390,7 +432,7 @@ def connect_mongo(env: dict[str, str]) -> pymongo.MongoClient | None:
 def fetch_chunk(
     mysql_conn: pymysql.connections.Connection | None,
     mongo_client: pymongo.MongoClient | None,
-    sensor_meta: tuple[str | None, str, bool, str | None, str | None],
+    sensor_meta: tuple[list[tuple[str, str, bool, bool]], str | None, str, bool, bool],
     device_id: int,
     chunk_start_ns: int,
     chunk_end_ns: int,
@@ -404,36 +446,37 @@ def fetch_chunk(
     start_sec = chunk_start_ns // 1_000_000_000
     end_sec = chunk_end_ns // 1_000_000_000
 
-    sensor_table, sensor_tcol, sensor_has_did, api_table, api_tcol = sensor_meta
+    sensor_tables, api_table, api_tcol, api_has_did, api_is_dt = sensor_meta
 
-    if mysql_conn is not None and sensor_table:
-        sql = f"SELECT * FROM `{sensor_table}` WHERE `{sensor_tcol}` >= %s AND `{sensor_tcol}` < %s"
-        params: list[Any] = [start_bjt_str, end_bjt_str]
-        if sensor_has_did:
-            sql += " AND `device_id` = %s"
-            params.append(device_id)
-        sql += f" ORDER BY `{sensor_tcol}` ASC"
-        with mysql_conn.cursor() as cur:
-            cur.execute(sql, params)
-            for row in cur.fetchall():
-                msg = mysql_row_to_sensor_msg(row, sensor_tcol, velocity_scale)
-                if msg is not None:
-                    records.append((int(msg["event_time_utc_ns"]), msg))
+    if mysql_conn is not None and sensor_tables:
+        for sensor_table, sensor_tcol, sensor_has_did, sensor_is_dt in sensor_tables:
+            sql = f"SELECT * FROM `{sensor_table}` WHERE `{sensor_tcol}` >= %s AND `{sensor_tcol}` < %s"
+            params: list[Any] = [start_bjt_str, end_bjt_str] if sensor_is_dt else [start_sec, end_sec]
+            if sensor_has_did:
+                sql += " AND `device_id` = %s"
+                params.append(device_id)
+            sql += f" ORDER BY `{sensor_tcol}` ASC"
+            with mysql_conn.cursor() as cur:
+                cur.execute(sql, params)
+                for row in cur.fetchall():
+                    msg = mysql_row_to_sensor_msg(row, sensor_tcol, velocity_scale)
+                    if msg is not None:
+                        records.append((int(msg["event_time_utc_ns"]), msg))
 
     if mysql_conn is not None and api_table:
         sql = f"SELECT * FROM `{api_table}` WHERE `{api_tcol}` >= %s AND `{api_tcol}` < %s"
-        params = [start_sec, end_sec]
+        params = [start_bjt_str, end_bjt_str] if api_is_dt else [start_sec, end_sec]
+        if api_has_did:
+            sql += " AND `device_id` = %s"
+            params.append(device_id)
+        sql += f" ORDER BY `{api_tcol}` ASC"
         with mysql_conn.cursor() as cur:
-            cur.execute(f"SHOW COLUMNS FROM `{api_table}`")
-            acols = {str(r["Field"]).lower() for r in cur.fetchall()}
-            if "device_id" in acols:
-                sql += " AND `device_id` = %s"
-                params.append(device_id)
-            sql += f" ORDER BY `{api_tcol}` ASC"
             cur.execute(sql, params)
             for row in cur.fetchall():
                 raw_ts = row.get(api_tcol)
-                ts_ns = parse_dt_to_utc_ns(raw_ts, assume_bjt=isinstance(raw_ts, (dt.datetime, str)))
+                ts_ns = parse_dt_to_utc_ns(
+                    raw_ts, assume_bjt=api_is_dt and isinstance(raw_ts, (dt.datetime, str))
+                )
                 if ts_ns is None:
                     continue
                 payload = {
@@ -453,12 +496,11 @@ def fetch_chunk(
                 )
 
     if mongo_client is not None:
-        start_utc_str = start_utc.strftime("%Y-%m-%d %H:%M:%S")
-        end_utc_str = end_utc.strftime("%Y-%m-%d %H:%M:%S")
         try:
             col = mongo_client["analysis_tmp"]["shield_ring"]
-            q = {"device_id": device_id}
+            q = {"device_id": {"$in": [device_id, str(device_id), f"device_{device_id}"]}}
             for doc in col.find(q):
+                # MongoDB timestamps are stored in UTC (assume_bjt=False).
                 start_ring_ns = parse_dt_to_utc_ns(doc.get("start_timestamp"), assume_bjt=False)
                 if start_ring_ns is None:
                     continue
@@ -592,10 +634,11 @@ def main() -> int:
     )
 
     mysql_conn = connect_mysql(env, args.mysql_db)
-    sensor_meta = discover_mysql_tables(mysql_conn, args.device_id)
+    sensor_meta = discover_mysql_tables(mysql_conn, args.device_id, win_start_ns, win_end_ns)
     mongo_client = connect_mongo(env)
+    sensor_tbl_desc = ",".join(f"{t}({c})" for t, c, _, _ in sensor_meta[0]) or "none"
     print(
-        f"[prefetcher] MySQL table={sensor_meta[0]} ({sensor_meta[1]}) api={sensor_meta[3]} "
+        f"[prefetcher] MySQL tables=[{sensor_tbl_desc}] api={sensor_meta[1]} "
         f"mongo={'enabled' if mongo_client is not None else 'disabled'}",
         file=sys.stderr,
         flush=True,
@@ -613,6 +656,10 @@ def main() -> int:
 
     chunk_ns = max(60, int(args.chunk_seconds)) * 1_000_000_000
     max_ahead_ns = max(chunk_ns * 2, MAX_AHEAD_SECONDS * 1_000_000_000)
+    sensor_records_sent = 0
+    tbm_records_sent = 0
+    chunks_fetched = 0
+    eof_sent = False
 
     try:
         send_json_line(
@@ -631,9 +678,39 @@ def main() -> int:
                     target = int(cmd.get("utc_ns", win_start_ns))
                     cursor_ns = max(win_start_ns, min(target, win_end_ns))
                     consumed_ns = cursor_ns
+                    eof_sent = False
 
             if cursor_ns >= win_end_ns:
-                send_json_line(sock, {"type": "eof"})
+                if not eof_sent:
+                    send_json_line(
+                        sock,
+                        {
+                            "type": "eof",
+                            "sensor_records_sent": sensor_records_sent,
+                            "tbm_records_sent": tbm_records_sent,
+                            "chunks_fetched": chunks_fetched,
+                        },
+                    )
+                    eof_sent = True
+                    print(
+                        "PREFETCHER_SUMMARY "
+                        + json.dumps(
+                            {
+                                "device_id": args.device_id,
+                                "run_id": args.run_id,
+                                "session": session_dir.name,
+                                "start_utc_ns": win_start_ns,
+                                "end_utc_ns": win_end_ns,
+                                "chunks_fetched": chunks_fetched,
+                                "sensor_records_sent": sensor_records_sent,
+                                "tbm_records_sent": tbm_records_sent,
+                                "eof": True,
+                            },
+                            separators=(",", ":"),
+                        ),
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 time.sleep(0.5)
                 continue
 
@@ -651,6 +728,7 @@ def main() -> int:
                 c_end,
                 args.velocity_scale,
             )
+            chunks_fetched += 1
             print(
                 f"[prefetcher] fetched chunk [{cursor_ns}, {c_end}) records={len(rows)}",
                 file=sys.stderr,
@@ -659,6 +737,10 @@ def main() -> int:
             seeked = False
             for _, obj in rows:
                 send_json_line(sock, obj)
+                if obj.get("type") == "tbm":
+                    tbm_records_sent += 1
+                else:
+                    sensor_records_sent += 1
                 for cmd in poll_control_cmds(sock, rx_buf):
                     if cmd.get("cmd") == "ack":
                         consumed_ns = max(consumed_ns, int(cmd.get("recorded_utc_ns", consumed_ns)))
@@ -666,6 +748,7 @@ def main() -> int:
                         target = int(cmd.get("utc_ns", win_start_ns))
                         cursor_ns = max(win_start_ns, min(target, win_end_ns))
                         consumed_ns = cursor_ns
+                        eof_sent = False
                         seeked = True
                         break
                 if seeked:

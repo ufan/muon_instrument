@@ -117,6 +117,7 @@ struct DqmStatusDto {
   double trigger_rate_1s_hz{0.0};
   double trigger_rate_10s_hz{0.0};
   std::uint64_t coherent_burst_count{0};
+  std::string live_qc_usability_status{};
   std::vector<DqmHotStripDto> hot_strips{};
 };
 

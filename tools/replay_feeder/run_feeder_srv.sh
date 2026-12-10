@@ -23,6 +23,9 @@ WAIT_SUBS=1
 START_TIME=""
 END_TIME=""
 DURATION_S=0
+LOOP_MODE=0
+EXIT_ON_EOF=0
+SUMMARY_FILE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -40,6 +43,10 @@ while [[ $# -gt 0 ]]; do
     --start) START_TIME="$2"; shift 2 ;;
     --end) END_TIME="$2"; shift 2 ;;
     --duration) DURATION_S="$2"; shift 2 ;;
+    --loop) LOOP_MODE=1; shift ;;
+    --no-loop) LOOP_MODE=0; shift ;;
+    --exit-on-eof) EXIT_ON_EOF=1; shift ;;
+    --summary-file) SUMMARY_FILE="$2"; shift 2 ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -57,12 +64,24 @@ fi
 if [[ -z "${DAT_PATH}" ]]; then
   RUN_DIR="${ARCHIVE_ROOT}/device_${DEVICE_ID}/run/${RUN_ID}"
   if [[ "${SESSION}" == "auto" ]]; then
-    # Pick run-0.dat of the largest-capture session so muon_replay binds immediately
-    DAT_PATH="$(find "${RUN_DIR}" -maxdepth 2 -name "run-0.dat" -printf "%s %p\n" | sort -rn | head -n1 | awk '{print $2}')"
+    # Pick the session directory with the largest total .dat capture bytes so
+    # muon_replay naturally sorts and streams all run-0.dat..run-N.dat chronologically.
+    DAT_PATH="$(python3 - "${RUN_DIR}" <<'PY'
+import pathlib, re, sys
+run_dir = pathlib.Path(sys.argv[1])
+best_dir = ""
+best_sz = -1
+for child in sorted(run_dir.iterdir()):
+    if child.is_dir() and re.match(r"^\d{8}_\d{4}$", child.name):
+        sz = sum(f.stat().st_size for f in child.glob("run-*.dat") if f.is_file())
+        if sz > best_sz:
+            best_sz = sz
+            best_dir = str(child)
+print(best_dir)
+PY
+)"
   elif [[ "${SESSION}" == "all" ]]; then
     DAT_PATH="${RUN_DIR}"
-  elif [[ -f "${RUN_DIR}/${SESSION}/run-0.dat" ]]; then
-    DAT_PATH="${RUN_DIR}/${SESSION}/run-0.dat"
   else
     DAT_PATH="${RUN_DIR}/${SESSION}"
   fi
@@ -73,9 +92,13 @@ if [[ -z "${DAT_PATH}" || ! -e "${DAT_PATH}" ]]; then
   exit 1
 fi
 
+mkdir -p "${DIR}/logs"
 SOCK="/tmp/muon_plant_stream_${USER}.sock"
 READY_FILE="/tmp/muon_plant_replayd_ready_${USER}.json"
-rm -f "${SOCK}" "${READY_FILE}"
+if [[ -z "${SUMMARY_FILE}" ]]; then
+  SUMMARY_FILE="${DIR}/logs/plant_replayd_summary.json"
+fi
+rm -f "${SOCK}" "${READY_FILE}" "${SUMMARY_FILE}"
 
 PIDS=()
 cleanup() {
@@ -84,6 +107,10 @@ cleanup() {
   done
   wait 2>/dev/null || true
   rm -f "${SOCK}" "${READY_FILE}"
+  if [[ -f "${SUMMARY_FILE}" ]]; then
+    echo ">>> Drain/completeness summary (${SUMMARY_FILE}):"
+    cat "${SUMMARY_FILE}"
+  fi
 }
 trap cleanup EXIT INT TERM
 
@@ -92,36 +119,51 @@ if [[ "${CLOCK}" == "rebased" ]]; then
   DAQ_CLOCK="host"
 fi
 
-echo ">>> Starting muon_replay on :5560/:5561/:5562 (input=${DAT_PATH}, clock=${DAQ_CLOCK})"
-"${DIR}/bin/muon_replay" \
-  --input "${DAT_PATH}" \
-  --slab-endpoint tcp://0.0.0.0:5560 \
-  --state-endpoint tcp://0.0.0.0:5561 \
-  --rpc-endpoint tcp://0.0.0.0:5562 \
-  --pattern pubsub \
-  --pacing scaled \
-  --speedup "${SPEEDUP}" \
-  --clock "${DAQ_CLOCK}" \
-  --wait-subscribers "${WAIT_SUBS}" \
-  --loop \
+REPLAY_ARGS=(
+  --input "${DAT_PATH}"
+  --slab-endpoint tcp://0.0.0.0:5560
+  --state-endpoint tcp://0.0.0.0:5561
+  --rpc-endpoint tcp://0.0.0.0:5562
+  --pattern pubsub
+  --pacing scaled
+  --speedup "${SPEEDUP}"
+  --clock "${DAQ_CLOCK}"
+  --wait-subscribers "${WAIT_SUBS}"
+)
+if [[ "${LOOP_MODE}" -eq 1 ]]; then
+  REPLAY_ARGS+=(--loop)
+fi
+
+echo ">>> Starting muon_replay on :5560/:5561/:5562 (input=${DAT_PATH}, clock=${DAQ_CLOCK}, loop=${LOOP_MODE})"
+"${DIR}/bin/muon_replay" "${REPLAY_ARGS[@]}" \
   > "${DIR}/logs/muon_replay.log" 2>&1 &
 PIDS+=($!)
 
+PLANT_ARGS=(
+  --listen-host 0.0.0.0
+  --port-pwr 15505
+  --port-box 15330
+  --port-mfc 15501
+  --port-ext 15331
+  --port-usrio 15503
+  --rpc-endpoint tcp://0.0.0.0:5563
+  --daq-replay-rpc tcp://127.0.0.1:5562
+  --regime-rpc "tcp://${BOARD_IP}:${REGIME_PORT}"
+  --stream-socket "${SOCK}"
+  --clock "${CLOCK}"
+  --speedup "${SPEEDUP}"
+  --ready-file "${READY_FILE}"
+  --summary-file "${SUMMARY_FILE}"
+)
+if [[ "${LOOP_MODE}" -eq 1 ]]; then
+  PLANT_ARGS+=(--loop)
+fi
+if [[ "${EXIT_ON_EOF}" -eq 1 ]]; then
+  PLANT_ARGS+=(--exit-on-eof)
+fi
+
 echo ">>> Starting muon_plant_replayd on :15501..15505 + :5563"
-"${DIR}/bin/muon_plant_replayd" \
-  --listen-host 0.0.0.0 \
-  --port-pwr 15505 \
-  --port-box 15330 \
-  --port-mfc 15501 \
-  --port-ext 15331 \
-  --port-usrio 15503 \
-  --rpc-endpoint tcp://0.0.0.0:5563 \
-  --daq-replay-rpc tcp://127.0.0.1:5562 \
-  --regime-rpc "tcp://${BOARD_IP}:${REGIME_PORT}" \
-  --stream-socket "${SOCK}" \
-  --clock "${CLOCK}" \
-  --speedup "${SPEEDUP}" \
-  --ready-file "${READY_FILE}" \
+"${DIR}/bin/muon_plant_replayd" "${PLANT_ARGS[@]}" \
   > "${DIR}/logs/muon_plant_replayd.log" 2>&1 &
 PIDS+=($!)
 

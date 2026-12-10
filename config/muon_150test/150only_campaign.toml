@@ -1,0 +1,53 @@
+# Campaign configuration for jw-muon-150test 3-layer 0.4x384 telescope (150only).
+# Hardware: 3 ADMs x 6 chips/ADM (384x384 strips, 0.4 mm pitch, z = [-70, 0, +70] mm).
+# Firmware: lab_absolute (negative-going ADC < floor(ped - k_sigma * sigma), mask = 0x000000).
+
+schema_version = 1
+campaign_name = "muon-150test-150only"
+deployment_profile = "lab_bench"
+firmware_convention = "lab_absolute"
+hardware_threshold_policy = "frozen"
+rethreshold_policy = "frozen"
+hot_strip_policy = "bounded_mask_overlay"
+motion_policy = "record_with_pose_iov"
+alignment_policy = "stage_for_approval"
+
+[trigger]
+fired_strips = 7
+trigger_layers = 3
+
+[thresholds]
+preset = "lab_3sigma"
+k_sigma = 3.0
+min_delta_adc = 128
+max_delta_adc = 8192
+field_relative_mask_wire = 16384
+lab_absolute_mask_wire = 0
+
+[baseline_schedule]
+startup_baseline = true
+interval_seconds = 3600
+duration_seconds = 10
+min_frames_per_adm = 500
+cooldown_seconds = 300
+max_deferral_seconds = 1800
+max_deadtime_fraction = 0.05
+
+[health_budgets]
+plane_warn_masked_frac = 0.05
+plane_max_masked_frac = 0.15
+chi2_ndf_max = 5.0
+sigma_inflation_max_ratio = 2.0
+
+[rate_bands]
+abs_min_hz = 0.05
+abs_max_hz = 250.0
+canary_duration_seconds = 15
+relative_warn_ratio = 2.5
+runaway_hz = 500.0
+runaway_hold_seconds = 5
+
+[control_lease]
+manual_auto_revert_enabled = false
+manual_auto_revert_seconds = 0
+lease_ttl_seconds = 120

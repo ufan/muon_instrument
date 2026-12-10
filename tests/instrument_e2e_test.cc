@@ -68,6 +68,7 @@ struct FakeEnvState {
 
   AcousticRegime dqm_regime{AcousticRegime::kQuiet};
   double dqm_rate_1s_hz{65.0};
+  std::string dqm_usability_status{};
   std::vector<DqmHotStripDto> dqm_hot_strips{};
 
   std::uint64_t calib_seq{0};
@@ -217,6 +218,7 @@ class FakeDqmClient final : public IDqmServiceClient {
     d.valid_frames = st_->valid_frames;
     d.trigger_rate_1s_hz = st_->dqm_rate_1s_hz;
     d.trigger_rate_10s_hz = st_->dqm_rate_1s_hz;
+    d.live_qc_usability_status = st_->dqm_usability_status;
     d.hot_strips = st_->dqm_hot_strips;
     return d;
   }
@@ -1467,8 +1469,119 @@ void RunBackboneInstrumentServerTest() {
   std::cout << "  [PASS] BackboneInstrumentServer RPC & StateBus LVC\n";
 }
 
+void RunMuon150TestConfigAndQcRecalibAuditTest() {
+  // 1. Validate promoted instrument/config/muon_150test configs (station_topology + 150only + fullsys).
+  const std::filesystem::path cfg_dir =
+      std::filesystem::path(MUON_INSTRUMENT_SOURCE_DIR) / "config" / "muon_150test";
+  std::string err;
+  StationTopology topo{};
+  EXPECT_TRUE(LoadStationTopologyFromTomlFile((cfg_dir / "station_topology.toml").string(), topo, err));
+  EXPECT_TRUE(topo.machine_id == "jw-muon-150test");
+  EXPECT_TRUE(topo.daq.presence == DomainPresence::kRequired);
+  EXPECT_TRUE(topo.hv.presence == DomainPresence::kOptional);
+  EXPECT_TRUE(topo.gas.presence == DomainPresence::kOptional);
+  EXPECT_TRUE(topo.env_internal.presence == DomainPresence::kOptional);
+
+  CampaignConfig c150{};
+  EXPECT_TRUE(LoadCampaignConfigAuto((cfg_dir / "150only_campaign.toml").string(), c150, err));
+  EXPECT_TRUE(ValidateCampaignConfig(c150, err));
+  EXPECT_TRUE(c150.firmware_convention == FirmwareConvention::kLabAbsolute);
+  EXPECT_TRUE(c150.thresholds.lab_absolute_mask_wire == 0U);
+
+  CampaignConfig cfull{};
+  EXPECT_TRUE(LoadCampaignConfigAuto((cfg_dir / "fullsys_campaign.toml").string(), cfull, err));
+  EXPECT_TRUE(ValidateCampaignConfig(cfull, err));
+  EXPECT_TRUE(cfull.firmware_convention == FirmwareConvention::kLabAbsolute);
+  EXPECT_TRUE(cfull.trigger.trigger_layers == 3U);
+
+  // 2. Standalone optional slow-control domains absent -> 0 hazards (degraded only, never tripped).
+  {
+    StationSnapshot snap{};
+    snap.hv.configured = true;
+    snap.hv.required = false;
+    snap.hv.fresh = false;
+    snap.hv.stale_reason = "unreachable";
+    snap.gas.configured = true;
+    snap.gas.required = false;
+    snap.gas.fresh = false;
+    snap.env_internal.configured = true;
+    snap.env_internal.required = false;
+    snap.env_internal.fresh = false;
+    const auto a = SafetySupervisorService::AssessHazards(snap);
+    EXPECT_TRUE(a.hazards.empty());
+    EXPECT_TRUE(!SafetySupervisorService::SelectEffectiveHazard(a, false, {}).has_value());
+  }
+
+  // 3. Non-bypassable HV trip & condensation/high-RH hazards ALWAYS preempt.
+  {
+    StationSnapshot snap{};
+    snap.hv.configured = true;
+    snap.hv.required = true;
+    snap.hv.fresh = true;
+    HvChannelDto ch{};
+    ch.channel_id = "mesh_1";
+    ch.tripped = true;
+    ch.state = "tripped";
+    snap.hv.value.channels.push_back(ch);
+    const auto a = SafetySupervisorService::AssessHazards(snap);
+    const auto eff = SafetySupervisorService::SelectEffectiveHazard(a, true, {"staleness"});
+    EXPECT_TRUE(eff.has_value() && eff->key == "hv_channel_tripped" && !eff->bypassable);
+  }
+  {
+    StationSnapshot snap{};
+    snap.env_internal.configured = true;
+    snap.env_internal.required = true;
+    snap.env_internal.fresh = true;
+    snap.env_internal.value.temperature_c = 25.0;
+    snap.env_internal.value.humidity_rh = 88.0;
+    snap.env_internal.value.dewpoint_c = 22.5;
+    const auto a = SafetySupervisorService::AssessHazards(snap);
+    const auto eff = SafetySupervisorService::SelectEffectiveHazard(a, true, {"vibration"});
+    EXPECT_TRUE(eff.has_value() && eff->key == "env_internal_condensation_risk" && !eff->bypassable);
+  }
+
+  // 4. Live Muon::Qc RECALIBRATION_NEEDED triggers alignment_recalib_needed on InstrumentCoordinator
+  //    via the real DQM poller -> OnStationSnapshot path.
+  {
+    auto env = std::make_shared<FakeEnvState>();
+    env->dqm_usability_status = "RECALIBRATION_NEEDED";
+    CampaignConfig cfg = MakeDefaultLab3SigmaConfig();
+    cfg.alignment_policy = AlignmentPolicy::kStageForApproval;
+    CoordinatorOptions opts{};
+    opts.campaign_id = "camp-qc-recalib";
+    opts.work_dir = "/tmp/muon_inst_qc_recalib_" + std::to_string(::getpid());
+    opts.poll_interval_ms = 50U;
+    opts.topology = topo;
+    opts.topology.safety.poll_interval_ms = 50U;
+
+    asio::io_context io_ctx;
+    auto guard = asio::make_work_guard(io_ctx);
+    InstrumentCoordinator coord(io_ctx, opts, cfg, std::make_unique<FakeDaqClient>(env),
+                                std::make_unique<FakeDqmClient>(env),
+                                std::make_unique<FakeCalibRunner>(env));
+    std::thread io_thread([&io_ctx]() { io_ctx.run(); });
+
+    EXPECT_TRUE(WaitUntil(
+        [&]() {
+          const auto st = coord.SnapshotStatus();
+          return st.alignment_recalib_needed &&
+                 st.alignment_recalib_reason == "qc_recalibration_needed";
+        },
+        3000));
+
+    coord.Shutdown();
+    guard.reset();
+    io_ctx.stop();
+    io_thread.join();
+    std::filesystem::remove_all(opts.work_dir);
+  }
+
+  std::cout << "  [PASS] muon_150test configs, safety hazards & Muon::Qc RECALIBRATION_NEEDED audit\n";
+}
+
 int main() {
   RunCampaignConfigSchemaParityAndValidationTest();
+  RunMuon150TestConfigAndQcRecalibAuditTest();
   RunBackboneInstrumentServerTest();
   RunDeterministicScenarios();
   RunConditionsBridgeAppendOnlyAndMonotonicTest();

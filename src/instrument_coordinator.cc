@@ -791,6 +791,25 @@ void InstrumentCoordinator::OnStationSnapshot(const StationSnapshot& snap) {
     }
     prev_pose_tilt_shifted_ = world_domains_.pose_tilt_shifted;
   }
+  if (snap.dqm.configured && snap.dqm.fresh) {
+    const bool dqm_recalib = (snap.dqm.value.live_qc_usability_status == "RECALIBRATION_NEEDED");
+    if (dqm_recalib && !prev_dqm_recalib_needed_ &&
+        config_.alignment_policy != AlignmentPolicy::kManualOnly) {
+      alignment_recalib_needed_ = true;
+      if (alignment_recalib_reason_.empty()) {
+        alignment_recalib_reason_ = "qc_recalibration_needed";
+      }
+      EmitEvent("muon.instrument.alignment_recalibration_needed", "warning",
+                "Live Muon::Qc reported RECALIBRATION_NEEDED; alignment verification staged (" +
+                    std::string(ToString(config_.alignment_policy)) + ")",
+                Json{{"trigger_reason", alignment_recalib_reason_},
+                     {"usability_status", snap.dqm.value.live_qc_usability_status},
+                     {"alignment_policy", ToString(config_.alignment_policy)},
+                     {"geometry_epoch_id", geometry_epoch_id_}}
+                    .dump());
+    }
+    prev_dqm_recalib_needed_ = dqm_recalib;
+  }
 
   // 2. Orthogonal OperationalContext sync from fresh muon_regimed state.
   if (world_domains_.regimed_online) {
