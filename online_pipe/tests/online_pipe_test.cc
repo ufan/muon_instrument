@@ -20,6 +20,7 @@
 #include "muon/online_pipe/frame_proto.hh"
 #include "muon/online_pipe/online_pipe_app.hh"
 #include "muon/online_pipe/slab_source.hh"
+#include "muon/online_pipe/track_sink.hh"
 #include "muon/v1/common.pb.h"
 #include "muon/v1/telemetry.pb.h"
 
@@ -661,6 +662,151 @@ bool TestSlabSourceBoundedOverflowDropOldest(const fs::path& tmp_dir, const fs::
   return true;
 }
 
+bool TestSlabSourceFastStopUnderActiveStream(const fs::path& tmp_dir, const fs::path& shentie_dat) {
+  std::ifstream in(shentie_dat, std::ios::binary);
+  std::vector<std::byte> raw_bytes(fs::file_size(shentie_dat));
+  in.read(reinterpret_cast<char*>(raw_bytes.data()), static_cast<std::streamsize>(raw_bytes.size()));
+
+  const std::string ep = "ipc://" + (tmp_dir / "fast_stop_slab.ipc").string();
+  muon::bb::BackboneContext pub_ctx(1);
+  muon::bb::BackboneContext sub_ctx(1);
+  muon::bb::SlabStore store(64U, 16384U);
+  muon::bb::SlabPublisherOptions popts{};
+  popts.pattern = muon::bb::SlabTransportPattern::PubSub;
+  popts.sndhwm = 128;
+  muon::bb::SlabPublisher pub(pub_ctx, store, ep, popts);
+  pub.start();
+
+  muon::edm::BatchSchema schema;
+  std::string err;
+  muon::online::SlabSourceConfig scfg{};
+  scfg.endpoint = ep;
+  scfg.pattern = muon::bb::SlabTransportPattern::PubSub;
+  scfg.frames_per_batch = 16U;
+  scfg.stop_on_eos = false;
+  muon::online::BackboneSlabSource src(sub_ctx, scfg);
+  if (!src.DeclareOutputColumns(schema, "slab_src", err) || !src.Open(schema, err)) {
+    std::cerr << "fast_stop Open failed: " << err << "\n";
+    return false;
+  }
+
+  std::atomic<bool> keep_publishing{true};
+  std::thread pub_thread([&]() {
+    std::uint64_t seq = 1;
+    const std::size_t step = std::min<std::size_t>(8192U, raw_bytes.size());
+    while (keep_publishing.load(std::memory_order_acquire)) {
+      auto slab = store.acquire();
+      if (!slab) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        continue;
+      }
+      std::memcpy(slab.data(), raw_bytes.data(), step);
+      slab.set_size(step);
+      const std::uint64_t s = seq++;
+      (void)pub.publish(std::move(slab), 1U, s, s * 1000ULL,
+                        muon::online::kSlabFlagNone, 0x46583331U);
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  });
+
+  // Wait until at least one slab arrives, then request stop while publisher keeps streaming!
+  for (int i = 0; i < 200 && src.Stats().slabs_received == 0U; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  const auto stop_t0 = std::chrono::steady_clock::now();
+  src.RequestStop();
+
+  bool saw_eof = false;
+  for (int i = 0; i < 2000; ++i) {
+    muon::edm::BatchFrame fr(schema);
+    std::uint64_t bid = 0, s_no = 0, key = 0;
+    bool eof = false;
+    if (!src.NextBatch(fr, bid, s_no, key, eof, err)) {
+      keep_publishing.store(false, std::memory_order_release);
+      pub_thread.join();
+      std::cerr << "fast_stop NextBatch failed: " << err << "\n";
+      return false;
+    }
+    if (eof) {
+      saw_eof = true;
+      break;
+    }
+  }
+  const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - stop_t0)
+                           .count();
+
+  keep_publishing.store(false, std::memory_order_release);
+  pub_thread.join();
+  src.Close();
+  pub.stop();
+  sub_ctx.shutdown();
+  pub_ctx.shutdown();
+
+  if (!saw_eof || stop_ms > 1000) {
+    std::cerr << "BackboneSlabSource fast stop failed: saw_eof=" << saw_eof
+              << " stop_ms=" << stop_ms << "\n";
+    return false;
+  }
+  return true;
+}
+
+bool TestTrackSinkSegmentedBoundedRotation(const fs::path& tmp_dir) {
+  const fs::path out_dir = tmp_dir / "track_ring";
+  fs::create_directories(out_dir);
+  const fs::path base_path = out_dir / "tracks.jsonl";
+
+  muon::edm::BatchSchema schema;
+  std::string err;
+  const auto trk_slot =
+      schema.DeclareColumn("tracks", muon::edm::Track::kTypeName, "fitter", &err);
+  if (trk_slot == muon::edm::kInvalidSlotId) {
+    std::cerr << "track_ring schema declare failed: " << err << "\n";
+    return false;
+  }
+
+  muon::online::BackboneTrackSink sink(
+      nullptr, "fitter", "run-ring", base_path.string(), {"tracks"}, "jsonl");
+  muon::online::TrackRotationPolicy rot{};
+  rot.max_segment_bytes = 64ULL;  // Rotate after every frame (~100+ B JSONL line)
+  rot.max_retained_segments = 2U;
+  sink.SetRotationPolicy(rot);
+
+  if (!sink.Open(schema, err)) {
+    std::cerr << "track_ring Open failed: " << err << "\n";
+    return false;
+  }
+  for (int i = 0; i < 6; ++i) {
+    muon::edm::BatchFrame fr(schema);
+    auto& col = fr.MutableColumn<muon::edm::Track>(trk_slot);
+    muon::edm::Track t{};
+    t.event_key = static_cast<std::uint64_t>(i + 1);
+    t.n_layers_x = 3;
+    t.n_layers_y = 3;
+    col.push_back(t);
+    if (!sink.Consume(fr, err)) {
+      std::cerr << "track_ring Consume failed: " << err << "\n";
+      return false;
+    }
+  }
+  if (!sink.Close(err)) {
+    std::cerr << "track_ring Close failed: " << err << "\n";
+    return false;
+  }
+
+  std::size_t seg_files = 0U;
+  for (const auto& entry : fs::directory_iterator(out_dir)) {
+    if (entry.is_regular_file() && entry.path().extension() == ".jsonl") {
+      ++seg_files;
+    }
+  }
+  if (seg_files == 0U || seg_files > 2U || fs::exists(out_dir / "tracks_seg_000000.jsonl")) {
+    std::cerr << "track_ring bounded eviction failed: seg_files=" << seg_files << "\n";
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -678,6 +824,12 @@ int main() {
     return EXIT_FAILURE;
   }
   if (!TestSlabSourceBoundedOverflowDropOldest(tmp_dir.path, shentie_dat)) {
+    return EXIT_FAILURE;
+  }
+  if (!TestSlabSourceFastStopUnderActiveStream(tmp_dir.path, shentie_dat)) {
+    return EXIT_FAILURE;
+  }
+  if (!TestTrackSinkSegmentedBoundedRotation(tmp_dir.path)) {
     return EXIT_FAILURE;
   }
   if (!TestRunOnlinePipeAppEndToEnd(tmp_dir.path, shentie_dat)) {

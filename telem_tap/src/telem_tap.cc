@@ -1045,6 +1045,7 @@ bool TelemTap::FlushSqliteLocked() {
     if (errmsg != nullptr) { ::sqlite3_free(errmsg); errmsg = nullptr; }
   }
 
+  bool evicted_in_batch = false;
   if (cfg_.max_sqlite_spool_rows > 0U && sqlite_row_count_ > cfg_.max_sqlite_spool_rows) {
     const std::size_t excess = sqlite_row_count_ - cfg_.max_sqlite_spool_rows;
     const std::string del_sql =
@@ -1053,6 +1054,7 @@ bool TelemTap::FlushSqliteLocked() {
     if (::sqlite3_exec(sqlite_db_, del_sql.c_str(), nullptr, nullptr, &errmsg) == SQLITE_OK) {
       const int changed = ::sqlite3_changes(sqlite_db_);
       if (changed > 0) {
+        evicted_in_batch = true;
         sqlite_rows_evicted_.fetch_add(static_cast<std::uint64_t>(changed),
                                        std::memory_order_relaxed);
         sqlite_row_count_ =
@@ -1070,6 +1072,14 @@ bool TelemTap::FlushSqliteLocked() {
     if (errmsg != nullptr) { ::sqlite3_free(errmsg); errmsg = nullptr; }
     (void)::sqlite3_exec(sqlite_db_, "ROLLBACK;", nullptr, nullptr, nullptr);
     return false;
+  }
+
+  // Physically truncate SQLite WAL after row eviction so .sqlite-wal stays bounded on 7x24 eMMC.
+  if (evicted_in_batch) {
+    if (::sqlite3_exec(sqlite_db_, "PRAGMA wal_checkpoint(TRUNCATE);", nullptr, nullptr, &errmsg) !=
+        SQLITE_OK) {
+      if (errmsg != nullptr) { ::sqlite3_free(errmsg); errmsg = nullptr; }
+    }
   }
 
   pending_sqlite_.clear();

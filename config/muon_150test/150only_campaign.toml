@@ -1,5 +1,8 @@
 # Campaign configuration for jw-muon-150test 3-layer 0.4x384 telescope (150only).
 # Hardware: 3 ADMs x 6 chips/ADM (384x384 strips, 0.4 mm pitch, z = [-70, 0, +70] mm).
+# Slow-control (`muon_stationd --mode gen1 --device-map device_map.toml`):
+#   - HV1 on /dev/ttyS0 (19200 8N1, uid=12): ch0..2 mesh ~866-870 V, ch3 drift ~1068.5-1070 V
+#   - LV PDU on tcp://192.168.0.7:1330 (uid=1)
 # Firmware: lab_absolute (negative-going ADC < floor(ped - k_sigma * sigma), mask = 0x000000).
 
 schema_version = 1

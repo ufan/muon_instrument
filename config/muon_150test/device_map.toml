@@ -1,0 +1,48 @@
+# Per-machine slow-control transport and Modbus device map for jw-muon-150test.
+# Derived from live /home/muon/software/node-red/flows.json on jw-muon-150test.
+
+schema_version = 1
+machine_id = "jw-muon-150test"
+
+# 3-layer 0.4x384 telescope HV1 (ch0..2 mesh ~866-870 V, ch3 drift ~1068.5-1070 V)
+[buses.bus_hv1_rtu]
+uri = "rtu:///dev/ttyS0?baud=19200&parity=N&data=8&stop=1"
+shared = false
+command_delay_ms = 10
+timeout_ms = 500
+
+# Bench LV PDU over TCP-to-RTU gateway
+[buses.bus_lv_tcp]
+uri = "tcp://192.168.0.7:1330"
+shared = false
+command_delay_ms = 10
+timeout_ms = 500
+
+# Optional external DUT HV2 (currently powered off; uncomment when DUT HV2 is attached
+# and Node-RED no longer holds /dev/ttyUSB0):
+# [buses.bus_hv2_rtu]
+# uri = "rtu:///dev/ttyUSB0?baud=115200&parity=N&data=8&stop=1"
+# shared = false
+# command_delay_ms = 10
+# timeout_ms = 500
+
+[[devices]]
+component_id = "hv1_telescope_4ch"
+domain_instance = "hv"
+bus_id = "bus_hv1_rtu"
+unit_id = 12
+driver_model = "gen1_hv_4ch"
+
+[[devices]]
+component_id = "lv_pdu"
+domain_instance = "lv"
+bus_id = "bus_lv_tcp"
+unit_id = 1
+driver_model = "gen1_lv_pdu"
+
+# [[devices]]
+# component_id = "hv2_dut_4ch"
+# domain_instance = "hv/dut"
+# bus_id = "bus_hv2_rtu"
+# unit_id = 1
+# driver_model = "gen1_hv_4ch"

@@ -6,8 +6,11 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <deque>
 #include <filesystem>
+#include <iomanip>
 #include <mutex>
+#include <sstream>
 
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/planar_edm.hh"
@@ -36,6 +39,14 @@ std::string NormalizeFormat(std::string fmt, const std::string& path) {
   return out;
 }
 
+std::string FormatTrackSegmentPath(const std::string& base_path, std::uint64_t seg_idx) {
+  const std::filesystem::path p(base_path);
+  std::ostringstream oss;
+  oss << p.stem().string() << "_seg_" << std::setw(6) << std::setfill('0') << seg_idx
+      << p.extension().string();
+  return (p.parent_path() / oss.str()).string();
+}
+
 }  // namespace
 
 std::shared_ptr<muon::pipeline::IDataSink> MakePipelineFileSink(
@@ -61,6 +72,16 @@ struct BackboneTrackSink::Impl {
   std::string stage_id;
   mutable std::mutex run_mu;
   std::string run_id;
+  std::string base_out_path;
+  std::vector<std::string> keep_cols;
+  std::string format_hint;
+  TrackRotationPolicy rotation{};
+  std::uint64_t next_segment_index{0ULL};
+  std::string active_segment_path;
+  std::chrono::steady_clock::time_point active_segment_opened_tp{};
+  std::uint64_t frames_in_segment{0ULL};
+  std::uint64_t approx_bytes_in_segment{0ULL};
+  std::deque<std::string> closed_segments;
   std::shared_ptr<muon::pipeline::IDataSink> file_sink;
   const muon::edm::BatchSchema* schema{nullptr};
   muon::edm::SlotId clean_track_slot{muon::edm::kInvalidSlotId};
@@ -83,12 +104,102 @@ struct BackboneTrackSink::Impl {
        std::string sid,
        std::string rid,
        std::string out_path,
-       std::vector<std::string> keep_cols,
-       std::string format_hint)
+       std::vector<std::string> kcols,
+       std::string fmt_hint)
       : state_pub(pub),
         stage_id(sid.empty() ? std::string("site_transform") : std::move(sid)),
         run_id(std::move(rid)),
-        file_sink(MakePipelineFileSink(out_path, format_hint, run_id, keep_cols)) {}
+        base_out_path(std::move(out_path)),
+        keep_cols(std::move(kcols)),
+        format_hint(std::move(fmt_hint)) {}
+
+  bool IsSegmented() const noexcept {
+    return !base_out_path.empty() &&
+           (rotation.max_segment_bytes > 0ULL || rotation.max_segment_seconds > 0U ||
+            rotation.max_retained_segments > 0U);
+  }
+
+  void EvictClosedSegments() {
+    if (rotation.max_retained_segments == 0U) {
+      return;
+    }
+    while (closed_segments.size() > rotation.max_retained_segments) {
+      const std::string oldest = std::move(closed_segments.front());
+      closed_segments.pop_front();
+      if (!oldest.empty() && oldest != active_segment_path) {
+        std::error_code ec;
+        (void)std::filesystem::remove(oldest, ec);
+      }
+    }
+  }
+
+  bool OpenSegmentSink(const muon::edm::BatchSchema& sc, std::string& error_out) {
+    if (base_out_path.empty()) {
+      return true;
+    }
+    std::string rid_copy;
+    {
+      std::lock_guard<std::mutex> lk(run_mu);
+      rid_copy = run_id;
+    }
+    active_segment_path = IsSegmented() ? FormatTrackSegmentPath(base_out_path, next_segment_index++)
+                                        : base_out_path;
+    file_sink = MakePipelineFileSink(active_segment_path, format_hint, rid_copy, keep_cols);
+    if (!file_sink) {
+      return true;
+    }
+    if (!file_sink->Open(sc, error_out)) {
+      file_sink.reset();
+      return false;
+    }
+    active_segment_opened_tp = std::chrono::steady_clock::now();
+    frames_in_segment = 0ULL;
+    approx_bytes_in_segment = 0ULL;
+    return true;
+  }
+
+  bool MaybeRotateSegment(std::string& error_out) {
+    if (!IsSegmented() || !file_sink || schema == nullptr) {
+      return true;
+    }
+    bool should_rotate = false;
+    if (rotation.max_segment_seconds > 0U) {
+      const auto elapsed_s = std::chrono::duration_cast<std::chrono::seconds>(
+                                 std::chrono::steady_clock::now() - active_segment_opened_tp)
+                                 .count();
+      if (elapsed_s >= static_cast<long long>(rotation.max_segment_seconds)) {
+        should_rotate = true;
+      }
+    }
+    if (!should_rotate && rotation.max_segment_bytes > 0ULL) {
+      std::uint64_t observed_bytes = approx_bytes_in_segment;
+      const bool check_disk =
+          (rotation.max_segment_bytes < 1024ULL * 1024ULL) || ((frames_in_segment % 8ULL) == 0ULL);
+      if (check_disk) {
+        std::error_code ec;
+        const auto sz = std::filesystem::file_size(active_segment_path, ec);
+        if (!ec && sz > observed_bytes) {
+          observed_bytes = sz;
+        }
+      }
+      if (observed_bytes >= rotation.max_segment_bytes) {
+        should_rotate = true;
+      }
+    }
+    if (!should_rotate) {
+      return true;
+    }
+    if (!file_sink->Close(error_out)) {
+      return false;
+    }
+    file_sink.reset();
+    if (!active_segment_path.empty()) {
+      closed_segments.push_back(active_segment_path);
+      active_segment_path.clear();
+    }
+    EvictClosedSegments();
+    return OpenSegmentSink(*schema, error_out);
+  }
 };
 
 BackboneTrackSink::BackboneTrackSink(muon::bb::StatePublisher* state_pub,
@@ -110,6 +221,10 @@ void BackboneTrackSink::SetRunId(std::string run_id) {
   if (run_id.empty()) return;
   std::lock_guard<std::mutex> lk(impl_->run_mu);
   impl_->run_id = std::move(run_id);
+}
+
+void BackboneTrackSink::SetRotationPolicy(TrackRotationPolicy policy) {
+  impl_->rotation = policy;
 }
 
 void BackboneTrackSink::SetPublishMinIntervalMs(std::uint32_t interval_ms) noexcept {
@@ -164,7 +279,7 @@ bool BackboneTrackSink::Open(const muon::edm::BatchSchema& schema, std::string& 
       impl_->clean_slot_is_fused = true;
     }
   }
-  if (impl_->file_sink && !impl_->file_sink->Open(schema, error_out)) {
+  if (!impl_->OpenSegmentSink(schema, error_out)) {
     return false;
   }
   return true;
@@ -172,8 +287,17 @@ bool BackboneTrackSink::Open(const muon::edm::BatchSchema& schema, std::string& 
 
 bool BackboneTrackSink::Consume(const muon::edm::BatchFrame& frame, std::string& error_out) {
   const std::uint64_t idx = impl_->frames_consumed.fetch_add(1U, std::memory_order_relaxed) + 1U;
-  if (impl_->file_sink && !impl_->file_sink->Consume(frame, error_out)) {
-    return false;
+  if (impl_->file_sink) {
+    if (!impl_->file_sink->Consume(frame, error_out)) {
+      return false;
+    }
+    ++impl_->frames_in_segment;
+    // Lower-bound serialized frame size so rotation triggers promptly even while
+    // underlying std::ofstream / MCAP sinks buffer in userspace.
+    impl_->approx_bytes_in_segment += 256ULL;
+    if (!impl_->MaybeRotateSegment(error_out)) {
+      return false;
+    }
   }
   if (impl_->qc_engine) {
     impl_->qc_engine->Observe(frame);
@@ -273,7 +397,14 @@ bool BackboneTrackSink::Consume(const muon::edm::BatchFrame& frame, std::string&
 
 bool BackboneTrackSink::Close(std::string& error_out) {
   if (impl_->file_sink) {
-    return impl_->file_sink->Close(error_out);
+    const bool ok = impl_->file_sink->Close(error_out);
+    impl_->file_sink.reset();
+    if (impl_->IsSegmented() && !impl_->active_segment_path.empty()) {
+      impl_->closed_segments.push_back(impl_->active_segment_path);
+      impl_->active_segment_path.clear();
+      impl_->EvictClosedSegments();
+    }
+    return ok;
   }
   return true;
 }

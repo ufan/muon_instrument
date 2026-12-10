@@ -38,6 +38,9 @@ struct OnlinePipeConfig {
 
   std::string tracks_out_path{};
   std::vector<std::string> tracks_out_cols{};
+  std::uint64_t tracks_max_segment_bytes{0ULL};
+  std::uint32_t tracks_max_segment_seconds{0U};
+  std::uint32_t tracks_max_retained_segments{0U};
   bool transform_spacepoints{false};
   std::string metrics_out_path{};
   double tap_default_max_hz{30.0};

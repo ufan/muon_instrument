@@ -55,6 +55,7 @@ struct BackboneSlabSource::Impl {
   std::deque<PendingSlab> slab_queue;
   std::size_t current_queued_bytes{0};
   std::atomic<bool> eos_reached_flag{false};
+  std::atomic<bool> stop_requested_atomic{false};
   bool stop_requested{false};
   bool eos_reached{false};
   bool open{false};
@@ -92,6 +93,9 @@ struct BackboneSlabSource::Impl {
   }
 
   void OnSlab(const muon::bb::SlabView& view) {
+    if (stop_requested_atomic.load(std::memory_order_acquire)) {
+      return;
+    }
     const std::uint32_t flags = view.flags();
     if ((flags & kSlabFlagSync) != 0U) {
       sync_slabs_ignored.fetch_add(1U, std::memory_order_relaxed);
@@ -120,7 +124,7 @@ struct BackboneSlabSource::Impl {
 
     {
       std::unique_lock<std::mutex> lk(mu);
-      if (!open) {
+      if (!open || stop_requested) {
         return;
       }
       if (cfg.max_queued_bytes > 0U && item.byte_len > 0U) {
@@ -205,6 +209,7 @@ bool BackboneSlabSource::Open(const muon::edm::BatchSchema& schema, std::string&
     impl_->current_queued_bytes = 0U;
     impl_->queued_slab_bytes_atomic.store(0U, std::memory_order_relaxed);
     impl_->stop_requested = false;
+    impl_->stop_requested_atomic.store(false, std::memory_order_release);
     impl_->eos_reached = false;
     impl_->last_seq = 0U;
     impl_->open = true;
@@ -355,6 +360,7 @@ bool BackboneSlabSource::NextBatch(muon::edm::BatchFrame& frame_out,
 }
 
 void BackboneSlabSource::RequestStop() noexcept {
+  impl_->stop_requested_atomic.store(true, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->stop_requested = true;

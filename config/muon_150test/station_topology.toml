@@ -1,7 +1,8 @@
-# Per-machine station domain service topology for jw-muon-150test (standalone lab DAQ/DUT bench).
-# Only `daq` is "required"; all slow-control domains (hv, gas, lv, env, vibration, pose, regimed)
-# are "optional" so muon_stationd, muon_online_pipe, and muon_gatewayd run cleanly without
-# tripping SafetySupervisor when slow-control hardware is absent.
+# Per-machine station domain service topology for jw-muon-150test (lab DAQ/DUT bench).
+# Only `daq` is "required"; slow-control domains (`hv`, `lv`, etc.) are "optional" so
+# `muon_stationd --mode gen1 --device-map instrument/config/muon_150test/device_map.toml`
+# seamlessly integrates HV1 (/dev/ttyS0 uid=12) and LV (192.168.0.7:1330 uid=1) when online
+# while still running cleanly on standalone DAQ-only benches without tripping SafetySupervisor.
 
 schema_version = 1
 machine_id = "jw-muon-150test"
@@ -43,13 +44,13 @@ state_endpoint = "ipc:///tmp/muon_regime_state.ipc"
 
 [domains.lv]
 presence = "optional"
-rpc_endpoint = "ipc:///tmp/muon_domain_lv_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_domain_lv_state.ipc"
+rpc_endpoint = "ipc:///tmp/muon_station_rpc.ipc"
+state_endpoint = "ipc:///tmp/muon_station_state.ipc"
 
 [domains.hv]
 presence = "optional"
-rpc_endpoint = "ipc:///tmp/muon_domain_hv_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_domain_hv_state.ipc"
+rpc_endpoint = "ipc:///tmp/muon_station_rpc.ipc"
+state_endpoint = "ipc:///tmp/muon_station_state.ipc"
 
 [domains.gas]
 presence = "optional"

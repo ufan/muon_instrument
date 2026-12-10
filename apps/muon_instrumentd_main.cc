@@ -2,9 +2,13 @@
 
 #include <asio/io_context.hpp>
 #include <asio/signal_set.hpp>
+#include <asio/steady_timer.hpp>
 
+#include <algorithm>
+#include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -285,8 +289,24 @@ int main(int argc, char** argv) {
               << " campaign=" << opts.campaign_id << std::endl;
   }
 
+  const long wd_ms = muon::backbone::SdWatchdogIntervalMs();
+  const long ping_every_ms = (wd_ms > 0L) ? std::max(500L, wd_ms / 2L) : 0L;
+  asio::steady_timer watchdog_timer(io_ctx);
+  std::function<void()> arm_watchdog;
+  arm_watchdog = [&]() {
+    if (ping_every_ms <= 0L) return;
+    watchdog_timer.expires_after(std::chrono::milliseconds(ping_every_ms));
+    watchdog_timer.async_wait([&](const asio::error_code& ec) {
+      if (ec) return;
+      (void)muon::backbone::SdNotifyWatchdog();
+      arm_watchdog();
+    });
+  };
+  arm_watchdog();
+
   asio::signal_set signals(io_ctx, SIGINT, SIGTERM);
   signals.async_wait([&](const asio::error_code&, int) {
+    watchdog_timer.cancel();
     work_guard.reset();
     io_ctx.stop();
   });

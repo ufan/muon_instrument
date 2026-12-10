@@ -77,6 +77,15 @@ int main(int argc, char** argv) {
   app.add_option("--tracks-cols", cfg.tracks_out_cols,
                  "Columns persisted to --tracks-out ('all' keeps every column)")
       ->envname("MUON_PIPE_TRACKS_COLS");
+  app.add_option("--tracks-max-segment-bytes", cfg.tracks_max_segment_bytes,
+                 "Rotate --tracks-out into numbered segments at N bytes (0 = single file)")
+      ->envname("MUON_TRACKS_MAX_SEGMENT_BYTES");
+  app.add_option("--tracks-max-segment-seconds", cfg.tracks_max_segment_seconds,
+                 "Rotate --tracks-out into numbered segments every N seconds (0 = unlimited)")
+      ->envname("MUON_TRACKS_MAX_SEGMENT_SECONDS");
+  app.add_option("--tracks-max-retained-segments", cfg.tracks_max_retained_segments,
+                 "Max closed --tracks-out segments retained on disk (0 = unlimited)")
+      ->envname("MUON_TRACKS_MAX_RETAINED_SEGMENTS");
   app.add_flag("--transform-spacepoints", cfg.transform_spacepoints,
                "Transform all candidate SpacePoints into world coordinates")
       ->envname("MUON_PIPE_TRANSFORM_SPACEPOINTS");

@@ -78,6 +78,24 @@ void TestFrHal001DeviceMapParsing() {
   assert(box_vib_devs[0].unit_id == 8U);
   assert(box_vib_devs[0].bus_id == "bus_box_tcp");
 
+  // Also validate jw-muon-150test device_map.toml (HV1 /dev/ttyS0 uid=12 + LV 192.168.0.7:1330 uid=1)
+  {
+    const std::string p150 =
+        std::string(MUON_INSTRUMENT_SOURCE_DIR) + "/config/muon_150test/device_map.toml";
+    muon::hal::DeviceMap d150{};
+    std::string err150;
+    const bool ok150 = muon::hal::LoadDeviceMapFromTomlFile(p150, d150, err150);
+    if (!ok150) {
+      std::cerr << "LoadDeviceMapFromTomlFile(" << p150 << ") failed: " << err150 << "\n";
+    }
+    assert(ok150);
+    assert(d150.machine_id == "jw-muon-150test");
+    const auto hv1 = d150.DevicesForDomain("hv");
+    assert(hv1.size() == 1U && hv1[0].unit_id == 12U && hv1[0].bus_id == "bus_hv1_rtu");
+    const auto lv1 = d150.DevicesForDomain("lv");
+    assert(lv1.size() == 1U && lv1[0].unit_id == 1U && lv1[0].bus_id == "bus_lv_tcp");
+  }
+
   const auto env_int_devs = dmap.DevicesForDomain("env/internal");
   assert(env_int_devs.size() == 1U);
   assert(env_int_devs[0].unit_id == 5U);

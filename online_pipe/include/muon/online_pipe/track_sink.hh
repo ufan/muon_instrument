@@ -19,6 +19,12 @@ namespace muon::online {
     const std::string& run_id,
     const std::vector<std::string>& keep_cols);
 
+struct TrackRotationPolicy {
+  std::uint64_t max_segment_bytes{0ULL};
+  std::uint32_t max_segment_seconds{0U};
+  std::uint32_t max_retained_segments{0U};
+};
+
 /// Terminal IDataSink publishing completed frames on Backbone StatePublisher ("pipeline/tracks")
 /// and optionally delegating to a deterministic offline sink (.jsonl / .edm / .mcap) for parity.
 class BackboneTrackSink final : public muon::pipeline::IDataSink {
@@ -35,6 +41,7 @@ class BackboneTrackSink final : public muon::pipeline::IDataSink {
   BackboneTrackSink& operator=(const BackboneTrackSink&) = delete;
 
   void SetRunId(std::string run_id);
+  void SetRotationPolicy(TrackRotationPolicy policy);
   void SetPublishMinIntervalMs(std::uint32_t interval_ms) noexcept;
   void SetExpectedLayers(std::size_t n_layers) noexcept;
   void SetQcEngine(std::shared_ptr<muon::qc::QcEngine> qc_engine);

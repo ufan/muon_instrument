@@ -778,6 +778,14 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
   }
   track_sink = std::make_shared<BackboneTrackSink>(
       state_pub.get(), out_stage, effective_run_id, out0_path, effective_out0_cols, out0_fmt);
+  if (cfg.tracks_max_segment_bytes > 0ULL || cfg.tracks_max_segment_seconds > 0U ||
+      cfg.tracks_max_retained_segments > 0U) {
+    TrackRotationPolicy rot{};
+    rot.max_segment_bytes = cfg.tracks_max_segment_bytes;
+    rot.max_segment_seconds = cfg.tracks_max_segment_seconds;
+    rot.max_retained_segments = cfg.tracks_max_retained_segments;
+    track_sink->SetRotationPolicy(rot);
+  }
   track_sink->SetPublishMinIntervalMs(cfg.telemetry_period_ms);
   if (!pipe->AttachSink(out_id, track_sink, error_out)) {
     return 1;
@@ -972,16 +980,17 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
   bg_thread = std::thread([&]() {
     auto next_pub = std::chrono::steady_clock::now() +
                     std::chrono::milliseconds(std::max<std::uint32_t>(cfg.telemetry_period_ms, 50U));
+    bool stop_dispatched = false;
     while (!stop_bg.load(std::memory_order_acquire)) {
-      if (external_stop_flag != nullptr && *external_stop_flag != 0) {
+      if (!stop_dispatched && external_stop_flag != nullptr && *external_stop_flag != 0) {
         slab_source->RequestStop();
-        break;
+        stop_dispatched = true;
       }
-      if (recording_mgr) {
+      if (!stop_dispatched && recording_mgr) {
         recording_mgr->ServicePeriodic();
       }
       const auto now = std::chrono::steady_clock::now();
-      if (now >= next_pub) {
+      if (!stop_dispatched && now >= next_pub) {
         telemetry_sink->PublishSnapshot(*pipe);
         next_pub = now + std::chrono::milliseconds(
                              std::max<std::uint32_t>(cfg.telemetry_period_ms, 50U));
