@@ -16,7 +16,7 @@ motion_policy = "record_with_pose_iov"
 alignment_policy = "stage_for_approval"
 
 [trigger]
-fired_strips = 7
+fired_strips = 2
 trigger_layers = 3
 
 [thresholds]

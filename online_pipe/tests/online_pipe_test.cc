@@ -807,6 +807,95 @@ bool TestTrackSinkSegmentedBoundedRotation(const fs::path& tmp_dir) {
   return true;
 }
 
+bool TestSlabSourcePerSlabHostMonoPreservation(const fs::path& tmp_dir,
+                                               const fs::path& dat_path) {
+  const auto raw = ReadFileBytes(dat_path);
+  if (raw.size() < 2048U) {
+    std::cerr << "per_slab_mono failed to read fixture\n";
+    return false;
+  }
+  const std::string ep = "ipc://" + (tmp_dir / "slab_mono.ipc").string();
+  muon::bb::BackboneContext pub_ctx(1);
+  muon::bb::BackboneContext sub_ctx(1);
+  muon::bb::SlabStore store(16U, 64U * 1024U);
+  muon::bb::SlabPublisherOptions popts{};
+  popts.pattern = muon::bb::SlabTransportPattern::PubSub;
+  muon::bb::SlabPublisher pub(pub_ctx, store, ep, popts);
+  pub.start();
+
+  muon::online::SlabSourceConfig scfg{};
+  scfg.endpoint = ep;
+  scfg.pattern = muon::bb::SlabTransportPattern::PubSub;
+  scfg.frames_per_batch = 64U;
+  scfg.stop_on_eos = true;
+  muon::online::BackboneSlabSource src(sub_ctx, scfg);
+
+  muon::edm::BatchSchema schema;
+  std::string err;
+  if (!src.DeclareOutputColumns(schema, "primary", err) || !src.Open(schema, err)) {
+    std::cerr << "per_slab_mono open failed: " << err << "\n";
+    return false;
+  }
+  const auto slot = schema.FindSlot("raw.bytes");
+  for (int i = 0; i < 200; ++i) {
+    auto s = store.acquire();
+    s.set_size(0U);
+    if (pub.publish(std::move(s), 1U, 0U, 0U, muon::online::kSlabFlagSync, 0x46583331U)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      if (src.Stats().sync_slabs_ignored > 0U) break;
+    }
+  }
+
+  // Publish two chunks with host monotonic timestamps 20 s apart so both land in one 64-frame
+  // BatchFrame; verify NextBatch emits distinct RawBytesSlice rows preserving both timestamps.
+  const std::size_t half = std::min<std::size_t>(raw.size() / 2U, 4096U);
+  const std::uint64_t t0 = 10'000'000'000ULL;
+  const std::uint64_t t1 = 30'000'000'000ULL;
+  auto pub_chunk = [&](const std::byte* ptr, std::size_t len, std::uint64_t seq, std::uint64_t ts,
+                       std::uint32_t flags) {
+    auto slab = store.acquire();
+    while (!slab) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      slab = store.acquire();
+    }
+    if (ptr != nullptr && len > 0U) {
+      std::memcpy(slab.data(), ptr, len);
+    }
+    slab.set_size(len);
+    (void)pub.publish(std::move(slab), 1U, seq, ts, flags, 0x46583331U);
+  };
+  pub_chunk(raw.data(), half, 1U, t0, muon::online::kSlabFlagNone);
+  pub_chunk(raw.data() + half, half, 2U, t1, muon::online::kSlabFlagNone);
+  pub_chunk(nullptr, 0U, 3U, t1 + 1'000'000'000ULL, muon::online::kSlabFlagEndOfStream);
+
+  bool saw_t0 = false;
+  bool saw_t1 = false;
+  for (int i = 0; i < 64; ++i) {
+    muon::edm::BatchFrame fr(schema);
+    std::uint64_t bid = 0, sno = 0, key = 0;
+    bool eof = false;
+    if (!src.NextBatch(fr, bid, sno, key, eof, err)) {
+      std::cerr << "per_slab_mono NextBatch failed: " << err << "\n";
+      return false;
+    }
+    if (eof) break;
+    const auto& col = fr.ConstColumn<muon::edm::RawBytesSlice>(slot);
+    for (const auto& sl : col.rows()) {
+      if (sl.host_mono_ns == t0) saw_t0 = true;
+      if (sl.host_mono_ns == t1) saw_t1 = true;
+    }
+  }
+  src.Close();
+  pub.stop();
+  sub_ctx.shutdown();
+  pub_ctx.shutdown();
+  if (!saw_t0 || !saw_t1) {
+    std::cerr << "per_slab_mono failed: saw_t0=" << saw_t0 << " saw_t1=" << saw_t1 << "\n";
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -821,6 +910,9 @@ int main() {
       fs::path("/tmp") / ("muon_online_pipe_test_" + std::to_string(static_cast<long>(::getpid()))));
 
   if (!TestSlabSourceFramingParity(tmp_dir.path, shentie_dat)) {
+    return EXIT_FAILURE;
+  }
+  if (!TestSlabSourcePerSlabHostMonoPreservation(tmp_dir.path, shentie_dat)) {
     return EXIT_FAILURE;
   }
   if (!TestSlabSourceBoundedOverflowDropOldest(tmp_dir.path, shentie_dat)) {

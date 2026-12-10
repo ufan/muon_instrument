@@ -34,12 +34,19 @@ struct PendingSlab {
   }
 };
 
-struct FramedBatch {
-  std::vector<std::byte> bytes{};
+struct FramedSubSlice {
+  std::size_t byte_offset{0};
+  std::size_t byte_length{0};
   std::uint32_t frame_count{0};
   std::uint16_t first_frame_index{0};
   std::uint64_t stream_offset_bytes{0};
   std::uint64_t host_mono_ns{0};
+};
+
+struct FramedBatch {
+  std::vector<std::byte> bytes{};
+  std::vector<FramedSubSlice> slices{};
+  std::uint32_t frame_count{0};
 };
 
 }  // namespace
@@ -256,12 +263,25 @@ bool BackboneSlabSource::NextBatch(muon::edm::BatchFrame& frame_out,
     void OnAcquisitionFrame(muon::wire::fx3::ByteSpan bytes,
                             const muon::wire::fx3::DemuxFrameMeta& meta,
                             std::uint64_t obs_ns) override {
-      if (im.current_batch.frame_count == 0U) {
-        im.current_batch.first_frame_index = meta.frame_index;
-        im.current_batch.stream_offset_bytes = im.byte_cursor;
-        im.current_batch.host_mono_ns = obs_ns;
+      const bool start_new_slice =
+          im.current_batch.slices.empty() ||
+          (obs_ns > 0U && im.current_batch.slices.back().host_mono_ns > 0U &&
+           obs_ns > im.current_batch.slices.back().host_mono_ns &&
+           (obs_ns - im.current_batch.slices.back().host_mono_ns) >= 1'000'000'000ULL);
+      if (start_new_slice) {
+        FramedSubSlice sub{};
+        sub.byte_offset = im.current_batch.bytes.size();
+        sub.byte_length = 0U;
+        sub.frame_count = 0U;
+        sub.first_frame_index = meta.frame_index;
+        sub.stream_offset_bytes = im.byte_cursor;
+        sub.host_mono_ns = obs_ns;
+        im.current_batch.slices.push_back(sub);
       }
+      auto& cur = im.current_batch.slices.back();
       im.current_batch.bytes.insert(im.current_batch.bytes.end(), bytes.data, bytes.data + bytes.size);
+      cur.byte_length += bytes.size;
+      ++cur.frame_count;
       ++im.current_batch.frame_count;
       im.fx3_frames_demuxed.fetch_add(1U, std::memory_order_relaxed);
       im.byte_cursor += bytes.size;
@@ -337,19 +357,23 @@ bool BackboneSlabSource::NextBatch(muon::edm::BatchFrame& frame_out,
 
   auto& raw_col = frame_out.MutableColumn<muon::edm::RawBytesSlice>(impl_->slot);
   raw_col.clear_keep_capacity();
-  const auto [off, len] = raw_col.append_bytes(batch.bytes.data(), batch.bytes.size());
+  const auto [base_off, total_len] = raw_col.append_bytes(batch.bytes.data(), batch.bytes.size());
+  (void)total_len;
 
-  muon::edm::RawBytesSlice slice{};
-  slice.byte_offset = off;
-  slice.byte_length = len;
-  slice.source_index = 0U;
-  slice.flags = 0U;
-  slice.stream_offset_bytes = batch.stream_offset_bytes;
-  slice.host_mono_ns = batch.host_mono_ns;
-  slice.recorded_mono_ns = batch.host_mono_ns;
-  slice.first_frame_index = batch.first_frame_index;
-  slice.frame_count = batch.frame_count;
-  raw_col.push_back(slice);
+  for (const auto& sub : batch.slices) {
+    if (sub.byte_length == 0U) continue;
+    muon::edm::RawBytesSlice slice{};
+    slice.byte_offset = base_off + static_cast<std::uint32_t>(sub.byte_offset);
+    slice.byte_length = static_cast<std::uint32_t>(sub.byte_length);
+    slice.source_index = 0U;
+    slice.flags = 0U;
+    slice.stream_offset_bytes = sub.stream_offset_bytes;
+    slice.host_mono_ns = sub.host_mono_ns;
+    slice.recorded_mono_ns = sub.host_mono_ns;
+    slice.first_frame_index = sub.first_frame_index;
+    slice.frame_count = sub.frame_count;
+    raw_col.push_back(slice);
+  }
 
   const std::uint64_t id = impl_->batches_emitted.fetch_add(1U, std::memory_order_relaxed);
   batch_id_out = id;
