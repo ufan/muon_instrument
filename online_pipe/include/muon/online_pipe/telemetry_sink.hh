@@ -47,6 +47,9 @@ class BackboneTelemetrySink final : public muon::pipeline::ITelemetrySink {
   void SetSlabStatsCallback(std::function<SlabSourceStats()> cb);
   void AddCleanTracks(std::uint64_t count) noexcept;
   void AddSixPlaneTracks(std::uint64_t count) noexcept;
+  void AddWorkingPointTracks(std::uint64_t tier1_tight,
+                             std::uint64_t tier2_mva,
+                             std::uint64_t tier2_guarded) noexcept;
   void AddLayerClusters(std::uint64_t l0, std::uint64_t l1, std::uint64_t l2) noexcept;
   void AddLayerClustersVec(const std::vector<std::uint64_t>& counts);
   void SetActiveRecordings(std::uint32_t count) noexcept;

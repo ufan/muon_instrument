@@ -338,16 +338,23 @@ bool ProjectStateBusMessage(const std::string& station_id,
     return true;
   }
 
-  if (t == "pipeline/tracks" || t.rfind("tap/pipeline/", 0U) == 0U || t == "tap") {
+  const bool is_tracks_sub = (t.rfind("pipeline/tracks/", 0U) == 0U);
+  if (t == "pipeline/tracks" || is_tracks_sub || t.rfind("tap/pipeline/", 0U) == 0U ||
+      t == "tap") {
     muon::v1::PipelineTapSample sample;
     if (!check_parse(sample.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
                      "PipelineTapSample")) {
       return false;
     }
-    const bool is_tracks = (t == "pipeline/tracks");
+    const bool is_tracks = (t == "pipeline/tracks" || is_tracks_sub);
     TelemetryPoint pt = MakeBasePoint(
         station_id, is_tracks ? "pipeline" : "tap", sample.stage_id(),
         is_tracks ? "muon_pipeline_tracks" : "muon_tap", ingested_at_utc_ns);
+    if (is_tracks) {
+      pt.tags["track_category"] =
+          is_tracks_sub ? std::string(t.substr(std::string_view("pipeline/tracks/").size()))
+                        : std::string("all");
+    }
     ApplyProtoTimestamp(sample.observed_at(), ingested_at_utc_ns, pt);
     pt.fields["stage_id"] = sample.stage_id();
     if (!sample.run_id().empty()) pt.fields["run_id"] = sample.run_id();

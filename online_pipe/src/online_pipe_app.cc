@@ -787,6 +787,28 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
     track_sink->SetRotationPolicy(rot);
   }
   track_sink->SetPublishMinIntervalMs(cfg.telemetry_period_ms);
+  {
+    bool dual_wp = false;
+    if (pipe->resolved_conditions().layer_tuning) {
+      const auto& sm = pipe->resolved_conditions().layer_tuning->scorer_mode;
+      if (sm == "dual_working_points" || sm == "dual") {
+        dual_wp = true;
+      }
+    }
+    for (const auto& st : pipe->config().stages) {
+      const std::string qs = st.params.GetString("quality_scorer", "");
+      const std::string tp = st.params.GetString("tier2_policy", "");
+      if (qs == "dual_working_points" || qs == "dual" ||
+          tp == "dual_working_points" || tp == "dual") {
+        dual_wp = true;
+        break;
+      }
+      if (!qs.empty() && qs != "dual_working_points" && qs != "dual") {
+        dual_wp = false;
+      }
+    }
+    track_sink->SetDualCategoryPublishing(dual_wp);
+  }
   if (!pipe->AttachSink(out_id, track_sink, error_out)) {
     return 1;
   }
@@ -845,6 +867,10 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
       [&](std::uint64_t clean) { telemetry_sink->AddCleanTracks(clean); });
   track_sink->SetSixPlaneTrackCallback(
       [&](std::uint64_t six_p) { telemetry_sink->AddSixPlaneTracks(six_p); });
+  track_sink->SetWorkingPointTrackCallback(
+      [&](std::uint64_t t1, std::uint64_t t2, std::uint64_t t2_guard) {
+        telemetry_sink->AddWorkingPointTracks(t1, t2, t2_guard);
+      });
   track_sink->SetLayerClusterVecCallback(
       [&](const std::vector<std::uint64_t>& counts) {
         telemetry_sink->AddLayerClustersVec(counts);

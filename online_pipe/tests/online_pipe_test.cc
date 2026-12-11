@@ -20,6 +20,7 @@
 #include "muon/online_pipe/frame_proto.hh"
 #include "muon/online_pipe/online_pipe_app.hh"
 #include "muon/online_pipe/slab_source.hh"
+#include "muon/online_pipe/telemetry_sink.hh"
 #include "muon/online_pipe/track_sink.hh"
 #include "muon/v1/common.pb.h"
 #include "muon/v1/telemetry.pb.h"
@@ -896,6 +897,144 @@ bool TestSlabSourcePerSlabHostMonoPreservation(const fs::path& tmp_dir,
   return true;
 }
 
+bool TestDualWorkingPointOnlinePublishing(const fs::path& tmp_dir) {
+  muon::edm::RegisterBuiltinEdmColumns();
+  muon::edm::BatchSchema schema;
+  std::string err;
+  const auto tr_slot =
+      schema.DeclareColumn("tracks", muon::edm::Track::kTypeName, "track_fitter", &err);
+  if (tr_slot == muon::edm::kInvalidSlotId) {
+    std::cerr << "dual_wp DeclareColumn failed: " << err << "\n";
+    return false;
+  }
+
+  const std::string state_ep = "ipc://" + (tmp_dir / "dual_wp_state.ipc").string();
+  muon::bb::BackboneContext pub_ctx(1);
+  muon::bb::StatePublisher state_pub(pub_ctx, state_ep);
+  state_pub.start();
+
+  muon::bb::BackboneContext sub_ctx(1);
+  muon::bb::StateSubscriber sub(sub_ctx, state_ep);
+  sub.subscribe(muon::online::kTopicPipelineTracks);  // prefix matches tight & mva subtopics too!
+
+  std::mutex rx_mu;
+  muon::v1::PipelineTapSample got_all;
+  muon::v1::PipelineTapSample got_tight;
+  muon::v1::PipelineTapSample got_mva;
+  bool has_all = false;
+  bool has_tight = false;
+  bool has_mva = false;
+  sub.set_handler([&](std::string_view topic, std::string_view payload) {
+    muon::v1::PipelineTapSample s;
+    if (!muon::bb::StateSubscriber::parse_proto(payload, s)) return;
+    std::lock_guard<std::mutex> lk(rx_mu);
+    if (topic == muon::online::kTopicPipelineTracks) {
+      got_all = std::move(s);
+      has_all = true;
+    } else if (topic == muon::online::kTopicPipelineTracksTight) {
+      got_tight = std::move(s);
+      has_tight = true;
+    } else if (topic == muon::online::kTopicPipelineTracksMva) {
+      got_mva = std::move(s);
+      has_mva = true;
+    }
+  });
+  sub.start();
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
+  muon::online::BackboneTrackSink sink(&state_pub, "site_transform", "run-dual-wp");
+  sink.SetDualCategoryPublishing(true);
+  std::uint64_t cb_t1 = 0, cb_t2 = 0, cb_guard = 0;
+  sink.SetWorkingPointTrackCallback(
+      [&](std::uint64_t t1, std::uint64_t t2, std::uint64_t t2_g) {
+        cb_t1 += t1;
+        cb_t2 += t2;
+        cb_guard += t2_g;
+      });
+  if (!sink.Open(schema, err)) {
+    std::cerr << "dual_wp sink Open failed: " << err << "\n";
+    return false;
+  }
+
+  muon::edm::BatchFrame frame(schema);
+  auto& col = frame.MutableColumn<muon::edm::Track>(tr_slot);
+  // Track 1: 6-of-6 passing both Tier-1 Tight and Tier-2 MVA + Guard
+  muon::edm::Track t_both{};
+  t_both.event_key = 1U;
+  t_both.n_layers_x = 3U;
+  t_both.n_layers_y = 3U;
+  t_both.rmse_x_mm = 0.3;
+  t_both.rmse_y_mm = 0.4;
+  t_both.quality_flags = static_cast<std::uint8_t>(
+      muon::edm::kTrackPassTier1Tight | muon::edm::kTrackPassTier2Mva |
+      muon::edm::kTrackPassStabilityGuard);
+  col.push_back(t_both);
+
+  // Track 2: 5-of-6 passing ONLY Tier-2 MVA + Guard
+  muon::edm::Track t_mva_only{};
+  t_mva_only.event_key = 2U;
+  t_mva_only.n_layers_x = 3U;
+  t_mva_only.n_layers_y = 2U;
+  t_mva_only.rmse_x_mm = 0.5;
+  t_mva_only.rmse_y_mm = 0.6;
+  t_mva_only.quality_flags = static_cast<std::uint8_t>(
+      muon::edm::kTrackMissingPlane | muon::edm::kTrackPassTier2Mva |
+      muon::edm::kTrackPassStabilityGuard);
+  col.push_back(t_mva_only);
+
+  // Track 3: 5-of-6 passing ONLY Tier-2 MVA (unguarded burst event)
+  muon::edm::Track t_mva_unguarded{};
+  t_mva_unguarded.event_key = 3U;
+  t_mva_unguarded.n_layers_x = 2U;
+  t_mva_unguarded.n_layers_y = 3U;
+  t_mva_unguarded.rmse_x_mm = 0.7;
+  t_mva_unguarded.rmse_y_mm = 0.8;
+  t_mva_unguarded.quality_flags = static_cast<std::uint8_t>(
+      muon::edm::kTrackMissingPlane | muon::edm::kTrackPassTier2Mva);
+  col.push_back(t_mva_unguarded);
+  frame.MarkSlotWritten(tr_slot);
+
+  if (!sink.Consume(frame, err) || !sink.Close(err)) {
+    std::cerr << "dual_wp sink Consume/Close failed: " << err << "\n";
+    return false;
+  }
+
+  for (int i = 0; i < 100; ++i) {
+    {
+      std::lock_guard<std::mutex> lk(rx_mu);
+      if (has_all && has_tight && has_mva) break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+
+  sub.stop();
+  state_pub.stop();
+  sub_ctx.shutdown();
+  pub_ctx.shutdown();
+
+  if (!has_all || !has_tight || !has_mva) {
+    std::cerr << "dual_wp missing topic(s): all=" << has_all << " tight=" << has_tight
+              << " mva=" << has_mva << "\n";
+    return false;
+  }
+  if (cb_t1 != 1U || cb_t2 != 3U || cb_guard != 2U) {
+    std::cerr << "dual_wp callback counts mismatch: t1=" << cb_t1 << " t2=" << cb_t2
+              << " guard=" << cb_guard << "\n";
+    return false;
+  }
+  if (got_all.tracks_size() != 3 || got_tight.tracks_size() != 1 || got_mva.tracks_size() != 3) {
+    std::cerr << "dual_wp track count mismatch: all=" << got_all.tracks_size()
+              << " tight=" << got_tight.tracks_size() << " mva=" << got_mva.tracks_size() << "\n";
+    return false;
+  }
+  if (got_tight.tracks(0).event_key() != 1U ||
+      (got_tight.tracks(0).quality_flags() & muon::edm::kTrackPassTier1Tight) == 0U) {
+    std::cerr << "dual_wp tight track mismatch\n";
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -928,6 +1067,9 @@ int main() {
     return EXIT_FAILURE;
   }
   if (!TestTapReflectionNoClobberAndMultiOutput(tmp_dir.path)) {
+    return EXIT_FAILURE;
+  }
+  if (!TestDualWorkingPointOnlinePublishing(tmp_dir.path)) {
     return EXIT_FAILURE;
   }
 

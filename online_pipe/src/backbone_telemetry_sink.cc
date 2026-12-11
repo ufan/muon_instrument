@@ -41,6 +41,9 @@ struct BackboneTelemetrySink::Impl {
   std::atomic<std::uint64_t> published_count{0};
   std::atomic<std::uint64_t> clean_tracks_count{0};
   std::atomic<std::uint64_t> six_plane_tracks_count{0};
+  std::atomic<std::uint64_t> tier1_tight_tracks_count{0};
+  std::atomic<std::uint64_t> tier2_mva_tracks_count{0};
+  std::atomic<std::uint64_t> tier2_guarded_tracks_count{0};
   std::size_t layer_count{3U};
   std::vector<std::uint64_t> layer_clusters_count{0ULL, 0ULL, 0ULL};
   std::shared_ptr<muon::qc::QcEngine> qc_engine{};
@@ -246,6 +249,12 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
       impl_->clean_tracks_count.load(std::memory_order_relaxed);
   const std::uint64_t six_p_tracks =
       impl_->six_plane_tracks_count.load(std::memory_order_relaxed);
+  const std::uint64_t t1_tight_tracks =
+      impl_->tier1_tight_tracks_count.load(std::memory_order_relaxed);
+  const std::uint64_t t2_mva_tracks =
+      impl_->tier2_mva_tracks_count.load(std::memory_order_relaxed);
+  const std::uint64_t t2_guarded_tracks =
+      impl_->tier2_guarded_tracks_count.load(std::memory_order_relaxed);
   std::vector<std::uint64_t> l_clusters;
   std::shared_ptr<muon::qc::QcEngine> qc_eng;
   std::function<SlabSourceStats()> slab_cb;
@@ -320,6 +329,11 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
   out.set_window_event_rate_hz(win_ev_hz);
   out.set_window_track_rate_hz(win_tr_hz);
   out.set_six_plane_fraction(win_6p_frac);
+  out.set_total_tracks_tier1_tight(t1_tight_tracks);
+  out.set_total_tracks_tier2_mva(t2_mva_tracks);
+  out.set_total_tracks_tier2_guarded(t2_guarded_tracks);
+  out.set_tier1_tight_track_rate_hz(static_cast<double>(t1_tight_tracks) / elapsed_s);
+  out.set_tier2_mva_track_rate_hz(static_cast<double>(t2_mva_tracks) / elapsed_s);
   for (double r : win_layer_hz) {
     out.add_layer_cluster_rate_hz(r);
   }
@@ -402,8 +416,13 @@ bool BackboneTelemetrySink::Flush(const muon::pipeline::CompiledPipeline* pipe,
         {"total_events", proto.total_events()},
         {"total_raw_digis", proto.total_raw_digis()},
         {"total_tracks", proto.total_tracks()},
+        {"total_tracks_tier1_tight", proto.total_tracks_tier1_tight()},
+        {"total_tracks_tier2_mva", proto.total_tracks_tier2_mva()},
+        {"total_tracks_tier2_guarded", proto.total_tracks_tier2_guarded()},
         {"event_rate_hz", proto.event_rate_hz()},
         {"track_rate_hz", proto.track_rate_hz()},
+        {"tier1_tight_track_rate_hz", proto.tier1_tight_track_rate_hz()},
+        {"tier2_mva_track_rate_hz", proto.tier2_mva_track_rate_hz()},
         {"clean_track_rate_hz", proto.clean_track_rate_hz()},
         {"active_recordings", proto.active_recordings()},
         {"stages", nlohmann::json::array()},
@@ -452,6 +471,20 @@ void BackboneTelemetrySink::AddCleanTracks(std::uint64_t count) noexcept {
 
 void BackboneTelemetrySink::AddSixPlaneTracks(std::uint64_t count) noexcept {
   impl_->six_plane_tracks_count.fetch_add(count, std::memory_order_relaxed);
+}
+
+void BackboneTelemetrySink::AddWorkingPointTracks(std::uint64_t tier1_tight,
+                                                  std::uint64_t tier2_mva,
+                                                  std::uint64_t tier2_guarded) noexcept {
+  if (tier1_tight > 0ULL) {
+    impl_->tier1_tight_tracks_count.fetch_add(tier1_tight, std::memory_order_relaxed);
+  }
+  if (tier2_mva > 0ULL) {
+    impl_->tier2_mva_tracks_count.fetch_add(tier2_mva, std::memory_order_relaxed);
+  }
+  if (tier2_guarded > 0ULL) {
+    impl_->tier2_guarded_tracks_count.fetch_add(tier2_guarded, std::memory_order_relaxed);
+  }
 }
 
 void BackboneTelemetrySink::SetLayerCount(std::size_t n_layers) {

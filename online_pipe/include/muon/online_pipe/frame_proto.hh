@@ -22,6 +22,8 @@ inline constexpr std::uint32_t kSlabFlagSync = 1U << 2U;
 /// Canonical StateBus topics published by muon_online_pipe.
 inline constexpr const char* kTopicPipelineMetrics = "pipeline/metrics";
 inline constexpr const char* kTopicPipelineTracks = "pipeline/tracks";
+inline constexpr const char* kTopicPipelineTracksTight = "pipeline/tracks/tight";
+inline constexpr const char* kTopicPipelineTracksMva = "pipeline/tracks/mva";
 inline constexpr const char* kTopicPipelineTapPrefix = "tap/pipeline/";
 
 /// Populates a protobuf Timestamp from host clocks with explicit sync state.
@@ -39,5 +41,11 @@ void PopulateTapSampleFromFrame(const muon::edm::BatchFrame& frame,
                                 std::size_t max_rows_per_collection = 64U,
                                 const std::vector<std::string>& collections_filter = {},
                                 std::size_t max_sample_bytes = 0U);
+
+/// Projects a populated `PipelineTapSample` into a single working-point category (`"tight"` for
+/// Tier-1 `analytic_baseline`, `"mva"` for Tier-2 `gbdt_phys`) without re-scanning EDM columns.
+void FilterTapSampleTracksByWorkingPoint(const muon::v1::PipelineTapSample& src,
+                                         bool tier2_mva_category,
+                                         muon::v1::PipelineTapSample& out);
 
 }  // namespace muon::online

@@ -14,7 +14,7 @@ Implements `ADR-015`, `ADR-016`, `ADR-017`, `ADR-018`, `ADR-019`, `ADR-020`, and
    - `hal/` (`muon_hal` + `muon_mbusd` `Modbus-TCP` multiplexer + `TraceReplayAdapter`).
    - `domains/` (`muon_domaind`: Gen-1 Modbus / Sim / Replay controllers over `BackboneDomainServer`).
    - `regime/` (`muon_regimed`: dual-timestamp context & TBM ring fusion over `BackboneRegimeServer`).
-   - `online_pipe/` (`muon_online_pipe`: bounded `SlabSubscriber` queue with `drop_oldest_on_overflow` & per-slab `host_mono_ns` -> `MuonCore` `oneTBB` pipeline + `Muon::Qc` -> bounded rotated track MCAP segments + `XPUB` `NodeTap` + `SIGTERM` drain watchdog).
+   - `online_pipe/` (`muon_online_pipe`: bounded `SlabSubscriber` queue with `drop_oldest_on_overflow` & per-slab `host_mono_ns` -> `MuonCore` `oneTBB` pipeline + `Muon::Qc` -> bounded rotated track MCAP segments + StateBus `pipeline/tracks` [plus dual working-point categories `pipeline/tracks/tight` and `pipeline/tracks/mva` when `quality_scorer = "dual_working_points"`] + `XPUB` `NodeTap` + `SIGTERM` drain watchdog).
    - `telem_tap/` (`muon_telem_tap`: `StateSubscriber` -> bounded SQLite WAL spool with periodic `PRAGMA wal_checkpoint(TRUNCATE)` + bounded JSONL/InfluxLP + non-blocking `AF_UNIX`).
    - `muon_plant_replayd` + `tools/replay_feeder/` (direct read-only MySQL/MongoDB chunked replay server for `OK3568-C` bench verification).
    - `config/{shentie_device_3,muon_150test,ok3568_replay_bench}/` (per-station bundles including standalone `gateway.toml`, validated via `muon station validate`).

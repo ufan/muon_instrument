@@ -284,6 +284,7 @@ void PopulateTapSampleFromFrame(const muon::edm::BatchFrame& frame,
                          static_cast<std::uint32_t>(tr.n_layers_y));
         tt->set_rmse_mm(std::hypot(tr.rmse_x_mm, tr.rmse_y_mm));
         tt->set_timestamp_ns(tr.t0_ns);
+        tt->set_quality_flags(tr.quality_flags);
       }
     } else if (sp.type_name == FusedEvent::kTypeName && out.tracks_size() == 0) {
       const auto& col = frame.ConstColumn<FusedEvent>(sp.slot);
@@ -309,6 +310,63 @@ void PopulateTapSampleFromFrame(const muon::edm::BatchFrame& frame,
   out.set_frame_count_in_batch(frame_count == 0U ? 1U : frame_count);
   out.set_total_rows_in_batch(static_cast<std::uint32_t>(
       std::min<std::uint64_t>(total_rows, 0xFFFFFFFFULL)));
+}
+
+void FilterTapSampleTracksByWorkingPoint(const muon::v1::PipelineTapSample& src,
+                                         bool tier2_mva_category,
+                                         muon::v1::PipelineTapSample& out) {
+  out.Clear();
+  out.set_stage_id(src.stage_id());
+  out.set_run_id(src.run_id());
+  out.set_seq_id(src.seq_id());
+  if (src.has_observed_at()) {
+    *out.mutable_observed_at() = src.observed_at();
+  }
+  out.set_frame_count_in_batch(src.frame_count_in_batch());
+  for (const auto& c : src.collections_present()) {
+    if (c == "events" || c == "tracks" || c == "tracks.world") {
+      out.add_collections_present(c);
+    }
+  }
+
+  const auto keep_qf = [tier2_mva_category](std::uint8_t qf) noexcept -> bool {
+    return tier2_mva_category ? muon::edm::TrackPassesTier2Mva(qf)
+                              : muon::edm::TrackPassesTier1Tight(qf);
+  };
+
+  for (const auto& tr : src.tracks()) {
+    if (keep_qf(static_cast<std::uint8_t>(tr.quality_flags()))) {
+      *out.add_tracks() = tr;
+    }
+  }
+
+  for (const auto& cp : src.column_payloads()) {
+    if (cp.edm_type() != muon::edm::Track::kTypeName) {
+      if (cp.column_tag() == "events") {
+        *out.add_column_payloads() = cp;
+      }
+      continue;
+    }
+    nlohmann::json parsed = nlohmann::json::parse(cp.rows_json(), nullptr, false);
+    if (!parsed.is_array()) {
+      continue;
+    }
+    nlohmann::json filtered = nlohmann::json::array();
+    for (auto& row : parsed) {
+      const auto qf = static_cast<std::uint8_t>(row.value("quality_flags", 0U));
+      if (keep_qf(qf)) {
+        filtered.push_back(std::move(row));
+      }
+    }
+    auto* dst = out.add_column_payloads();
+    dst->set_column_tag(cp.column_tag());
+    dst->set_edm_type(cp.edm_type());
+    dst->set_total_rows(static_cast<std::uint64_t>(filtered.size()));
+    dst->set_truncated(cp.truncated());
+    dst->set_rows_json(
+        filtered.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+  }
+  out.set_total_rows_in_batch(static_cast<std::uint32_t>(out.tracks_size()));
 }
 
 }  // namespace muon::online

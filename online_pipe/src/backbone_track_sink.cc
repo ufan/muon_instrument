@@ -91,12 +91,16 @@ struct BackboneTrackSink::Impl {
   std::shared_ptr<muon::qc::QcEngine> qc_engine{};
   std::function<void(std::uint64_t)> on_clean_tracks;
   std::function<void(std::uint64_t)> on_six_plane_tracks;
+  std::function<void(std::uint64_t, std::uint64_t, std::uint64_t)> on_working_point_tracks;
   std::function<void(std::uint64_t, std::uint64_t, std::uint64_t)> on_layer_clusters;
   std::function<void(const std::vector<std::uint64_t>&)> on_layer_clusters_vec;
   std::atomic<std::uint64_t> frames_consumed{0};
   std::atomic<std::uint64_t> published_count{0};
+  std::atomic<std::uint64_t> published_tight_count{0};
+  std::atomic<std::uint64_t> published_mva_count{0};
   std::atomic<std::uint64_t> clean_tracks{0};
   std::atomic<std::uint32_t> min_publish_interval_ms{0};
+  std::atomic<bool> publish_dual_categories{false};
   std::chrono::steady_clock::time_point last_pub_tp{
       std::chrono::steady_clock::time_point::min()};
 
@@ -231,12 +235,21 @@ void BackboneTrackSink::SetPublishMinIntervalMs(std::uint32_t interval_ms) noexc
   impl_->min_publish_interval_ms.store(interval_ms, std::memory_order_relaxed);
 }
 
+void BackboneTrackSink::SetDualCategoryPublishing(bool enable) noexcept {
+  impl_->publish_dual_categories.store(enable, std::memory_order_relaxed);
+}
+
 void BackboneTrackSink::SetCleanTrackCallback(std::function<void(std::uint64_t)> cb) {
   impl_->on_clean_tracks = std::move(cb);
 }
 
 void BackboneTrackSink::SetSixPlaneTrackCallback(std::function<void(std::uint64_t)> cb) {
   impl_->on_six_plane_tracks = std::move(cb);
+}
+
+void BackboneTrackSink::SetWorkingPointTrackCallback(
+    std::function<void(std::uint64_t, std::uint64_t, std::uint64_t)> cb) {
+  impl_->on_working_point_tracks = std::move(cb);
 }
 
 void BackboneTrackSink::SetExpectedLayers(std::size_t n_layers) noexcept {
@@ -329,6 +342,9 @@ bool BackboneTrackSink::Consume(const muon::edm::BatchFrame& frame, std::string&
       frame.SlotWritten(impl_->clean_track_slot)) {
     std::uint64_t clean = 0ULL;
     std::uint64_t six_p = 0ULL;
+    std::uint64_t t1_tight = 0ULL;
+    std::uint64_t t2_mva = 0ULL;
+    std::uint64_t t2_guarded = 0ULL;
     if (!impl_->clean_slot_is_fused) {
       const auto& col = frame.ConstColumn<muon::edm::Track>(impl_->clean_track_slot);
       has_tracks_in_frame = !col.rows().empty();
@@ -339,6 +355,15 @@ bool BackboneTrackSink::Consume(const muon::edm::BatchFrame& frame, std::string&
         if (tr.n_layers_x >= impl_->expected_layers && tr.n_layers_y >= impl_->expected_layers) {
           ++six_p;
         }
+        if (muon::edm::TrackPassesTier1Tight(tr.quality_flags)) {
+          ++t1_tight;
+        }
+        if (muon::edm::TrackPassesTier2Mva(tr.quality_flags)) {
+          ++t2_mva;
+        }
+        if (muon::edm::TrackPassesGuardedMva(tr.quality_flags)) {
+          ++t2_guarded;
+        }
       }
     } else {
       const auto& col = frame.ConstColumn<muon::edm::FusedEvent>(impl_->clean_track_slot);
@@ -347,6 +372,7 @@ bool BackboneTrackSink::Consume(const muon::edm::BatchFrame& frame, std::string&
         if (fe.rmse_mm <= kCleanTrackRmseMm) {
           ++clean;
         }
+        ++t1_tight;
       }
     }
     if (clean > 0ULL) {
@@ -357,6 +383,10 @@ bool BackboneTrackSink::Consume(const muon::edm::BatchFrame& frame, std::string&
     }
     if (six_p > 0ULL && impl_->on_six_plane_tracks) {
       impl_->on_six_plane_tracks(six_p);
+    }
+    if ((t1_tight > 0ULL || t2_mva > 0ULL || t2_guarded > 0ULL) &&
+        impl_->on_working_point_tracks) {
+      impl_->on_working_point_tracks(t1_tight, t2_mva, t2_guarded);
     }
   }
   if (impl_->state_pub != nullptr && impl_->state_pub->is_running() && impl_->schema != nullptr) {
@@ -390,6 +420,18 @@ bool BackboneTrackSink::Consume(const muon::edm::BatchFrame& frame, std::string&
       if (impl_->state_pub->publish_proto(kTopicPipelineTracks, msg)) {
         impl_->published_count.fetch_add(1U, std::memory_order_relaxed);
       }
+      if (impl_->publish_dual_categories.load(std::memory_order_relaxed)) {
+        muon::v1::PipelineTapSample msg_tight;
+        FilterTapSampleTracksByWorkingPoint(msg, /*tier2_mva_category=*/false, msg_tight);
+        if (impl_->state_pub->publish_proto(kTopicPipelineTracksTight, msg_tight)) {
+          impl_->published_tight_count.fetch_add(1U, std::memory_order_relaxed);
+        }
+        muon::v1::PipelineTapSample msg_mva;
+        FilterTapSampleTracksByWorkingPoint(msg, /*tier2_mva_category=*/true, msg_mva);
+        if (impl_->state_pub->publish_proto(kTopicPipelineTracksMva, msg_mva)) {
+          impl_->published_mva_count.fetch_add(1U, std::memory_order_relaxed);
+        }
+      }
     }
   }
   return true;
@@ -419,6 +461,14 @@ std::uint64_t BackboneTrackSink::clean_tracks_count() const noexcept {
 
 std::uint64_t BackboneTrackSink::published_count() const noexcept {
   return impl_->published_count.load(std::memory_order_relaxed);
+}
+
+std::uint64_t BackboneTrackSink::published_tight_count() const noexcept {
+  return impl_->published_tight_count.load(std::memory_order_relaxed);
+}
+
+std::uint64_t BackboneTrackSink::published_mva_count() const noexcept {
+  return impl_->published_mva_count.load(std::memory_order_relaxed);
 }
 
 }  // namespace muon::online

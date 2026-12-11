@@ -43,10 +43,15 @@ class BackboneTrackSink final : public muon::pipeline::IDataSink {
   void SetRunId(std::string run_id);
   void SetRotationPolicy(TrackRotationPolicy policy);
   void SetPublishMinIntervalMs(std::uint32_t interval_ms) noexcept;
+  void SetDualCategoryPublishing(bool enable) noexcept;
   void SetExpectedLayers(std::size_t n_layers) noexcept;
   void SetQcEngine(std::shared_ptr<muon::qc::QcEngine> qc_engine);
   void SetCleanTrackCallback(std::function<void(std::uint64_t)> cb);
   void SetSixPlaneTrackCallback(std::function<void(std::uint64_t)> cb);
+  void SetWorkingPointTrackCallback(
+      std::function<void(std::uint64_t tier1_tight,
+                         std::uint64_t tier2_mva,
+                         std::uint64_t tier2_guarded)> cb);
   void SetLayerClusterCallback(
       std::function<void(std::uint64_t, std::uint64_t, std::uint64_t)> cb);
   void SetLayerClusterVecCallback(std::function<void(const std::vector<std::uint64_t>&)> cb);
@@ -60,6 +65,8 @@ class BackboneTrackSink final : public muon::pipeline::IDataSink {
 
   [[nodiscard]] std::uint64_t frames_consumed() const noexcept;
   [[nodiscard]] std::uint64_t published_count() const noexcept;
+  [[nodiscard]] std::uint64_t published_tight_count() const noexcept;
+  [[nodiscard]] std::uint64_t published_mva_count() const noexcept;
   [[nodiscard]] std::uint64_t clean_tracks_count() const noexcept;
 
  private:
