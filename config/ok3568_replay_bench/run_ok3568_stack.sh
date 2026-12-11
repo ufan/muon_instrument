@@ -51,6 +51,16 @@ for bus in bus_pwr_rtu bus_box_tcp bus_ext_tcp; do
 done
 sleep 0.5
 
+CONTRACTS_DIR="${SHARE}/muon_core/contracts"
+if [[ ! -d "${CONTRACTS_DIR}" ]]; then
+  CONTRACTS_DIR="${ROOT}/core_contracts"
+fi
+
+WEB_ROOT="${SHARE}/muon_gateway/web"
+if [[ ! -d "${WEB_ROOT}" ]]; then
+  WEB_ROOT="${ROOT}/gateway_web"
+fi
+
 "${BIN}/muon_stationd" \
   --mode gen1 \
   --read-only \
@@ -66,7 +76,7 @@ sleep 0.5
   --work-dir "${ROOT}/work" \
   --daq-output-dir "${OUT}/daq" \
   --channel-map "${ROOT}/shentie_config" \
-  --contracts-dir "${ROOT}/core_contracts" \
+  --contracts-dir "${CONTRACTS_DIR}" \
   --domain-tick-ms 500 \
   > "${LOGS}/muon_stationd.log" 2>&1 &
 PIDS+=($!)
@@ -103,28 +113,26 @@ sleep 0.5
   > "${LOGS}/muon_telem_tap.log" 2>&1 &
 PIDS+=($!)
 
-"${BIN}/muon_gatewayd" \
-  --host 0.0.0.0 \
-  --port "${GATEWAY_PORT}" \
-  --descriptor-file "${SHARE}/muon_contracts/contracts.pb.bin" \
-  --web-root "${ROOT}/gateway_web" \
-  --rpc "station=tcp://127.0.0.1:5570" \
-  --rpc "lv=tcp://127.0.0.1:5570" \
-  --rpc "hv=tcp://127.0.0.1:5570" \
-  --rpc "gas=tcp://127.0.0.1:5570" \
-  --rpc "env/internal=tcp://127.0.0.1:5570" \
-  --rpc "env/external=tcp://127.0.0.1:5570" \
-  --rpc "vibration/internal=tcp://127.0.0.1:5570" \
-  --rpc "vibration/external=tcp://127.0.0.1:5570" \
-  --rpc "pose=tcp://127.0.0.1:5570" \
-  --rpc "regime=tcp://127.0.0.1:5570" \
-  --rpc "pipeline=ipc://${IPC}/pipe_rpc.ipc" \
-  --rpc "daq=tcp://${SRV_IP}:5562" \
-  --rpc "replay=tcp://${SRV_IP}:5562" \
-  --rpc "scenario_replay=tcp://${SRV_IP}:5563" \
-  --state "tcp://127.0.0.1:5571" \
-  --state "ipc://${IPC}/pipe_state.ipc" \
-  --state "tcp://${SRV_IP}:5561" \
+GW_ARGS=(
+  --config "${CONF}/gateway.toml"
+  --host 0.0.0.0
+  --port "${GATEWAY_PORT}"
+  --descriptor-file "${SHARE}/muon_contracts/contracts.pb.bin"
+  --web-root "${WEB_ROOT}"
+)
+if [[ "${ROOT}" != "/tmp/muon-v3-replay" || "${SRV_IP}" != "192.168.101.200" ]]; then
+  GW_ARGS+=(
+    --rpc "pipeline=ipc://${IPC}/pipe_rpc.ipc"
+    --rpc "daq=tcp://${SRV_IP}:5562"
+    --rpc "replay=tcp://${SRV_IP}:5562"
+    --rpc "scenario_replay=tcp://${SRV_IP}:5563"
+    --state "tcp://127.0.0.1:5571"
+    --state "ipc://${IPC}/pipe_state.ipc"
+    --state "tcp://${SRV_IP}:5561"
+  )
+fi
+
+"${BIN}/muon_gatewayd" "${GW_ARGS[@]}" \
   > "${LOGS}/muon_gatewayd.log" 2>&1 &
 PIDS+=($!)
 
