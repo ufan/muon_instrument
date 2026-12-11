@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -37,6 +38,7 @@ struct SlabSourceStats {
   std::uint64_t slabs_dropped_overflow{0};
   std::uint64_t bytes_dropped_overflow{0};
   std::uint64_t queued_slab_bytes{0};
+  std::uint64_t last_data_slab_mono_ns{0};
   bool eos_reached{false};
 };
 
@@ -72,6 +74,9 @@ class BackboneSlabSource final : public muon::pipeline::IDataSource {
 
   /// Requests graceful drain and EOF termination of blocked NextBatch() calls.
   void RequestStop() noexcept;
+
+  /// Optional notification fired once Open() has started the underlying SlabSubscriber.
+  void SetOnOpenCallback(std::function<void()> cb);
 
   [[nodiscard]] SlabSourceStats Stats() const noexcept;
 

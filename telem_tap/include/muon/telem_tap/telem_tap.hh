@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "muon/backbone/backbone.hh"
+#include "muon/v1/telemetry.pb.h"
 
 struct sqlite3;
 struct sqlite3_stmt;
@@ -59,6 +60,10 @@ struct TelemTapConfig {
   std::size_t max_sqlite_spool_rows{100000ULL};
   std::string unix_socket_path;
   int unix_sndbuf_bytes{0};
+
+  // Optional Backbone RPC endpoint serving muon.v1.TelemetryHistoryService (QueryRollups).
+  std::string history_rpc_endpoint;
+  muon::bb::ServiceEndpoint* shared_rpc_endpoint{nullptr};
 };
 
 struct TelemTapCounters {
@@ -108,6 +113,11 @@ class TelemTap {
   // Directly projects and emits a single TelemetryPoint to configured non-blocking sinks.
   bool EmitPoint(const TelemetryPoint& pt);
 
+  // Thread-safe read-only SQLite rollup query for muon.v1.TelemetryHistoryService.
+  bool QueryRollups(const muon::v1::QueryRollupsRequest& req,
+                    muon::v1::QueryRollupsResponse& resp,
+                    std::string* error_out = nullptr) const;
+
   TelemTapCounters SnapshotCounters() const noexcept;
 
   static std::uint64_t NowUtcNs() noexcept;
@@ -131,6 +141,7 @@ class TelemTap {
   TelemTapConfig cfg_;
   std::unique_ptr<muon::bb::BackboneContext> owned_ctx_;
   muon::bb::BackboneContext* ctx_{nullptr};
+  std::unique_ptr<muon::bb::NodeHost> rpc_host_;
   std::vector<std::unique_ptr<muon::bb::StateSubscriber>> subs_;
   std::atomic<bool> running_{false};
 
@@ -155,6 +166,9 @@ class TelemTap {
   std::atomic<std::uint64_t> sqlite_rows_evicted_{0};
   std::atomic<std::uint64_t> spool_rotations_{0};
 };
+
+// Registers muon.v1.TelemetryHistoryService (QueryRollups) handlers onto a Backbone ServiceEndpoint.
+void RegisterTelemetryHistoryRpcHandlers(muon::bb::ServiceEndpoint& endpoint, TelemTap& tap);
 
 }  // namespace muon::telem_tap
 

@@ -36,7 +36,9 @@ if(TARGET Muon::LibHv OR TARGET hv_static)
   message(FATAL_ERROR "DAG purity violation: instrument/online_pipe must not depend on libhv")
 endif()
 
-add_library(muon_online_pipe_lib STATIC
+include(GNUInstallDirs)
+
+add_library(muon_online_pipe_lib SHARED
   src/frame_proto.cc
   src/backbone_slab_source.cc
   src/backbone_telemetry_sink.cc
@@ -45,11 +47,22 @@ add_library(muon_online_pipe_lib STATIC
   src/online_pipe_app.cc
 )
 add_library(Muon::OnlinePipe ALIAS muon_online_pipe_lib)
+set_target_properties(muon_online_pipe_lib PROPERTIES
+  OUTPUT_NAME muon_online_pipe
+  EXPORT_NAME OnlinePipe
+  VERSION "${PROJECT_VERSION}"
+  SOVERSION 0
+)
+if(UNIX AND NOT APPLE)
+  set_target_properties(muon_online_pipe_lib PROPERTIES
+    INSTALL_RPATH "\$ORIGIN"
+  )
+endif()
 
 target_include_directories(muon_online_pipe_lib
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_compile_definitions(muon_online_pipe_lib
   PRIVATE
@@ -64,12 +77,23 @@ target_link_libraries(muon_online_pipe_lib
     Muon::ContractsDaq
     Muon::ContractsCommon
     Muon::WireFx3
-    nlohmann_json::nlohmann_json
-    Muon::Quill
     Threads::Threads
+  PRIVATE
+    $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>
+    $<BUILD_INTERFACE:Muon::Quill>
 )
 
 muon_apply_compile_options(muon_online_pipe_lib PEDANTIC)
+
+install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  install(TARGETS muon_online_pipe_lib
+    EXPORT MuonInstrumentTargets
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  )
+endif()
 
 add_executable(muon_online_pipe apps/muon_online_pipe_main.cc)
 target_include_directories(muon_online_pipe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
@@ -92,7 +116,11 @@ if(BUILD_TESTING AND MUON_ONLINE_PIPE_BUILD_TESTS)
   )
   foreach(_t IN LISTS _online_tests)
     add_executable(${_t} tests/${_t}.cc)
-    target_link_libraries(${_t} PRIVATE Muon::OnlinePipe Muon::WireFx3)
+    target_link_libraries(${_t} PRIVATE
+      Muon::OnlinePipe
+      Muon::WireFx3
+      nlohmann_json::nlohmann_json
+    )
     target_compile_definitions(${_t} PRIVATE
       MUON_WORKSPACE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/../.."
       MUON_STAGE_ROOT="${MuonCore_DIR}/../../.."

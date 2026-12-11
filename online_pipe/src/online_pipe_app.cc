@@ -1,16 +1,27 @@
 #include "muon/online_pipe/online_pipe_app.hh"
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <queue>
+#include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -27,6 +38,7 @@
 #include "muon/online_pipe/telemetry_sink.hh"
 #include "muon/online_pipe/track_sink.hh"
 #include "muon/pipeline/pipeline_compiler.hh"
+#include "muon/pipeline/stage_registry.hh"
 #include "muon/preprocess/preprocess_stages.hh"
 #include "muon/recon/recon_stages.hh"
 #include "muon/v1/common.pb.h"
@@ -511,32 +523,102 @@ class StageRecordingManager {
   std::unordered_map<std::string, std::uint32_t> fallback_pins_;
 };
 
-}  // namespace
+struct BuiltinCategoryMap {
+  std::mutex mu;
+  std::unordered_map<std::string, std::string> categories;
+};
 
-void RegisterOnlinePipeStages() {
-  static const bool kRegistered = []() {
-    muon::edm::RegisterBuiltinEdmColumns();
-    muon::preprocess::RegisterPreprocessStages();
-    muon::recon::RegisterReconStages();
-    muon::calibration::RegisterCalibrationStages();
-    muon::monitoring::RegisterMonitoringStages();
-    return true;
-  }();
-  (void)kRegistered;
+BuiltinCategoryMap& BuiltinStageCategories() {
+  static BuiltinCategoryMap inst;
+  return inst;
 }
 
-int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
-                     const volatile std::sig_atomic_t* external_stop_flag,
-                     std::string& error_out) {
-  RegisterOnlinePipeStages();
-
-  muon::pipeline::PipelineConfig pcfg;
-  if (!muon::pipeline::LoadPipelineConfigFromToml(cfg.config_path, pcfg, error_out)) {
-    return 1;
+std::string EscapeTomlBasicString(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 2U);
+  for (char ch : s) {
+    if (ch == '\\') {
+      out += "\\\\";
+    } else if (ch == '"') {
+      out += "\\\"";
+    } else if (ch == '\n') {
+      out += "\\n";
+    } else if (ch == '\r') {
+      out += "\\r";
+    } else if (ch == '\t') {
+      out += "\\t";
+    } else {
+      out.push_back(ch);
+    }
   }
+  return out;
+}
+
+std::string FormatParamsToml(const muon::pipeline::StageParamMap& params) {
+  const auto& raw = params.raw();
+  if (raw.empty()) {
+    return {};
+  }
+  std::map<std::string, std::string> sorted(raw.begin(), raw.end());
+  std::ostringstream oss;
+  for (const auto& kv : sorted) {
+    oss << kv.first << " = ";
+    const std::string& v = kv.second;
+    if (v == "true" || v == "false") {
+      oss << v;
+    } else if (!v.empty()) {
+      char* end_int = nullptr;
+      (void)std::strtoll(v.c_str(), &end_int, 10);
+      if (end_int != v.c_str() && *end_int == '\0') {
+        oss << v;
+      } else {
+        char* end_flt = nullptr;
+        const double dv = std::strtod(v.c_str(), &end_flt);
+        if (end_flt != v.c_str() && *end_flt == '\0' && std::isfinite(dv)) {
+          oss << v;
+        } else {
+          oss << "\"" << EscapeTomlBasicString(v) << "\"";
+        }
+      }
+    } else {
+      oss << "\"\"";
+    }
+    oss << "\n";
+  }
+  return oss.str();
+}
+
+void PopulateStagePortProto(const muon::pipeline::StagePortSpec& src,
+                            muon::v1::StagePortSpecProto& dst) {
+  dst.set_port_name(src.port);
+  dst.set_edm_type(src.type_name);
+  dst.set_direction(src.is_output ? "out" : "in");
+  dst.set_optional(!src.required);
+}
+
+std::vector<std::string> ComputeEffectiveOut0Cols(const OnlinePipeConfig& cfg,
+                                                  const muon::pipeline::PipelineConfig& pcfg) {
+  std::vector<std::string> effective_out0_cols;
+  if (!cfg.tracks_out_cols.empty()) {
+    if (!(cfg.tracks_out_cols.size() == 1U && cfg.tracks_out_cols[0] == "all")) {
+      effective_out0_cols = cfg.tracks_out_cols;
+    }
+  } else if (!pcfg.outputs.empty() && !pcfg.outputs[0].columns.empty()) {
+    effective_out0_cols = pcfg.outputs[0].columns;
+  } else {
+    effective_out0_cols = {"events", "tracks", "tracks.world"};
+  }
+  return effective_out0_cols;
+}
+
+bool PreparePipelineConfigAndOptions(const OnlinePipeConfig& cfg,
+                                     muon::pipeline::PipelineConfig& pcfg,
+                                     muon::pipeline::CompileOptions& opts,
+                                     std::vector<std::string>& effective_out0_cols_out,
+                                     std::string& error_out) {
   if (pcfg.sources.empty()) {
     error_out = "pipeline TOML has zero [[sources]]";
-    return 1;
+    return false;
   }
 
   if (!cfg.aux_input_csv.empty()) {
@@ -557,7 +639,7 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
     }
   }
 
-  muon::pipeline::CompileOptions opts;
+  opts = muon::pipeline::CompileOptions{};
   opts.extra_plugins = cfg.plugins;
   if (cfg.workers > 0U) {
     opts.override_workers = cfg.workers;
@@ -566,7 +648,7 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
     muon::pipeline::MetricsMode mode{};
     if (!muon::pipeline::ParseMetricsMode(cfg.metrics_mode, mode)) {
       error_out = "invalid --metrics mode '" + cfg.metrics_mode + "'";
-      return 1;
+      return false;
     }
     opts.override_metrics = mode;
   }
@@ -585,8 +667,9 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
       cb.conditions_db_path = cfg.conditions_db_dir;
     }
     if (!cfg.detector.empty()) {
+      const bool changed_model = (cb.detector_model != cfg.detector);
       cb.detector_model = cfg.detector;
-      if (cfg.site_config_dir.empty()) {
+      if (cfg.site_config_dir.empty() && changed_model) {
         cb.site_config_dir.clear();
         cb.geometry.reset();
         cb.channel_map.reset();
@@ -604,22 +687,13 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
     opts.override_conditions = cb;
   }
 
-  std::vector<std::string> effective_out0_cols;
-  if (!cfg.tracks_out_cols.empty()) {
-    if (!(cfg.tracks_out_cols.size() == 1U && cfg.tracks_out_cols[0] == "all")) {
-      effective_out0_cols = cfg.tracks_out_cols;
-    }
-  } else if (!pcfg.outputs.empty() && !pcfg.outputs[0].columns.empty()) {
-    effective_out0_cols = pcfg.outputs[0].columns;
-  } else {
-    effective_out0_cols = {"events", "tracks", "tracks.world"};
-  }
+  effective_out0_cols_out = ComputeEffectiveOut0Cols(cfg, pcfg);
 
   auto has_col = [](const std::vector<std::string>& cols, std::string_view target) {
     return std::find(cols.begin(), cols.end(), target) != cols.end();
   };
-  bool need_sp_world = cfg.transform_spacepoints || effective_out0_cols.empty() ||
-                       has_col(effective_out0_cols, "spacepoints.world");
+  bool need_sp_world = cfg.transform_spacepoints || effective_out0_cols_out.empty() ||
+                       has_col(effective_out0_cols_out, "spacepoints.world");
   if (!need_sp_world) {
     for (std::size_t oi = 1U; oi < pcfg.outputs.size(); ++oi) {
       if (pcfg.outputs[oi].kind != "memory" && !pcfg.outputs[oi].path.empty() &&
@@ -637,389 +711,1088 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
       }
     }
   }
+  return true;
+}
 
-  std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
-  if (!muon::pipeline::PipelineCompiler::Compile(pcfg, opts, pipe, error_out)) {
-    return 1;
-  }
-
-  const std::string effective_run_id = pipe->resolved_conditions().run_id;
-
-  muon::bb::BackboneContext bb_ctx(2);
-
-  // Start StatePublisher + BackboneTapBridge BEFORE Run() so XPUB catches early subscribers.
-  std::unique_ptr<muon::bb::StatePublisher> state_pub;
-  std::shared_ptr<BackboneTapBridge> tap_bridge;
-  std::unique_ptr<BackboneTelemetrySink> telemetry_sink;
-  std::shared_ptr<BackboneTrackSink> track_sink;
-  std::vector<std::shared_ptr<muon::pipeline::IDataSink>> extra_sinks;
-  std::unique_ptr<StageRecordingManager> recording_mgr;
-  std::unique_ptr<muon::bb::NodeHost> rpc_host;
-  std::unique_ptr<muon::bb::StateSubscriber> replay_state_sub;
-  std::unique_ptr<muon::bb::StateSubscriber> daq_state_sub;
-  std::atomic<bool> stop_bg{false};
-  std::atomic<bool> shutting_down{false};
-  std::thread bg_thread;
-  std::shared_ptr<BackboneSlabSource> slab_source;
-
-  struct ShutdownGuard {
-    std::atomic<bool>& stop_bg;
-    std::atomic<bool>& shutting_down;
-    std::thread& bg_thread;
-    std::shared_ptr<BackboneSlabSource>& slab_source;
-    std::unique_ptr<BackboneTelemetrySink>& telemetry_sink;
-    std::unique_ptr<StageRecordingManager>& recording_mgr;
-    std::unique_ptr<muon::bb::NodeHost>& rpc_host;
-    std::shared_ptr<BackboneTapBridge>& tap_bridge;
-    std::unique_ptr<muon::bb::StateSubscriber>& replay_state_sub;
-    std::unique_ptr<muon::bb::StateSubscriber>& daq_state_sub;
-    std::unique_ptr<muon::bb::StatePublisher>& state_pub;
-    muon::bb::BackboneContext& bb_ctx;
-
-    ~ShutdownGuard() {
-      shutting_down.store(true, std::memory_order_release);
-      stop_bg.store(true, std::memory_order_release);
-      if (slab_source) {
-        slab_source->RequestStop();
-      }
-      if (bg_thread.joinable()) {
-        bg_thread.join();
-      }
-      if (rpc_host) {
-        rpc_host->stop_all();
-      }
-      if (telemetry_sink) {
-        telemetry_sink->SetTapFrameHook({});
-      }
-      if (recording_mgr) {
-        recording_mgr->ShutdownAll();
-      }
-      if (tap_bridge) {
-        tap_bridge->DetachPipeline();
-      }
-      if (replay_state_sub) {
-        replay_state_sub->stop();
-      }
-      if (daq_state_sub) {
-        daq_state_sub->stop();
-      }
-      if (state_pub) {
-        state_pub->stop();
-      }
-      bb_ctx.shutdown();
-    }
-  } guard{stop_bg, shutting_down, bg_thread, slab_source, telemetry_sink, recording_mgr,
-          rpc_host, tap_bridge, replay_state_sub, daq_state_sub, state_pub, bb_ctx};
-
-  if (!cfg.state_pub_endpoint.empty() && cfg.state_pub_endpoint != "none") {
-    state_pub = std::make_unique<muon::bb::StatePublisher>(bb_ctx, cfg.state_pub_endpoint);
-    tap_bridge = std::make_shared<BackboneTapBridge>(
-        *state_pub, effective_run_id, cfg.tap_default_max_hz, cfg.tap_max_mbps);
-    tap_bridge->InstallSubscriptionHook();
-    state_pub->start();
-  }
-
-  // Primary SlabSource replaces offline file source for source[0].
-  SlabSourceConfig scfg{};
-  scfg.endpoint = cfg.slab_endpoint;
-  scfg.pattern = cfg.pattern;
-  scfg.rcvhwm = cfg.rcvhwm;
-  scfg.frames_per_batch = pipe->config().sources[0].batch_frames;
-  scfg.stop_on_eos = cfg.stop_on_eos;
-  scfg.max_queued_bytes = cfg.max_slab_queue_mb * 1024ULL * 1024ULL;
-  scfg.drop_oldest_on_overflow = (cfg.pattern == muon::bb::SlabTransportPattern::PubSub);
-  scfg.run_id = effective_run_id;
-  if (!pipe->config().sources[0].column_tag.empty()) {
-    scfg.column_tag = pipe->config().sources[0].column_tag;
-  }
-
-  slab_source = std::make_shared<BackboneSlabSource>(bb_ctx, scfg);
-  if (!pipe->AttachSource(pipe->config().sources[0].id, slab_source, error_out)) {
-    return 1;
-  }
-
-  // Optional auxiliary sources (e.g., T5 aux.csv).
-  for (std::size_t i = 1; i < pipe->config().sources.size(); ++i) {
-    const auto& s = pipe->config().sources[i];
-    auto aux_src = muon::io::CreateDataSourceFromSpec(s, error_out);
-    if (!aux_src) {
-      error_out = "source error (" + s.id + "): " + error_out;
-      return 1;
-    }
-    if (!pipe->AttachSource(s.id, aux_src, error_out)) {
-      return 1;
+std::string FindCycleParticipantStageId(const muon::pipeline::PipelineConfig& pcfg) {
+  std::unordered_map<std::string, std::size_t> stage_idx;
+  for (std::size_t i = 0; i < pcfg.stages.size(); ++i) {
+    if (!pcfg.stages[i].id.empty()) {
+      stage_idx.emplace(pcfg.stages[i].id, i);
     }
   }
+  std::vector<std::vector<std::size_t>> succs(pcfg.stages.size());
+  std::vector<std::size_t> indeg(pcfg.stages.size(), 0U);
+  for (std::size_t i = 0; i < pcfg.stages.size(); ++i) {
+    std::vector<std::string> from_list = pcfg.stages[i].from;
+    if (from_list.empty() && i > 0U) {
+      from_list = {pcfg.stages[i - 1U].id};
+    }
+    for (const auto& up : from_list) {
+      auto it = stage_idx.find(up);
+      if (it != stage_idx.end()) {
+        succs[it->second].push_back(i);
+        ++indeg[i];
+      }
+    }
+  }
+  std::queue<std::size_t> q;
+  for (std::size_t i = 0; i < pcfg.stages.size(); ++i) {
+    if (indeg[i] == 0U) q.push(i);
+  }
+  while (!q.empty()) {
+    const std::size_t cur = q.front();
+    q.pop();
+    for (std::size_t nxt : succs[cur]) {
+      if (--indeg[nxt] == 0U) q.push(nxt);
+    }
+  }
+  for (std::size_t i = 0; i < pcfg.stages.size(); ++i) {
+    if (indeg[i] > 0U) {
+      return pcfg.stages[i].id;
+    }
+  }
+  return {};
+}
 
-  // Primary terminal output sink: StatePublisher ("pipeline/tracks") + optional file sink,
-  // followed by any extra outputs[1..N] configured in pipeline.toml.
-  const auto& poutputs = pipe->config().outputs;
-  const std::string out_id =
-      poutputs.empty() ? std::string("default") : poutputs[0].id;
-  const std::string out_stage =
-      poutputs.empty()
-          ? (pipe->execution_order().empty() ? std::string("pipeline")
-                                             : pipe->execution_order().back())
-          : poutputs[0].from;
-  std::string out0_path = cfg.tracks_out_path;
-  std::string out0_fmt;
-  if (!poutputs.empty()) {
-    if (out0_path.empty() && poutputs[0].kind != "memory" && !poutputs[0].path.empty()) {
-      out0_path = poutputs[0].path;
-      out0_fmt = poutputs[0].kind;
+std::string ExtractDiagnosticStageId(const muon::pipeline::PipelineConfig& pcfg,
+                                     std::string_view err_msg) {
+  for (const auto& sc : pcfg.stages) {
+    if (sc.id.empty()) continue;
+    const std::string p1 = "stage '" + sc.id + "'";
+    const std::string p2 = "Stage '" + sc.id + "'";
+    const std::string p3 = "writer '" + sc.id + "'";
+    if (err_msg.find(p1) != std::string_view::npos ||
+        err_msg.find(p2) != std::string_view::npos ||
+        err_msg.find(p3) != std::string_view::npos) {
+      return sc.id;
     }
   }
-  if (!out0_path.empty()) {
-    std::error_code fs_ec;
-    const auto parent = std::filesystem::path(out0_path).parent_path();
-    if (!parent.empty()) {
-      std::filesystem::create_directories(parent, fs_ec);
+  if (err_msg.find("cycle") != std::string_view::npos ||
+      err_msg.find("Cycle") != std::string_view::npos) {
+    const std::string cyc = FindCycleParticipantStageId(pcfg);
+    if (!cyc.empty()) return cyc;
+  }
+  for (const auto& sc : pcfg.stages) {
+    if (!sc.id.empty() && err_msg.find("'" + sc.id + "'") != std::string_view::npos) {
+      return sc.id;
     }
   }
-  track_sink = std::make_shared<BackboneTrackSink>(
-      state_pub.get(), out_stage, effective_run_id, out0_path, effective_out0_cols, out0_fmt);
-  if (cfg.tracks_max_segment_bytes > 0ULL || cfg.tracks_max_segment_seconds > 0U ||
-      cfg.tracks_max_retained_segments > 0U) {
-    TrackRotationPolicy rot{};
-    rot.max_segment_bytes = cfg.tracks_max_segment_bytes;
-    rot.max_segment_seconds = cfg.tracks_max_segment_seconds;
-    rot.max_retained_segments = cfg.tracks_max_retained_segments;
-    track_sink->SetRotationPolicy(rot);
+  return {};
+}
+
+bool IsConfigPathWritable(const std::string& path_str) {
+  if (path_str.empty()) {
+    return false;
   }
-  track_sink->SetPublishMinIntervalMs(cfg.telemetry_period_ms);
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path p(path_str);
+  if (fs::exists(p, ec)) {
+    return ::access(p.c_str(), W_OK) == 0;
+  }
+  fs::path parent = p.parent_path();
+  if (parent.empty()) {
+    parent = ".";
+  }
+  return fs::exists(parent, ec) && (::access(parent.c_str(), W_OK) == 0);
+}
+
+bool AtomicWriteTextFile(const std::string& path_str,
+                         std::string_view content,
+                         std::string& error_out) {
+  namespace fs = std::filesystem;
+  const fs::path target(path_str);
+  const fs::path tmp = target.string() + ".reload." + std::to_string(::getpid()) + ".tmp";
   {
-    bool dual_wp = false;
-    if (pipe->resolved_conditions().layer_tuning) {
-      const auto& sm = pipe->resolved_conditions().layer_tuning->scorer_mode;
-      if (sm == "dual_working_points" || sm == "dual") {
-        dual_wp = true;
-      }
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+      error_out = "failed to open temp file for writing: " + tmp.string();
+      return false;
     }
-    for (const auto& st : pipe->config().stages) {
-      const std::string qs = st.params.GetString("quality_scorer", "");
-      const std::string tp = st.params.GetString("tier2_policy", "");
-      if (qs == "dual_working_points" || qs == "dual" ||
-          tp == "dual_working_points" || tp == "dual") {
-        dual_wp = true;
-        break;
-      }
-      if (!qs.empty() && qs != "dual_working_points" && qs != "dual") {
-        dual_wp = false;
-      }
-    }
-    track_sink->SetDualCategoryPublishing(dual_wp);
-  }
-  if (!pipe->AttachSink(out_id, track_sink, error_out)) {
-    return 1;
-  }
-
-  for (std::size_t oi = 1U; oi < poutputs.size(); ++oi) {
-    const auto& os = poutputs[oi];
-    if (os.kind == "memory" || os.path.empty()) {
-      continue;
-    }
-    std::error_code fs_ec;
-    const auto parent = std::filesystem::path(os.path).parent_path();
-    if (!parent.empty()) {
-      std::filesystem::create_directories(parent, fs_ec);
-    }
-    auto sink = MakePipelineFileSink(os.path, os.kind, effective_run_id, os.columns);
-    if (!pipe->AttachSink(os.id, sink, error_out)) {
-      return 1;
-    }
-    extra_sinks.push_back(std::move(sink));
-  }
-
-  const std::size_t n_layers =
-      (pipe->resolved_conditions().geometry &&
-       pipe->resolved_conditions().geometry->layer_count() > 0U)
-          ? pipe->resolved_conditions().geometry->layer_count()
-          : 3U;
-
-  auto qc_engine = std::make_shared<muon::qc::QcEngine>();
-  {
-    muon::qc::QcProfile qprof{};
-    std::string qerr;
-    if (!muon::qc::LoadQcProfile(cfg.qc_profile, qprof, qerr, MUON_DEFAULT_QC_CONFIGS_DIR)) {
-      qprof = muon::qc::QcProfile{};
-    }
-    if (qc_engine->Configure(qprof, pipe->resolved_conditions(), pipe->schema(), qerr)) {
-      const std::uint64_t geom_epoch =
-          pipe->resolved_conditions().layer_tuning
-              ? std::max<std::uint64_t>(
-                    1U, pipe->resolved_conditions().layer_tuning->tuning_epoch_id)
-              : 1U;
-      qc_engine->SetRunMetadata(effective_run_id, "", 0U, geom_epoch);
-    } else {
-      qc_engine.reset();
+    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    ofs.flush();
+    if (!ofs.good()) {
+      ofs.close();
+      std::error_code rm_ec;
+      fs::remove(tmp, rm_ec);
+      error_out = "failed while writing temp topology file: " + tmp.string();
+      return false;
     }
   }
+  std::error_code ren_ec;
+  fs::rename(tmp, target, ren_ec);
+  if (ren_ec) {
+    std::error_code rm_ec;
+    fs::remove(tmp, rm_ec);
+    error_out = "failed to rename temp topology file onto '" + path_str + "': " + ren_ec.message();
+    return false;
+  }
+  return true;
+}
 
-  telemetry_sink = std::make_unique<BackboneTelemetrySink>(
-      state_pub.get(), pipe->config().name, effective_run_id, cfg.metrics_out_path);
-  telemetry_sink->SetLayerCount(n_layers);
-  telemetry_sink->SetQcEngine(qc_engine);
-  telemetry_sink->SetSlabStatsCallback(
-      [slab_source]() { return slab_source ? slab_source->Stats() : SlabSourceStats{}; });
-  track_sink->SetExpectedLayers(n_layers);
-  track_sink->SetQcEngine(qc_engine);
-  track_sink->SetCleanTrackCallback(
-      [&](std::uint64_t clean) { telemetry_sink->AddCleanTracks(clean); });
-  track_sink->SetSixPlaneTrackCallback(
-      [&](std::uint64_t six_p) { telemetry_sink->AddSixPlaneTracks(six_p); });
-  track_sink->SetWorkingPointTrackCallback(
-      [&](std::uint64_t t1, std::uint64_t t2, std::uint64_t t2_guard) {
-        telemetry_sink->AddWorkingPointTracks(t1, t2, t2_guard);
-      });
-  track_sink->SetLayerClusterVecCallback(
-      [&](const std::vector<std::uint64_t>& counts) {
-        telemetry_sink->AddLayerClustersVec(counts);
-      });
-  recording_mgr = std::make_unique<StageRecordingManager>(
-      *pipe, effective_run_id, tap_bridge.get(), telemetry_sink.get(), state_pub.get());
-  telemetry_sink->SetTapFrameHook(
-      [&](std::string_view stage_id, const muon::edm::FrameLease& lease) {
-        if (recording_mgr) {
-          recording_mgr->OnTapFrame(stage_id, lease);
+}  // namespace
+
+void RegisterOnlinePipeStages() {
+  static const bool kRegistered = []() {
+    auto& cmap = BuiltinStageCategories();
+    std::lock_guard<std::mutex> lk(cmap.mu);
+    for (const char* t : {
+             "Fx3PacketFramer", "Adas1128Decoder", "PedestalSubtractor", "CommonModeFilter",
+             "GasGainNormalizer", "ZeroSuppressor", "DirectChannelMapper", "MuxStripResolver",
+             "HitCombiner"}) {
+      cmap.categories.emplace(t, "preprocess");
+    }
+    for (const char* t : {
+             "StripClusterFinder", "ClusterCentroidFitter", "TriggerEventBuilder",
+             "LayerSpacePointBuilder", "PlanarSpacePointBuilder", "LinearTrackFitter",
+             "RansacWeightedTrackFitter", "SiteFrameTransformer", "MultiSourceSynchronizer"}) {
+      cmap.categories.emplace(t, "recon");
+    }
+    cmap.categories.emplace("PedestalCalibrator", "calibration");
+    cmap.categories.emplace("DqmMonitorStage", "monitoring");
+
+    auto record_new = [&](const char* cat) {
+      for (const auto& d : muon::pipeline::StageRegistry::Instance().ListDescriptors()) {
+        if (cmap.categories.find(d.type) == cmap.categories.end()) {
+          cmap.categories.emplace(d.type, cat);
         }
-      });
-  pipe->SetTelemetrySink(telemetry_sink.get());
-
-  if (tap_bridge) {
-    tap_bridge->AttachPipeline(*pipe);
-  }
-
-  if (!cfg.rpc_endpoint.empty() && cfg.rpc_endpoint != "none") {
-    rpc_host = std::make_unique<muon::bb::NodeHost>(bb_ctx);
-    auto& ep = rpc_host->add_endpoint("online_pipe_rpc", cfg.rpc_endpoint);
-    ep.register_handler<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
-        "pipeline", "GetStatus",
-        [&](const muon::bb::RpcContext&,
-            const muon::v1::GetStatusRequest&,
-            muon::v1::PipelineMetricsSnapshot& rep) {
-          if (shutting_down.load(std::memory_order_acquire) || !telemetry_sink) {
-            return muon::bb::RpcStatus::Error(503, "SHUTTING_DOWN", "online_pipe shutting down");
-          }
-          rep = telemetry_sink->BuildSnapshot(*pipe);
-          return muon::bb::RpcStatus::Ok();
-        });
-    ep.register_handler<muon::v1::ConfigureTapRequest, muon::v1::CommandResponse>(
-        "pipeline", "ConfigureTap",
-        [&](const muon::bb::RpcContext&,
-            const muon::v1::ConfigureTapRequest& req,
-            muon::v1::CommandResponse& rep) {
-          if (shutting_down.load(std::memory_order_acquire) || !tap_bridge) {
-            rep.set_accepted(false);
-            rep.set_error_code("STATE_BUS_DISABLED");
-            rep.set_message("state-pub is disabled or shutting down");
-            return muon::bb::RpcStatus::Ok();
-          }
-          tap_bridge->ConfigureTap(req, rep);
-          return muon::bb::RpcStatus::Ok();
-        });
-    ep.register_handler<muon::v1::RecordStageRequest, muon::v1::RecordStageStatus>(
-        "pipeline", "RecordStage",
-        [&](const muon::bb::RpcContext&,
-            const muon::v1::RecordStageRequest& req,
-            muon::v1::RecordStageStatus& rep) {
-          if (shutting_down.load(std::memory_order_acquire) || !recording_mgr) {
-            rep.set_ok(false);
-            rep.set_message("online_pipe shutting down");
-            return muon::bb::RpcStatus::Ok();
-          }
-          rep = recording_mgr->HandleRecordStage(req);
-          return muon::bb::RpcStatus::Ok();
-        });
-    ep.register_handler<muon::v1::GetStatusRequest, muon::v1::GetRecordingsResponse>(
-        "pipeline", "GetRecordings",
-        [&](const muon::bb::RpcContext&,
-            const muon::v1::GetStatusRequest&,
-            muon::v1::GetRecordingsResponse& rep) {
-          if (shutting_down.load(std::memory_order_acquire) || !recording_mgr) {
-            return muon::bb::RpcStatus::Error(503, "SHUTTING_DOWN", "online_pipe shutting down");
-          }
-          rep = recording_mgr->SnapshotRecordings();
-          return muon::bb::RpcStatus::Ok();
-        });
-    ep.register_handler<muon::v1::PipelineStopRequest, muon::v1::CommandResponse>(
-        "pipeline", "Stop",
-        [&](const muon::bb::RpcContext&,
-            const muon::v1::PipelineStopRequest& req,
-            muon::v1::CommandResponse& rep) {
-          stop_bg.store(true, std::memory_order_release);
-          slab_source->RequestStop();
-          rep.set_accepted(true);
-          rep.set_state("stopping");
-          rep.set_action_summary(req.has_reason() ? req.reason() : std::string("stop requested"));
-          rep.set_health(muon::v1::HEALTH_OK);
-          return muon::bb::RpcStatus::Ok();
-        });
-    rpc_host->start_all();
-  }
-
-  // Optional replay handshake (for --pattern pubsub + muon_replay --wait-subscribers).
-  if (!cfg.replay_state_endpoint.empty()) {
-    replay_state_sub = std::make_unique<muon::bb::StateSubscriber>(bb_ctx, cfg.replay_state_endpoint);
-    replay_state_sub->subscribe("daq/status");
-    replay_state_sub->start();
-    std::this_thread::sleep_for(std::chrono::milliseconds(40));
-  }
-  std::string daq_state_ep = cfg.daq_state_endpoint;
-  if (daq_state_ep.empty() && cfg.slab_endpoint == "ipc:///tmp/muon_daq_raw.ipc") {
-    daq_state_ep = "ipc:///tmp/muon_daq_state.ipc";
-  }
-  if (!daq_state_ep.empty() && daq_state_ep != "none" && cfg.run_id.empty()) {
-    daq_state_sub = std::make_unique<muon::bb::StateSubscriber>(bb_ctx, daq_state_ep);
-    daq_state_sub->subscribe("daq/status");
-    daq_state_sub->set_handler([&](std::string_view topic, std::string_view payload) {
-      if (topic != "daq/status") return;
-      muon::v1::DaqStatus ds;
-      if (muon::bb::StateSubscriber::parse_proto(payload, ds) && !ds.run_id().empty()) {
-        if (telemetry_sink) telemetry_sink->SetRunId(ds.run_id());
-        if (track_sink) track_sink->SetRunId(ds.run_id());
       }
-    });
-    daq_state_sub->start();
+    };
+
+    muon::edm::RegisterBuiltinEdmColumns();
+    muon::preprocess::RegisterPreprocessStages();
+    record_new("preprocess");
+    muon::recon::RegisterReconStages();
+    record_new("recon");
+    muon::calibration::RegisterCalibrationStages();
+    record_new("calibration");
+    muon::monitoring::RegisterMonitoringStages();
+    record_new("monitoring");
+    return true;
+  }();
+  (void)kRegistered;
+}
+
+void PopulateStageCatalog(
+    google::protobuf::RepeatedPtrField<muon::v1::StageCatalogEntryProto>* out) {
+  if (out == nullptr) {
+    return;
   }
-  if (!cfg.replay_rpc_endpoint.empty()) {
-    muon::bb::RpcClient cli(bb_ctx, cfg.replay_rpc_endpoint);
-    muon::v1::ReplaySimpleRequest req;
-    req.set_reason("muon_online_pipe");
-    muon::bb::RpcCallOptions ropts{};
-    ropts.timeout = std::chrono::milliseconds(1000);
-    (void)cli.call<muon::v1::ReplaySimpleRequest, muon::v1::CommandResponse>(
-        "replay", "SubscribeReady", req, ropts);
+  RegisterOnlinePipeStages();
+  out->Clear();
+
+  std::unordered_map<std::string, std::string> known_cats;
+  {
+    auto& cmap = BuiltinStageCategories();
+    std::lock_guard<std::mutex> lk(cmap.mu);
+    known_cats = cmap.categories;
   }
 
-  muon::backbone::DaemonLogOptions log_opts{};
-  log_opts.log_file = cfg.log_file;
-  log_opts.level = cfg.log_level;
-  log_opts.quiet = cfg.quiet;
-  auto* logger = muon::backbone::InitDaemonLogging("muon_online_pipe", log_opts);
-  LOG_INFO(logger, "muon_online_pipe running topology={} slab={} run_id={}",
-           pipe->config().name, cfg.slab_endpoint, effective_run_id);
-  (void)muon::backbone::SdNotifyReady("running");
-  const long wd_ms = muon::backbone::SdWatchdogIntervalMs();
-  const long ping_every_ms = (wd_ms > 0L) ? std::max(500L, wd_ms / 2L) : 0L;
-  auto last_wd_ping = std::chrono::steady_clock::now();
+  const auto descs = muon::pipeline::StageRegistry::Instance().ListDescriptors();
+  for (const auto& d : descs) {
+    auto* entry = out->Add();
+    entry->set_stage_type(d.type);
+    const auto cit = known_cats.find(d.type);
+    if (cit != known_cats.end()) {
+      entry->set_category(cit->second);
+      entry->set_is_plugin(false);
+    } else {
+      entry->set_category("plugin");
+      entry->set_is_plugin(true);
+    }
+    entry->set_description(d.description);
+    entry->set_default_params_toml("");
+    for (const auto& p : d.ports) {
+      PopulateStagePortProto(p, *entry->add_ports());
+    }
+  }
+}
 
-  bg_thread = std::thread([&]() {
+void ExtractCompiledTopologyGraph(
+    const muon::pipeline::CompiledPipeline& pipe,
+    google::protobuf::RepeatedPtrField<muon::v1::TopologyNodeProto>* nodes_out,
+    google::protobuf::RepeatedPtrField<muon::v1::TopologyEdgeProto>* edges_out) {
+  if (nodes_out != nullptr) nodes_out->Clear();
+  if (edges_out != nullptr) edges_out->Clear();
+
+  const auto& pcfg = pipe.config();
+  const auto& order = pipe.execution_order();
+  auto& reg = muon::pipeline::StageRegistry::Instance();
+
+  std::unordered_map<std::string, std::size_t> cfg_idx_by_id;
+  for (std::size_t i = 0; i < pcfg.stages.size(); ++i) {
+    cfg_idx_by_id[pcfg.stages[i].id] = i;
+  }
+
+  struct StageNodeMeta {
+    muon::pipeline::StageConfig cfg;
+    muon::pipeline::StageDescriptor desc;
+    std::vector<std::string> resolved_from;
+  };
+  std::unordered_map<std::string, StageNodeMeta> kept_meta;
+  kept_meta.reserve(order.size());
+
+  struct TagWriter {
+    std::string stage_id;
+    std::string port_name;
+    std::string edm_type;
+  };
+  std::unordered_map<std::string, TagWriter> tag_writers;
+
+  for (const auto& sid : order) {
+    const auto it = cfg_idx_by_id.find(sid);
+    if (it == cfg_idx_by_id.end()) continue;
+    const std::size_t raw_i = it->second;
+    const auto& sc = pcfg.stages[raw_i];
+    muon::pipeline::StageDescriptor desc{};
+    if (auto inst = reg.Create(sc.type)) {
+      desc = inst->Describe();
+    }
+
+    if (nodes_out != nullptr) {
+      auto* node = nodes_out->Add();
+      node->set_stage_id(sc.id);
+      node->set_stage_type(sc.type);
+      node->set_params_toml(FormatParamsToml(sc.params));
+      for (const auto& p : desc.ports) {
+        PopulateStagePortProto(p, *node->add_ports());
+      }
+    }
+
+    for (const auto& p : desc.ports) {
+      if (p.is_output) {
+        const std::string tag = muon::pipeline::ResolveEffectivePortTag(sc, desc, p.port);
+        tag_writers[tag] = TagWriter{sc.id, p.port, p.type_name};
+      }
+    }
+
+    StageNodeMeta meta{};
+    meta.cfg = sc;
+    meta.desc = std::move(desc);
+    if (!sc.from.empty()) {
+      meta.resolved_from = sc.from;
+    } else if (raw_i == 0U && !pcfg.sources.empty()) {
+      meta.resolved_from = {pcfg.sources[0].id};
+    } else if (raw_i > 0U) {
+      meta.resolved_from = {pcfg.stages[raw_i - 1U].id};
+    }
+    kept_meta.emplace(sid, std::move(meta));
+  }
+
+  if (edges_out == nullptr) {
+    return;
+  }
+
+  for (const auto& sid : order) {
+    const auto mit = kept_meta.find(sid);
+    if (mit == kept_meta.end()) continue;
+    const auto& sc = mit->second.cfg;
+    const auto& desc = mit->second.desc;
+
+    std::unordered_set<std::string> connected_upstreams;
+    for (const auto& p : desc.ports) {
+      if (p.is_output) continue;
+      const std::string tag = muon::pipeline::ResolveEffectivePortTag(sc, desc, p.port);
+      const auto wit = tag_writers.find(tag);
+      if (wit != tag_writers.end() && wit->second.stage_id != sid) {
+        auto* edge = edges_out->Add();
+        edge->set_from_stage(wit->second.stage_id);
+        edge->set_from_port(wit->second.port_name);
+        edge->set_to_stage(sid);
+        edge->set_to_port(p.port);
+        edge->set_column_tag(tag);
+        edge->set_edm_type(!p.type_name.empty() ? p.type_name : wit->second.edm_type);
+        connected_upstreams.insert(wit->second.stage_id);
+      }
+    }
+
+    // Preserve explicit DAG ordering edges when an upstream stage has no direct typed port into sid.
+    for (const auto& up : mit->second.resolved_from) {
+      if (kept_meta.count(up) > 0U && connected_upstreams.count(up) == 0U && up != sid) {
+        auto* edge = edges_out->Add();
+        edge->set_from_stage(up);
+        edge->set_from_port("");
+        edge->set_to_stage(sid);
+        edge->set_to_port("");
+        edge->set_column_tag("");
+        edge->set_edm_type("");
+      }
+    }
+  }
+}
+
+void BuildPipelineTopologySnapshot(const muon::pipeline::CompiledPipeline& pipe,
+                                   std::string_view raw_topology_toml,
+                                   bool active_run,
+                                   std::string_view active_mode,
+                                   muon::v1::PipelineTopologySnapshot& out) {
+  out.Clear();
+  out.set_pipeline_name(pipe.config().name);
+  out.set_topology_toml(std::string(raw_topology_toml));
+  out.set_active_run(active_run);
+  out.set_active_mode(active_mode.empty() ? (active_run ? "live_daq" : "idle")
+                                          : std::string(active_mode));
+  ExtractCompiledTopologyGraph(pipe, out.mutable_nodes(), out.mutable_edges());
+  PopulateStageCatalog(out.mutable_catalog());
+}
+
+bool ValidatePipelineTopologyToml(
+    std::string_view topology_toml,
+    const OnlinePipeConfig& app_cfg,
+    const std::string& base_dir,
+    muon::v1::ValidateTopologyResponse& out,
+    std::unique_ptr<muon::pipeline::CompiledPipeline>* compiled_out) {
+  RegisterOnlinePipeStages();
+  out.Clear();
+
+  const bool all_ws = std::all_of(topology_toml.begin(), topology_toml.end(), [](char c) {
+    return std::isspace(static_cast<unsigned char>(c)) != 0;
+  });
+  if (all_ws) {
+    out.set_valid(false);
+    auto* d = out.add_diagnostics();
+    d->set_severity("ERROR");
+    d->set_message("topology_toml is empty");
+    return false;
+  }
+
+  muon::pipeline::PipelineConfig pcfg;
+  std::string err;
+  if (!muon::pipeline::LoadPipelineConfigFromTomlString(topology_toml, base_dir, pcfg, err)) {
+    out.set_valid(false);
+    auto* d = out.add_diagnostics();
+    d->set_severity("ERROR");
+    d->set_message(err);
+    return false;
+  }
+  out.set_pipeline_name(pcfg.name);
+
+  if (pcfg.stages.empty()) {
+    out.set_valid(false);
+    auto* d = out.add_diagnostics();
+    d->set_severity("ERROR");
+    d->set_message("PipelineConfig has no [[stages]]");
+    return false;
+  }
+
+  muon::pipeline::CompileOptions opts;
+  std::vector<std::string> effective_out0_cols;
+  if (!PreparePipelineConfigAndOptions(app_cfg, pcfg, opts, effective_out0_cols, err)) {
+    out.set_valid(false);
+    auto* d = out.add_diagnostics();
+    d->set_severity("ERROR");
+    d->set_message(err);
+    return false;
+  }
+
+  std::unique_ptr<muon::pipeline::CompiledPipeline> compiled;
+  if (!muon::pipeline::PipelineCompiler::Compile(pcfg, opts, compiled, err) || !compiled) {
+    out.set_valid(false);
+    auto* d = out.add_diagnostics();
+    d->set_severity("ERROR");
+    d->set_stage_id(ExtractDiagnosticStageId(pcfg, err));
+    d->set_message(err.empty() ? "PipelineCompiler::Compile failed" : err);
+    return false;
+  }
+
+  out.set_valid(true);
+  out.set_pipeline_name(compiled->config().name);
+  ExtractCompiledTopologyGraph(
+      *compiled, out.mutable_resolved_nodes(), out.mutable_resolved_edges());
+
+  // Non-fatal warnings: leaf stages whose outputs are not referenced by any [[outputs]] sink.
+  if (compiled->active_output_stages().size() > 1U && !compiled->config().outputs.empty()) {
+    std::unordered_set<std::string> output_targets;
+    for (const auto& os : compiled->config().outputs) {
+      if (!os.from.empty()) {
+        output_targets.insert(os.from);
+      }
+    }
+    auto& reg = muon::pipeline::StageRegistry::Instance();
+    for (const auto& leaf_id : compiled->active_output_stages()) {
+      if (output_targets.count(leaf_id) > 0U) continue;
+      for (const auto& sc : compiled->config().stages) {
+        if (sc.id == leaf_id) {
+          if (auto inst = reg.Create(sc.type)) {
+            const auto desc = inst->Describe();
+            const bool has_out_port =
+                std::any_of(desc.ports.begin(), desc.ports.end(),
+                            [](const muon::pipeline::StagePortSpec& p) { return p.is_output; });
+            if (has_out_port && desc.kind != muon::pipeline::NodeKind::kRunReducer) {
+              auto* warn = out.add_diagnostics();
+              warn->set_severity("WARN");
+              warn->set_stage_id(leaf_id);
+              warn->set_message("Leaf stage '" + leaf_id +
+                                "' output is not consumed by any downstream stage or [[outputs]]");
+            }
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  if (compiled_out != nullptr) {
+    *compiled_out = std::move(compiled);
+  }
+  return true;
+}
+
+#ifndef MUON_DEFAULT_QC_CONFIGS_DIR
+#define MUON_DEFAULT_QC_CONFIGS_DIR ""
+#endif
+
+struct OnlinePipeApp::Impl {
+  struct GenerationRuntime {
+    std::unique_ptr<muon::pipeline::CompiledPipeline> pipe;
+    std::string topology_toml;
+    std::shared_ptr<BackboneSlabSource> slab_source;
+    std::shared_ptr<BackboneTrackSink> track_sink;
+    std::vector<std::shared_ptr<muon::pipeline::IDataSink>> extra_sinks;
+    std::shared_ptr<muon::qc::QcEngine> qc_engine;
+    std::unique_ptr<BackboneTelemetrySink> telemetry_sink;
+    std::unique_ptr<StageRecordingManager> recording_mgr;
+    std::size_t frames_per_batch{64U};
+  };
+
+  OnlinePipeConfig cfg_;
+  const volatile std::sig_atomic_t* external_stop_flag_{nullptr};
+  std::string base_dir_;
+
+  std::unique_ptr<muon::bb::BackboneContext> owned_ctx_;
+  muon::bb::BackboneContext* ctx_{nullptr};
+  std::unique_ptr<muon::bb::StatePublisher> state_pub_;
+  std::shared_ptr<BackboneTapBridge> tap_bridge_;
+  std::unique_ptr<muon::bb::NodeHost> rpc_host_;
+  std::unique_ptr<muon::bb::StateSubscriber> replay_state_sub_;
+  std::unique_ptr<muon::bb::StateSubscriber> daq_state_sub_;
+  quill::Logger* logger_{nullptr};
+
+  std::atomic<bool> running_{false};
+  std::atomic<bool> stop_bg_{false};
+  std::atomic<bool> shutting_down_{false};
+  std::atomic<bool> user_stop_requested_{false};
+  std::atomic<bool> reload_requested_{false};
+
+  mutable std::mutex pipe_mu_;
+  std::mutex reload_rpc_mu_;
+  std::mutex teardown_mu_;
+  std::condition_variable reload_cv_;
+  std::condition_variable lifecycle_cv_;
+
+  std::unique_ptr<GenerationRuntime> gen_;
+  GenerationRuntime* active_gen_{nullptr};
+  std::unique_ptr<muon::pipeline::CompiledPipeline> pending_reload_pipe_;
+  std::string pending_reload_toml_;
+  bool reload_in_progress_{false};
+  std::string reload_error_;
+
+  bool started_{false};
+  bool torn_down_{true};
+  bool initial_opened_{false};
+  bool run_finished_{false};
+  bool run_ok_{true};
+  std::string run_error_;
+
+  bool lvc_state_seen_{false};
+  bool lvc_daq_running_{false};
+  bool lvc_replay_running_{false};
+  std::string observed_daq_run_id_;
+
+  std::thread bg_thread_;
+  std::thread run_thread_;
+
+  explicit Impl(OnlinePipeConfig cfg) : cfg_(std::move(cfg)) {}
+
+  ~Impl() { Stop(); }
+
+  bool BuildGeneration(std::unique_ptr<muon::pipeline::CompiledPipeline> compiled_pipe,
+                       std::string raw_toml,
+                       std::unique_ptr<GenerationRuntime>& out_gen,
+                       std::string& err_out) {
+    auto g = std::make_unique<GenerationRuntime>();
+    g->pipe = std::move(compiled_pipe);
+    g->topology_toml = std::move(raw_toml);
+    const std::string eff_run_id = g->pipe->resolved_conditions().run_id;
+    const std::vector<std::string> eff_out0_cols = ComputeEffectiveOut0Cols(cfg_, g->pipe->config());
+
+    SlabSourceConfig scfg{};
+    scfg.endpoint = cfg_.slab_endpoint;
+    scfg.pattern = cfg_.pattern;
+    scfg.rcvhwm = cfg_.rcvhwm;
+    scfg.frames_per_batch = g->pipe->config().sources[0].batch_frames;
+    scfg.stop_on_eos = cfg_.stop_on_eos;
+    scfg.max_queued_bytes = cfg_.max_slab_queue_mb * 1024ULL * 1024ULL;
+    scfg.drop_oldest_on_overflow = (cfg_.pattern == muon::bb::SlabTransportPattern::PubSub);
+    scfg.run_id = eff_run_id;
+    if (!g->pipe->config().sources[0].column_tag.empty()) {
+      scfg.column_tag = g->pipe->config().sources[0].column_tag;
+    }
+    g->frames_per_batch = scfg.frames_per_batch;
+
+    g->slab_source = std::make_shared<BackboneSlabSource>(*ctx_, scfg);
+    if (!g->pipe->AttachSource(g->pipe->config().sources[0].id, g->slab_source, err_out)) {
+      return false;
+    }
+
+    for (std::size_t i = 1; i < g->pipe->config().sources.size(); ++i) {
+      const auto& s = g->pipe->config().sources[i];
+      auto aux_src = muon::io::CreateDataSourceFromSpec(s, err_out);
+      if (!aux_src) {
+        err_out = "source error (" + s.id + "): " + err_out;
+        return false;
+      }
+      if (!g->pipe->AttachSource(s.id, aux_src, err_out)) {
+        return false;
+      }
+    }
+
+    const auto& poutputs = g->pipe->config().outputs;
+    const std::string out_id = poutputs.empty() ? std::string("default") : poutputs[0].id;
+    const std::string out_stage =
+        poutputs.empty()
+            ? (g->pipe->execution_order().empty() ? std::string("pipeline")
+                                                  : g->pipe->execution_order().back())
+            : poutputs[0].from;
+    std::string out0_path = cfg_.tracks_out_path;
+    std::string out0_fmt;
+    if (!poutputs.empty()) {
+      if (out0_path.empty() && poutputs[0].kind != "memory" && !poutputs[0].path.empty()) {
+        out0_path = poutputs[0].path;
+        out0_fmt = poutputs[0].kind;
+      }
+    }
+    if (!out0_path.empty()) {
+      std::error_code fs_ec;
+      const auto parent = std::filesystem::path(out0_path).parent_path();
+      if (!parent.empty()) {
+        std::filesystem::create_directories(parent, fs_ec);
+      }
+    }
+    g->track_sink = std::make_shared<BackboneTrackSink>(
+        state_pub_.get(), out_stage, eff_run_id, out0_path, eff_out0_cols, out0_fmt);
+    if (cfg_.tracks_max_segment_bytes > 0ULL || cfg_.tracks_max_segment_seconds > 0U ||
+        cfg_.tracks_max_retained_segments > 0U) {
+      TrackRotationPolicy rot{};
+      rot.max_segment_bytes = cfg_.tracks_max_segment_bytes;
+      rot.max_segment_seconds = cfg_.tracks_max_segment_seconds;
+      rot.max_retained_segments = cfg_.tracks_max_retained_segments;
+      g->track_sink->SetRotationPolicy(rot);
+    }
+    g->track_sink->SetPublishMinIntervalMs(cfg_.telemetry_period_ms);
+    {
+      bool dual_wp = false;
+      if (g->pipe->resolved_conditions().layer_tuning) {
+        const auto& sm = g->pipe->resolved_conditions().layer_tuning->scorer_mode;
+        if (sm == "dual_working_points" || sm == "dual") {
+          dual_wp = true;
+        }
+      }
+      for (const auto& st : g->pipe->config().stages) {
+        const std::string qs = st.params.GetString("quality_scorer", "");
+        const std::string tp = st.params.GetString("tier2_policy", "");
+        if (qs == "dual_working_points" || qs == "dual" ||
+            tp == "dual_working_points" || tp == "dual") {
+          dual_wp = true;
+          break;
+        }
+        if (!qs.empty() && qs != "dual_working_points" && qs != "dual") {
+          dual_wp = false;
+        }
+      }
+      g->track_sink->SetDualCategoryPublishing(dual_wp);
+    }
+    if (!g->pipe->AttachSink(out_id, g->track_sink, err_out)) {
+      return false;
+    }
+
+    for (std::size_t oi = 1U; oi < poutputs.size(); ++oi) {
+      const auto& os = poutputs[oi];
+      if (os.kind == "memory" || os.path.empty()) {
+        continue;
+      }
+      std::error_code fs_ec;
+      const auto parent = std::filesystem::path(os.path).parent_path();
+      if (!parent.empty()) {
+        std::filesystem::create_directories(parent, fs_ec);
+      }
+      auto sink = MakePipelineFileSink(os.path, os.kind, eff_run_id, os.columns);
+      if (!g->pipe->AttachSink(os.id, sink, err_out)) {
+        return false;
+      }
+      g->extra_sinks.push_back(std::move(sink));
+    }
+
+    const std::size_t n_layers =
+        (g->pipe->resolved_conditions().geometry &&
+         g->pipe->resolved_conditions().geometry->layer_count() > 0U)
+            ? g->pipe->resolved_conditions().geometry->layer_count()
+            : 3U;
+
+    g->qc_engine = std::make_shared<muon::qc::QcEngine>();
+    {
+      muon::qc::QcProfile qprof{};
+      std::string qerr;
+      const std::string qc_dir = !cfg_.qc_configs_dir.empty()
+                                     ? cfg_.qc_configs_dir
+                                     : std::string(MUON_DEFAULT_QC_CONFIGS_DIR);
+      if (!muon::qc::LoadQcProfile(cfg_.qc_profile, qprof, qerr, qc_dir)) {
+        qprof = muon::qc::QcProfile{};
+      }
+      if (g->qc_engine->Configure(qprof, g->pipe->resolved_conditions(), g->pipe->schema(), qerr)) {
+        const std::uint64_t geom_epoch =
+            g->pipe->resolved_conditions().layer_tuning
+                ? std::max<std::uint64_t>(
+                      1U, g->pipe->resolved_conditions().layer_tuning->tuning_epoch_id)
+                : 1U;
+        g->qc_engine->SetRunMetadata(eff_run_id, "", 0U, geom_epoch);
+      } else {
+        g->qc_engine.reset();
+      }
+    }
+
+    g->telemetry_sink = std::make_unique<BackboneTelemetrySink>(
+        state_pub_.get(), g->pipe->config().name, eff_run_id, cfg_.metrics_out_path);
+    g->telemetry_sink->SetLayerCount(n_layers);
+    g->telemetry_sink->SetQcEngine(g->qc_engine);
+    auto slab_src_copy = g->slab_source;
+    g->telemetry_sink->SetSlabStatsCallback(
+        [slab_src_copy]() { return slab_src_copy ? slab_src_copy->Stats() : SlabSourceStats{}; });
+    g->track_sink->SetExpectedLayers(n_layers);
+    g->track_sink->SetQcEngine(g->qc_engine);
+
+    BackboneTelemetrySink* ts_raw = g->telemetry_sink.get();
+    g->track_sink->SetCleanTrackCallback(
+        [ts_raw](std::uint64_t clean) { ts_raw->AddCleanTracks(clean); });
+    g->track_sink->SetSixPlaneTrackCallback(
+        [ts_raw](std::uint64_t six_p) { ts_raw->AddSixPlaneTracks(six_p); });
+    g->track_sink->SetWorkingPointTrackCallback(
+        [ts_raw](std::uint64_t t1, std::uint64_t t2, std::uint64_t t2_guard) {
+          ts_raw->AddWorkingPointTracks(t1, t2, t2_guard);
+        });
+    g->track_sink->SetLayerClusterVecCallback(
+        [ts_raw](const std::vector<std::uint64_t>& counts) {
+          ts_raw->AddLayerClustersVec(counts);
+        });
+    g->recording_mgr = std::make_unique<StageRecordingManager>(
+        *g->pipe, eff_run_id, tap_bridge_.get(), g->telemetry_sink.get(), state_pub_.get());
+    StageRecordingManager* rec_raw = g->recording_mgr.get();
+    g->telemetry_sink->SetTapFrameHook(
+        [rec_raw](std::string_view stage_id, const muon::edm::FrameLease& lease) {
+          if (rec_raw != nullptr) {
+            rec_raw->OnTapFrame(stage_id, lease);
+          }
+        });
+    g->pipe->SetTelemetrySink(g->telemetry_sink.get());
+
+    out_gen = std::move(g);
+    return true;
+  }
+
+  std::pair<bool, std::string> QueryRunActivityLocked() const {
+    if (lvc_daq_running_) {
+      return {true, "live_daq"};
+    }
+    if (lvc_replay_running_) {
+      return {true, "replay"};
+    }
+    if (active_gen_ != nullptr) {
+      const auto sstats =
+          active_gen_->slab_source ? active_gen_->slab_source->Stats() : SlabSourceStats{};
+      const auto dstats = active_gen_->pipe ? active_gen_->pipe->DepotStats()
+                                            : muon::pipeline::DepotStatsSnapshot{};
+      const std::uint32_t active_recs =
+          active_gen_->telemetry_sink ? active_gen_->telemetry_sink->active_recordings() : 0U;
+      std::size_t parked_source_leases = 0U;
+      if (active_gen_->pipe) {
+        for (const auto& s : active_gen_->pipe->config().sources) {
+          if (!s.loop) {
+            ++parked_source_leases;
+          }
+        }
+      }
+      const bool inflight = (sstats.queued_slab_bytes > 0U) ||
+                            (dstats.readout_active > parked_source_leases) ||
+                            (dstats.event_active > 0U) || (active_recs > 0U);
+      bool recent_slab_stream = false;
+      if (!lvc_state_seen_ && !sstats.eos_reached && sstats.last_data_slab_mono_ns > 0U) {
+        const auto now_ns = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        if (now_ns >= sstats.last_data_slab_mono_ns &&
+            (now_ns - sstats.last_data_slab_mono_ns) < 1'500'000'000ULL) {
+          recent_slab_stream = true;
+        }
+      }
+      if (inflight || recent_slab_stream) {
+        const bool is_rep =
+            !cfg_.replay_rpc_endpoint.empty() || !cfg_.replay_state_endpoint.empty();
+        return {true, is_rep ? "replay" : "live_daq"};
+      }
+    }
+    return {false, "idle"};
+  }
+
+  void HandleStateBusMsg(bool from_replay_ep,
+                         std::string_view topic,
+                         std::string_view payload) {
+    if (topic == "daq/status") {
+      muon::v1::DaqStatus ds;
+      if (!muon::bb::StateSubscriber::parse_proto(payload, ds)) return;
+      const bool is_running = (ds.state() == muon::v1::DAQ_STATE_RUNNING);
+      const bool is_replay_dom = from_replay_ep || (ds.identity().domain() == "replay");
+      std::lock_guard<std::mutex> lk(pipe_mu_);
+      lvc_state_seen_ = true;
+      if (is_replay_dom) {
+        lvc_replay_running_ = is_running;
+      } else {
+        lvc_daq_running_ = is_running;
+      }
+      if (!ds.run_id().empty() && cfg_.run_id.empty()) {
+        observed_daq_run_id_ = ds.run_id();
+        if (active_gen_ != nullptr) {
+          if (active_gen_->telemetry_sink) active_gen_->telemetry_sink->SetRunId(ds.run_id());
+          if (active_gen_->track_sink) active_gen_->track_sink->SetRunId(ds.run_id());
+        }
+      }
+    } else if (topic == "replay/status") {
+      muon::v1::ReplayStatus rs;
+      if (!muon::bb::StateSubscriber::parse_proto(payload, rs)) return;
+      std::lock_guard<std::mutex> lk(pipe_mu_);
+      lvc_state_seen_ = true;
+      lvc_replay_running_ = (rs.state() == muon::v1::DAQ_STATE_RUNNING);
+    }
+  }
+
+  bool GetStatusSnapshot(muon::v1::PipelineMetricsSnapshot& rep) const {
+    std::lock_guard<std::mutex> lk(pipe_mu_);
+    if (shutting_down_.load(std::memory_order_acquire) || active_gen_ == nullptr ||
+        !active_gen_->telemetry_sink || !active_gen_->pipe) {
+      return false;
+    }
+    rep = active_gen_->telemetry_sink->BuildSnapshot(*active_gen_->pipe);
+    return true;
+  }
+
+  bool GetTopologySnapshot(muon::v1::PipelineTopologySnapshot& rep) const {
+    std::lock_guard<std::mutex> lk(pipe_mu_);
+    if (shutting_down_.load(std::memory_order_acquire) || active_gen_ == nullptr ||
+        !active_gen_->pipe) {
+      return false;
+    }
+    const auto [is_active, mode_str] = QueryRunActivityLocked();
+    BuildPipelineTopologySnapshot(
+        *active_gen_->pipe, active_gen_->topology_toml, is_active, mode_str, rep);
+    return true;
+  }
+
+  bool ConfigureTap(const muon::v1::ConfigureTapRequest& req,
+                    muon::v1::CommandResponse& rep) {
+    if (shutting_down_.load(std::memory_order_acquire) || !tap_bridge_) {
+      rep.set_accepted(false);
+      rep.set_error_code("STATE_BUS_DISABLED");
+      rep.set_message("state-pub is disabled or shutting down");
+      return false;
+    }
+    return tap_bridge_->ConfigureTap(req, rep);
+  }
+
+  muon::v1::RecordStageStatus RecordStage(const muon::v1::RecordStageRequest& req) {
+    std::lock_guard<std::mutex> lk(pipe_mu_);
+    if (shutting_down_.load(std::memory_order_acquire) || active_gen_ == nullptr ||
+        !active_gen_->recording_mgr) {
+      muon::v1::RecordStageStatus rep;
+      rep.set_ok(false);
+      rep.set_message("online_pipe shutting down");
+      return rep;
+    }
+    return active_gen_->recording_mgr->HandleRecordStage(req);
+  }
+
+  bool SnapshotRecordings(muon::v1::GetRecordingsResponse& rep) const {
+    std::lock_guard<std::mutex> lk(pipe_mu_);
+    if (shutting_down_.load(std::memory_order_acquire) || active_gen_ == nullptr ||
+        !active_gen_->recording_mgr) {
+      return false;
+    }
+    rep = active_gen_->recording_mgr->SnapshotRecordings();
+    return true;
+  }
+
+  bool ReloadTopology(std::string_view topology_toml,
+                      bool persist_to_active_path,
+                      muon::v1::ReloadTopologyResponse& rep) {
+    rep.Clear();
+    std::lock_guard<std::mutex> rlk(reload_rpc_mu_);
+    if (shutting_down_.load(std::memory_order_acquire) ||
+        user_stop_requested_.load(std::memory_order_acquire)) {
+      rep.set_ok(false);
+      rep.set_message("online_pipe is shutting down");
+      return false;
+    }
+
+    {
+      std::lock_guard<std::mutex> lk(pipe_mu_);
+      const auto [is_active, mode_str] = QueryRunActivityLocked();
+      if (is_active) {
+        const std::string msg =
+            "Rejected ReloadTopology: acquisition/replay run is active (mode=" +
+            mode_str + "); stop the active run before reloading topology";
+        rep.set_ok(false);
+        rep.set_message(msg);
+        auto* val = rep.mutable_validation();
+        val->set_valid(false);
+        if (active_gen_ != nullptr && active_gen_->pipe) {
+          val->set_pipeline_name(active_gen_->pipe->config().name);
+        }
+        auto* d = val->add_diagnostics();
+        d->set_severity("ERROR");
+        d->set_message(msg);
+        return false;
+      }
+    }
+
+    std::unique_ptr<muon::pipeline::CompiledPipeline> next_pipe;
+    if (!ValidatePipelineTopologyToml(
+            topology_toml, cfg_, base_dir_, *rep.mutable_validation(), &next_pipe) ||
+        !next_pipe) {
+      rep.set_ok(false);
+      rep.set_message(
+          rep.validation().diagnostics_size() > 0
+              ? rep.validation().diagnostics(0).message()
+              : "Pipeline topology validation failed");
+      return false;
+    }
+
+    std::unique_lock<std::mutex> lk(pipe_mu_);
+    if (shutting_down_.load(std::memory_order_acquire) ||
+        user_stop_requested_.load(std::memory_order_acquire) || active_gen_ == nullptr) {
+      rep.set_ok(false);
+      rep.set_message("online_pipe is shutting down");
+      return false;
+    }
+    const auto [still_active, mode_now] = QueryRunActivityLocked();
+    if (still_active) {
+      const std::string msg =
+          "Rejected ReloadTopology: acquisition/replay run became active (mode=" +
+          mode_now + "); running pipeline was not modified";
+      rep.set_ok(false);
+      rep.set_message(msg);
+      auto* d = rep.mutable_validation()->add_diagnostics();
+      d->set_severity("ERROR");
+      d->set_message(msg);
+      return false;
+    }
+
+    bool persisted = false;
+    if (persist_to_active_path && IsConfigPathWritable(cfg_.config_path)) {
+      std::string perr;
+      if (!AtomicWriteTextFile(cfg_.config_path, topology_toml, perr)) {
+        rep.set_ok(false);
+        rep.set_message(perr);
+        auto* d = rep.mutable_validation()->add_diagnostics();
+        d->set_severity("ERROR");
+        d->set_message(perr);
+        return false;
+      }
+      persisted = true;
+    }
+
+    const std::string new_name = next_pipe->config().name;
+    pending_reload_pipe_ = std::move(next_pipe);
+    pending_reload_toml_ = std::string(topology_toml);
+    reload_error_.clear();
+    reload_in_progress_ = true;
+    reload_requested_.store(true, std::memory_order_release);
+    if (active_gen_->slab_source) {
+      active_gen_->slab_source->RequestStop();
+    }
+
+    const bool finished = reload_cv_.wait_for(
+        lk, std::chrono::milliseconds(5000), [&]() {
+          return !reload_in_progress_ ||
+                 shutting_down_.load(std::memory_order_acquire) ||
+                 user_stop_requested_.load(std::memory_order_acquire);
+        });
+
+    if (!finished) {
+      rep.set_ok(false);
+      rep.set_message("Timed out waiting for idle pipeline reload swap");
+      return false;
+    }
+    if (!reload_error_.empty()) {
+      rep.set_ok(false);
+      rep.set_message(reload_error_);
+      auto* d = rep.mutable_validation()->add_diagnostics();
+      d->set_severity("ERROR");
+      d->set_message(reload_error_);
+      return false;
+    }
+
+    rep.set_ok(true);
+    rep.set_message("Reloaded pipeline topology '" + new_name + "'" +
+                    (persisted ? " (persisted)" : ""));
+    return true;
+  }
+
+  void RegisterRpcHandlers(muon::bb::ServiceEndpoint& ep) {
+    auto register_pipe_rpc = [&](const char* method, auto handler) {
+      using HandlerT = decltype(handler);
+      for (const char* svc : {"pipeline", "PipelineService", "muon.v1.PipelineService"}) {
+        ep.register_handler(svc, method, HandlerT(handler));
+      }
+    };
+
+    register_pipe_rpc(
+        "GetStatus",
+        muon::bb::ServiceEndpoint::TypedHandler<muon::v1::GetStatusRequest,
+                                                muon::v1::PipelineMetricsSnapshot>(
+            [this](const muon::bb::RpcContext&,
+                   const muon::v1::GetStatusRequest&,
+                   muon::v1::PipelineMetricsSnapshot& rep) {
+              if (!GetStatusSnapshot(rep)) {
+                return muon::bb::RpcStatus::Error(
+                    503, "SHUTTING_DOWN", "online_pipe shutting down");
+              }
+              return muon::bb::RpcStatus::Ok();
+            }));
+
+    register_pipe_rpc(
+        "ConfigureTap",
+        muon::bb::ServiceEndpoint::TypedHandler<muon::v1::ConfigureTapRequest,
+                                                muon::v1::CommandResponse>(
+            [this](const muon::bb::RpcContext&,
+                   const muon::v1::ConfigureTapRequest& req,
+                   muon::v1::CommandResponse& rep) {
+              (void)ConfigureTap(req, rep);
+              return muon::bb::RpcStatus::Ok();
+            }));
+
+    register_pipe_rpc(
+        "RecordStage",
+        muon::bb::ServiceEndpoint::TypedHandler<muon::v1::RecordStageRequest,
+                                                muon::v1::RecordStageStatus>(
+            [this](const muon::bb::RpcContext&,
+                   const muon::v1::RecordStageRequest& req,
+                   muon::v1::RecordStageStatus& rep) {
+              rep = RecordStage(req);
+              return muon::bb::RpcStatus::Ok();
+            }));
+
+    register_pipe_rpc(
+        "GetRecordings",
+        muon::bb::ServiceEndpoint::TypedHandler<muon::v1::GetStatusRequest,
+                                                muon::v1::GetRecordingsResponse>(
+            [this](const muon::bb::RpcContext&,
+                   const muon::v1::GetStatusRequest&,
+                   muon::v1::GetRecordingsResponse& rep) {
+              if (!SnapshotRecordings(rep)) {
+                return muon::bb::RpcStatus::Error(
+                    503, "SHUTTING_DOWN", "online_pipe shutting down");
+              }
+              return muon::bb::RpcStatus::Ok();
+            }));
+
+    register_pipe_rpc(
+        "Stop",
+        muon::bb::ServiceEndpoint::TypedHandler<muon::v1::PipelineStopRequest,
+                                                muon::v1::CommandResponse>(
+            [this](const muon::bb::RpcContext&,
+                   const muon::v1::PipelineStopRequest& req,
+                   muon::v1::CommandResponse& rep) {
+              user_stop_requested_.store(true, std::memory_order_release);
+              stop_bg_.store(true, std::memory_order_release);
+              {
+                std::lock_guard<std::mutex> lk(pipe_mu_);
+                if (active_gen_ != nullptr && active_gen_->slab_source) {
+                  active_gen_->slab_source->RequestStop();
+                }
+              }
+              reload_cv_.notify_all();
+              lifecycle_cv_.notify_all();
+              rep.set_accepted(true);
+              rep.set_state("stopping");
+              rep.set_action_summary(
+                  req.has_reason() ? req.reason() : std::string("stop requested"));
+              rep.set_health(muon::v1::HEALTH_OK);
+              return muon::bb::RpcStatus::Ok();
+            }));
+
+    register_pipe_rpc(
+        "GetTopology",
+        muon::bb::ServiceEndpoint::TypedHandler<muon::v1::GetStatusRequest,
+                                                muon::v1::PipelineTopologySnapshot>(
+            [this](const muon::bb::RpcContext&,
+                   const muon::v1::GetStatusRequest&,
+                   muon::v1::PipelineTopologySnapshot& rep) {
+              if (!GetTopologySnapshot(rep)) {
+                return muon::bb::RpcStatus::Error(
+                    503, "SHUTTING_DOWN", "online_pipe shutting down");
+              }
+              return muon::bb::RpcStatus::Ok();
+            }));
+
+    register_pipe_rpc(
+        "ValidateTopology",
+        muon::bb::ServiceEndpoint::TypedHandler<muon::v1::ValidateTopologyRequest,
+                                                muon::v1::ValidateTopologyResponse>(
+            [this](const muon::bb::RpcContext&,
+                   const muon::v1::ValidateTopologyRequest& req,
+                   muon::v1::ValidateTopologyResponse& rep) {
+              if (shutting_down_.load(std::memory_order_acquire)) {
+                return muon::bb::RpcStatus::Error(
+                    503, "SHUTTING_DOWN", "online_pipe shutting down");
+              }
+              (void)ValidatePipelineTopologyToml(
+                  req.topology_toml(), cfg_, base_dir_, rep, nullptr);
+              return muon::bb::RpcStatus::Ok();
+            }));
+
+    register_pipe_rpc(
+        "ReloadTopology",
+        muon::bb::ServiceEndpoint::TypedHandler<muon::v1::ReloadTopologyRequest,
+                                                muon::v1::ReloadTopologyResponse>(
+            [this](const muon::bb::RpcContext&,
+                   const muon::v1::ReloadTopologyRequest& req,
+                   muon::v1::ReloadTopologyResponse& rep) {
+              (void)ReloadTopology(req.topology_toml(), req.persist_to_active_path(), rep);
+              return muon::bb::RpcStatus::Ok();
+            }));
+  }
+
+  void BgLoop(long ping_every_ms) {
+    auto last_wd_ping = std::chrono::steady_clock::now();
     auto next_pub = std::chrono::steady_clock::now() +
-                    std::chrono::milliseconds(std::max<std::uint32_t>(cfg.telemetry_period_ms, 50U));
+                    std::chrono::milliseconds(std::max<std::uint32_t>(cfg_.telemetry_period_ms, 50U));
     bool stop_dispatched = false;
-    while (!stop_bg.load(std::memory_order_acquire)) {
-      if (!stop_dispatched && external_stop_flag != nullptr && *external_stop_flag != 0) {
-        slab_source->RequestStop();
+    while (!stop_bg_.load(std::memory_order_acquire)) {
+      if (!stop_dispatched && external_stop_flag_ != nullptr && *external_stop_flag_ != 0) {
+        user_stop_requested_.store(true, std::memory_order_release);
+        {
+          std::lock_guard<std::mutex> lk(pipe_mu_);
+          if (active_gen_ != nullptr && active_gen_->slab_source) {
+            active_gen_->slab_source->RequestStop();
+          }
+        }
+        reload_cv_.notify_all();
+        lifecycle_cv_.notify_all();
         stop_dispatched = true;
       }
-      if (!stop_dispatched && recording_mgr) {
-        recording_mgr->ServicePeriodic();
-      }
       const auto now = std::chrono::steady_clock::now();
-      if (!stop_dispatched && now >= next_pub) {
-        telemetry_sink->PublishSnapshot(*pipe);
-        next_pub = now + std::chrono::milliseconds(
-                             std::max<std::uint32_t>(cfg.telemetry_period_ms, 50U));
+      if (!stop_dispatched) {
+        std::lock_guard<std::mutex> lk(pipe_mu_);
+        if (active_gen_ != nullptr) {
+          if (active_gen_->recording_mgr) {
+            active_gen_->recording_mgr->ServicePeriodic();
+          }
+          if (now >= next_pub && active_gen_->telemetry_sink && active_gen_->pipe) {
+            active_gen_->telemetry_sink->PublishSnapshot(*active_gen_->pipe);
+            next_pub = now + std::chrono::milliseconds(
+                                 std::max<std::uint32_t>(cfg_.telemetry_period_ms, 50U));
+          }
+        }
       }
       if (ping_every_ms > 0L &&
           std::chrono::duration_cast<std::chrono::milliseconds>(now - last_wd_ping).count() >=
@@ -1029,43 +1802,540 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-  });
-
-  if (!cfg.quiet) {
-    std::cerr << "muon_online_pipe running topology=" << pipe->config().name
-              << " slab=" << cfg.slab_endpoint
-              << " batch_frames=" << scfg.frames_per_batch
-              << " stop_on_eos=" << (cfg.stop_on_eos ? "true" : "false")
-              << std::endl;
   }
 
-  const bool run_ok = pipe->Run(error_out);
-  LOG_INFO(logger, "muon_online_pipe stopping run_ok={}", run_ok);
-  (void)muon::backbone::SdNotifyStopping("stopping");
+  void RunLoop() {
+    bool run_ok = true;
+    std::string final_err;
 
-  stop_bg.store(true, std::memory_order_release);
-  if (bg_thread.joinable()) {
-    bg_thread.join();
+    while (true) {
+      std::string run_err;
+      const bool cur_ok = gen_->pipe->Run(run_err);
+
+      {
+        std::lock_guard<std::mutex> lk(pipe_mu_);
+        if (reload_in_progress_ && !reload_requested_.load(std::memory_order_acquire)) {
+          reload_error_ =
+              run_err.empty() ? "reloaded pipeline terminated before opening" : run_err;
+          reload_in_progress_ = false;
+          reload_cv_.notify_all();
+        }
+      }
+
+      if (reload_requested_.exchange(false, std::memory_order_acq_rel) &&
+          !user_stop_requested_.load(std::memory_order_acquire) &&
+          !shutting_down_.load(std::memory_order_acquire)) {
+        std::unique_ptr<muon::pipeline::CompiledPipeline> next_pipe;
+        std::string next_toml;
+        {
+          std::lock_guard<std::mutex> lk(pipe_mu_);
+          next_pipe = std::move(pending_reload_pipe_);
+          next_toml = std::move(pending_reload_toml_);
+        }
+
+        std::unique_ptr<GenerationRuntime> next_gen;
+        std::string build_err;
+        if (!next_pipe ||
+            !BuildGeneration(std::move(next_pipe), std::move(next_toml), next_gen, build_err)) {
+          {
+            std::lock_guard<std::mutex> lk(pipe_mu_);
+            reload_error_ = build_err.empty() ? "failed to build reloaded generation" : build_err;
+            reload_in_progress_ = false;
+          }
+          reload_cv_.notify_all();
+          // Re-open the existing generation's slab source by continuing into Run().
+          continue;
+        }
+
+        next_gen->slab_source->SetOnOpenCallback([this]() {
+          std::lock_guard<std::mutex> lk(pipe_mu_);
+          if (reload_in_progress_) {
+            reload_error_.clear();
+            reload_in_progress_ = false;
+            reload_cv_.notify_all();
+          }
+        });
+
+        if (gen_->telemetry_sink) {
+          gen_->telemetry_sink->SetTapFrameHook({});
+        }
+        if (gen_->recording_mgr) {
+          gen_->recording_mgr->ShutdownAll();
+        }
+        if (tap_bridge_) {
+          tap_bridge_->DetachPipeline();
+        }
+
+        {
+          std::lock_guard<std::mutex> lk(pipe_mu_);
+          if (!observed_daq_run_id_.empty() && cfg_.run_id.empty()) {
+            if (next_gen->telemetry_sink) next_gen->telemetry_sink->SetRunId(observed_daq_run_id_);
+            if (next_gen->track_sink) next_gen->track_sink->SetRunId(observed_daq_run_id_);
+          }
+          if (tap_bridge_) {
+            tap_bridge_->AttachPipeline(*next_gen->pipe);
+          }
+          gen_ = std::move(next_gen);
+          active_gen_ = gen_.get();
+          if (active_gen_->telemetry_sink && active_gen_->pipe) {
+            active_gen_->telemetry_sink->PublishSnapshot(*active_gen_->pipe);
+          }
+        }
+
+        if (logger_ != nullptr) {
+          LOG_INFO(logger_, "muon_online_pipe reloaded topology={}", gen_->pipe->config().name);
+        }
+        continue;
+      }
+
+      run_ok = cur_ok;
+      if (!cur_ok) {
+        final_err = run_err;
+      }
+      break;
+    }
+
+    if (logger_ != nullptr) {
+      LOG_INFO(logger_, "muon_online_pipe stopping run_ok={}", run_ok);
+    }
+    (void)muon::backbone::SdNotifyStopping("stopping");
+
+    stop_bg_.store(true, std::memory_order_release);
+
+    std::unique_ptr<GenerationRuntime> final_gen;
+    {
+      std::lock_guard<std::mutex> lk(pipe_mu_);
+      if (gen_) {
+        if (gen_->telemetry_sink) {
+          gen_->telemetry_sink->SetTapFrameHook({});
+        }
+        if (gen_->recording_mgr) {
+          gen_->recording_mgr->ShutdownAll();
+        }
+        if (gen_->telemetry_sink && gen_->pipe) {
+          gen_->telemetry_sink->PublishSnapshot(*gen_->pipe);
+        }
+      }
+      active_gen_ = nullptr;
+      final_gen = std::move(gen_);
+    }
+    if (state_pub_ && state_pub_->is_running()) {
+      // Allow Backbone actor thread to flush final LVC metrics/tracks over ZMQ before teardown.
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (final_gen && final_gen->telemetry_sink) {
+      std::string flush_err;
+      if (!final_gen->telemetry_sink->Flush(final_gen->pipe.get(), flush_err) && run_ok) {
+        run_ok = false;
+        final_err = flush_err;
+      }
+    }
+
+    {
+      std::lock_guard<std::mutex> lk(pipe_mu_);
+      run_ok_ = run_ok;
+      if (!run_ok) {
+        run_error_ = final_err;
+      }
+      run_finished_ = true;
+      running_.store(false, std::memory_order_release);
+    }
+    lifecycle_cv_.notify_all();
   }
 
-  if (telemetry_sink) {
-    telemetry_sink->SetTapFrameHook({});
+  void TeardownTransport() noexcept {
+    if (rpc_host_) {
+      rpc_host_->stop_all();
+      rpc_host_.reset();
+    }
+    {
+      std::lock_guard<std::mutex> lk(pipe_mu_);
+      if (gen_) {
+        if (gen_->telemetry_sink) {
+          gen_->telemetry_sink->SetTapFrameHook({});
+        }
+        if (gen_->recording_mgr) {
+          gen_->recording_mgr->ShutdownAll();
+        }
+        gen_.reset();
+      }
+      active_gen_ = nullptr;
+      pending_reload_pipe_.reset();
+      pending_reload_toml_.clear();
+      reload_in_progress_ = false;
+    }
+    if (tap_bridge_) {
+      tap_bridge_->DetachPipeline();
+      tap_bridge_.reset();
+    }
+    if (replay_state_sub_) {
+      replay_state_sub_->stop();
+      replay_state_sub_.reset();
+    }
+    if (daq_state_sub_) {
+      daq_state_sub_->stop();
+      daq_state_sub_.reset();
+    }
+    if (state_pub_) {
+      state_pub_->stop();
+      state_pub_.reset();
+    }
+    if (owned_ctx_) {
+      owned_ctx_->shutdown();
+      owned_ctx_.reset();
+    }
+    ctx_ = nullptr;
   }
-  if (recording_mgr) {
-    recording_mgr->ShutdownAll();
+
+  bool Start(std::string& error_out) {
+    RegisterOnlinePipeStages();
+
+    std::unique_lock<std::mutex> tlk(teardown_mu_);
+    {
+      std::lock_guard<std::mutex> lk(pipe_mu_);
+      if (started_) {
+        error_out = "OnlinePipeApp is already running";
+        return false;
+      }
+    }
+
+    std::string initial_toml;
+    if (!cfg_.topology_toml.empty()) {
+      initial_toml = cfg_.topology_toml;
+    } else {
+      if (cfg_.config_path.empty()) {
+        error_out = "OnlinePipeConfig requires either config_path or topology_toml";
+        return false;
+      }
+      std::ifstream ifs(cfg_.config_path, std::ios::binary);
+      if (!ifs.is_open()) {
+        error_out = "Failed to open pipeline TOML: " + cfg_.config_path;
+        return false;
+      }
+      std::ostringstream oss;
+      oss << ifs.rdbuf();
+      initial_toml = oss.str();
+    }
+
+    if (!cfg_.topology_base_dir.empty()) {
+      base_dir_ = cfg_.topology_base_dir;
+    } else if (!cfg_.config_path.empty()) {
+      base_dir_ = std::filesystem::path(cfg_.config_path).parent_path().string();
+    } else {
+      base_dir_ = ".";
+    }
+
+    muon::pipeline::PipelineConfig pcfg;
+    if (!muon::pipeline::LoadPipelineConfigFromTomlString(
+            initial_toml, base_dir_, pcfg, error_out)) {
+      return false;
+    }
+
+    muon::pipeline::CompileOptions opts;
+    std::vector<std::string> initial_out0_cols;
+    if (!PreparePipelineConfigAndOptions(cfg_, pcfg, opts, initial_out0_cols, error_out)) {
+      return false;
+    }
+
+    std::unique_ptr<muon::pipeline::CompiledPipeline> initial_pipe;
+    if (!muon::pipeline::PipelineCompiler::Compile(pcfg, opts, initial_pipe, error_out)) {
+      return false;
+    }
+
+    const std::string initial_run_id = initial_pipe->resolved_conditions().run_id;
+
+    stop_bg_.store(false, std::memory_order_release);
+    shutting_down_.store(false, std::memory_order_release);
+    user_stop_requested_.store(false, std::memory_order_release);
+    reload_requested_.store(false, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lk(pipe_mu_);
+      initial_opened_ = false;
+      run_finished_ = false;
+      run_ok_ = true;
+      run_error_.clear();
+      reload_in_progress_ = false;
+      reload_error_.clear();
+      lvc_state_seen_ = false;
+      lvc_daq_running_ = false;
+      lvc_replay_running_ = false;
+      observed_daq_run_id_.clear();
+    }
+    torn_down_ = false;
+
+    if (cfg_.shared_context != nullptr) {
+      ctx_ = cfg_.shared_context;
+    } else {
+      owned_ctx_ =
+          std::make_unique<muon::bb::BackboneContext>(std::max(0, cfg_.backbone_io_threads));
+      ctx_ = owned_ctx_.get();
+    }
+
+    // Start StatePublisher + BackboneTapBridge BEFORE Run() so XPUB catches early subscribers.
+    if (!cfg_.state_pub_endpoint.empty() && cfg_.state_pub_endpoint != "none") {
+      state_pub_ = std::make_unique<muon::bb::StatePublisher>(*ctx_, cfg_.state_pub_endpoint);
+      tap_bridge_ = std::make_shared<BackboneTapBridge>(
+          *state_pub_, initial_run_id, cfg_.tap_default_max_hz, cfg_.tap_max_mbps);
+      tap_bridge_->InstallSubscriptionHook();
+      state_pub_->start();
+    }
+
+    if (!BuildGeneration(std::move(initial_pipe), std::move(initial_toml), gen_, error_out)) {
+      TeardownTransport();
+      torn_down_ = true;
+      {
+        std::lock_guard<std::mutex> lk(pipe_mu_);
+        run_ok_ = false;
+        run_error_ = error_out;
+      }
+      return false;
+    }
+    active_gen_ = gen_.get();
+
+    if (tap_bridge_) {
+      tap_bridge_->AttachPipeline(*gen_->pipe);
+    }
+
+    if (!cfg_.rpc_endpoint.empty() && cfg_.rpc_endpoint != "none") {
+      rpc_host_ = std::make_unique<muon::bb::NodeHost>(*ctx_);
+      auto& ep = rpc_host_->add_endpoint("online_pipe_rpc", cfg_.rpc_endpoint);
+      RegisterRpcHandlers(ep);
+      rpc_host_->start_all();
+    }
+
+    // Optional replay handshake (for --pattern pubsub + muon_replay --wait-subscribers).
+    if (!cfg_.replay_state_endpoint.empty() && cfg_.replay_state_endpoint != "none") {
+      replay_state_sub_ =
+          std::make_unique<muon::bb::StateSubscriber>(*ctx_, cfg_.replay_state_endpoint);
+      replay_state_sub_->subscribe("daq/status");
+      replay_state_sub_->subscribe("replay/status");
+      replay_state_sub_->set_handler([this](std::string_view topic, std::string_view payload) {
+        HandleStateBusMsg(/*from_replay_ep=*/true, topic, payload);
+      });
+      replay_state_sub_->start();
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+
+    std::string daq_state_ep = cfg_.daq_state_endpoint;
+    if (daq_state_ep.empty() && cfg_.slab_endpoint == "ipc:///tmp/muon_daq_raw.ipc") {
+      daq_state_ep = "ipc:///tmp/muon_daq_state.ipc";
+    }
+    if (!daq_state_ep.empty() && daq_state_ep != "none") {
+      daq_state_sub_ = std::make_unique<muon::bb::StateSubscriber>(*ctx_, daq_state_ep);
+      daq_state_sub_->subscribe("daq/status");
+      daq_state_sub_->subscribe("replay/status");
+      daq_state_sub_->set_handler([this](std::string_view topic, std::string_view payload) {
+        HandleStateBusMsg(/*from_replay_ep=*/false, topic, payload);
+      });
+      daq_state_sub_->start();
+    }
+
+    if (!cfg_.replay_rpc_endpoint.empty()) {
+      muon::bb::RpcClient cli(*ctx_, cfg_.replay_rpc_endpoint);
+      muon::v1::ReplaySimpleRequest req;
+      req.set_reason("muon_online_pipe");
+      muon::bb::RpcCallOptions ropts{};
+      ropts.timeout = std::chrono::milliseconds(1000);
+      (void)cli.call<muon::v1::ReplaySimpleRequest, muon::v1::CommandResponse>(
+          "replay", "SubscribeReady", req, ropts);
+    }
+
+    muon::backbone::DaemonLogOptions log_opts{};
+    log_opts.log_file = cfg_.log_file;
+    log_opts.level = cfg_.log_level;
+    log_opts.quiet = cfg_.quiet;
+    logger_ = muon::backbone::InitDaemonLogging("muon_online_pipe", log_opts);
+    LOG_INFO(logger_, "muon_online_pipe running topology={} slab={} run_id={}",
+             gen_->pipe->config().name, cfg_.slab_endpoint, initial_run_id);
+    (void)muon::backbone::SdNotifyReady("running");
+    const long wd_ms = muon::backbone::SdWatchdogIntervalMs();
+    const long ping_every_ms = (wd_ms > 0L) ? std::max(500L, wd_ms / 2L) : 0L;
+
+    if (!cfg_.quiet) {
+      std::cerr << "muon_online_pipe running topology=" << gen_->pipe->config().name
+                << " slab=" << cfg_.slab_endpoint
+                << " batch_frames=" << gen_->frames_per_batch
+                << " stop_on_eos=" << (cfg_.stop_on_eos ? "true" : "false")
+                << std::endl;
+    }
+
+    gen_->slab_source->SetOnOpenCallback([this]() {
+      std::lock_guard<std::mutex> lk(pipe_mu_);
+      initial_opened_ = true;
+      if (user_stop_requested_.load(std::memory_order_acquire) &&
+          active_gen_ != nullptr && active_gen_->slab_source) {
+        active_gen_->slab_source->RequestStop();
+      }
+      lifecycle_cv_.notify_all();
+    });
+
+    {
+      std::lock_guard<std::mutex> lk(pipe_mu_);
+      started_ = true;
+      running_.store(true, std::memory_order_release);
+    }
+
+    bg_thread_ = std::thread([this, ping_every_ms]() { BgLoop(ping_every_ms); });
+    run_thread_ = std::thread([this]() { RunLoop(); });
+    tlk.unlock();
+
+    bool failed_before_open = false;
+    {
+      std::unique_lock<std::mutex> lk(pipe_mu_);
+      lifecycle_cv_.wait(lk, [this]() { return initial_opened_ || run_finished_; });
+      if (run_finished_ && !run_ok_) {
+        failed_before_open = true;
+        error_out = run_error_;
+      }
+    }
+    if (failed_before_open) {
+      Stop();
+      return false;
+    }
+    return true;
   }
-  telemetry_sink->PublishSnapshot(*pipe);
-  if (state_pub && state_pub->is_running()) {
-    // Allow Backbone actor thread to flush final LVC metrics/tracks over ZMQ before teardown.
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+  void Stop() noexcept {
+    shutting_down_.store(true, std::memory_order_release);
+    user_stop_requested_.store(true, std::memory_order_release);
+    stop_bg_.store(true, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lk(pipe_mu_);
+      if (active_gen_ != nullptr && active_gen_->slab_source) {
+        active_gen_->slab_source->RequestStop();
+      }
+    }
+    reload_cv_.notify_all();
+    lifecycle_cv_.notify_all();
+
+    std::lock_guard<std::mutex> tlk(teardown_mu_);
+    if (run_thread_.joinable()) {
+      run_thread_.join();
+    }
+    if (bg_thread_.joinable()) {
+      bg_thread_.join();
+    }
+    if (!torn_down_) {
+      TeardownTransport();
+      torn_down_ = true;
+    }
+    {
+      std::lock_guard<std::mutex> lk(pipe_mu_);
+      started_ = false;
+      running_.store(false, std::memory_order_release);
+    }
+    lifecycle_cv_.notify_all();
   }
-  std::string flush_err;
-  if (!telemetry_sink->Flush(pipe.get(), flush_err) && run_ok) {
-    error_out = flush_err;
+
+  int Wait(std::string& error_out) {
+    {
+      std::unique_lock<std::mutex> lk(pipe_mu_);
+      lifecycle_cv_.wait(lk, [this]() { return run_finished_ || !started_; });
+    }
+    Stop();
+    std::lock_guard<std::mutex> lk(pipe_mu_);
+    if (!run_ok_ && !run_error_.empty()) {
+      error_out = run_error_;
+    }
+    return run_ok_ ? 0 : 1;
+  }
+};
+
+OnlinePipeApp::OnlinePipeApp(OnlinePipeConfig config)
+    : impl_(std::make_unique<Impl>(std::move(config))) {}
+
+OnlinePipeApp::~OnlinePipeApp() = default;
+
+void OnlinePipeApp::SetExternalStopFlag(
+    const volatile std::sig_atomic_t* external_stop_flag) noexcept {
+  impl_->external_stop_flag_ = external_stop_flag;
+}
+
+bool OnlinePipeApp::Start(std::string& error_out) {
+  return impl_->Start(error_out);
+}
+
+bool OnlinePipeApp::Start() {
+  std::string ignored;
+  return Start(ignored);
+}
+
+void OnlinePipeApp::Stop() noexcept {
+  impl_->Stop();
+}
+
+int OnlinePipeApp::Wait(std::string& error_out) {
+  return impl_->Wait(error_out);
+}
+
+int OnlinePipeApp::Wait() {
+  std::string ignored;
+  return Wait(ignored);
+}
+
+bool OnlinePipeApp::is_running() const noexcept {
+  return impl_->running_.load(std::memory_order_acquire);
+}
+
+const OnlinePipeConfig& OnlinePipeApp::config() const noexcept {
+  return impl_->cfg_;
+}
+
+const std::string& OnlinePipeApp::rpc_endpoint() const noexcept {
+  return impl_->cfg_.rpc_endpoint;
+}
+
+const std::string& OnlinePipeApp::state_pub_endpoint() const noexcept {
+  return impl_->cfg_.state_pub_endpoint;
+}
+
+const std::string& OnlinePipeApp::slab_endpoint() const noexcept {
+  return impl_->cfg_.slab_endpoint;
+}
+
+std::string OnlinePipeApp::last_error() const {
+  std::lock_guard<std::mutex> lk(impl_->pipe_mu_);
+  return impl_->run_error_;
+}
+
+bool OnlinePipeApp::GetStatusSnapshot(muon::v1::PipelineMetricsSnapshot& out) const {
+  return impl_->GetStatusSnapshot(out);
+}
+
+bool OnlinePipeApp::GetTopologySnapshot(muon::v1::PipelineTopologySnapshot& out) const {
+  return impl_->GetTopologySnapshot(out);
+}
+
+bool OnlinePipeApp::ReloadTopology(std::string_view topology_toml,
+                                   bool persist_to_active_path,
+                                   muon::v1::ReloadTopologyResponse& out) {
+  return impl_->ReloadTopology(topology_toml, persist_to_active_path, out);
+}
+
+bool OnlinePipeApp::ConfigureTap(const muon::v1::ConfigureTapRequest& req,
+                                 muon::v1::CommandResponse& out) {
+  return impl_->ConfigureTap(req, out);
+}
+
+muon::v1::RecordStageStatus OnlinePipeApp::RecordStage(const muon::v1::RecordStageRequest& req) {
+  return impl_->RecordStage(req);
+}
+
+muon::v1::GetRecordingsResponse OnlinePipeApp::GetRecordings() const {
+  muon::v1::GetRecordingsResponse out;
+  (void)impl_->SnapshotRecordings(out);
+  return out;
+}
+
+int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
+                     const volatile std::sig_atomic_t* external_stop_flag,
+                     std::string& error_out) {
+  OnlinePipeApp app(cfg);
+  app.SetExternalStopFlag(external_stop_flag);
+  if (!app.Start(error_out)) {
     return 1;
   }
-
-  return run_ok ? 0 : 1;
+  return app.Wait(error_out);
 }
 
 }  // namespace muon::online

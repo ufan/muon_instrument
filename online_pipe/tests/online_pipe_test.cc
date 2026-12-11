@@ -23,6 +23,7 @@
 #include "muon/online_pipe/telemetry_sink.hh"
 #include "muon/online_pipe/track_sink.hh"
 #include "muon/v1/common.pb.h"
+#include "muon/v1/daq.pb.h"
 #include "muon/v1/telemetry.pb.h"
 
 #include <nlohmann/json.hpp>
@@ -1035,6 +1036,443 @@ bool TestDualWorkingPointOnlinePublishing(const fs::path& tmp_dir) {
   return true;
 }
 
+bool TestPipelineServiceTopologyValidateAndIdleGuardedReload(const fs::path& tmp_dir,
+                                                             const fs::path& dat_path) {
+  const fs::path src_t1 =
+      fs::path(MUON_WORKSPACE_ROOT) / "core/configs/topologies/T1_standard_muon.toml";
+  std::ifstream ifs(src_t1, std::ios::binary);
+  if (!ifs.is_open()) {
+    std::cerr << "failed to read T1_standard_muon.toml\n";
+    return false;
+  }
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  std::string base_toml = oss.str();
+  const std::string abs_site_cfg =
+      (fs::path(MUON_WORKSPACE_ROOT) / "legacy/config/shentie").string();
+  const std::string needle = "site_config_dir = \"legacy/config/shentie\"";
+  if (const auto pos = base_toml.find(needle); pos != std::string::npos) {
+    base_toml.replace(pos, needle.size(), "site_config_dir = \"" + abs_site_cfg + "\"");
+  }
+
+  const fs::path active_toml_path = tmp_dir / "active_topology.toml";
+  {
+    std::ofstream ofs(active_toml_path, std::ios::binary | std::ios::trunc);
+    ofs << base_toml;
+  }
+
+  const std::string slab_ep = "ipc://" + (tmp_dir / "topo_slab.ipc").string();
+  const std::string state_ep = "ipc://" + (tmp_dir / "topo_state.ipc").string();
+  const std::string rpc_ep = "ipc://" + (tmp_dir / "topo_rpc.ipc").string();
+  const std::string daq_state_ep = "ipc://" + (tmp_dir / "topo_daq_state.ipc").string();
+
+  muon::bb::BackboneContext ext_ctx(1);
+  muon::bb::SlabStore store(64U, 65536U);
+  muon::bb::SlabPublisherOptions popts{};
+  popts.pattern = muon::bb::SlabTransportPattern::PubSub;
+  popts.sndhwm = 512;
+  muon::bb::SlabPublisher pub(ext_ctx, store, slab_ep, popts);
+  pub.start();
+
+  muon::bb::StatePublisher daq_state_pub(ext_ctx, daq_state_ep);
+  daq_state_pub.start();
+
+  muon::online::OnlinePipeConfig cfg{};
+  cfg.config_path = active_toml_path.string();
+  cfg.detector = "shentie";
+  cfg.slab_endpoint = slab_ep;
+  cfg.pattern = muon::bb::SlabTransportPattern::PubSub;
+  cfg.stop_on_eos = false;
+  cfg.state_pub_endpoint = state_ep;
+  cfg.rpc_endpoint = rpc_ep;
+  cfg.daq_state_endpoint = daq_state_ep;
+  cfg.telemetry_period_ms = 50U;
+  cfg.quiet = true;
+
+  std::atomic<int> app_rc{-1};
+  std::string app_err;
+  volatile std::sig_atomic_t stop_flag = 0;
+  std::thread app_thread([&]() {
+    app_rc.store(muon::online::RunOnlinePipeApp(cfg, &stop_flag, app_err),
+                 std::memory_order_release);
+  });
+
+  auto stop_and_join = [&]() {
+    stop_flag = 1;
+    if (app_thread.joinable()) {
+      app_thread.join();
+    }
+    daq_state_pub.stop();
+    pub.stop();
+    ext_ctx.shutdown();
+  };
+
+  // Wait for GetTopology RPC readiness proving RunOnlinePipeApp is live & RPC bound.
+  bool connected = false;
+  for (int i = 0; i < 400; ++i) {
+    if (app_rc.load(std::memory_order_acquire) != -1) {
+      break;
+    }
+    muon::bb::RpcClient probe_rpc(ext_ctx, rpc_ep);
+    muon::bb::RpcCallOptions popts_rpc{};
+    popts_rpc.timeout = std::chrono::milliseconds(100);
+    muon::v1::GetStatusRequest preq;
+    const auto pres =
+        probe_rpc.call<muon::v1::GetStatusRequest, muon::v1::PipelineTopologySnapshot>(
+            "pipeline", "GetTopology", preq, popts_rpc);
+    probe_rpc.stop();
+    if (pres.status.ok) {
+      connected = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  if (!connected) {
+    stop_and_join();
+    std::cerr << "Topology RPC test failed to connect RPC endpoint (rc=" << app_rc.load()
+              << " err='" << app_err << "')\n";
+    return false;
+  }
+
+  muon::bb::RpcClient rpc(ext_ctx, rpc_ep);
+  muon::bb::RpcCallOptions ropts{};
+  ropts.timeout = std::chrono::milliseconds(3000);
+
+  // 1. GetTopology while idle: inspect nodes, edges, and StageRegistry catalog.
+  {
+    muon::v1::GetStatusRequest greq;
+    const auto gres =
+        rpc.call<muon::v1::GetStatusRequest, muon::v1::PipelineTopologySnapshot>(
+            "muon.v1.PipelineService", "GetTopology", greq, ropts);
+    if (!gres.status.ok) {
+      stop_and_join();
+      std::cerr << "GetTopology failed: " << gres.status.detail << "\n";
+      return false;
+    }
+    const auto& snap = gres.reply;
+    if (snap.pipeline_name() != "T1_standard_muon" || snap.active_run() ||
+        snap.active_mode() != "idle" || snap.nodes_size() != 13 || snap.edges_size() < 12 ||
+        snap.catalog_size() < 15 || snap.topology_toml().find("T1_standard_muon") == std::string::npos) {
+      stop_and_join();
+      std::cerr << "GetTopology snapshot mismatch: name=" << snap.pipeline_name()
+                << " active=" << snap.active_run()
+                << " mode=" << snap.active_mode()
+                << " nodes=" << snap.nodes_size()
+                << " edges=" << snap.edges_size()
+                << " catalog=" << snap.catalog_size() << "\n";
+      return false;
+    }
+    bool found_ev_builder = false;
+    for (const auto& n : snap.nodes()) {
+      if (n.stage_id() == "event_builder") {
+        found_ev_builder = (n.stage_type() == "TriggerEventBuilder" &&
+                            n.params_toml().find("window_triggers = 256") != std::string::npos &&
+                            n.ports_size() > 0);
+      }
+    }
+    bool found_typed_edge = false;
+    for (const auto& e : snap.edges()) {
+      if (!e.from_stage().empty() && !e.from_port().empty() && !e.to_stage().empty() &&
+          !e.to_port().empty() && !e.column_tag().empty() && !e.edm_type().empty()) {
+        found_typed_edge = true;
+        break;
+      }
+    }
+    bool found_cat_pre = false;
+    bool found_cat_rec = false;
+    for (const auto& c : snap.catalog()) {
+      if (c.stage_type() == "PedestalSubtractor" && c.category() == "preprocess" &&
+          !c.is_plugin() && c.ports_size() >= 2) {
+        found_cat_pre = true;
+      }
+      if (c.stage_type() == "RansacWeightedTrackFitter" && c.category() == "recon" &&
+          !c.is_plugin()) {
+        found_cat_rec = true;
+      }
+    }
+    if (!found_ev_builder || !found_typed_edge || !found_cat_pre || !found_cat_rec) {
+      stop_and_join();
+      std::cerr << "GetTopology detailed node/edge/catalog assertions failed\n";
+      return false;
+    }
+  }
+
+  // 2. ValidateTopology dry-run: valid TOML vs cycle TOML vs port/column mismatch TOML.
+  {
+    std::string valid_toml = base_toml;
+    valid_toml.replace(valid_toml.find("T1_standard_muon"),
+                       std::string("T1_standard_muon").size(),
+                       "T1_dryrun_candidate");
+    muon::v1::ValidateTopologyRequest vreq;
+    vreq.set_topology_toml(valid_toml);
+    const auto vres =
+        rpc.call<muon::v1::ValidateTopologyRequest, muon::v1::ValidateTopologyResponse>(
+            "pipeline", "ValidateTopology", vreq, ropts);
+    if (!vres.status.ok || !vres.reply.valid() ||
+        vres.reply.pipeline_name() != "T1_dryrun_candidate" ||
+        vres.reply.resolved_nodes_size() != 13 || vres.reply.resolved_edges_size() < 12) {
+      stop_and_join();
+      std::cerr << "ValidateTopology valid TOML failed\n";
+      return false;
+    }
+
+    // DAG cycle TOML
+    const std::string cycle_toml = R"(
+[pipeline]
+name = "bad_cycle"
+[[sources]]
+id = "primary"
+kind = "raw_dat"
+[[stages]]
+id = "st_a"
+type = "Fx3PacketFramer"
+from = ["st_b"]
+[[stages]]
+id = "st_b"
+type = "Adas1128Decoder"
+from = ["st_a"]
+)";
+    vreq.set_topology_toml(cycle_toml);
+    const auto cres =
+        rpc.call<muon::v1::ValidateTopologyRequest, muon::v1::ValidateTopologyResponse>(
+            "muon.v1.PipelineService", "ValidateTopology", vreq, ropts);
+    if (!cres.status.ok || cres.reply.valid() || cres.reply.diagnostics_size() == 0 ||
+        cres.reply.diagnostics(0).severity() != "ERROR" ||
+        cres.reply.diagnostics(0).stage_id().empty() ||
+        cres.reply.diagnostics(0).message().find("cycle") == std::string::npos) {
+      stop_and_join();
+      std::cerr << "ValidateTopology cycle diagnostics failed\n";
+      return false;
+    }
+
+    // Type/schema mismatch TOML (feeding RawDigi tag into SpacePoint port of track_fitter)
+    const std::string mismatch_toml = R"(
+[pipeline]
+name = "bad_type_mismatch"
+[[sources]]
+id = "primary"
+kind = "raw_dat"
+[[stages]]
+id = "fx3_framer"
+type = "Fx3PacketFramer"
+from = ["primary"]
+[[stages]]
+id = "decoder"
+type = "Adas1128Decoder"
+from = ["fx3_framer"]
+[[stages]]
+id = "bad_fitter"
+type = "RansacWeightedTrackFitter"
+from = ["decoder"]
+ports = { spacepoints = "digis.raw" }
+)";
+    vreq.set_topology_toml(mismatch_toml);
+    const auto mres =
+        rpc.call<muon::v1::ValidateTopologyRequest, muon::v1::ValidateTopologyResponse>(
+            "muon.v1.PipelineService", "ValidateTopology", vreq, ropts);
+    if (!mres.status.ok || mres.reply.valid() || mres.reply.diagnostics_size() == 0 ||
+        mres.reply.diagnostics(0).severity() != "ERROR" ||
+        mres.reply.diagnostics(0).stage_id() != "bad_fitter") {
+      stop_and_join();
+      std::cerr << "ValidateTopology type mismatch diagnostics failed\n";
+      return false;
+    }
+  }
+
+  // 3. ReloadTopology MUST be rejected while DAQ run is active (active_run == true)!
+  std::string reloaded_toml = base_toml;
+  reloaded_toml.replace(reloaded_toml.find("T1_standard_muon"),
+                        std::string("T1_standard_muon").size(),
+                        "T1_reloaded_idle");
+  reloaded_toml.replace(reloaded_toml.find("window_triggers = 256, events_per_frame = 16"),
+                        std::string("window_triggers = 256, events_per_frame = 16").size(),
+                        "window_triggers = 16, events_per_frame = 8");
+  {
+    muon::v1::DaqStatus ds_run;
+    ds_run.mutable_identity()->set_domain("daq");
+    ds_run.mutable_identity()->set_instance_id("daq-01");
+    ds_run.set_state(muon::v1::DAQ_STATE_RUNNING);
+    ds_run.set_run_id("run-busy-01");
+    daq_state_pub.publish_proto("daq/status", ds_run);
+
+    bool saw_active = false;
+    for (int i = 0; i < 100; ++i) {
+      muon::v1::GetStatusRequest greq;
+      const auto gres =
+          rpc.call<muon::v1::GetStatusRequest, muon::v1::PipelineTopologySnapshot>(
+              "pipeline", "GetTopology", greq, ropts);
+      if (gres.status.ok && gres.reply.active_run() && gres.reply.active_mode() == "live_daq") {
+        saw_active = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    if (!saw_active) {
+      stop_and_join();
+      std::cerr << "Failed to observe active_run=true on GetTopology\n";
+      return false;
+    }
+
+    muon::v1::ReloadTopologyRequest rreq;
+    rreq.set_topology_toml(reloaded_toml);
+    rreq.set_persist_to_active_path(true);
+    const auto rres =
+        rpc.call<muon::v1::ReloadTopologyRequest, muon::v1::ReloadTopologyResponse>(
+            "muon.v1.PipelineService", "ReloadTopology", rreq, ropts);
+    if (!rres.status.ok || rres.reply.ok()) {
+      stop_and_join();
+      std::cerr << "ReloadTopology MUST fail while active_run==true!\n";
+      return false;
+    }
+
+    // Verify running pipeline and active TOML file were NOT touched!
+    muon::v1::GetStatusRequest greq;
+    const auto gres =
+        rpc.call<muon::v1::GetStatusRequest, muon::v1::PipelineTopologySnapshot>(
+            "pipeline", "GetTopology", greq, ropts);
+    if (!gres.status.ok || gres.reply.pipeline_name() != "T1_standard_muon") {
+      stop_and_join();
+      std::cerr << "Active pipeline was mutated during rejected ReloadTopology!\n";
+      return false;
+    }
+  }
+
+  // 4. Transition DAQ back to IDLE -> ReloadTopology accepted, swaps atomically, persists TOML,
+  //    and reconstructs real FX3 slabs under the reloaded pipeline!
+  {
+    muon::v1::DaqStatus ds_idle;
+    ds_idle.mutable_identity()->set_domain("daq");
+    ds_idle.mutable_identity()->set_instance_id("daq-01");
+    ds_idle.set_state(muon::v1::DAQ_STATE_IDLE);
+    daq_state_pub.publish_proto("daq/status", ds_idle);
+
+    bool saw_idle = false;
+    for (int i = 0; i < 100; ++i) {
+      muon::v1::GetStatusRequest greq;
+      const auto gres =
+          rpc.call<muon::v1::GetStatusRequest, muon::v1::PipelineTopologySnapshot>(
+              "pipeline", "GetTopology", greq, ropts);
+      if (gres.status.ok && !gres.reply.active_run() && gres.reply.active_mode() == "idle") {
+        saw_idle = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    if (!saw_idle) {
+      stop_and_join();
+      std::cerr << "Failed to observe active_run=false after DAQ_STATE_IDLE\n";
+      return false;
+    }
+
+    muon::v1::ReloadTopologyRequest rreq;
+    rreq.set_topology_toml(reloaded_toml);
+    rreq.set_persist_to_active_path(true);
+    const auto rres =
+        rpc.call<muon::v1::ReloadTopologyRequest, muon::v1::ReloadTopologyResponse>(
+            "muon.v1.PipelineService", "ReloadTopology", rreq, ropts);
+    if (!rres.status.ok || !rres.reply.ok() || !rres.reply.validation().valid()) {
+      stop_and_join();
+      std::cerr << "Idle ReloadTopology failed: " << rres.status.detail << " / "
+                << rres.reply.message() << "\n";
+      return false;
+    }
+
+    // Verify GetTopology reflects new pipeline_name & updated stage params
+    muon::v1::GetStatusRequest greq;
+    const auto gres =
+        rpc.call<muon::v1::GetStatusRequest, muon::v1::PipelineTopologySnapshot>(
+            "muon.v1.PipelineService", "GetTopology", greq, ropts);
+    if (!gres.status.ok || gres.reply.pipeline_name() != "T1_reloaded_idle") {
+      stop_and_join();
+      std::cerr << "GetTopology after ReloadTopology did not report T1_reloaded_idle\n";
+      return false;
+    }
+
+    // Verify file persistence on disk
+    std::ifstream persisted_ifs(active_toml_path, std::ios::binary);
+    std::ostringstream persisted_oss;
+    persisted_oss << persisted_ifs.rdbuf();
+    if (persisted_oss.str().find("T1_reloaded_idle") == std::string::npos) {
+      stop_and_join();
+      std::cerr << "persist_to_active_path did not update active_topology.toml\n";
+      return false;
+    }
+
+    // Allow PubSub ZMQ subscription to complete (~40 ms), then stream real FX3 slabs!
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    const std::vector<std::byte> raw_bytes = ReadFileBytes(dat_path);
+    std::size_t off = 0;
+    std::uint64_t seq = 1;
+    while (off < raw_bytes.size()) {
+      const std::size_t step = std::min<std::size_t>(32768U, raw_bytes.size() - off);
+      auto slab = store.acquire();
+      while (!slab) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        slab = store.acquire();
+      }
+      std::memcpy(slab.data(), raw_bytes.data() + off, step);
+      slab.set_size(step);
+      while (!pub.publish(std::move(slab), 1U, seq, seq * 1000ULL,
+                          muon::online::kSlabFlagNone, 0x46583331U)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        slab = store.acquire();
+        std::memcpy(slab.data(), raw_bytes.data() + off, step);
+        slab.set_size(step);
+      }
+      ++seq;
+      off += step;
+    }
+    auto eos = store.acquire();
+    eos.set_size(0U);
+    (void)pub.publish(std::move(eos), 1U, seq, seq * 1000ULL,
+                      muon::online::kSlabFlagEndOfStream, 0x46583331U);
+
+    bool reconstructed_on_reloaded = false;
+    for (int i = 0; i < 150; ++i) {
+      const auto mres =
+          rpc.call<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
+              "muon.v1.PipelineService", "GetStatus", greq, ropts);
+      if (mres.status.ok && mres.reply.pipeline_name() == "T1_reloaded_idle" &&
+          mres.reply.total_events() > 0U) {
+        reconstructed_on_reloaded = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (!reconstructed_on_reloaded) {
+      stop_and_join();
+      std::cerr << "Reloaded pipeline did not reconstruct events from streamed slabs\n";
+      return false;
+    }
+  }
+
+  // Cleanly stop via PipelineService/Stop RPC.
+  {
+    muon::v1::PipelineStopRequest sreq;
+    sreq.set_reason("topology_test_done");
+    const auto sres = rpc.call<muon::v1::PipelineStopRequest, muon::v1::CommandResponse>(
+        "muon.v1.PipelineService", "Stop", sreq, ropts);
+    if (!sres.status.ok || !sres.reply.accepted()) {
+      stop_and_join();
+      std::cerr << "PipelineService/Stop failed\n";
+      return false;
+    }
+  }
+
+  app_thread.join();
+  rpc.stop();
+  daq_state_pub.stop();
+  pub.stop();
+  ext_ctx.shutdown();
+  if (app_rc.load() != 0) {
+    std::cerr << "Reloaded RunOnlinePipeApp exited with rc=" << app_rc.load()
+              << " err=" << app_err << "\n";
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1070,6 +1508,9 @@ int main() {
     return EXIT_FAILURE;
   }
   if (!TestDualWorkingPointOnlinePublishing(tmp_dir.path)) {
+    return EXIT_FAILURE;
+  }
+  if (!TestPipelineServiceTopologyValidateAndIdleGuardedReload(tmp_dir.path, shentie_dat)) {
     return EXIT_FAILURE;
   }
 

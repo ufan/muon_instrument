@@ -92,6 +92,8 @@ def main() -> int:
             "PoseStatus",
             "DaqStatus",
             "PipelineMetricsSnapshot",
+            "PipelineTopologySnapshot",
+            "QueryRollupsResponse",
         ):
             if f"message {msg}" not in proto_text:
                 print(f"FAIL: sibling contracts proto missing message {msg}", file=sys.stderr)

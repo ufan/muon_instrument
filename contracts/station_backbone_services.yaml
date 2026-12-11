@@ -32,6 +32,10 @@ rpc_services:
     methods: [GetStatus, AckShock, Command, SafetyCommand, ManageLease, SetBypass]
   pose:
     methods: [GetStatus, Tare, Command, SafetyCommand, ManageLease, SetBypass]
+  pipeline:
+    methods: [GetStatus, ConfigureTap, RecordStage, GetRecordings, Stop, GetTopology, ValidateTopology, ReloadTopology]
+  telemetry_history:
+    methods: [QueryRollups]
 state_topics:
   coordinator/status: muon.v1.CoordinatorStatus
   station/overview: muon.v1.StationOverview

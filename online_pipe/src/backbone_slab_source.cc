@@ -80,6 +80,8 @@ struct BackboneSlabSource::Impl {
   std::atomic<std::uint64_t> slabs_dropped_overflow{0};
   std::atomic<std::uint64_t> bytes_dropped_overflow{0};
   std::atomic<std::uint64_t> queued_slab_bytes_atomic{0};
+  std::atomic<std::uint64_t> last_data_slab_mono_ns{0};
+  std::function<void()> on_open_cb{};
 
   // Single-consumer framing state used exclusively by NextBatch / Close
   muon::edm::SlotId slot{muon::edm::kInvalidSlotId};
@@ -169,6 +171,15 @@ struct BackboneSlabSource::Impl {
       if (is_eos) {
         eos_reached = true;
         eos_reached_flag.store(true, std::memory_order_release);
+        last_data_slab_mono_ns.store(0U, std::memory_order_release);
+      } else if (item.byte_len > 0U) {
+        eos_reached = false;
+        eos_reached_flag.store(false, std::memory_order_release);
+        const auto now_ns = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        last_data_slab_mono_ns.store(now_ns, std::memory_order_release);
       }
     }
     cv.notify_one();
@@ -230,6 +241,14 @@ bool BackboneSlabSource::Open(const muon::edm::BatchSchema& schema, std::string&
 
   impl_->sub->set_handler([this](const muon::bb::SlabView& view) { impl_->OnSlab(view); });
   impl_->sub->start();
+  std::function<void()> open_cb;
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    open_cb = impl_->on_open_cb;
+  }
+  if (open_cb) {
+    open_cb();
+  }
   return true;
 }
 
@@ -393,6 +412,11 @@ void BackboneSlabSource::RequestStop() noexcept {
   impl_->space_cv.notify_all();
 }
 
+void BackboneSlabSource::SetOnOpenCallback(std::function<void()> cb) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  impl_->on_open_cb = std::move(cb);
+}
+
 void BackboneSlabSource::Close() noexcept {
   RequestStop();
   if (impl_->sub) {
@@ -423,6 +447,7 @@ SlabSourceStats BackboneSlabSource::Stats() const noexcept {
   s.slabs_dropped_overflow = impl_->slabs_dropped_overflow.load(std::memory_order_relaxed);
   s.bytes_dropped_overflow = impl_->bytes_dropped_overflow.load(std::memory_order_relaxed);
   s.queued_slab_bytes = impl_->queued_slab_bytes_atomic.load(std::memory_order_relaxed);
+  s.last_data_slab_mono_ns = impl_->last_data_slab_mono_ns.load(std::memory_order_acquire);
   s.eos_reached = impl_->eos_reached_flag.load(std::memory_order_acquire);
   return s;
 }

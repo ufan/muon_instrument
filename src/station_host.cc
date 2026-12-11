@@ -97,6 +97,7 @@ struct StationHost::Impl {
   std::unique_ptr<IInstrumentServer> inst_server;
   std::unique_ptr<InstrumentCoordinator> coordinator;
   std::atomic<InstrumentCoordinator*> coord_ptr{nullptr};
+  std::unique_ptr<telem_tap::TelemTap> telem_tap;
 
   std::vector<std::unique_ptr<muon::bb::StateSubscriber>> overview_subs;
   std::mutex cache_mu;
@@ -521,6 +522,9 @@ struct StationHost::Impl {
       }
     }
     FeedRegimeFromStationState(ref_utc_ns, cur_frame, std::move(due_tbm_obs));
+    if (telem_tap) {
+      telem_tap->PollOnce();
+    }
     if (trace_cursor && state_pub && state_pub->is_running()) {
       PollDaqReplayStatusBestEffort();
       (void)state_pub->publish_proto("scenario_replay/status", BuildScenarioReplaySnapshotProto());
@@ -669,14 +673,6 @@ bool StationHost::Start(std::string& error_out) {
       impl_->state_ep = "inproc://muon/station/" + c.instance_id + "/state";
     }
 
-    const bool all_inproc = c.ipc_dir.empty() && IsInprocEndpoint(impl_->rpc_ep) &&
-                            IsInprocEndpoint(impl_->state_ep) &&
-                            IsInprocEndpoint(c.daq_rpc_endpoint) &&
-                            IsInprocEndpoint(c.daq_state_endpoint) &&
-                            IsInprocEndpoint(c.pipe_rpc_endpoint) &&
-                            IsInprocEndpoint(c.pipe_state_endpoint) &&
-                            IsInprocEndpoint(c.replay_daq_rpc_endpoint);
-
     // Prepare configs BEFORE starting Backbone endpoints.
     hal::TraceLoadOptions trace_opts{};
     if (!c.device_map_path.empty()) {
@@ -793,6 +789,23 @@ bool StationHost::Start(std::string& error_out) {
     if (!impl_->regime_store.Open(c.db_dir + "/regime", error_out)) {
       return false;
     }
+
+    const std::string eff_history_rpc =
+        !c.history_rpc_endpoint.empty() ? c.history_rpc_endpoint
+                                        : coord_opts.topology.history_rpc_endpoint;
+    const bool enable_embedded_telem_tap =
+        (!eff_history_rpc.empty() && eff_history_rpc != "none") || !c.telem_sqlite_path.empty();
+    const bool history_rpc_is_inproc =
+        (eff_history_rpc == "shared") || IsInprocEndpoint(eff_history_rpc);
+
+    const bool all_inproc = c.ipc_dir.empty() && IsInprocEndpoint(impl_->rpc_ep) &&
+                            IsInprocEndpoint(impl_->state_ep) &&
+                            IsInprocEndpoint(c.daq_rpc_endpoint) &&
+                            IsInprocEndpoint(c.daq_state_endpoint) &&
+                            IsInprocEndpoint(c.pipe_rpc_endpoint) &&
+                            IsInprocEndpoint(c.pipe_state_endpoint) &&
+                            IsInprocEndpoint(c.replay_daq_rpc_endpoint) &&
+                            history_rpc_is_inproc;
 
     // 1. Create single shared BackboneContext + NodeHost + StatePublisher.
     impl_->bb_ctx = std::make_unique<muon::bb::BackboneContext>(all_inproc ? 0 : 1);
@@ -949,9 +962,39 @@ bool StationHost::Start(std::string& error_out) {
       return false;
     }
 
+    if (enable_embedded_telem_tap) {
+      telem_tap::TelemTapConfig tcfg{};
+      tcfg.station_id = coord_opts.topology.machine_id;
+      tcfg.shared_context = impl_->bb_ctx.get();
+      tcfg.sqlite_spool_path =
+          !c.telem_sqlite_path.empty() ? c.telem_sqlite_path : (c.db_dir + "/telem_spool.sqlite");
+      tcfg.state_endpoints.push_back(impl_->state_ep);
+      if (!c.daq_state_endpoint.empty() && c.daq_state_endpoint != "none") {
+        tcfg.state_endpoints.push_back(c.daq_state_endpoint);
+      }
+      if (!c.pipe_state_endpoint.empty() && c.pipe_state_endpoint != "none") {
+        tcfg.state_endpoints.push_back(c.pipe_state_endpoint);
+      }
+      impl_->telem_tap = std::make_unique<telem_tap::TelemTap>(std::move(tcfg));
+      if (!eff_history_rpc.empty() && eff_history_rpc != "none") {
+        muon::bb::ServiceEndpoint* hist_ep =
+            (eff_history_rpc == impl_->rpc_ep || eff_history_rpc == "shared")
+                ? impl_->rpc_endpoint_ptr
+                : &impl_->node_host->add_endpoint("telemetry_history", eff_history_rpc);
+        telem_tap::RegisterTelemetryHistoryRpcHandlers(*hist_ep, *impl_->telem_tap);
+      }
+    }
+
     // 5. Bind ALL Backbone sockets BEFORE any StateSubscriber or RpcClient connects (ZMQ inproc:// rule!).
     impl_->state_pub->start();
     impl_->node_host->start_all();
+
+    if (impl_->telem_tap) {
+      if (!impl_->telem_tap->Start(error_out)) {
+        Stop();
+        return false;
+      }
+    }
 
     // 6. Attach overview cache subscriber(s).
     {
@@ -1124,6 +1167,10 @@ void StationHost::Stop() {
   }
   impl_->overview_subs.clear();
 
+  if (impl_->telem_tap) {
+    impl_->telem_tap->Stop();
+  }
+
   if (impl_->inst_server) {
     impl_->inst_server->Stop();
     impl_->inst_server.reset();
@@ -1152,6 +1199,7 @@ void StationHost::Stop() {
     impl_->bb_ctx->shutdown();
     impl_->bb_ctx.reset();
   }
+  impl_->telem_tap.reset();
 }
 
 void StationHost::TickDomainsOnce(double dt_s) { impl_->TickDomains(dt_s); }
@@ -1175,6 +1223,10 @@ domains::IDomainServer* StationHost::domain_server(std::string_view domain) cons
 
 regime::RegimeEngine* StationHost::regime_engine() noexcept {
   return impl_->regime_engine.get();
+}
+
+telem_tap::TelemTap* StationHost::telem_tap() noexcept {
+  return impl_->telem_tap.get();
 }
 
 }  // namespace muon::instrument

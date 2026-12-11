@@ -26,7 +26,7 @@ if(NOT _muon_stage_cfg)
 endif()
 
 if(UNIX AND NOT APPLE)
-  set(CMAKE_INSTALL_RPATH "$ORIGIN")
+  set(CMAKE_INSTALL_RPATH "$ORIGIN;$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
   set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 endif()
 
@@ -257,6 +257,7 @@ muon_provide_nlohmann_json()
 muon_provide_cli11()
 muon_provide_libmodbus()
 muon_provide_sqlite3()
+muon_provide_ftxui()
 
 # Inject build-time git SHA for service identity / provenance.
 find_package(Git QUIET)
@@ -275,25 +276,35 @@ if(NOT MUON_INSTRUMENT_GIT_SHA)
 endif()
 
 # ---------------- 1. muon_hal + muon_mbusd ----------------
-add_library(muon_hal STATIC
+add_library(muon_hal SHARED
   hal/src/device_map.cc
   hal/src/modbus_client.cc
   hal/src/mbusd_server.cc
   hal/src/trace_replay.cc
 )
+add_library(Muon::Hal ALIAS muon_hal)
+set_target_properties(muon_hal PROPERTIES
+  EXPORT_NAME Hal
+  VERSION "${PROJECT_VERSION}"
+  SOVERSION 0
+)
 target_include_directories(muon_hal
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/hal/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_link_libraries(muon_hal
   PUBLIC
-    Muon::Asio
     Threads::Threads
   PRIVATE
-    Muon::TomlPlusPlus
-    nlohmann_json::nlohmann_json
+    $<BUILD_INTERFACE:Muon::Asio>
+    $<BUILD_INTERFACE:Muon::TomlPlusPlus>
+    $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>
     PkgConfig::MODBUS
 )
+if(UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(muon_hal PRIVATE -Wl,--exclude-libs,libmuon_dep_asio.a)
+endif()
 muon_apply_compile_options(muon_hal PEDANTIC)
 
 add_executable(muon_mbusd
@@ -304,15 +315,22 @@ target_link_libraries(muon_mbusd PRIVATE muon_hal CLI11::CLI11)
 muon_apply_compile_options(muon_mbusd PEDANTIC)
 
 # ---------------- 2. muon_domains + muon_domaind ----------------
-add_library(muon_domains STATIC
+add_library(muon_domains SHARED
   domains/src/domain_common.cc
   domains/src/controllers.cc
   domains/src/gen1_modbus_adapters.cc
   domains/src/backbone_domain_server.cc
 )
+add_library(Muon::Domains ALIAS muon_domains)
+set_target_properties(muon_domains PROPERTIES
+  EXPORT_NAME Domains
+  VERSION "${PROJECT_VERSION}"
+  SOVERSION 0
+)
 target_include_directories(muon_domains
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/domains/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_link_libraries(muon_domains
   PUBLIC
@@ -327,7 +345,7 @@ target_link_libraries(muon_domains
     Muon::ContractsCommon
     Threads::Threads
   PRIVATE
-    nlohmann_json::nlohmann_json
+    $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>
 )
 target_compile_definitions(muon_domains PUBLIC
   MUON_INSTRUMENT_GIT_SHA="${MUON_INSTRUMENT_GIT_SHA}"
@@ -398,12 +416,20 @@ target_link_libraries(muon_regimed PRIVATE
 muon_apply_compile_options(muon_regimed PEDANTIC)
 
 # ---------------- 4. muon_telem_tap ----------------
-add_library(muon_telem_tap_lib STATIC
+add_library(muon_telem_tap_lib SHARED
   telem_tap/src/telem_tap.cc
+)
+add_library(Muon::TelemTap ALIAS muon_telem_tap_lib)
+set_target_properties(muon_telem_tap_lib PROPERTIES
+  OUTPUT_NAME muon_telem_tap
+  EXPORT_NAME TelemTap
+  VERSION "${PROJECT_VERSION}"
+  SOVERSION 0
 )
 target_include_directories(muon_telem_tap_lib
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/telem_tap/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_link_libraries(muon_telem_tap_lib
   PUBLIC
@@ -411,10 +437,10 @@ target_link_libraries(muon_telem_tap_lib
     Muon::ContractsTelemetry
     Muon::ContractsInstrument
     Muon::ContractsCommon
-    SQLite3::SQLite3
     Threads::Threads
   PRIVATE
-    nlohmann_json::nlohmann_json
+    SQLite3::SQLite3
+    $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>
 )
 muon_apply_compile_options(muon_telem_tap_lib PEDANTIC)
 
@@ -509,6 +535,7 @@ target_link_libraries(muon_station_host
     muon_instrument_adapters
     muon_domains
     muon_regime_server
+    muon_telem_tap_lib
     Threads::Threads
   PRIVATE
     nlohmann_json::nlohmann_json
@@ -555,26 +582,53 @@ target_link_libraries(muon_plant_replayd PRIVATE
 )
 muon_apply_compile_options(muon_plant_replayd PEDANTIC)
 
+add_library(muonctl_lib STATIC
+  apps/muonctl_support.cc
+  apps/muonctl_tui.cc
+)
+target_include_directories(muonctl_lib PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/apps
+)
+target_link_libraries(muonctl_lib
+  PUBLIC
+    muon_instrument_core
+    Muon::Backbone
+    Muon::ContractsInstrument
+    Muon::ContractsTelemetry
+    Muon::ContractsDaq
+    Muon::ContractsLv
+    Muon::ContractsHv
+    Muon::ContractsGas
+    Muon::ContractsEnv
+    Muon::ContractsVibration
+    Muon::ContractsPose
+    Muon::ContractsRegime
+    Muon::ContractsCommon
+    Muon::Ftxui
+    nlohmann_json::nlohmann_json
+    Threads::Threads
+  PRIVATE
+    Muon::TomlPlusPlus
+)
+if(DEFINED MUON_CONTRACTS_DESCRIPTOR_DIR)
+  target_compile_definitions(muonctl_lib PUBLIC
+    MUON_CONTRACTS_DESCRIPTOR_DIR="${MUON_CONTRACTS_DESCRIPTOR_DIR}"
+  )
+endif()
+if(DEFINED MUON_CONTRACTS_DESCRIPTOR_FILE)
+  target_compile_definitions(muonctl_lib PUBLIC
+    MUON_CONTRACTS_DESCRIPTOR_FILE="${MUON_CONTRACTS_DESCRIPTOR_FILE}"
+  )
+endif()
+muon_apply_compile_options(muonctl_lib PEDANTIC)
+
 add_executable(muonctl
   apps/muonctl_main.cc
 )
-target_include_directories(muonctl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(muonctl PRIVATE
-  Muon::Backbone
-  Muon::ContractsInstrument
-  Muon::ContractsTelemetry
-  Muon::ContractsDaq
-  Muon::ContractsLv
-  Muon::ContractsHv
-  Muon::ContractsGas
-  Muon::ContractsEnv
-  Muon::ContractsVibration
-  Muon::ContractsPose
-  Muon::ContractsRegime
-  Muon::ContractsCommon
+  muonctl_lib
   CLI11::CLI11
-  nlohmann_json::nlohmann_json
-  Threads::Threads
 )
 muon_apply_compile_options(muonctl PEDANTIC)
 
@@ -595,6 +649,13 @@ if(TARGET PkgConfig::LIBUSB OR TARGET Muon::LibHv OR TARGET hv_static OR TARGET 
   message(FATAL_ERROR "DAG purity violation: instrument must NEVER depend on libhv or libusb")
 endif()
 
+install(DIRECTORY
+  hal/include/
+  domains/include/
+  telem_tap/include/
+  DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+)
+
 install(TARGETS
   muon_mbusd
   muon_domaind
@@ -609,6 +670,23 @@ install(TARGETS
 if(TARGET muon_online_pipe)
   install(TARGETS muon_online_pipe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
+
+if(TARGET muon_online_pipe_lib)
+  set(_muon_instrument_has_online_pipe "ON")
+else()
+  set(_muon_instrument_has_online_pipe "OFF")
+endif()
+
+muon_install_package_config(
+  PACKAGE_NAME MuonInstrument
+  VERSION "${PROJECT_VERSION}"
+  CONFIG_IN "${CMAKE_CURRENT_SOURCE_DIR}/cmake/MuonInstrumentConfig.cmake.in"
+  NAMESPACE Muon::
+  TARGETS
+    muon_hal
+    muon_domains
+    muon_telem_tap_lib
+)
 
 # ---------------- CTest Suite ----------------
 if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
@@ -717,7 +795,7 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     telem_tap/tests/telem_tap_test.cc
   )
   target_link_libraries(instrument_telem_tap_test PRIVATE
-    muon_telem_tap_lib nlohmann_json::nlohmann_json Threads::Threads
+    muon_telem_tap_lib SQLite3::SQLite3 nlohmann_json::nlohmann_json Threads::Threads
   )
   muon_apply_compile_options(instrument_telem_tap_test PEDANTIC)
   add_test(NAME instrument.telem_tap_test COMMAND instrument_telem_tap_test)
@@ -742,4 +820,48 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
   )
   add_dependencies(plant_replayd_test muon_plant_replayd)
   add_test(NAME instrument.plant_replayd_test COMMAND plant_replayd_test)
+
+  add_executable(muonctl_tunnel_tui_test
+    tests/muonctl_tunnel_tui_test.cc
+  )
+  target_link_libraries(muonctl_tunnel_tui_test PRIVATE
+    muonctl_lib
+  )
+  muon_apply_compile_options(muonctl_tunnel_tui_test PEDANTIC)
+  target_compile_definitions(muonctl_tunnel_tui_test PRIVATE
+    MUON_INSTRUMENT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    MUON_CTL_BIN_HINT="$<TARGET_FILE:muonctl>"
+  )
+  add_dependencies(muonctl_tunnel_tui_test muonctl)
+  add_test(NAME instrument.muonctl_tunnel_tui_test COMMAND muonctl_tunnel_tui_test)
+  set_tests_properties(instrument.muonctl_tunnel_tui_test PROPERTIES
+    LABELS "instrument:FR-004;instrument:FR-005;instrument:FR-006;instrument:FR-007"
+  )
+
+  set(_inst_pkg_prefixes "${CMAKE_PREFIX_PATH}")
+  if(DEFINED MuonContracts_DIR AND EXISTS "${MuonContracts_DIR}")
+    get_filename_component(_muon_contracts_pfx "${MuonContracts_DIR}/../../.." REALPATH)
+    list(APPEND _inst_pkg_prefixes "${_muon_contracts_pfx}")
+  endif()
+  if(DEFINED MuonBackbone_DIR AND EXISTS "${MuonBackbone_DIR}")
+    get_filename_component(_muon_backbone_pfx "${MuonBackbone_DIR}/../../.." REALPATH)
+    list(APPEND _inst_pkg_prefixes "${_muon_backbone_pfx}")
+  endif()
+  if(DEFINED MuonCore_DIR AND EXISTS "${MuonCore_DIR}")
+    get_filename_component(_muon_core_pfx "${MuonCore_DIR}/../../.." REALPATH)
+    list(APPEND _inst_pkg_prefixes "${_muon_core_pfx}")
+  endif()
+  list(REMOVE_DUPLICATES _inst_pkg_prefixes)
+  string(REPLACE ";" "\\;" _inst_pkg_prefixes_escaped "${_inst_pkg_prefixes}")
+
+  add_test(
+    NAME instrument.package_consumer
+    COMMAND "${CMAKE_COMMAND}"
+      "-DINSTRUMENT_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+      "-DMUON_WORKSPACE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/.."
+      "-DEXTRA_PREFIX_PATH=${_inst_pkg_prefixes_escaped}"
+      "-DTEST_CONFIG=$<CONFIG>"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/package_consumer.cmake"
+  )
+  set_tests_properties(instrument.package_consumer PROPERTIES LABELS "WS-004")
 endif()

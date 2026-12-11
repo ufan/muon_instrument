@@ -1,0 +1,270 @@
+# WS-004: verify relocated DESTDIR install supports external find_package(MuonInstrument CONFIG REQUIRED)
+# consumers linking Muon::Hal, Muon::Domains, Muon::TelemTap, and Muon::OnlinePipe over a shared
+# in-process BackboneContext (`inproc://`) without leaking internal ZMQ/Asio/libmodbus/nlohmann_json/Quill
+# headers or linking forbidden libhv / libusb libraries (ADR-019).
+function(run)
+  execute_process(COMMAND ${ARGV} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+  if(NOT rc EQUAL 0)
+    message(FATAL_ERROR "${ARGV} failed (${rc}):\n${out}\n${err}")
+  endif()
+endfunction()
+
+set(area "${INSTRUMENT_BINARY_DIR}/package-test")
+file(REMOVE_RECURSE "${area}")
+
+set(ENV{DESTDIR} "${area}/stage")
+if(DEFINED TEST_CONFIG AND NOT "${TEST_CONFIG}" STREQUAL "")
+  run("${CMAKE_COMMAND}" --install "${INSTRUMENT_BINARY_DIR}" --prefix "/opt/muon" --config "${TEST_CONFIG}")
+else()
+  run("${CMAKE_COMMAND}" --install "${INSTRUMENT_BINARY_DIR}" --prefix "/opt/muon")
+endif()
+unset(ENV{DESTDIR})
+
+file(RENAME "${area}/stage/opt/muon" "${area}/relocated")
+file(MAKE_DIRECTORY "${area}/consumer")
+
+get_filename_component(_ws_root_real "${MUON_WORKSPACE_ROOT}" REALPATH)
+
+file(WRITE "${area}/consumer/main.cc" [=[
+#include "muon/domains/controllers.hh"
+#include "muon/domains/domain_common.hh"
+#include "muon/domains/domain_server.hh"
+#include "muon/domains/gen1_modbus_adapters.hh"
+#include "muon/hal/device_map.hh"
+#include "muon/hal/mbusd_server.hh"
+#include "muon/hal/modbus_client.hh"
+#include "muon/hal/trace_replay.hh"
+#include "muon/online_pipe/frame_proto.hh"
+#include "muon/online_pipe/online_pipe_app.hh"
+#include "muon/online_pipe/slab_source.hh"
+#include "muon/online_pipe/tap_bridge.hh"
+#include "muon/online_pipe/telemetry_sink.hh"
+#include "muon/online_pipe/track_sink.hh"
+#include "muon/telem_tap/telem_tap.hh"
+
+#if defined(ZMQ_VERSION) || defined(ASIO_VERSION) || defined(LIBUSB_API_VERSION) || \
+    defined(HV_VERSION_H_) || defined(NLOHMANN_JSON_VERSION_MAJOR)
+#error "Public MuonInstrument headers leaked internal ZMQ/Asio/libusb/libhv/nlohmann_json headers!"
+#endif
+
+#include <iostream>
+#include <memory>
+#include <string>
+
+int main() {
+  // Shared single-process BackboneContext (`inproc://`) modeling muon-desktop hosting.
+  muon::bb::BackboneContext shared_ctx(1);
+
+  // 1. Muon::Hal + Muon::Domains in-process Bench HV domain server on shared_ctx.
+  auto sim_bus = std::make_shared<muon::hal::SimModbusBus>(0);
+  auto sim_cli = std::make_shared<muon::hal::SimModbusClient>(sim_bus);
+  muon::domains::Gen1HvModbusAdapter::SeedSimInputRegisters(
+      *sim_bus, 2U, {0.0, 0.0, 0.0, 0.0}, {0.5, 0.5, 0.5, 0.2});
+
+  muon::domains::DomainServerConfig dcfg{};
+  dcfg.domain_instance = "hv";
+  dcfg.target_id = "desktop-bench";
+  dcfg.shared_context = &shared_ctx;
+  dcfg.rpc_endpoint = "inproc://muon/consumer/hv/rpc";
+  dcfg.state_endpoint = "inproc://muon/consumer/hv/state";
+  muon::domains::DomainAdaptersBinding adapters{};
+  adapters.hv_modbus = std::make_shared<muon::domains::Gen1HvModbusAdapter>(sim_cli, 2U);
+
+  auto hv_srv = muon::domains::MakeBackboneDomainServer(dcfg, adapters);
+  std::string err;
+  if (!hv_srv || !hv_srv->Start(err)) {
+    std::cerr << "HV DomainServer Start failed: " << err << "\n";
+    return 1;
+  }
+  if (!hv_srv->TickOnce(0.1, err)) {
+    std::cerr << "HV DomainServer TickOnce failed: " << err << "\n";
+    return 2;
+  }
+
+  // 2. Muon::OnlinePipe in-process OnlinePipeApp on shared_ctx (`inproc://`).
+  muon::online::OnlinePipeConfig pcfg{};
+  pcfg.shared_context = &shared_ctx;
+  pcfg.config_path = std::string(CONSUMER_WORKSPACE_ROOT) + "/core/configs/topologies/T1_standard_muon.toml";
+  pcfg.site_config_dir = std::string(CONSUMER_WORKSPACE_ROOT) + "/legacy/config/shentie";
+  pcfg.slab_endpoint = "inproc://muon/consumer/daq/slab";
+  pcfg.state_pub_endpoint = "inproc://muon/consumer/pipe/state";
+  pcfg.rpc_endpoint = "inproc://muon/consumer/pipe/rpc";
+  pcfg.workers = 1U;
+  pcfg.quiet = true;
+
+  // Start a dummy SlabPublisher on shared_ctx so inproc:// slab endpoint is bound cleanly.
+  muon::bb::SlabStore slab_store(8U, 4096U);
+  muon::bb::SlabPublisher slab_pub(shared_ctx, slab_store, pcfg.slab_endpoint);
+  slab_pub.start();
+
+  muon::online::OnlinePipeApp pipe_app(pcfg);
+  if (!pipe_app.Start(err)) {
+    std::cerr << "OnlinePipeApp Start failed: " << err << "\n";
+    return 3;
+  }
+  if (!pipe_app.is_running()) {
+    std::cerr << "OnlinePipeApp expected is_running() == true\n";
+    return 4;
+  }
+
+  // Verify direct in-process snapshot + inproc:// PipelineService RPC over shared_ctx!
+  muon::v1::PipelineMetricsSnapshot direct_snap;
+  if (!pipe_app.GetStatusSnapshot(direct_snap) || direct_snap.pipeline_name() != "T1_standard_muon") {
+    std::cerr << "Direct GetStatusSnapshot mismatch\n";
+    return 5;
+  }
+
+  muon::bb::RpcClient pipe_cli(shared_ctx, pcfg.rpc_endpoint);
+  muon::v1::GetStatusRequest sreq;
+  const auto rpc_rc =
+      pipe_cli.call<muon::v1::GetStatusRequest, muon::v1::PipelineTopologySnapshot>(
+          "pipeline", "GetTopology", sreq);
+  if (!rpc_rc.status.ok || rpc_rc.reply.pipeline_name() != "T1_standard_muon" ||
+      rpc_rc.reply.nodes_size() == 0) {
+    std::cerr << "inproc PipelineService/GetTopology failed: " << rpc_rc.status.detail << "\n";
+    return 6;
+  }
+
+  // 3. Muon::TelemTap subscribing to both HV and OnlinePipe state buses on shared_ctx.
+  muon::telem_tap::TelemTapConfig tcfg{};
+  tcfg.station_id = "desktop-bench";
+  tcfg.shared_context = &shared_ctx;
+  tcfg.state_endpoints = {dcfg.state_endpoint, pcfg.state_pub_endpoint};
+  muon::telem_tap::TelemTap tap(tcfg);
+  if (!tap.Start(err)) {
+    std::cerr << "TelemTap Start failed: " << err << "\n";
+    return 7;
+  }
+
+  // Stop OnlinePipeApp first and verify shared_ctx was NOT shut down (HV TickOnce still works!).
+  pipe_app.Stop();
+  if (pipe_app.is_running()) {
+    std::cerr << "OnlinePipeApp expected is_running() == false after Stop()\n";
+    return 8;
+  }
+  if (!hv_srv->TickOnce(0.1, err)) {
+    std::cerr << "shared_ctx broken after OnlinePipeApp::Stop(): " << err << "\n";
+    return 9;
+  }
+
+  tap.Stop();
+  slab_pub.stop();
+  hv_srv->Stop();
+  shared_ctx.shutdown();
+  return 0;
+}
+]=])
+
+file(WRITE "${area}/consumer/CMakeLists.txt" [=[
+cmake_minimum_required(VERSION 3.20)
+project(instrument_desktop_consumer LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+find_package(MuonInstrument CONFIG REQUIRED)
+find_package(MuonInstrument CONFIG REQUIRED COMPONENTS OnlinePipe Domains Hal TelemTap)
+
+foreach(_tgt IN ITEMS
+  Threads::Threads
+  Muon::Backbone
+  Muon::Core
+  Muon::Hal
+  Muon::Domains
+  Muon::TelemTap
+  Muon::OnlinePipe)
+  if(NOT TARGET "${_tgt}")
+    message(FATAL_ERROR "WS-004 violation: missing imported target ${_tgt}")
+  endif()
+endforeach()
+
+add_executable(instrument_consumer main.cc)
+target_compile_definitions(instrument_consumer PRIVATE
+  CONSUMER_WORKSPACE_ROOT="${CONSUMER_WS_ROOT}"
+)
+target_link_libraries(instrument_consumer PRIVATE
+  Muon::OnlinePipe
+  Muon::Domains
+  Muon::Hal
+  Muon::TelemTap
+)
+enable_testing()
+add_test(NAME smoke COMMAND instrument_consumer)
+]=])
+
+set(_prefix_list "${area}/relocated")
+if(EXTRA_PREFIX_PATH)
+  list(APPEND _prefix_list ${EXTRA_PREFIX_PATH})
+endif()
+if(DEFINED ENV{CMAKE_PREFIX_PATH} AND NOT "$ENV{CMAKE_PREFIX_PATH}" STREQUAL "")
+  string(REPLACE ":" ";" _env_prefixes "$ENV{CMAKE_PREFIX_PATH}")
+  list(APPEND _prefix_list ${_env_prefixes})
+endif()
+list(REMOVE_DUPLICATES _prefix_list)
+string(REPLACE ";" "\\;" _prefix_arg "${_prefix_list}")
+
+run("${CMAKE_COMMAND}"
+  -S "${area}/consumer"
+  -B "${area}/build"
+  "-DCMAKE_PREFIX_PATH=${_prefix_arg}"
+  "-DCONSUMER_WS_ROOT=${_ws_root_real}"
+)
+run("${CMAKE_COMMAND}" --build "${area}/build" --parallel)
+
+set(_saved_ld_path "$ENV{LD_LIBRARY_PATH}")
+set(_ld_dirs "")
+foreach(_pfx IN LISTS _prefix_list)
+  if(EXISTS "${_pfx}/lib")
+    list(APPEND _ld_dirs "${_pfx}/lib")
+  endif()
+  if(EXISTS "${_pfx}/lib64")
+    list(APPEND _ld_dirs "${_pfx}/lib64")
+  endif()
+endforeach()
+if(_ld_dirs)
+  string(REPLACE ";" ":" _ld_str "${_ld_dirs}")
+  if(_saved_ld_path)
+    set(ENV{LD_LIBRARY_PATH} "${_ld_str}:${_saved_ld_path}")
+  else()
+    set(ENV{LD_LIBRARY_PATH} "${_ld_str}")
+  endif()
+endif()
+
+run("${CMAKE_CTEST_COMMAND}" --test-dir "${area}/build" --output-on-failure --no-tests=error)
+
+execute_process(COMMAND ldd "${area}/build/instrument_consumer" OUTPUT_VARIABLE ldd_out ERROR_QUIET)
+set(ENV{LD_LIBRARY_PATH} "${_saved_ld_path}")
+foreach(forbidden "libhv\\.so" "libusb")
+  if(ldd_out MATCHES "${forbidden}")
+    message(FATAL_ERROR "WS-004 / ADR-019 violation: '${forbidden}' linked into consumer:\n${ldd_out}")
+  endif()
+endforeach()
+
+# Reject unknown component discovery cleanly.
+file(WRITE "${area}/consumer_bad/CMakeLists.txt" [=[
+cmake_minimum_required(VERSION 3.20)
+project(bad_instrument_component LANGUAGES CXX)
+find_package(MuonInstrument CONFIG REQUIRED COMPONENTS NonExistentComponent)
+]=])
+execute_process(
+  COMMAND "${CMAKE_COMMAND}"
+    -S "${area}/consumer_bad"
+    -B "${area}/build_bad"
+    "-DCMAKE_PREFIX_PATH=${_prefix_list}"
+  RESULT_VARIABLE bad_rc OUTPUT_VARIABLE bad_out ERROR_VARIABLE bad_err
+)
+if(bad_rc EQUAL 0 OR NOT "${bad_out}${bad_err}" MATCHES "Unavailable MuonInstrument component: NonExistentComponent")
+  message(FATAL_ERROR "Unknown MuonInstrument component was not rejected cleanly:\n${bad_out}\n${bad_err}")
+endif()
+
+# Verify zero build directory path leaked into installed MuonInstrumentTargets*.cmake files.
+file(GLOB_RECURSE exports "${area}/relocated/lib*/cmake/MuonInstrument/*Targets*.cmake")
+if(NOT exports)
+  message(FATAL_ERROR "WS-004 violation: no MuonInstrumentTargets*.cmake installed under ${area}/relocated")
+endif()
+foreach(export IN LISTS exports)
+  file(READ "${export}" content)
+  string(FIND "${content}" "${INSTRUMENT_BINARY_DIR}" leak)
+  if(NOT leak EQUAL -1)
+    message(FATAL_ERROR "Build directory leaked into ${export}")
+  endif()
+endforeach()

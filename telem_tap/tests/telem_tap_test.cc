@@ -326,12 +326,163 @@ void TestUnixSocketWedgedPeerZeroStallBackpressure() {
             << ", dropped=" << counters.records_dropped_backpressure << ")\n";
 }
 
+void TestQueryRollupsAndTelemetryHistoryRpc() {
+  const std::string base = "/tmp/muon_telem_tap_rollups_" + std::to_string(::getpid());
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+
+  const std::string sqlite_file = base + "/rollups.db";
+  const std::string hist_rpc_ep = "ipc://" + base + "/telem_history_rpc.ipc";
+
+  TelemTapConfig cfg{};
+  cfg.station_id = "st-rollup";
+  cfg.sqlite_spool_path = sqlite_file;
+  cfg.history_rpc_endpoint = hist_rpc_ep;
+  cfg.max_sqlite_spool_rows = 1000U;
+
+  TelemTap tap(cfg);
+  std::string err;
+  EXPECT_TRUE(tap.Start(err));
+
+  // Aligned base timestamp divisible by 600s (10m boundary): 1,704,067,200 s (2024-01-01T00:00:00Z).
+  const std::uint64_t kBaseS = 1704067200ULL;
+  auto emit_sample = [&](const std::string& dom,
+                         const std::string& inst,
+                         const std::string& meas,
+                         std::uint64_t offset_s,
+                         const std::string& key,
+                         double val) {
+    TelemetryPoint pt{};
+    pt.station_id = "st-rollup";
+    pt.domain = dom;
+    pt.instance_id = inst;
+    pt.measurement = meas;
+    pt.event_time_utc_ns = (kBaseS + offset_s) * 1000000000ULL;
+    pt.ingested_at_utc_ns = pt.event_time_utc_ns;
+    pt.has_source_event_time = true;
+    pt.fields[key] = val;
+    EXPECT_TRUE(tap.EmitPoint(pt));
+  };
+
+  // Minute 0 (kBaseS + 0..59s): two pipeline.track_rate_hz samples (10.0, 20.0 -> mean 15.0)
+  emit_sample("pipeline", "T1_standard_muon", "muon_pipeline", 5ULL, "track_rate_hz", 10.0);
+  emit_sample("pipeline", "T1_standard_muon", "muon_pipeline", 35ULL, "track_rate_hz", 20.0);
+  emit_sample("env", "env-int", "muon_env", 10ULL, "temperature_c", 24.5);
+
+  // Minute 1 (kBaseS + 60..119s): one pipeline.track_rate_hz sample (30.0)
+  emit_sample("pipeline", "T1_standard_muon", "muon_pipeline", 70ULL, "track_rate_hz", 30.0);
+  emit_sample("env", "env-int", "muon_env", 75ULL, "temperature_c", 25.5);
+
+  // Minute 2 (kBaseS + 120..179s): one pipeline.track_rate_hz sample (50.0)
+  emit_sample("pipeline", "T1_standard_muon", "muon_pipeline", 130ULL, "track_rate_hz", 50.0);
+
+  // Minute 10 (kBaseS + 600..659s, next 10m bucket): two samples (40.0, 60.0 -> mean 50.0)
+  emit_sample("pipeline", "T1_standard_muon", "muon_pipeline", 610ULL, "track_rate_hz", 40.0);
+  emit_sample("pipeline", "T1_standard_muon", "muon_pipeline", 640ULL, "track_rate_hz", 60.0);
+
+  // 1. Direct C++ QueryRollups: 1m resolution + metric_keys filter + time range
+  {
+    muon::v1::QueryRollupsRequest req;
+    req.add_metric_keys("pipeline.track_rate_hz");
+    req.set_since_utc_ms(static_cast<std::int64_t>(kBaseS * 1000ULL));
+    req.set_until_utc_ms(static_cast<std::int64_t>((kBaseS + 120ULL) * 1000ULL));
+    req.set_resolution("1m");
+
+    muon::v1::QueryRollupsResponse resp;
+    EXPECT_TRUE(tap.QueryRollups(req, resp, &err));
+    EXPECT_TRUE(resp.source() == "telem_tap_sqlite");
+    EXPECT_TRUE(resp.series_size() == 1);
+    const auto& s = resp.series(0);
+    EXPECT_TRUE(s.metric_key() == "pipeline.track_rate_hz");
+    EXPECT_TRUE(s.resolution() == "1m");
+    EXPECT_TRUE(s.unit() == "Hz");
+    EXPECT_TRUE(s.buckets_size() == 3);
+    EXPECT_TRUE(s.buckets(0).bucket_start_utc_ms() == static_cast<std::int64_t>(kBaseS * 1000ULL));
+    EXPECT_TRUE(s.buckets(0).count() == 2U);
+    EXPECT_TRUE(s.buckets(0).min_val() == 10.0);
+    EXPECT_TRUE(s.buckets(0).max_val() == 20.0);
+    EXPECT_TRUE(s.buckets(0).mean_val() == 15.0);
+    EXPECT_TRUE(s.buckets(1).bucket_start_utc_ms() ==
+                static_cast<std::int64_t>((kBaseS + 60ULL) * 1000ULL));
+    EXPECT_TRUE(s.buckets(1).mean_val() == 30.0);
+    EXPECT_TRUE(s.buckets(2).bucket_start_utc_ms() ==
+                static_cast<std::int64_t>((kBaseS + 120ULL) * 1000ULL));
+    EXPECT_TRUE(s.buckets(2).mean_val() == 50.0);
+  }
+
+  // 2. Auto-resolution ("auto" / empty): 3-day window auto-selects 10m rollups
+  {
+    muon::v1::QueryRollupsRequest req;
+    req.add_metric_keys("pipeline.track_rate_hz");
+    req.set_since_utc_ms(static_cast<std::int64_t>((kBaseS - 2ULL * 86400ULL) * 1000ULL));
+    req.set_until_utc_ms(static_cast<std::int64_t>((kBaseS + 86400ULL) * 1000ULL));
+
+    muon::v1::QueryRollupsResponse resp;
+    EXPECT_TRUE(tap.QueryRollups(req, resp, &err));
+    EXPECT_TRUE(resp.series_size() == 1);
+    const auto& s = resp.series(0);
+    EXPECT_TRUE(s.resolution() == "10m");
+    EXPECT_TRUE(s.buckets_size() == 2);
+    // First 10m bucket aggregates (10 + 20 + 30 + 50) / 4 = 27.5
+    EXPECT_TRUE(s.buckets(0).count() == 4U);
+    EXPECT_TRUE(s.buckets(0).min_val() == 10.0);
+    EXPECT_TRUE(s.buckets(0).max_val() == 50.0);
+    EXPECT_TRUE(s.buckets(0).mean_val() == 27.5);
+    // Second 10m bucket aggregates (40 + 60) / 2 = 50.0
+    EXPECT_TRUE(s.buckets(1).bucket_start_utc_ms() ==
+                static_cast<std::int64_t>((kBaseS + 600ULL) * 1000ULL));
+    EXPECT_TRUE(s.buckets(1).count() == 2U);
+    EXPECT_TRUE(s.buckets(1).mean_val() == 50.0);
+  }
+
+  // 3. Backbone RPC round-trip over muon.v1.TelemetryHistoryService/QueryRollups + max_buckets cap
+  {
+    muon::bb::BackboneContext cli_ctx(1);
+    muon::bb::RpcClient cli(cli_ctx, hist_rpc_ep);
+    muon::bb::RpcCallOptions ropts{};
+    ropts.timeout = std::chrono::milliseconds(2000);
+
+    muon::v1::QueryRollupsRequest req;
+    req.add_metric_keys("pipeline.track_rate_hz");
+    req.add_metric_keys("env.temperature_c");
+    req.set_resolution("1m");
+    req.set_max_buckets_per_series(2U);
+
+    const auto res =
+        cli.call<muon::v1::QueryRollupsRequest, muon::v1::QueryRollupsResponse>(
+            "muon.v1.TelemetryHistoryService", "QueryRollups", req, ropts);
+    EXPECT_TRUE(res.status.ok);
+    EXPECT_TRUE(res.reply.source() == "telem_tap_sqlite");
+    EXPECT_TRUE(res.reply.series_size() == 2);
+    // max_buckets_per_series=2 keeps the two most recent 1m buckets in ascending time order
+    const auto& s0 = res.reply.series(0);
+    EXPECT_TRUE(s0.metric_key() == "pipeline.track_rate_hz");
+    EXPECT_TRUE(s0.buckets_size() == 2);
+    EXPECT_TRUE(s0.buckets(0).bucket_start_utc_ms() < s0.buckets(1).bucket_start_utc_ms());
+    EXPECT_TRUE(s0.buckets(1).bucket_start_utc_ms() ==
+                static_cast<std::int64_t>((kBaseS + 600ULL) * 1000ULL));
+
+    const auto& s1 = res.reply.series(1);
+    EXPECT_TRUE(s1.metric_key() == "env.temperature_c");
+    EXPECT_TRUE(s1.unit() == "degC");
+    EXPECT_TRUE(s1.buckets_size() == 2);
+
+    cli.stop();
+    cli_ctx.shutdown();
+  }
+
+  tap.Stop();
+  std::filesystem::remove_all(base);
+  std::cout << "  [PASS] Test 4: SQLite 1m/10m QueryRollups + TelemetryHistoryService Backbone RPC\n";
+}
+
 }  // namespace
 
 int main() {
   TestHistoricalEventTimePreservation();
   TestBackboneStateBusAndBoundedSqliteSpool();
   TestUnixSocketWedgedPeerZeroStallBackpressure();
+  TestQueryRollupsAndTelemetryHistoryRpc();
   std::cout << "telem_tap_test PASS\n";
   return 0;
 }

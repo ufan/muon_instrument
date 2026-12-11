@@ -10,6 +10,7 @@
 #include "muon/v1/lv.pb.h"
 #include "muon/v1/pose.pb.h"
 #include "muon/v1/regime.pb.h"
+#include "muon/v1/telemetry.pb.h"
 #include "muon/v1/vibration.pb.h"
 
 #include <sys/wait.h>
@@ -445,11 +446,60 @@ void TestIpcStationHostAndMuonctlCli() {
   std::cout << "  [PASS] IPC StationHost + unified muonctl CLI round-trip\n";
 }
 
+void TestStationHostEmbeddedTelemetryHistoryRpc() {
+  const std::string base = "/tmp/muon_stationd_hist_rpc_" + std::to_string(::getpid());
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+
+  StationHostConfig hcfg{};
+  hcfg.mode = StationMode::kSim;
+  hcfg.db_dir = base + "/db";
+  hcfg.campaign_id = "camp-hist-inproc";
+  hcfg.instance_id = "station-hist-inproc";
+  hcfg.history_rpc_endpoint = "shared";
+  hcfg.domain_tick_ms = 50U;
+  hcfg.daq_client_factory = []() { return std::make_unique<InprocFakeDaqClient>(); };
+  hcfg.dqm_client_factory = []() { return std::make_unique<InprocFakeDqmClient>(); };
+  hcfg.calib_runner_factory = []() { return std::make_unique<InprocFakeCalibRunner>(); };
+
+  StationHost host(hcfg);
+  std::string err;
+  EXPECT_TRUE(host.Start(err));
+  EXPECT_TRUE(host.backbone_io_threads() == 0);
+  EXPECT_TRUE(host.telem_tap() != nullptr);
+
+  // Wait for domain status LVC messages to flow into embedded TelemTap SQLite spool.
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        host.TickDomainsOnce(0.05);
+        return host.telem_tap()->SnapshotCounters().sqlite_rows_written >= 3U;
+      },
+      3000));
+
+  muon::bb::RpcClient rpc(*host.backbone_context(), host.rpc_endpoint());
+  muon::bb::RpcCallOptions ropts{};
+  ropts.timeout = std::chrono::milliseconds(1500);
+
+  muon::v1::QueryRollupsRequest qreq;
+  qreq.set_resolution("1m");
+  const auto qres = rpc.call<muon::v1::QueryRollupsRequest, muon::v1::QueryRollupsResponse>(
+      "muon.v1.TelemetryHistoryService", "QueryRollups", qreq, ropts);
+  EXPECT_TRUE(qres.status.ok);
+  EXPECT_TRUE(qres.reply.source() == "telem_tap_sqlite");
+  EXPECT_TRUE(qres.reply.series_size() >= 1);
+
+  rpc.stop();
+  host.Stop();
+  std::filesystem::remove_all(base);
+  std::cout << "  [PASS] Inproc StationHost embedded TelemetryHistoryService.QueryRollups\n";
+}
+
 }  // namespace
 
 int main() {
   TestZeroIoThreadInprocStationd();
   TestIpcStationHostAndMuonctlCli();
+  TestStationHostEmbeddedTelemetryHistoryRpc();
   std::cout << "instrument.stationd_inproc_test PASS\n";
   return 0;
 }

@@ -52,6 +52,9 @@ int main(int argc, char** argv) {
   app.add_option("--unix-socket", cfg.unix_socket_path,
                  "Non-blocking AF_UNIX stream socket path")
       ->envname("MUON_TELEM_TAP_UNIX_SOCKET");
+  app.add_option("--history-rpc,--rpc-endpoint", cfg.history_rpc_endpoint,
+                 "Optional Backbone RPC bind URI for muon.v1.TelemetryHistoryService ('none' disables)")
+      ->envname("MUON_TELEM_TAP_HISTORY_RPC");
   app.add_option("--format", format_str, "Output format: lp | jsonl | both")
       ->envname("MUON_TELEM_TAP_FORMAT");
   app.add_option("--poll-ms", poll_ms, "Maintenance poll interval (ms)")

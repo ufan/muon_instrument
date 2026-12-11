@@ -71,6 +71,12 @@ int main(int argc, char** argv) {
   app.add_option("--pipe-state", cfg.pipe_state_endpoint,
                  "Optional external muon_online_pipe StateBus endpoint")
       ->envname("MUON_PIPE_STATE");
+  app.add_option("--history-rpc", cfg.history_rpc_endpoint,
+                 "Optional Backbone RPC bind URI (or 'shared') for muon.v1.TelemetryHistoryService")
+      ->envname("MUON_HISTORY_RPC");
+  app.add_option("--telem-sqlite", cfg.telem_sqlite_path,
+                 "Optional embedded TelemTap SQLite WAL spool path")
+      ->envname("MUON_TELEM_TAP_SQLITE_SPOOL");
   app.add_option("--db-dir", cfg.db_dir, "Root directory for regime.db + conditions.db")
       ->envname("MUON_DB_DIR");
   app.add_option("--work-dir", cfg.work_dir, "Calibration cycle working directory")

@@ -18,3 +18,10 @@ Defines optional transport-decoupled station slow-control/sensor domains, `muon_
 #### Scenario: Delayed TBM excavation ring log arrives hours after occurrence
 - **WHEN** a historical ring record is ingested with past `event_time_utc_ns`
 - **THEN** a revisioned historical operational-context IOV is recorded without triggering a live `PausedExcavating` transition
+
+### Requirement: Read-only SQLite telemetry rollup history service
+`muon_telem_tap` (standalone and embedded in `muon_stationd` when `history_rpc_endpoint` is configured) SHALL serve thread-safe read-only `1m` and `10m` SQLite rollups over `muon.v1.TelemetryHistoryService/QueryRollups` (`FR-005`, `ADR-022`).
+
+#### Scenario: QueryRollups serves filtered 1m and auto-selected 10m series
+- **WHEN** a Backbone RPC client calls `TelemetryHistoryService/QueryRollups` with `metric_keys` and a time range
+- **THEN** `TelemTap` returns `source = "telem_tap_sqlite"` series with bucketed `count`, `min_val`, `max_val`, and `mean_val = sum / count`

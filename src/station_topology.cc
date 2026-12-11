@@ -121,6 +121,14 @@ bool LoadStationTopologyFromTomlFile(const std::string& path,
     if (const auto* sid = root["site_origin_id"].as_string()) {
       topo.site.site_origin_id = sid->get();
     }
+    if (const auto* hre = root["history_rpc_endpoint"].as_string()) {
+      topo.history_rpc_endpoint = hre->get();
+    }
+    if (const auto* telem_tbl = root["telemetry"].as_table()) {
+      if (const auto* hre = (*telem_tbl)["history_rpc_endpoint"].as_string()) {
+        topo.history_rpc_endpoint = hre->get();
+      }
+    }
 
     if (const auto* site_tbl = root["site"].as_table()) {
       if (const auto* sid = (*site_tbl)["site_origin_id"].as_string()) {
@@ -211,6 +219,13 @@ bool LoadStationTopologyFromTomlFile(const std::string& path,
     if (!parse_key("vibration_external", topo.vibration_external)) return false;
     if (!parse_key("vibration/external", topo.vibration_external)) return false;
     if (!parse_key("pose", topo.pose)) return false;
+
+    DomainEndpointSlot hist_slot{};
+    if (!parse_key("telem_tap", hist_slot)) return false;
+    if (!parse_key("history", hist_slot)) return false;
+    if (topo.history_rpc_endpoint.empty() && !hist_slot.effective_rpc_endpoint().empty()) {
+      topo.history_rpc_endpoint = hist_slot.effective_rpc_endpoint();
+    }
 
     // Support nested tables [domains.env.internal] / [domains.vibration.internal] as well.
     if (const auto* env_tbl = lookup["env"].as_table()) {

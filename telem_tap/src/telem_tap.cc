@@ -758,21 +758,40 @@ bool TelemTap::Start(std::string& error_out) {
     last_sqlite_flush_tp_ = std::chrono::steady_clock::now();
   }
 
-  if (!cfg_.state_endpoints.empty()) {
+  const bool has_state_eps = !cfg_.state_endpoints.empty();
+  const bool has_own_rpc_ep =
+      (cfg_.shared_rpc_endpoint == nullptr) && !cfg_.history_rpc_endpoint.empty() &&
+      cfg_.history_rpc_endpoint != "none";
+
+  if (has_state_eps || has_own_rpc_ep) {
     if (cfg_.shared_context != nullptr) {
       ctx_ = cfg_.shared_context;
     } else {
       bool all_inproc = true;
       for (const auto& ep : cfg_.state_endpoints) {
-        if (!IsInprocEndpoint(ep)) {
+        if (!ep.empty() && !IsInprocEndpoint(ep)) {
           all_inproc = false;
           break;
         }
       }
+      if (all_inproc && has_own_rpc_ep && !IsInprocEndpoint(cfg_.history_rpc_endpoint)) {
+        all_inproc = false;
+      }
       owned_ctx_ = std::make_unique<muon::bb::BackboneContext>(all_inproc ? 0 : 1);
       ctx_ = owned_ctx_.get();
     }
+  }
 
+  if (cfg_.shared_rpc_endpoint != nullptr) {
+    RegisterTelemetryHistoryRpcHandlers(*cfg_.shared_rpc_endpoint, *this);
+  } else if (has_own_rpc_ep && ctx_ != nullptr) {
+    rpc_host_ = std::make_unique<muon::bb::NodeHost>(*ctx_);
+    auto& ep = rpc_host_->add_endpoint("telem_tap_history_rpc", cfg_.history_rpc_endpoint);
+    RegisterTelemetryHistoryRpcHandlers(ep, *this);
+    rpc_host_->start_all();
+  }
+
+  if (has_state_eps && ctx_ != nullptr) {
     std::vector<std::string> prefixes = cfg_.state_prefixes;
     if (prefixes.empty()) {
       prefixes = {"daq/", "pipeline/metrics", "pipeline/recordings", "domains/",
@@ -806,6 +825,10 @@ bool TelemTap::Start(std::string& error_out) {
 
 void TelemTap::Stop() {
   running_.store(false, std::memory_order_release);
+  if (rpc_host_) {
+    rpc_host_->stop_all();
+    rpc_host_.reset();
+  }
   for (auto& s : subs_) {
     if (s) s->stop();
   }
@@ -1153,6 +1176,352 @@ TelemTapCounters TelemTap::SnapshotCounters() const noexcept {
   c.sqlite_rows_evicted = sqlite_rows_evicted_.load(std::memory_order_relaxed);
   c.spool_rotations = spool_rotations_.load(std::memory_order_relaxed);
   return c;
+}
+
+namespace {
+
+bool EndsWith(std::string_view str, std::string_view suffix) noexcept {
+  return str.size() >= suffix.size() &&
+         str.compare(str.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+std::string InferRollupUnit(std::string_view field_key) {
+  if (EndsWith(field_key, "_hz")) return "Hz";
+  if (EndsWith(field_key, "_c")) return "degC";
+  if (EndsWith(field_key, "_rh")) return "%RH";
+  if (EndsWith(field_key, "_kpa")) return "kPa";
+  if (EndsWith(field_key, "_sccm")) return "sccm";
+  if (EndsWith(field_key, "_voltage_v") || EndsWith(field_key, "_setpoint_v") ||
+      EndsWith(field_key, "_v")) {
+    return "V";
+  }
+  if (EndsWith(field_key, "_current_na") || EndsWith(field_key, "_na")) return "nA";
+  if (EndsWith(field_key, "_current_ua") || EndsWith(field_key, "_ua")) return "uA";
+  if (EndsWith(field_key, "_current_a")) return "A";
+  if (EndsWith(field_key, "_mm_s")) return "mm/s";
+  if (EndsWith(field_key, "_peak_g") || EndsWith(field_key, "_rms_g")) return "g";
+  if (EndsWith(field_key, "_deg")) return "deg";
+  if (EndsWith(field_key, "_chainage_m")) return "m";
+  if (EndsWith(field_key, "_bytes") || field_key.rfind("bytes_", 0U) == 0U) return "B";
+  if (EndsWith(field_key, "_us")) return "us";
+  if (EndsWith(field_key, "_ms")) return "ms";
+  if (EndsWith(field_key, "_ns")) return "ns";
+  return {};
+}
+
+bool MetricKeyMatchesRow(std::string_view req_key,
+                         std::string_view measurement,
+                         std::string_view domain,
+                         std::string_view instance_id,
+                         std::string_view field_key) {
+  if (req_key.empty()) return false;
+  if (req_key == field_key) return true;
+  auto match2 = [&](std::string_view pfx, char sep, std::string_view sfx) {
+    return req_key.size() == pfx.size() + 1U + sfx.size() &&
+           req_key.compare(0U, pfx.size(), pfx) == 0 &&
+           req_key[pfx.size()] == sep &&
+           req_key.compare(pfx.size() + 1U, sfx.size(), sfx) == 0;
+  };
+  if (match2(domain, '.', field_key) || match2(domain, '/', field_key)) return true;
+  if (match2(measurement, '.', field_key) || match2(instance_id, '.', field_key)) return true;
+
+  auto match3 = [&](std::string_view a, char s1, std::string_view b, char s2,
+                    std::string_view c) {
+    return req_key.size() == a.size() + 1U + b.size() + 1U + c.size() &&
+           req_key.compare(0U, a.size(), a) == 0 &&
+           req_key[a.size()] == s1 &&
+           req_key.compare(a.size() + 1U, b.size(), b) == 0 &&
+           req_key[a.size() + 1U + b.size()] == s2 &&
+           req_key.compare(a.size() + 1U + b.size() + 1U, c.size(), c) == 0;
+  };
+  if (match3(domain, '.', instance_id, '.', field_key) ||
+      match3(domain, '/', instance_id, '.', field_key) ||
+      match3(domain, '/', instance_id, '/', field_key)) {
+    return true;
+  }
+  return false;
+}
+
+struct RollupAggPoint {
+  std::uint64_t count{0};
+  double min_val{0.0};
+  double max_val{0.0};
+  double sum_val{0.0};
+};
+
+struct RollupSeriesAccum {
+  std::string field_key;
+  std::map<std::int64_t, RollupAggPoint> buckets;
+};
+
+bool ExecuteQueryRollupsOnSqlite(::sqlite3* db,
+                                 const muon::v1::QueryRollupsRequest& req,
+                                 const std::string& eff_res,
+                                 std::uint32_t max_buckets,
+                                 muon::v1::QueryRollupsResponse& resp,
+                                 std::string* error_out) {
+  if (db == nullptr) {
+    return true;
+  }
+  const char* table = (eff_res == "10m") ? "telem_rollup_10m" : "telem_rollup_1m";
+  std::string sql =
+      std::string("SELECT bucket_utc_s, measurement, domain, instance_id, field_key, "
+                  "min_val, max_val, sum_val, sample_count FROM ") +
+      table;
+  const bool has_since = req.since_utc_ms() > 0;
+  const bool has_until = req.until_utc_ms() > 0;
+  if (has_since && has_until) {
+    sql += " WHERE bucket_utc_s >= ?1 AND bucket_utc_s <= ?2";
+  } else if (has_since) {
+    sql += " WHERE bucket_utc_s >= ?1";
+  } else if (has_until) {
+    sql += " WHERE bucket_utc_s <= ?1";
+  }
+  sql += " ORDER BY bucket_utc_s ASC;";
+
+  ::sqlite3_stmt* stmt = nullptr;
+  const int prep_rc = ::sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr);
+  if (prep_rc != SQLITE_OK) {
+    const std::string msg = ::sqlite3_errmsg(db);
+    if (msg.find("no such table") != std::string::npos) {
+      return true;
+    }
+    if (error_out != nullptr) {
+      *error_out = msg;
+    }
+    return false;
+  }
+
+  int bind_idx = 1;
+  if (has_since) {
+    const std::int64_t since_s = (req.since_utc_ms() + 999LL) / 1000LL;
+    ::sqlite3_bind_int64(stmt, bind_idx++, static_cast<sqlite3_int64>(since_s));
+  }
+  if (has_until) {
+    const std::int64_t until_s = req.until_utc_ms() / 1000LL;
+    ::sqlite3_bind_int64(stmt, bind_idx++, static_cast<sqlite3_int64>(until_s));
+  }
+
+  std::vector<std::string> requested_keys;
+  requested_keys.reserve(static_cast<std::size_t>(req.metric_keys_size()));
+  for (const auto& k : req.metric_keys()) {
+    if (!k.empty() &&
+        std::find(requested_keys.begin(), requested_keys.end(), k) == requested_keys.end()) {
+      requested_keys.push_back(k);
+    }
+  }
+
+  std::map<std::string, RollupSeriesAccum> series_map;
+  auto merge_point = [&](const std::string& skey,
+                         const std::string& fkey,
+                         std::int64_t bucket_s,
+                         double min_v,
+                         double max_v,
+                         double sum_v,
+                         std::uint64_t cnt) {
+    auto& acc = series_map[skey];
+    if (acc.field_key.empty()) {
+      acc.field_key = fkey;
+    }
+    auto it = acc.buckets.find(bucket_s);
+    if (it == acc.buckets.end()) {
+      acc.buckets.emplace(bucket_s, RollupAggPoint{cnt, min_v, max_v, sum_v});
+    } else {
+      it->second.min_val = std::min(it->second.min_val, min_v);
+      it->second.max_val = std::max(it->second.max_val, max_v);
+      it->second.sum_val += sum_v;
+      it->second.count += cnt;
+    }
+  };
+
+  int step_rc = SQLITE_OK;
+  while ((step_rc = ::sqlite3_step(stmt)) == SQLITE_ROW) {
+    const std::int64_t bucket_s = ::sqlite3_column_int64(stmt, 0);
+    const auto* meas_p = reinterpret_cast<const char*>(::sqlite3_column_text(stmt, 1));
+    const auto* dom_p = reinterpret_cast<const char*>(::sqlite3_column_text(stmt, 2));
+    const auto* inst_p = reinterpret_cast<const char*>(::sqlite3_column_text(stmt, 3));
+    const auto* fld_p = reinterpret_cast<const char*>(::sqlite3_column_text(stmt, 4));
+    const double min_v = ::sqlite3_column_double(stmt, 5);
+    const double max_v = ::sqlite3_column_double(stmt, 6);
+    const double sum_v = ::sqlite3_column_double(stmt, 7);
+    const std::int64_t cnt_i = ::sqlite3_column_int64(stmt, 8);
+    if (cnt_i <= 0) continue;
+
+    const std::string meas = meas_p ? meas_p : "";
+    const std::string dom = dom_p ? dom_p : "";
+    const std::string inst = inst_p ? inst_p : "";
+    const std::string fld = fld_p ? fld_p : "";
+    if (fld.empty()) continue;
+
+    const auto cnt = static_cast<std::uint64_t>(cnt_i);
+    if (!requested_keys.empty()) {
+      for (const auto& rk : requested_keys) {
+        if (MetricKeyMatchesRow(rk, meas, dom, inst, fld)) {
+          merge_point(rk, fld, bucket_s, min_v, max_v, sum_v, cnt);
+        }
+      }
+    } else {
+      const std::string canonical = dom.empty() ? fld : (dom + "." + fld);
+      merge_point(canonical, fld, bucket_s, min_v, max_v, sum_v, cnt);
+    }
+  }
+  ::sqlite3_finalize(stmt);
+
+  if (step_rc != SQLITE_DONE) {
+    if (error_out != nullptr) {
+      *error_out = ::sqlite3_errmsg(db);
+    }
+    return false;
+  }
+
+  auto emit_series = [&](const std::string& skey, const RollupSeriesAccum& acc) {
+    if (acc.buckets.empty()) return;
+    auto* ser = resp.add_series();
+    ser->set_metric_key(skey);
+    ser->set_resolution(eff_res);
+    ser->set_unit(InferRollupUnit(acc.field_key));
+
+    auto begin_it = acc.buckets.begin();
+    if (acc.buckets.size() > max_buckets) {
+      begin_it = std::prev(acc.buckets.end(), static_cast<std::ptrdiff_t>(max_buckets));
+    }
+    for (auto it = begin_it; it != acc.buckets.end(); ++it) {
+      auto* b = ser->add_buckets();
+      b->set_bucket_start_utc_ms(it->first * 1000LL);
+      b->set_count(it->second.count);
+      b->set_min_val(it->second.min_val);
+      b->set_max_val(it->second.max_val);
+      b->set_mean_val(it->second.count > 0U
+                          ? (it->second.sum_val / static_cast<double>(it->second.count))
+                          : 0.0);
+    }
+  };
+
+  if (!requested_keys.empty()) {
+    for (const auto& rk : requested_keys) {
+      auto it = series_map.find(rk);
+      if (it != series_map.end()) {
+        emit_series(rk, it->second);
+      }
+    }
+  } else {
+    for (const auto& kv : series_map) {
+      emit_series(kv.first, kv.second);
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+bool TelemTap::QueryRollups(const muon::v1::QueryRollupsRequest& req,
+                            muon::v1::QueryRollupsResponse& resp,
+                            std::string* error_out) const {
+  resp.Clear();
+  resp.set_source("telem_tap_sqlite");
+
+  if (req.since_utc_ms() > 0 && req.until_utc_ms() > 0 &&
+      req.since_utc_ms() > req.until_utc_ms()) {
+    return true;
+  }
+
+  const std::uint32_t max_buckets =
+      (req.max_buckets_per_series() > 0U) ? req.max_buckets_per_series() : 2000U;
+
+  std::string res = req.resolution();
+  for (char& ch : res) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  bool use_10m = false;
+  if (res == "10m") {
+    use_10m = true;
+  } else if (res == "1m") {
+    use_10m = false;
+  } else if (res.empty() || res == "auto") {
+    const std::int64_t since_ms = req.since_utc_ms();
+    const std::int64_t until_ms =
+        (req.until_utc_ms() > 0) ? req.until_utc_ms()
+                                 : static_cast<std::int64_t>(NowUtcNs() / 1000000ULL);
+    if (since_ms > 0 && until_ms > since_ms) {
+      const std::int64_t span_ms = until_ms - since_ms;
+      if (span_ms > static_cast<std::int64_t>(max_buckets) * 60000LL ||
+          span_ms > 7LL * 86400LL * 1000LL) {
+        use_10m = true;
+      }
+    }
+  } else {
+    if (error_out != nullptr) {
+      *error_out = "unsupported rollup resolution '" + req.resolution() + "' (expected 1m|10m|auto)";
+    }
+    return false;
+  }
+  const std::string eff_res = use_10m ? "10m" : "1m";
+
+  if (cfg_.sqlite_spool_path.empty()) {
+    return true;
+  }
+
+  const bool is_mem_db = (cfg_.sqlite_spool_path == ":memory:" ||
+                          cfg_.sqlite_spool_path.find("mode=memory") != std::string::npos);
+  {
+    std::lock_guard<std::mutex> lk(sink_mu_);
+    if (sqlite_db_ != nullptr && !pending_sqlite_.empty()) {
+      (void)const_cast<TelemTap*>(this)->FlushSqliteLocked();
+    }
+    if (is_mem_db) {
+      return ExecuteQueryRollupsOnSqlite(sqlite_db_, req, eff_res, max_buckets, resp, error_out);
+    }
+  }
+
+  std::error_code fs_ec;
+  if (!std::filesystem::exists(cfg_.sqlite_spool_path, fs_ec)) {
+    return true;
+  }
+
+  ::sqlite3* ro_db = nullptr;
+  const int open_rc = ::sqlite3_open_v2(
+      cfg_.sqlite_spool_path.c_str(), &ro_db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nullptr);
+  if (open_rc != SQLITE_OK) {
+    if (ro_db != nullptr) {
+      if (error_out != nullptr) {
+        *error_out = ::sqlite3_errmsg(ro_db);
+      }
+      ::sqlite3_close(ro_db);
+    } else if (error_out != nullptr) {
+      *error_out = "sqlite3_open_v2(READONLY) failed";
+    }
+    return false;
+  }
+  ::sqlite3_busy_timeout(ro_db, 1000);
+  const bool ok = ExecuteQueryRollupsOnSqlite(ro_db, req, eff_res, max_buckets, resp, error_out);
+  ::sqlite3_close(ro_db);
+  return ok;
+}
+
+void RegisterTelemetryHistoryRpcHandlers(muon::bb::ServiceEndpoint& endpoint, TelemTap& tap) {
+  auto handler = [&tap](const muon::bb::RpcContext&,
+                        const muon::v1::QueryRollupsRequest& req,
+                        muon::v1::QueryRollupsResponse& rep) -> muon::bb::RpcStatus {
+    std::string err;
+    if (!tap.QueryRollups(req, rep, &err)) {
+      const bool bad_arg = err.find("unsupported rollup resolution") != std::string::npos;
+      return muon::bb::RpcStatus::Error(
+          bad_arg ? 400 : 500,
+          bad_arg ? "INVALID_ARGUMENT" : "SQLITE_QUERY_FAILED",
+          err.empty() ? "QueryRollups failed" : err);
+    }
+    return muon::bb::RpcStatus::Ok();
+  };
+
+  for (const char* svc_name : {
+           "muon.v1.TelemetryHistoryService",
+           "TelemetryHistoryService",
+           "telemetry_history",
+           "history",
+       }) {
+    endpoint.register_handler<muon::v1::QueryRollupsRequest, muon::v1::QueryRollupsResponse>(
+        svc_name, "QueryRollups", handler);
+  }
 }
 
 }  // namespace muon::telem_tap

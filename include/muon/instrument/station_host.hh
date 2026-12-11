@@ -17,6 +17,7 @@
 #include "muon/regime/regime_engine.hh"
 #include "muon/regime/regime_server.hh"
 #include "muon/regime/regime_store.hh"
+#include "muon/telem_tap/telem_tap.hh"
 
 namespace muon::instrument {
 
@@ -49,6 +50,10 @@ struct StationHostConfig {
   std::string daq_state_endpoint{};
   std::string pipe_rpc_endpoint{};
   std::string pipe_state_endpoint{};
+
+  // Optional embedded TelemTap SQLite spool & TelemetryHistoryService RPC bind endpoint.
+  std::string history_rpc_endpoint{};
+  std::string telem_sqlite_path{};
 
   std::string db_dir{"/tmp/muon_stationd"};
   std::string work_dir{};
@@ -97,6 +102,7 @@ class StationHost {
   [[nodiscard]] InstrumentCoordinator* coordinator() noexcept;
   [[nodiscard]] domains::IDomainServer* domain_server(std::string_view domain) const;
   [[nodiscard]] regime::RegimeEngine* regime_engine() noexcept;
+  [[nodiscard]] telem_tap::TelemTap* telem_tap() noexcept;
 
  private:
   struct Impl;

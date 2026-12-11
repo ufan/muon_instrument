@@ -93,6 +93,9 @@ struct StationTopology {
   DomainEndpointSlot vibration_internal{DomainPresence::kDisabled, "", "", ""};
   DomainEndpointSlot vibration_external{DomainPresence::kDisabled, "", "", ""};
   DomainEndpointSlot pose{DomainPresence::kDisabled, "", "", ""};
+
+  // Optional Backbone RPC endpoint serving muon.v1.TelemetryHistoryService (QueryRollups).
+  std::string history_rpc_endpoint{};
 };
 
 [[nodiscard]] const char* ToString(DomainPresence p) noexcept;
