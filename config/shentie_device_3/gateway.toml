@@ -1,0 +1,38 @@
+# Standalone muon_gatewayd configuration for shentie-device-3.
+
+schema_version = 1
+
+[http]
+bind_host = "0.0.0.0"
+bind_port = 8080
+worker_threads = 1
+protect_metrics = false
+max_pending_msgs = 64
+tap_max_hz = 30.0
+
+[backbone]
+rpc_timeout_ms = 5000
+io_threads = 1
+state_endpoints = [
+  "ipc:///tmp/muon_station_state.ipc",
+  "ipc:///tmp/muon_pipe_state.ipc",
+  "ipc:///tmp/muon_daq_state.ipc",
+]
+
+[backbone.rpc_endpoints]
+station = "ipc:///tmp/muon_station_rpc.ipc"
+pipeline = "ipc:///tmp/muon_pipe_rpc.ipc"
+daq = "ipc:///tmp/muon_daq_rpc.ipc"
+lv = "ipc:///tmp/muon_domain_lv_rpc.ipc"
+hv = "ipc:///tmp/muon_domain_hv_rpc.ipc"
+gas = "ipc:///tmp/muon_domain_gas_rpc.ipc"
+"env/internal" = "ipc:///tmp/muon_domain_env_internal_rpc.ipc"
+"env/external" = "ipc:///tmp/muon_domain_env_external_rpc.ipc"
+"vibration/internal" = "ipc:///tmp/muon_domain_vibration_internal_rpc.ipc"
+"vibration/external" = "ipc:///tmp/muon_domain_vibration_external_rpc.ipc"
+pose = "ipc:///tmp/muon_domain_pose_rpc.ipc"
+regime = "ipc:///tmp/muon_regime_rpc.ipc"
+
+[logging]
+log_level = "INFO"
+quiet = false
