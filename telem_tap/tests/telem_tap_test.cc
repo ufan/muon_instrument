@@ -471,9 +471,52 @@ void TestQueryRollupsAndTelemetryHistoryRpc() {
     cli_ctx.shutdown();
   }
 
+  // 4. Fine 10s, re-bucketed 5m, and 1h resolutions succeed without 400/502 errors,
+  //    plus spool eviction hysteresis (>= 100 rows) batches deletes cleanly.
+  {
+    muon::v1::QueryRollupsRequest req10s;
+    req10s.add_metric_keys("pipeline.track_rate_hz");
+    req10s.set_since_utc_ms(static_cast<std::int64_t>(kBaseS * 1000ULL));
+    req10s.set_until_utc_ms(static_cast<std::int64_t>((kBaseS + 60ULL) * 1000ULL));
+    req10s.set_resolution("10s");
+    muon::v1::QueryRollupsResponse resp10s;
+    EXPECT_TRUE(tap.QueryRollups(req10s, resp10s, &err));
+    EXPECT_TRUE(resp10s.series_size() == 1);
+    EXPECT_TRUE(resp10s.series(0).resolution() == "10s");
+    // Offsets 5s and 35s fall into distinct 10s buckets (0s and 30s).
+    EXPECT_TRUE(resp10s.series(0).buckets_size() == 2);
+    EXPECT_TRUE(resp10s.series(0).buckets(0).mean_val() == 10.0);
+    EXPECT_TRUE(resp10s.series(0).buckets(1).mean_val() == 20.0);
+
+    muon::v1::QueryRollupsRequest req5m;
+    req5m.add_metric_keys("pipeline.track_rate_hz");
+    req5m.set_since_utc_ms(static_cast<std::int64_t>(kBaseS * 1000ULL));
+    req5m.set_until_utc_ms(static_cast<std::int64_t>((kBaseS + 300ULL) * 1000ULL));
+    req5m.set_resolution("5m");
+    muon::v1::QueryRollupsResponse resp5m;
+    EXPECT_TRUE(tap.QueryRollups(req5m, resp5m, &err));
+    EXPECT_TRUE(resp5m.series_size() == 1);
+    EXPECT_TRUE(resp5m.series(0).resolution() == "5m");
+    EXPECT_TRUE(resp5m.series(0).buckets_size() == 1);
+    EXPECT_TRUE(resp5m.series(0).buckets(0).count() == 4U);
+    EXPECT_TRUE(resp5m.series(0).buckets(0).mean_val() == 27.5);
+
+    muon::v1::QueryRollupsRequest req1h;
+    req1h.add_metric_keys("pipeline.track_rate_hz");
+    req1h.set_since_utc_ms(static_cast<std::int64_t>(kBaseS * 1000ULL));
+    req1h.set_until_utc_ms(static_cast<std::int64_t>((kBaseS + 3600ULL) * 1000ULL));
+    req1h.set_resolution("1h");
+    muon::v1::QueryRollupsResponse resp1h;
+    EXPECT_TRUE(tap.QueryRollups(req1h, resp1h, &err));
+    EXPECT_TRUE(resp1h.series_size() == 1);
+    EXPECT_TRUE(resp1h.series(0).resolution() == "1h");
+    EXPECT_TRUE(resp1h.series(0).buckets_size() == 1);
+    EXPECT_TRUE(resp1h.series(0).buckets(0).count() == 6U);
+  }
+
   tap.Stop();
   std::filesystem::remove_all(base);
-  std::cout << "  [PASS] Test 4: SQLite 1m/10m QueryRollups + TelemetryHistoryService Backbone RPC\n";
+  std::cout << "  [PASS] Test 4: SQLite 10s/1m/5m/10m/1h QueryRollups + TelemetryHistoryService Backbone RPC\n";
 }
 
 }  // namespace

@@ -128,7 +128,7 @@ class TelemTap {
   bool WriteRawLineNonBlocking(const std::string& line_with_nl);
   bool WriteToSpoolLocked(const std::string& line_with_nl);
   bool WriteSingleToSqliteLocked(const TelemetryPoint& pt, const std::string& json_line);
-  bool FlushSqliteLocked();
+  bool FlushSqliteLocked(bool force_exact_cap = false);
   bool WriteToUnixSocketLocked(const std::string& line_with_nl);
   bool EnsureUnixSocketConnectedLocked();
   void CloseSinksLocked() noexcept;
@@ -150,11 +150,13 @@ class TelemTap {
   std::size_t spool_bytes_written_{0};
   ::sqlite3* sqlite_db_{nullptr};
   ::sqlite3_stmt* stmt_insert_spool_{nullptr};
+  ::sqlite3_stmt* stmt_rollup_10s_{nullptr};
   ::sqlite3_stmt* stmt_rollup_1m_{nullptr};
   ::sqlite3_stmt* stmt_rollup_10m_{nullptr};
   std::size_t sqlite_row_count_{0};
   std::vector<PendingSqliteRecord> pending_sqlite_;
   std::chrono::steady_clock::time_point last_sqlite_flush_tp_{std::chrono::steady_clock::now()};
+  std::chrono::steady_clock::time_point last_wal_checkpoint_tp_{};
   int unix_fd_{-1};
 
   std::atomic<std::uint64_t> records_emitted_{0};
