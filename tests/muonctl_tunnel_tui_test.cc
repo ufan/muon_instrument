@@ -944,29 +944,93 @@ void TestStandaloneDomainEndpointsWithoutStationd() {
   muon::bb::BackboneContext ctx(1);
   muon::bb::NodeHost host(ctx);
 
+  std::atomic<double> hv_last_sp{-490.0};
+  std::atomic<int> hv_clear_calls{0};
+  std::atomic<int> hv_off_calls{0};
+  std::atomic<bool> lv_last_en{true};
+  std::atomic<int> lv_off_calls{0};
+  std::atomic<double> gas_last_flow{22.5};
+  std::atomic<int> gas_stop_calls{0};
+  std::atomic<double> pose_last_ref_pitch{0.0};
+
   auto& hv_ep = host.add_endpoint("hv_only", hv_rpc);
   hv_ep.register_handler<muon::v1::GetStatusRequest, muon::v1::HvStatus>(
       "hv", "GetStatus",
-      [](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&, muon::v1::HvStatus& rep) {
+      [&](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&, muon::v1::HvStatus& rep) {
         rep.set_health(muon::v1::HEALTH_OK);
         auto* ch = rep.add_channels();
         ch->set_channel_id("mesh_bot");
         ch->set_state(muon::v1::HV_STATE_ON);
-        ch->set_setpoint_v(-490.0);
-        ch->set_voltage_v(-490.0);
+        ch->set_setpoint_v(hv_last_sp.load());
+        ch->set_voltage_v(hv_last_sp.load());
         ch->set_current_na(6.2);
+        return muon::bb::RpcStatus::Ok();
+      });
+  hv_ep.register_handler<muon::v1::HvSetChannelRequest, muon::v1::CommandResponse>(
+      "hv", "SetChannel",
+      [&](const muon::bb::RpcContext&, const muon::v1::HvSetChannelRequest& req,
+          muon::v1::CommandResponse& rep) {
+        if (req.has_setpoint_v()) hv_last_sp.store(req.setpoint_v());
+        rep.set_accepted(true);
+        rep.set_state("HV_STATE_ON");
+        return muon::bb::RpcStatus::Ok();
+      });
+  hv_ep.register_handler<muon::v1::HvClearTripRequest, muon::v1::CommandResponse>(
+      "hv", "ClearTrip",
+      [&](const muon::bb::RpcContext&, const muon::v1::HvClearTripRequest&,
+          muon::v1::CommandResponse& rep) {
+        hv_clear_calls.fetch_add(1);
+        rep.set_accepted(true);
+        rep.set_state("CLEARED");
+        return muon::bb::RpcStatus::Ok();
+      });
+  hv_ep.register_handler<muon::v1::HvRampAllOffRequest, muon::v1::CommandResponse>(
+      "hv", "RampAllOff",
+      [&](const muon::bb::RpcContext&, const muon::v1::HvRampAllOffRequest&,
+          muon::v1::CommandResponse& rep) {
+        hv_off_calls.fetch_add(1);
+        rep.set_accepted(true);
+        rep.set_state("RAMPING_OFF");
         return muon::bb::RpcStatus::Ok();
       });
 
   auto& gas_ep = host.add_endpoint("gas_only", gas_rpc);
   gas_ep.register_handler<muon::v1::GetStatusRequest, muon::v1::GasStatus>(
       "gas", "GetStatus",
-      [](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&, muon::v1::GasStatus& rep) {
+      [&](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+          muon::v1::GasStatus& rep) {
         rep.set_health(muon::v1::HEALTH_OK);
         rep.set_mfc_open(true);
-        rep.set_flow_in_sccm(22.5);
-        rep.set_flow_set_sccm(22.5);
+        rep.set_flow_in_sccm(gas_last_flow.load());
+        rep.set_flow_set_sccm(gas_last_flow.load());
         rep.set_box_pressure_kpa(9.81);
+        return muon::bb::RpcStatus::Ok();
+      });
+  gas_ep.register_handler<muon::v1::GasCommandRequest, muon::v1::CommandResponse>(
+      "gas", "Command",
+      [&](const muon::bb::RpcContext&, const muon::v1::GasCommandRequest& req,
+          muon::v1::CommandResponse& rep) {
+        if (req.has_flow_set_sccm()) gas_last_flow.store(req.flow_set_sccm());
+        rep.set_accepted(true);
+        rep.set_state("CONTINUOUS");
+        return muon::bb::RpcStatus::Ok();
+      });
+  gas_ep.register_handler<muon::v1::GasSetFlowRequest, muon::v1::CommandResponse>(
+      "gas", "SetFlow",
+      [&](const muon::bb::RpcContext&, const muon::v1::GasSetFlowRequest& req,
+          muon::v1::CommandResponse& rep) {
+        gas_last_flow.store(req.flow_set_sccm());
+        rep.set_accepted(true);
+        rep.set_state("FLOWING");
+        return muon::bb::RpcStatus::Ok();
+      });
+  gas_ep.register_handler<muon::v1::GasStopFlowRequest, muon::v1::CommandResponse>(
+      "gas", "StopFlow",
+      [&](const muon::bb::RpcContext&, const muon::v1::GasStopFlowRequest&,
+          muon::v1::CommandResponse& rep) {
+        gas_stop_calls.fetch_add(1);
+        rep.set_accepted(true);
+        rep.set_state("CLOSED");
         return muon::bb::RpcStatus::Ok();
       });
 
@@ -993,17 +1057,44 @@ void TestStandaloneDomainEndpointsWithoutStationd() {
         rep.mutable_attitude()->set_tare_locked(true);
         return muon::bb::RpcStatus::Ok();
       });
+  pose_ep.register_handler<muon::v1::PoseTareRequest, muon::v1::CommandResponse>(
+      "pose", "Tare",
+      [&](const muon::bb::RpcContext&, const muon::v1::PoseTareRequest& req,
+          muon::v1::CommandResponse& rep) {
+        if (req.has_ref_pitch_deg()) pose_last_ref_pitch.store(req.ref_pitch_deg());
+        rep.set_accepted(true);
+        rep.set_state("TARED");
+        return muon::bb::RpcStatus::Ok();
+      });
 
   auto& lv_ep = host.add_endpoint("lv_only", lv_rpc);
   lv_ep.register_handler<muon::v1::GetStatusRequest, muon::v1::LvStatus>(
       "lv", "GetStatus",
-      [](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&, muon::v1::LvStatus& rep) {
+      [&](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&, muon::v1::LvStatus& rep) {
         rep.set_health(muon::v1::HEALTH_OK);
         auto* r = rep.add_rails();
         r->set_rail_id("fe_12v");
-        r->set_enabled(true);
+        r->set_enabled(lv_last_en.load());
         r->set_voltage_v(12.05);
         r->set_current_a(1.85);
+        return muon::bb::RpcStatus::Ok();
+      });
+  lv_ep.register_handler<muon::v1::LvSetRailRequest, muon::v1::CommandResponse>(
+      "lv", "SetRail",
+      [&](const muon::bb::RpcContext&, const muon::v1::LvSetRailRequest& req,
+          muon::v1::CommandResponse& rep) {
+        lv_last_en.store(req.enable());
+        rep.set_accepted(true);
+        rep.set_state(req.enable() ? "ON" : "OFF");
+        return muon::bb::RpcStatus::Ok();
+      });
+  lv_ep.register_handler<muon::v1::LvAllOffRequest, muon::v1::CommandResponse>(
+      "lv", "AllOff",
+      [&](const muon::bb::RpcContext&, const muon::v1::LvAllOffRequest&,
+          muon::v1::CommandResponse& rep) {
+        lv_off_calls.fetch_add(1);
+        rep.set_accepted(true);
+        rep.set_state("ALL_OFF");
         return muon::bb::RpcStatus::Ok();
       });
 
@@ -1034,6 +1125,87 @@ void TestStandaloneDomainEndpointsWithoutStationd() {
   EXPECT_TRUE(tab6.exit_code == 0);
   EXPECT_TRUE(CountHighBytes(tab6.out) == 0U);
   EXPECT_TRUE(tab6.out.find("domains/env/internal/status") != std::string::npos);
+
+  // [P1-4] Field station without ReplayService (`topo.replay_rpc` offline or empty): Tab F2 hides
+  // the legacy `VIRTUAL REPLAY` box completely!
+  {
+    const auto tab2_offline = RunMuonctlProcess(
+        {"--topology", topo_path, "tui", "--dump-frame", "--ascii", "--tab", "2"});
+    EXPECT_TRUE(tab2_offline.exit_code == 0);
+    EXPECT_TRUE(CountHighBytes(tab2_offline.out) == 0U);
+    EXPECT_TRUE(tab2_offline.out.find("F2:DAQ ") != std::string::npos);
+    EXPECT_TRUE(tab2_offline.out.find("F2:DAQ/Replay") == std::string::npos);
+    EXPECT_TRUE(tab2_offline.out.find("LIVE HARDWARE DAQ") != std::string::npos);
+    EXPECT_TRUE(tab2_offline.out.find("VIRTUAL REPLAY") == std::string::npos);
+
+    const auto tab2_empty = RunMuonctlProcess(
+        {"--topology", topo_path, "--replay-rpc", "", "tui", "--dump-frame", "--ascii", "--tab",
+         "2"});
+    EXPECT_TRUE(tab2_empty.exit_code == 0);
+    EXPECT_TRUE(tab2_empty.out.find("VIRTUAL REPLAY") == std::string::npos);
+  }
+
+  // [P1-1] Verify noun subcommand aliases (`muonctl hv|lv|gas|env|pose ...`) work identically to
+  // `domains <name>` and hyphenated verbs!
+  {
+    const auto hv_def = RunMuonctlProcess({"--topology", topo_path, "hv", "--json"});
+    const auto hv_st = RunMuonctlProcess({"--topology", topo_path, "hv", "status", "--json"});
+    const auto hv_dom = RunMuonctlProcess({"--topology", topo_path, "domains", "hv", "--json"});
+    EXPECT_TRUE(hv_def.exit_code == 0 && hv_st.exit_code == 0 && hv_dom.exit_code == 0);
+    EXPECT_TRUE(Json::parse(hv_def.out) == Json::parse(hv_dom.out));
+    EXPECT_TRUE(Json::parse(hv_st.out) == Json::parse(hv_dom.out));
+
+    EXPECT_TRUE(RunMuonctlProcess({"--topology", topo_path, "hv", "set", "--channel", "mesh_bot",
+                                   "--setpoint-v", "-512.5", "--enable"})
+                    .exit_code == 0);
+    EXPECT_TRUE(std::abs(hv_last_sp.load() - (-512.5)) < 1e-6);
+    EXPECT_TRUE(
+        RunMuonctlProcess({"--topology", topo_path, "hv", "clear-trip", "--channel", "mesh_bot"})
+            .exit_code == 0);
+    EXPECT_TRUE(hv_clear_calls.load() == 1);
+    EXPECT_TRUE(RunMuonctlProcess({"--topology", topo_path, "hv", "ramp-all-off"}).exit_code == 0);
+    EXPECT_TRUE(hv_off_calls.load() == 1);
+
+    const auto lv_st = RunMuonctlProcess({"--topology", topo_path, "lv", "status", "--json"});
+    const auto lv_dom = RunMuonctlProcess({"--topology", topo_path, "domains", "lv", "--json"});
+    EXPECT_TRUE(lv_st.exit_code == 0 && lv_dom.exit_code == 0);
+    EXPECT_TRUE(Json::parse(lv_st.out) == Json::parse(lv_dom.out));
+    EXPECT_TRUE(
+        RunMuonctlProcess({"--topology", topo_path, "lv", "set", "--rail", "fe_12v", "--disable"})
+            .exit_code == 0);
+    EXPECT_TRUE(!lv_last_en.load());
+    EXPECT_TRUE(RunMuonctlProcess({"--topology", topo_path, "lv", "all-off"}).exit_code == 0);
+    EXPECT_TRUE(lv_off_calls.load() == 1);
+
+    const auto gas_st = RunMuonctlProcess({"--topology", topo_path, "gas", "status", "--json"});
+    const auto gas_dom = RunMuonctlProcess({"--topology", topo_path, "domains", "gas", "--json"});
+    EXPECT_TRUE(gas_st.exit_code == 0 && gas_dom.exit_code == 0);
+    EXPECT_TRUE(Json::parse(gas_st.out) == Json::parse(gas_dom.out));
+    EXPECT_TRUE(RunMuonctlProcess({"--topology", topo_path, "gas", "set", "--mode", "continuous",
+                                   "--flow-sccm", "18.5"})
+                    .exit_code == 0);
+    EXPECT_TRUE(std::abs(gas_last_flow.load() - 18.5) < 1e-6);
+    EXPECT_TRUE(
+        RunMuonctlProcess({"--topology", topo_path, "gas", "set-flow", "--flow-sccm", "27.0"})
+            .exit_code == 0);
+    EXPECT_TRUE(std::abs(gas_last_flow.load() - 27.0) < 1e-6);
+    EXPECT_TRUE(RunMuonctlProcess({"--topology", topo_path, "gas", "stop-flow"}).exit_code == 0);
+    EXPECT_TRUE(gas_stop_calls.load() == 1);
+
+    const auto env_def = RunMuonctlProcess({"--topology", topo_path, "env", "--json"});
+    const auto env_st = RunMuonctlProcess({"--topology", topo_path, "env", "status", "--json"});
+    EXPECT_TRUE(env_def.exit_code == 0 && env_st.exit_code == 0);
+    EXPECT_TRUE(Json::parse(env_st.out).contains("env/internal"));
+
+    const auto pose_st = RunMuonctlProcess({"--topology", topo_path, "pose", "status", "--json"});
+    const auto pose_dom = RunMuonctlProcess({"--topology", topo_path, "domains", "pose", "--json"});
+    EXPECT_TRUE(pose_st.exit_code == 0 && pose_dom.exit_code == 0);
+    EXPECT_TRUE(Json::parse(pose_st.out) == Json::parse(pose_dom.out));
+    EXPECT_TRUE(
+        RunMuonctlProcess({"--topology", topo_path, "pose", "tare", "--ref-pitch", "29.25"})
+            .exit_code == 0);
+    EXPECT_TRUE(std::abs(pose_last_ref_pitch.load() - 29.25) < 1e-6);
+  }
 
   host.stop_all();
   ctx.shutdown();

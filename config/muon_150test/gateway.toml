@@ -5,10 +5,15 @@ schema_version = 1
 [http]
 bind_host = "0.0.0.0"
 bind_port = 8080
+cors_allowed_origin = "*"
 worker_threads = 1
 protect_metrics = false
 max_pending_msgs = 64
 tap_max_hz = 30.0
+
+[ui]
+default_app = "operator"
+enabled_apps = ["monitor", "operator", "workbench", "lab"]
 
 [backbone]
 rpc_timeout_ms = 5000
@@ -21,6 +26,7 @@ state_endpoints = [
 
 [backbone.rpc_endpoints]
 station = "ipc:///tmp/muon_station_rpc.ipc"
+config = "ipc:///tmp/muon_station_rpc.ipc"
 pipeline = "ipc:///tmp/muon_pipe_rpc.ipc"
 daq = "ipc:///tmp/muon_daq_rpc.ipc"
 lv = "ipc:///tmp/muon_station_rpc.ipc"

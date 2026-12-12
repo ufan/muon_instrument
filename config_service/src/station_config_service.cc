@@ -155,11 +155,14 @@ bool IsKnownBuiltinProfile(std::string_view kind, std::string_view profile_id) {
     return true;
   }
   if (kind == "pipeline") {
-    return profile_id == "T1_standard_muon" || profile_id == "T2_fast_online" ||
+    return profile_id == "T1_standard_muon" || profile_id == "T2_noisy_pedestal_cm" ||
+           profile_id == "T9_dut_calibration_bench" || profile_id == "T10_qc_benchmark" ||
+           profile_id == "T2_fast_online" || profile_id == "T2_calib_partial" ||
            profile_id == "T3_calibration" || profile_id == "T4_mux_muon" ||
            profile_id == "T5_aux_fused" || profile_id == "T6_alignment" ||
            profile_id == "T7_two_tier_mva" || profile_id == "T8_mixed_detector" ||
-           profile_id == "T9_full_dual_wp" || profile_id == "T10_qc_benchmark";
+           profile_id == "T9_full_dual_wp" || profile_id == "T10_4layer_muon" ||
+           profile_id == "T11_dual_working_point_muon" || profile_id == "T12_guarded_mva_muon";
   }
   if (kind == "mva") {
     return profile_id == "balanced" || profile_id == "tight" || profile_id == "high_eff" ||
@@ -167,9 +170,163 @@ bool IsKnownBuiltinProfile(std::string_view kind, std::string_view profile_id) {
   }
   if (kind == "qc") {
     return profile_id == "open_sky_bench" || profile_id == "underground_science_6p" ||
-           profile_id == "telescope_6plane_default" || profile_id == "lab_3sigma_default";
+           profile_id == "telescope_6plane_default" || profile_id == "lab_3sigma_default" ||
+           profile_id == "tunnel_quiet" || profile_id == "tunnel_excavating" ||
+           profile_id == "dut_calibration_bench" || profile_id == "canary_fast" ||
+           profile_id == "mixed_testbench";
+  }
+  if (kind == "conditions") {
+    return profile_id == "default_6plane_conditions";
   }
   return false;
+}
+
+const std::vector<muon::v1::ApprovedProfileEntry>& GetBuiltinApprovedProfiles() {
+  static const std::vector<muon::v1::ApprovedProfileEntry> kBuiltins = []() {
+    auto make_entry = [](const char* id, const char* kind, const char* label, const char* desc,
+                         const char* toml_body) {
+      muon::v1::ApprovedProfileEntry e;
+      e.set_profile_id(id);
+      e.set_kind(kind);
+      e.set_label(label);
+      e.set_description(desc);
+      e.set_content_toml(toml_body);
+      e.set_published_utc_ms(0);
+      e.set_published_by("builtin");
+      return e;
+    };
+
+    auto make_pipe_toml = [](const char* name, double seed_sn, double neighbor_sn,
+                             double max_rmse_mm) {
+      std::ostringstream oss;
+      oss << "[pipeline]\n"
+          << "name = \"" << name << "\"\n\n"
+          << "[conditions]\n"
+          << "detector_model = \"shentie\"\n"
+          << "signal_polarity = \"negative\"\n"
+          << "seed_sn = " << std::fixed << std::setprecision(1) << seed_sn << "\n"
+          << "neighbor_sn = " << neighbor_sn << "\n"
+          << "min_signal_adc = 20.0\n"
+          << "max_track_rmse_mm = " << max_rmse_mm << "\n\n"
+          << "[[sources]]\n"
+          << "id = \"primary\"\n"
+          << "kind = \"raw_dat\"\n"
+          << "batch_frames = 64\n\n"
+          << "[[stages]]\n"
+          << "id = \"fx3_framer\"\n"
+          << "type = \"Fx3PacketFramer\"\n"
+          << "from = [\"primary\"]\n\n"
+          << "[[stages]]\n"
+          << "id = \"decoder\"\n"
+          << "type = \"Adas1128Decoder\"\n"
+          << "from = [\"fx3_framer\"]\n\n"
+          << "[[stages]]\n"
+          << "id = \"ped_sub\"\n"
+          << "type = \"PedestalSubtractor\"\n"
+          << "from = [\"decoder\"]\n\n"
+          << "[[stages]]\n"
+          << "id = \"cm_filter\"\n"
+          << "type = \"CommonModeFilter\"\n"
+          << "from = [\"ped_sub\"]\n\n"
+          << "[[stages]]\n"
+          << "id = \"gain_norm\"\n"
+          << "type = \"GasGainNormalizer\"\n"
+          << "from = [\"cm_filter\"]\n\n"
+          << "[[stages]]\n"
+          << "id = \"zero_suppress\"\n"
+          << "type = \"ZeroSuppressor\"\n"
+          << "from = [\"gain_norm\"]\n\n"
+          << "[[stages]]\n"
+          << "id = \"direct_mapper\"\n"
+          << "type = \"DirectChannelMapper\"\n"
+          << "from = [\"zero_suppress\"]\n\n"
+          << "[[stages]]\n"
+          << "id = \"strip_cluster\"\n"
+          << "type = \"StripClusterFinder\"\n"
+          << "from = [\"direct_mapper\"]\n\n"
+          << "[[stages]]\n"
+          << "id = \"centroid_fitter\"\n"
+          << "type = \"ClusterCentroidFitter\"\n"
+          << "from = [\"strip_cluster\"]\n\n"
+          << "[[stages]]\n"
+          << "id = \"event_builder\"\n"
+          << "type = \"TriggerEventBuilder\"\n"
+          << "from = [\"centroid_fitter\"]\n\n"
+          << "[[stages]]\n"
+          << "id = \"spacepoint_builder\"\n"
+          << "type = \"PlanarSpacePointBuilder\"\n"
+          << "from = [\"event_builder\"]\n\n"
+          << "[[stages]]\n"
+          << "id = \"track_fitter\"\n"
+          << "type = \"RansacWeightedTrackFitter\"\n"
+          << "from = [\"spacepoint_builder\"]\n\n"
+          << "[[stages]]\n"
+          << "id = \"site_transform\"\n"
+          << "type = \"SiteFrameTransformer\"\n"
+          << "from = [\"track_fitter\"]\n";
+      return oss.str();
+    };
+
+    const std::string t1 = make_pipe_toml("T1_standard_muon", 3.0, 2.0, 3.0);
+    const std::string t2 = make_pipe_toml("T2_noisy_pedestal_cm", 4.0, 2.5, 2.5);
+    const std::string t9 = make_pipe_toml("T9_dut_calibration_bench", 3.0, 2.0, 3.5);
+    const std::string t10 = make_pipe_toml("T10_qc_benchmark", 3.0, 2.0, 2.5);
+
+    std::vector<muon::v1::ApprovedProfileEntry> out;
+    out.push_back(make_entry(
+        "T1_standard_muon", "pipeline", "T1: Standard 6-Plane Muography",
+        "Baseline 6-plane Micromegas muography reconstruction DAG", t1.c_str()));
+    out.push_back(make_entry(
+        "T2_noisy_pedestal_cm", "pipeline", "T2: Noisy Pedestal & Common-Mode",
+        "Tightened pedestal subtraction and common-mode suppression for high-EMI environments",
+        t2.c_str()));
+    out.push_back(make_entry(
+        "T9_dut_calibration_bench", "pipeline", "T9: DUT Calibration Bench",
+        "Device-under-test calibration and tag-and-probe efficiency topology", t9.c_str()));
+    out.push_back(make_entry(
+        "T10_qc_benchmark", "pipeline", "T10: Full QC Benchmark",
+        "6-plane reconstruction DAG paired with online 9-check Muon::Qc benchmarking",
+        t10.c_str()));
+    out.push_back(make_entry(
+        "open_sky_bench", "qc", "Open-Sky Bench QC",
+        "Standard open-sky cosmic-ray bench QC profile with cos^2(theta) acceptance check",
+        "profile_id = \"open_sky_bench\"\n"
+        "[stats]\nmin_events_qc = 200\nmin_tracks_qc = 100\n"
+        "[thresholds]\nmin_plane_balance_ratio = 0.55\nmax_rmse_p90_mm = 2.5\n"
+        "[angular]\nenable_angular_tvd_check = true\nmax_angular_tvd_vs_cos2 = 0.18\n"));
+    out.push_back(make_entry(
+        "underground_science_6p", "qc", "Underground Science 6-Plane QC",
+        "Underground overburden muography 9-check science-readiness QC thresholds",
+        "profile_id = \"underground_science_6p\"\n"
+        "[stats]\nmin_events_qc = 150\nmin_tracks_qc = 80\n"
+        "[thresholds]\nmin_plane_balance_ratio = 0.50\nmax_rmse_p90_mm = 1.8\n"
+        "[angular]\nenable_angular_tvd_check = true\nmax_angular_tvd_vs_cos2 = 0.25\n"));
+    out.push_back(make_entry(
+        "default_6plane_conditions", "conditions", "Default 6-Plane Conditions",
+        "Baseline 6-plane Micromegas channel map, geometry, and negative strip polarity",
+        "[conditions]\n"
+        "profile_id = \"default_6plane_conditions\"\n"
+        "detector_model = \"shentie\"\n"
+        "signal_polarity = \"negative\"\n"
+        "seed_sn = 3.0\n"
+        "neighbor_sn = 2.0\n"));
+    return out;
+  }();
+  return kBuiltins;
+}
+
+void UpsertApprovedProfileByKindAndId(std::vector<muon::v1::ApprovedProfileEntry>& list,
+                                      const muon::v1::ApprovedProfileEntry& entry) {
+  if (entry.profile_id().empty()) {
+    return;
+  }
+  for (auto& existing : list) {
+    if (existing.kind() == entry.kind() && existing.profile_id() == entry.profile_id()) {
+      existing = entry;
+      return;
+    }
+  }
+  list.push_back(entry);
 }
 
 Json TomlNodeToJson(const toml::node& node);
@@ -231,9 +388,10 @@ bool ApplySiteParamsToTopologyToml(const std::string& base_toml,
     }
 
     static const std::set<std::string> kFloatSiteKeys = {
-        "origin_lat_deg", "origin_lon_deg", "origin_height_m", "ring_pitch_m",
-        "lever_arm_x_m",  "lever_arm_y_m",  "lever_arm_z_m",   "static_x_m",
-        "static_y_m",     "static_z_m",     "static_yaw_deg",
+        "origin_lat_deg", "origin_lon_deg",    "origin_height_m", "ring_pitch_m",
+        "lever_arm_x_m",  "lever_arm_y_m",     "lever_arm_z_m",   "static_x_m",
+        "static_y_m",     "static_z_m",        "static_yaw_deg",  "azimuth_deg",
+        "pitch_deg",      "roll_deg",          "target_distance_m",
     };
     static const std::set<std::string> kIntSiteKeys = {"geometry_epoch_id"};
 
@@ -556,7 +714,7 @@ struct StationConfigService::Impl {
             p.set_published_utc_ms(item.value("published_utc_ms", std::int64_t{0}));
             p.set_published_by(item.value("published_by", ""));
             if (!p.profile_id().empty()) {
-              approved_profiles.push_back(std::move(p));
+              UpsertApprovedProfileByKindAndId(approved_profiles, p);
             }
           }
         }
@@ -748,7 +906,11 @@ struct StationConfigService::Impl {
     out.set_active_mva_working_point(active_mva_working_point);
     out.set_active_qc_profile(active_qc_profile);
 
+    std::vector<muon::v1::ApprovedProfileEntry> effective_profiles = GetBuiltinApprovedProfiles();
     for (const auto& p : approved_profiles) {
+      UpsertApprovedProfileByKindAndId(effective_profiles, p);
+    }
+    for (const auto& p : effective_profiles) {
       *out.add_approved_profiles() = p;
     }
     if (include_history) {
@@ -860,7 +1022,7 @@ struct StationConfigService::Impl {
             };
             check_range("origin_lat_deg", -90.0, 90.0);
             check_range("origin_lon_deg", -180.0, 180.0);
-            check_range("ring_pitch_m", 0.01, 1000.0);
+            check_range("ring_pitch_m", 0.0, 1000.0);
           }
 
           if (const auto* sf = root["safety"].as_table()) {

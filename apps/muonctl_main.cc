@@ -285,52 +285,112 @@ int main(int argc, char** argv) {
   bool hv_ilim_en = true;
   std::string hv_lease;
   std::string hv_rpc;
+  struct HvSetOptRefs {
+    CLI::Option* sp{nullptr};
+    CLI::Option* en{nullptr};
+    CLI::Option* ru{nullptr};
+    CLI::Option* rd{nullptr};
+    CLI::Option* il{nullptr};
+    CLI::Option* ilen{nullptr};
+  };
+  auto bind_hv_set_opts = [&](CLI::App* cmd) {
+    HvSetOptRefs r{};
+    cmd->add_option("--channel", hv_ch, "Channel ID")->required();
+    r.sp = cmd->add_option("--setpoint-v", hv_sp, "Setpoint voltage (V)");
+    r.en = cmd->add_flag("--enable,!--disable", hv_enable, "Enable or disable channel");
+    r.ru = cmd->add_option("--ramp-up", hv_ramp_up, "Ramp up rate (V/s)");
+    r.rd = cmd->add_option("--ramp-down", hv_ramp_down, "Ramp down rate (V/s)");
+    r.il = cmd->add_option("--current-limit-na", hv_ilim, "Current trip limit (nA)");
+    r.ilen = cmd->add_flag("--current-limit,!--no-current-limit", hv_ilim_en,
+                           "Enable/disable current trip");
+    cmd->add_option("--lease-token", hv_lease, "Optional lease token");
+    cmd->add_option("--rpc", hv_rpc, "Override HV RPC endpoint");
+    return r;
+  };
   auto* sc_hv_set = app.add_subcommand("hv-set", "Configure HV channel setpoint/enable");
-  sc_hv_set->add_option("--channel", hv_ch, "Channel ID")->required();
-  auto* opt_hv_sp = sc_hv_set->add_option("--setpoint-v", hv_sp, "Setpoint voltage (V)");
-  auto* opt_hv_en = sc_hv_set->add_flag("--enable,!--disable", hv_enable, "Enable or disable channel");
-  auto* opt_hv_ru = sc_hv_set->add_option("--ramp-up", hv_ramp_up, "Ramp up rate (V/s)");
-  auto* opt_hv_rd = sc_hv_set->add_option("--ramp-down", hv_ramp_down, "Ramp down rate (V/s)");
-  auto* opt_hv_il = sc_hv_set->add_option("--current-limit-na", hv_ilim, "Current trip limit (nA)");
-  auto* opt_hv_ilen = sc_hv_set->add_flag("--current-limit,!--no-current-limit", hv_ilim_en, "Enable/disable current trip");
-  sc_hv_set->add_option("--lease-token", hv_lease, "Optional lease token");
-  sc_hv_set->add_option("--rpc", hv_rpc, "Override HV RPC endpoint");
+  const auto hv_set_opts_flat = bind_hv_set_opts(sc_hv_set);
 
   std::string hv_clr_ch = "all";
   std::string hv_clr_reason = "operator_clear_trip";
   std::string hv_clr_lease;
   std::string hv_clr_rpc;
+  auto bind_hv_clr_opts = [&](CLI::App* cmd) {
+    cmd->add_option("--channel", hv_clr_ch, "Channel ID or 'all'");
+    cmd->add_option("--reason", hv_clr_reason, "Reason");
+    cmd->add_option("--lease-token", hv_clr_lease, "Optional lease token");
+    cmd->add_option("--rpc", hv_clr_rpc, "Override HV RPC endpoint");
+  };
   auto* sc_hv_clr = app.add_subcommand("hv-clear-trip", "Clear latched HV channel trip / interlock");
-  sc_hv_clr->add_option("--channel", hv_clr_ch, "Channel ID or 'all'");
-  sc_hv_clr->add_option("--reason", hv_clr_reason, "Reason");
-  sc_hv_clr->add_option("--lease-token", hv_clr_lease, "Optional lease token");
-  sc_hv_clr->add_option("--rpc", hv_clr_rpc, "Override HV RPC endpoint");
+  bind_hv_clr_opts(sc_hv_clr);
 
   std::string hv_off_reason = "operator_ramp_all_off";
   std::string hv_off_lease;
   std::string hv_off_rpc;
+  auto bind_hv_off_opts = [&](CLI::App* cmd) {
+    cmd->add_option("--reason", hv_off_reason, "Reason");
+    cmd->add_option("--lease-token", hv_off_lease, "Optional lease token");
+    cmd->add_option("--rpc", hv_off_rpc, "Override HV RPC endpoint");
+  };
   auto* sc_hv_off = app.add_subcommand("hv-ramp-all-off", "Ramp all HV channels smoothly to 0 V");
-  sc_hv_off->add_option("--reason", hv_off_reason, "Reason");
-  sc_hv_off->add_option("--lease-token", hv_off_lease, "Optional lease token");
-  sc_hv_off->add_option("--rpc", hv_off_rpc, "Override HV RPC endpoint");
+  bind_hv_off_opts(sc_hv_off);
+
+  auto* sc_hv =
+      app.add_subcommand("hv", "Inspect or command HV domain (status|set|clear-trip|ramp-all-off)");
+  sc_hv->require_subcommand(0, 1);
+  sc_hv->fallthrough();
+  sc_hv->add_option("--rpc", dom_rpc_override, "Override HV RPC endpoint");
+  auto* sc_hv_noun_status = sc_hv->add_subcommand("status", "Inspect HV domain status");
+  sc_hv_noun_status->fallthrough();
+  sc_hv_noun_status->add_option("--rpc", dom_rpc_override, "Override HV RPC endpoint");
+  auto* sc_hv_noun_set = sc_hv->add_subcommand("set", "Configure HV channel setpoint/enable");
+  sc_hv_noun_set->fallthrough();
+  const auto hv_set_opts_noun = bind_hv_set_opts(sc_hv_noun_set);
+  auto* sc_hv_noun_clr =
+      sc_hv->add_subcommand("clear-trip", "Clear latched HV channel trip / interlock");
+  sc_hv_noun_clr->fallthrough();
+  bind_hv_clr_opts(sc_hv_noun_clr);
+  auto* sc_hv_noun_off =
+      sc_hv->add_subcommand("ramp-all-off", "Ramp all HV channels smoothly to 0 V");
+  sc_hv_noun_off->fallthrough();
+  bind_hv_off_opts(sc_hv_noun_off);
 
   std::string lv_rail;
   bool lv_enable = true;
   std::string lv_lease;
   std::string lv_rpc;
+  auto bind_lv_set_opts = [&](CLI::App* cmd) {
+    cmd->add_option("--rail", lv_rail, "Rail ID")->required();
+    cmd->add_flag("--enable,!--disable", lv_enable, "Enable or disable rail");
+    cmd->add_option("--lease-token", lv_lease, "Optional lease token");
+    cmd->add_option("--rpc", lv_rpc, "Override LV RPC endpoint");
+  };
   auto* sc_lv_set = app.add_subcommand("lv-set", "Enable/disable LV rail");
-  sc_lv_set->add_option("--rail", lv_rail, "Rail ID")->required();
-  sc_lv_set->add_flag("--enable,!--disable", lv_enable, "Enable or disable rail");
-  sc_lv_set->add_option("--lease-token", lv_lease, "Optional lease token");
-  sc_lv_set->add_option("--rpc", lv_rpc, "Override LV RPC endpoint");
+  bind_lv_set_opts(sc_lv_set);
 
   std::string lv_off_reason = "operator_lv_all_off";
   std::string lv_off_lease;
   std::string lv_off_rpc;
+  auto bind_lv_off_opts = [&](CLI::App* cmd) {
+    cmd->add_option("--reason", lv_off_reason, "Reason");
+    cmd->add_option("--lease-token", lv_off_lease, "Optional lease token");
+    cmd->add_option("--rpc", lv_off_rpc, "Override LV RPC endpoint");
+  };
   auto* sc_lv_off = app.add_subcommand("lv-all-off", "Disable all non-protected LV rails");
-  sc_lv_off->add_option("--reason", lv_off_reason, "Reason");
-  sc_lv_off->add_option("--lease-token", lv_off_lease, "Optional lease token");
-  sc_lv_off->add_option("--rpc", lv_off_rpc, "Override LV RPC endpoint");
+  bind_lv_off_opts(sc_lv_off);
+
+  auto* sc_lv = app.add_subcommand("lv", "Inspect or command LV domain (status|set|all-off)");
+  sc_lv->require_subcommand(0, 1);
+  sc_lv->fallthrough();
+  sc_lv->add_option("--rpc", dom_rpc_override, "Override LV RPC endpoint");
+  auto* sc_lv_noun_status = sc_lv->add_subcommand("status", "Inspect LV domain status");
+  sc_lv_noun_status->fallthrough();
+  sc_lv_noun_status->add_option("--rpc", dom_rpc_override, "Override LV RPC endpoint");
+  auto* sc_lv_noun_set = sc_lv->add_subcommand("set", "Enable/disable LV rail");
+  sc_lv_noun_set->fallthrough();
+  bind_lv_set_opts(sc_lv_noun_set);
+  auto* sc_lv_noun_off = sc_lv->add_subcommand("all-off", "Disable all non-protected LV rails");
+  sc_lv_noun_off->fallthrough();
+  bind_lv_off_opts(sc_lv_noun_off);
 
   std::string gas_mode = "closed";
   double gas_flow = 0.0;
@@ -339,32 +399,83 @@ int main(int argc, char** argv) {
   bool gas_purge = false;
   std::string gas_lease;
   std::string gas_rpc;
+  struct GasSetOptRefs {
+    CLI::Option* mode{nullptr};
+    CLI::Option* flow{nullptr};
+    CLI::Option* on{nullptr};
+    CLI::Option* off{nullptr};
+    CLI::Option* purge{nullptr};
+  };
+  auto bind_gas_set_opts = [&](CLI::App* cmd) {
+    GasSetOptRefs r{};
+    r.mode = cmd->add_option("--mode", gas_mode, "continuous | auto_cycle | closed | purge");
+    r.flow = cmd->add_option("--flow-sccm", gas_flow, "Flow setpoint (sccm)");
+    r.on = cmd->add_option("--cycle-on-min", gas_on_m, "Auto-cycle ON minutes");
+    r.off = cmd->add_option("--cycle-off-min", gas_off_m, "Auto-cycle OFF minutes");
+    r.purge = cmd->add_flag("--purge", gas_purge, "Enable purge mode");
+    cmd->add_option("--lease-token", gas_lease, "Optional lease token");
+    cmd->add_option("--rpc", gas_rpc, "Override Gas RPC endpoint");
+    return r;
+  };
   auto* sc_gas_set = app.add_subcommand("gas-set", "Configure gas mode/flow/duty");
-  auto* opt_gas_mode = sc_gas_set->add_option("--mode", gas_mode, "continuous | auto_cycle | closed | purge");
-  auto* opt_gas_flow = sc_gas_set->add_option("--flow-sccm", gas_flow, "Flow setpoint (sccm)");
-  auto* opt_gas_on = sc_gas_set->add_option("--cycle-on-min", gas_on_m, "Auto-cycle ON minutes");
-  auto* opt_gas_off = sc_gas_set->add_option("--cycle-off-min", gas_off_m, "Auto-cycle OFF minutes");
-  auto* opt_gas_purge = sc_gas_set->add_flag("--purge", gas_purge, "Enable purge mode");
-  sc_gas_set->add_option("--lease-token", gas_lease, "Optional lease token");
-  sc_gas_set->add_option("--rpc", gas_rpc, "Override Gas RPC endpoint");
+  const auto gas_set_opts_flat = bind_gas_set_opts(sc_gas_set);
 
   double gas_sf_sccm = 30.0;
   bool gas_sf_purge = false;
   std::string gas_sf_lease;
   std::string gas_sf_rpc;
+  auto bind_gas_flow_opts = [&](CLI::App* cmd) {
+    cmd->add_option("--flow-sccm", gas_sf_sccm, "Flow setpoint (sccm)")->required();
+    auto* p = cmd->add_flag("--purge", gas_sf_purge, "Enable purge");
+    cmd->add_option("--lease-token", gas_sf_lease, "Optional lease token");
+    cmd->add_option("--rpc", gas_sf_rpc, "Override Gas RPC endpoint");
+    return p;
+  };
   auto* sc_gas_flow = app.add_subcommand("gas-set-flow", "Set MFC flow setpoint (GasService.SetFlow)");
-  sc_gas_flow->add_option("--flow-sccm", gas_sf_sccm, "Flow setpoint (sccm)")->required();
-  auto* opt_gsf_purge = sc_gas_flow->add_flag("--purge", gas_sf_purge, "Enable purge");
-  sc_gas_flow->add_option("--lease-token", gas_sf_lease, "Optional lease token");
-  sc_gas_flow->add_option("--rpc", gas_sf_rpc, "Override Gas RPC endpoint");
+  auto* opt_gsf_purge = bind_gas_flow_opts(sc_gas_flow);
 
   std::string gas_stop_reason = "operator_stop_flow";
   std::string gas_stop_lease;
   std::string gas_stop_rpc;
+  auto bind_gas_stop_opts = [&](CLI::App* cmd) {
+    cmd->add_option("--reason", gas_stop_reason, "Reason");
+    cmd->add_option("--lease-token", gas_stop_lease, "Optional lease token");
+    cmd->add_option("--rpc", gas_stop_rpc, "Override Gas RPC endpoint");
+  };
   auto* sc_gas_stop = app.add_subcommand("gas-stop-flow", "Stop gas flow and close inlet/valve safely");
-  sc_gas_stop->add_option("--reason", gas_stop_reason, "Reason");
-  sc_gas_stop->add_option("--lease-token", gas_stop_lease, "Optional lease token");
-  sc_gas_stop->add_option("--rpc", gas_stop_rpc, "Override Gas RPC endpoint");
+  bind_gas_stop_opts(sc_gas_stop);
+
+  auto* sc_gas = app.add_subcommand(
+      "gas", "Inspect or command Gas domain (status|set|set-flow|stop-flow)");
+  sc_gas->require_subcommand(0, 1);
+  sc_gas->fallthrough();
+  sc_gas->add_option("--rpc", dom_rpc_override, "Override Gas RPC endpoint");
+  auto* sc_gas_noun_status = sc_gas->add_subcommand("status", "Inspect Gas domain status");
+  sc_gas_noun_status->fallthrough();
+  sc_gas_noun_status->add_option("--rpc", dom_rpc_override, "Override Gas RPC endpoint");
+  auto* sc_gas_noun_set = sc_gas->add_subcommand("set", "Configure gas mode/flow/duty");
+  sc_gas_noun_set->fallthrough();
+  const auto gas_set_opts_noun = bind_gas_set_opts(sc_gas_noun_set);
+  auto* sc_gas_noun_flow =
+      sc_gas->add_subcommand("set-flow", "Set MFC flow setpoint (GasService.SetFlow)");
+  sc_gas_noun_flow->fallthrough();
+  auto* opt_gsf_purge_noun = bind_gas_flow_opts(sc_gas_noun_flow);
+  auto* sc_gas_noun_stop =
+      sc_gas->add_subcommand("stop-flow", "Stop gas flow and close inlet/valve safely");
+  sc_gas_noun_stop->fallthrough();
+  bind_gas_stop_opts(sc_gas_noun_stop);
+
+  std::string env_noun_zone = "env";
+  auto* sc_env = app.add_subcommand("env", "Inspect environmental domain status (status)");
+  sc_env->require_subcommand(0, 1);
+  sc_env->fallthrough();
+  sc_env->add_option("--zone", env_noun_zone, "env | env/internal | env/external");
+  sc_env->add_option("--rpc", dom_rpc_override, "Override Env RPC endpoint");
+  auto* sc_env_noun_status =
+      sc_env->add_subcommand("status", "Inspect environmental domain status");
+  sc_env_noun_status->fallthrough();
+  sc_env_noun_status->add_option("--zone", env_noun_zone, "env | env/internal | env/external");
+  sc_env_noun_status->add_option("--rpc", dom_rpc_override, "Override Env RPC endpoint");
 
   std::string vib_zone = "vibration/internal";
   std::string vib_ack_reason = "operator_ack_shock";
@@ -382,13 +493,34 @@ int main(int argc, char** argv) {
   double pose_ref_pitch = 0.0;
   double pose_ref_yaw = 0.0;
   bool pose_clear = false;
+  struct PoseTareOptRefs {
+    CLI::Option* roll{nullptr};
+    CLI::Option* pitch{nullptr};
+    CLI::Option* yaw{nullptr};
+  };
+  auto bind_pose_tare_opts = [&](CLI::App* cmd) {
+    PoseTareOptRefs r{};
+    cmd->add_option("--rpc", pose_rpc, "Override Pose RPC endpoint");
+    cmd->add_option("--lease-token", pose_lease, "Optional lease token");
+    r.roll = cmd->add_option("--ref-roll", pose_ref_roll, "Reference roll (deg)");
+    r.pitch = cmd->add_option("--ref-pitch", pose_ref_pitch, "Reference pitch (deg)");
+    r.yaw = cmd->add_option("--ref-yaw", pose_ref_yaw, "Reference yaw (deg)");
+    cmd->add_flag("--clear", pose_clear, "Clear existing tare");
+    return r;
+  };
   auto* sc_pose_tare = app.add_subcommand("pose-tare", "Trigger or clear guarded Pose tare");
-  sc_pose_tare->add_option("--rpc", pose_rpc, "Override Pose RPC endpoint");
-  sc_pose_tare->add_option("--lease-token", pose_lease, "Optional lease token");
-  auto* opt_pr = sc_pose_tare->add_option("--ref-roll", pose_ref_roll, "Reference roll (deg)");
-  auto* opt_pp = sc_pose_tare->add_option("--ref-pitch", pose_ref_pitch, "Reference pitch (deg)");
-  auto* opt_py = sc_pose_tare->add_option("--ref-yaw", pose_ref_yaw, "Reference yaw (deg)");
-  sc_pose_tare->add_flag("--clear", pose_clear, "Clear existing tare");
+  const auto pose_tare_opts_flat = bind_pose_tare_opts(sc_pose_tare);
+
+  auto* sc_pose = app.add_subcommand("pose", "Inspect or command Pose domain (status|tare)");
+  sc_pose->require_subcommand(0, 1);
+  sc_pose->fallthrough();
+  sc_pose->add_option("--rpc", dom_rpc_override, "Override Pose RPC endpoint");
+  auto* sc_pose_noun_status = sc_pose->add_subcommand("status", "Inspect Pose domain status");
+  sc_pose_noun_status->fallthrough();
+  sc_pose_noun_status->add_option("--rpc", dom_rpc_override, "Override Pose RPC endpoint");
+  auto* sc_pose_noun_tare = sc_pose->add_subcommand("tare", "Trigger or clear guarded Pose tare");
+  sc_pose_noun_tare->fallthrough();
+  const auto pose_tare_opts_noun = bind_pose_tare_opts(sc_pose_noun_tare);
 
   std::string reg_op = "status";
   std::uint64_t reg_start_ns = 0ULL;
@@ -734,6 +866,19 @@ int main(int argc, char** argv) {
     }
   };
 
+  const bool is_hv_status = *sc_hv && (!*sc_hv_noun_set && !*sc_hv_noun_clr && !*sc_hv_noun_off);
+  const bool is_lv_status = *sc_lv && (!*sc_lv_noun_set && !*sc_lv_noun_off);
+  const bool is_gas_status =
+      *sc_gas && (!*sc_gas_noun_set && !*sc_gas_noun_flow && !*sc_gas_noun_stop);
+  const bool is_env_status = static_cast<bool>(*sc_env);
+  const bool is_pose_status = *sc_pose && !*sc_pose_noun_tare;
+
+  (void)sc_hv_noun_status;
+  (void)sc_lv_noun_status;
+  (void)sc_gas_noun_status;
+  (void)sc_env_noun_status;
+  (void)sc_pose_noun_status;
+
   if (*sc_status) {
     muon::bb::RpcClient rpc(ctx, station_rpc);
     muon::v1::GetStatusRequest req;
@@ -900,18 +1045,29 @@ int main(int argc, char** argv) {
     const std::string method = (sp_target == "station") ? "SafetyPreempt" : "SafetyCommand";
     handle_cmd_res(rpc.call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
         sp_target, method, req, make_opts()));
-  } else if (*sc_domains) {
+  } else if (*sc_domains || is_hv_status || is_lv_status || is_gas_status || is_env_status ||
+             is_pose_status) {
+    std::string eff_dom = dom_name;
+    if (is_hv_status) eff_dom = "hv";
+    else if (is_lv_status) eff_dom = "lv";
+    else if (is_gas_status) eff_dom = "gas";
+    else if (is_env_status) eff_dom = env_noun_zone;
+    else if (is_pose_status) eff_dom = "pose";
+
     std::vector<std::string> targets;
-    if (dom_name == "all") {
+    if (eff_dom == "all") {
       targets = {"lv",           "hv",           "gas",          "env/internal",
                  "env/external", "vibration/internal", "vibration/external", "pose"};
+    } else if (eff_dom == "env") {
+      targets = {"env/internal", "env/external"};
     } else {
-      targets = {dom_name};
+      targets = {eff_dom};
     }
     Json out_map = Json::object();
     for (const auto& d : targets) {
       const std::string target_ep = topo.RpcForService(d, dom_rpc_override);
-      if (dom_name == "all" && !muon::ctl::IsEndpointLikelyReachable(target_ep)) {
+      if ((eff_dom == "all" || eff_dom == "env") &&
+          !muon::ctl::IsEndpointLikelyReachable(target_ep)) {
         continue;
       }
       muon::bb::RpcClient rpc(ctx, target_ep);
@@ -938,6 +1094,18 @@ int main(int argc, char** argv) {
       }
       rpc.stop();
     }
+    if (eff_dom == "env" && out_map.empty()) {
+      const std::string fallback_ep = topo.RpcForService("env", dom_rpc_override);
+      if (muon::ctl::IsEndpointLikelyReachable(fallback_ep)) {
+        muon::bb::RpcClient rpc(ctx, fallback_ep);
+        muon::v1::GetStatusRequest req;
+        req.set_request_id("muonctl-dom-env");
+        auto r = rpc.call<muon::v1::GetStatusRequest, muon::v1::EnvStatus>(
+            "env", "GetStatus", req, make_opts());
+        if (r.status.ok) out_map["env"] = ProtoToJson(r.reply);
+        rpc.stop();
+      }
+    }
     if (as_json) {
       std::cout << out_map.dump(2) << "\n";
     } else {
@@ -946,22 +1114,25 @@ int main(int argc, char** argv) {
       }
     }
     if (out_map.empty()) exit_code = 1;
-  } else if (*sc_hv_set) {
-    muon::bb::RpcClient rpc(ctx, topo.RpcForService("hv", hv_rpc));
+  } else if (*sc_hv_set || *sc_hv_noun_set) {
+    const std::string eff_rpc = !hv_rpc.empty() ? hv_rpc : dom_rpc_override;
+    const auto& refs = *sc_hv_noun_set ? hv_set_opts_noun : hv_set_opts_flat;
+    muon::bb::RpcClient rpc(ctx, topo.RpcForService("hv", eff_rpc));
     muon::v1::HvSetChannelRequest req;
     req.set_channel_id(hv_ch);
-    if (opt_hv_en->count() > 0) req.set_enable(hv_enable);
-    if (opt_hv_sp->count() > 0) req.set_setpoint_v(hv_sp);
-    if (opt_hv_ru->count() > 0) req.set_ramp_up_v_per_s(hv_ramp_up);
-    if (opt_hv_rd->count() > 0) req.set_ramp_down_v_per_s(hv_ramp_down);
-    if (opt_hv_il->count() > 0) req.set_current_limit_na(hv_ilim);
-    if (opt_hv_ilen->count() > 0) req.set_current_limit_enabled(hv_ilim_en);
+    if (refs.en->count() > 0) req.set_enable(hv_enable);
+    if (refs.sp->count() > 0) req.set_setpoint_v(hv_sp);
+    if (refs.ru->count() > 0) req.set_ramp_up_v_per_s(hv_ramp_up);
+    if (refs.rd->count() > 0) req.set_ramp_down_v_per_s(hv_ramp_down);
+    if (refs.il->count() > 0) req.set_current_limit_na(hv_ilim);
+    if (refs.ilen->count() > 0) req.set_current_limit_enabled(hv_ilim_en);
     req.set_issued_by("muonctl");
     req.set_lease_token(hv_lease);
     handle_cmd_res(rpc.call<muon::v1::HvSetChannelRequest, muon::v1::CommandResponse>(
         "hv", "SetChannel", req, make_opts()));
-  } else if (*sc_hv_clr) {
-    muon::bb::RpcClient rpc(ctx, topo.RpcForService("hv", hv_clr_rpc));
+  } else if (*sc_hv_clr || *sc_hv_noun_clr) {
+    const std::string eff_rpc = !hv_clr_rpc.empty() ? hv_clr_rpc : dom_rpc_override;
+    muon::bb::RpcClient rpc(ctx, topo.RpcForService("hv", eff_rpc));
     muon::v1::HvClearTripRequest req;
     req.set_channel_id(hv_clr_ch);
     req.set_issued_by("muonctl");
@@ -969,16 +1140,18 @@ int main(int argc, char** argv) {
     req.set_lease_token(hv_clr_lease);
     handle_cmd_res(rpc.call<muon::v1::HvClearTripRequest, muon::v1::CommandResponse>(
         "hv", "ClearTrip", req, make_opts()));
-  } else if (*sc_hv_off) {
-    muon::bb::RpcClient rpc(ctx, topo.RpcForService("hv", hv_off_rpc));
+  } else if (*sc_hv_off || *sc_hv_noun_off) {
+    const std::string eff_rpc = !hv_off_rpc.empty() ? hv_off_rpc : dom_rpc_override;
+    muon::bb::RpcClient rpc(ctx, topo.RpcForService("hv", eff_rpc));
     muon::v1::HvRampAllOffRequest req;
     req.set_issued_by("muonctl");
     req.set_reason(hv_off_reason);
     req.set_lease_token(hv_off_lease);
     handle_cmd_res(rpc.call<muon::v1::HvRampAllOffRequest, muon::v1::CommandResponse>(
         "hv", "RampAllOff", req, make_opts()));
-  } else if (*sc_lv_set) {
-    muon::bb::RpcClient rpc(ctx, topo.RpcForService("lv", lv_rpc));
+  } else if (*sc_lv_set || *sc_lv_noun_set) {
+    const std::string eff_rpc = !lv_rpc.empty() ? lv_rpc : dom_rpc_override;
+    muon::bb::RpcClient rpc(ctx, topo.RpcForService("lv", eff_rpc));
     muon::v1::LvSetRailRequest req;
     req.set_rail_id(lv_rail);
     req.set_enable(lv_enable);
@@ -986,42 +1159,48 @@ int main(int argc, char** argv) {
     req.set_lease_token(lv_lease);
     handle_cmd_res(rpc.call<muon::v1::LvSetRailRequest, muon::v1::CommandResponse>(
         "lv", "SetRail", req, make_opts()));
-  } else if (*sc_lv_off) {
-    muon::bb::RpcClient rpc(ctx, topo.RpcForService("lv", lv_off_rpc));
+  } else if (*sc_lv_off || *sc_lv_noun_off) {
+    const std::string eff_rpc = !lv_off_rpc.empty() ? lv_off_rpc : dom_rpc_override;
+    muon::bb::RpcClient rpc(ctx, topo.RpcForService("lv", eff_rpc));
     muon::v1::LvAllOffRequest req;
     req.set_issued_by("muonctl");
     req.set_reason(lv_off_reason);
     req.set_lease_token(lv_off_lease);
     handle_cmd_res(rpc.call<muon::v1::LvAllOffRequest, muon::v1::CommandResponse>(
         "lv", "AllOff", req, make_opts()));
-  } else if (*sc_gas_set) {
-    muon::bb::RpcClient rpc(ctx, topo.RpcForService("gas", gas_rpc));
+  } else if (*sc_gas_set || *sc_gas_noun_set) {
+    const std::string eff_rpc = !gas_rpc.empty() ? gas_rpc : dom_rpc_override;
+    const auto& refs = *sc_gas_noun_set ? gas_set_opts_noun : gas_set_opts_flat;
+    muon::bb::RpcClient rpc(ctx, topo.RpcForService("gas", eff_rpc));
     muon::v1::GasCommandRequest req;
-    if (opt_gas_mode->count() > 0) {
+    if (refs.mode->count() > 0) {
       if (gas_mode == "continuous") req.set_mode(muon::v1::GAS_MODE_CONTINUOUS);
       else if (gas_mode == "auto_cycle") req.set_mode(muon::v1::GAS_MODE_AUTO_CYCLE);
       else if (gas_mode == "purge") req.set_mode(muon::v1::GAS_MODE_PURGE);
       else req.set_mode(muon::v1::GAS_MODE_CLOSED);
     }
-    if (opt_gas_flow->count() > 0) req.set_flow_set_sccm(gas_flow);
-    if (opt_gas_on->count() > 0) req.set_cycle_on_minutes(gas_on_m);
-    if (opt_gas_off->count() > 0) req.set_cycle_off_minutes(gas_off_m);
-    if (opt_gas_purge->count() > 0) req.set_purge(gas_purge);
+    if (refs.flow->count() > 0) req.set_flow_set_sccm(gas_flow);
+    if (refs.on->count() > 0) req.set_cycle_on_minutes(gas_on_m);
+    if (refs.off->count() > 0) req.set_cycle_off_minutes(gas_off_m);
+    if (refs.purge->count() > 0) req.set_purge(gas_purge);
     req.set_issued_by("muonctl");
     req.set_lease_token(gas_lease);
     handle_cmd_res(rpc.call<muon::v1::GasCommandRequest, muon::v1::CommandResponse>(
         "gas", "Command", req, make_opts()));
-  } else if (*sc_gas_flow) {
-    muon::bb::RpcClient rpc(ctx, topo.RpcForService("gas", gas_sf_rpc));
+  } else if (*sc_gas_flow || *sc_gas_noun_flow) {
+    const std::string eff_rpc = !gas_sf_rpc.empty() ? gas_sf_rpc : dom_rpc_override;
+    auto* eff_purge = *sc_gas_noun_flow ? opt_gsf_purge_noun : opt_gsf_purge;
+    muon::bb::RpcClient rpc(ctx, topo.RpcForService("gas", eff_rpc));
     muon::v1::GasSetFlowRequest req;
     req.set_flow_set_sccm(gas_sf_sccm);
-    if (opt_gsf_purge->count() > 0) req.set_purge(gas_sf_purge);
+    if (eff_purge->count() > 0) req.set_purge(gas_sf_purge);
     req.set_issued_by("muonctl");
     req.set_lease_token(gas_sf_lease);
     handle_cmd_res(rpc.call<muon::v1::GasSetFlowRequest, muon::v1::CommandResponse>(
         "gas", "SetFlow", req, make_opts()));
-  } else if (*sc_gas_stop) {
-    muon::bb::RpcClient rpc(ctx, topo.RpcForService("gas", gas_stop_rpc));
+  } else if (*sc_gas_stop || *sc_gas_noun_stop) {
+    const std::string eff_rpc = !gas_stop_rpc.empty() ? gas_stop_rpc : dom_rpc_override;
+    muon::bb::RpcClient rpc(ctx, topo.RpcForService("gas", eff_rpc));
     muon::v1::GasStopFlowRequest req;
     req.set_issued_by("muonctl");
     req.set_reason(gas_stop_reason);
@@ -1036,15 +1215,17 @@ int main(int argc, char** argv) {
     req.set_lease_token(vib_lease);
     handle_cmd_res(rpc.call<muon::v1::VibrationAckShockRequest, muon::v1::CommandResponse>(
         vib_zone, "AckShock", req, make_opts()));
-  } else if (*sc_pose_tare) {
-    muon::bb::RpcClient rpc(ctx, topo.RpcForService("pose", pose_rpc));
+  } else if (*sc_pose_tare || *sc_pose_noun_tare) {
+    const std::string eff_rpc = !pose_rpc.empty() ? pose_rpc : dom_rpc_override;
+    const auto& refs = *sc_pose_noun_tare ? pose_tare_opts_noun : pose_tare_opts_flat;
+    muon::bb::RpcClient rpc(ctx, topo.RpcForService("pose", eff_rpc));
     muon::v1::PoseTareRequest req;
     req.set_issued_by("muonctl");
     req.set_lease_token(pose_lease);
     if (pose_clear) req.set_clear_tare(true);
-    if (opt_pr->count() > 0) req.set_ref_roll_deg(pose_ref_roll);
-    if (opt_pp->count() > 0) req.set_ref_pitch_deg(pose_ref_pitch);
-    if (opt_py->count() > 0) req.set_ref_yaw_deg(pose_ref_yaw);
+    if (refs.roll->count() > 0) req.set_ref_roll_deg(pose_ref_roll);
+    if (refs.pitch->count() > 0) req.set_ref_pitch_deg(pose_ref_pitch);
+    if (refs.yaw->count() > 0) req.set_ref_yaw_deg(pose_ref_yaw);
     handle_cmd_res(rpc.call<muon::v1::PoseTareRequest, muon::v1::CommandResponse>(
         "pose", "Tare", req, make_opts()));
   } else if (*sc_regime) {

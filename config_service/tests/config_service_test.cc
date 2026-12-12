@@ -7,7 +7,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
+#include <sstream>
 #include <string>
+#include <utility>
 
 #define EXPECT_TRUE(cond)                                                          \
   do {                                                                             \
@@ -104,8 +107,9 @@ void TestValidateApplySafetyLockRollbackAndPublish() {
 
   muon::config_service::StationConfigService svc(std::move(opts));
 
-  // 1. GetStationConfig
+  // 1. GetStationConfig (fresh station without approved_profiles.json seeds 7 built-in profiles)
   {
+    EXPECT_TRUE(!fs::exists(cfg_dir / "approved_profiles.json"));
     muon::v1::GetStationConfigRequest req;
     req.set_include_raw_toml(true);
     req.set_include_history(true);
@@ -117,6 +121,32 @@ void TestValidateApplySafetyLockRollbackAndPublish() {
     EXPECT_TRUE(snap.gateway_toml() == initial_gw);
     EXPECT_TRUE(!snap.safety_lock().locked());
     EXPECT_TRUE(snap.site_params().at("site_origin_id") == "tunnel-a");
+
+    EXPECT_TRUE(snap.approved_profiles_size() == 7);
+    std::set<std::pair<std::string, std::string>> seen_builtins;
+    for (const auto& ap : snap.approved_profiles()) {
+      seen_builtins.emplace(ap.kind(), ap.profile_id());
+      EXPECT_TRUE(ap.published_by() == "builtin");
+      EXPECT_TRUE(!ap.content_toml().empty());
+    }
+    EXPECT_TRUE(seen_builtins.count({"pipeline", "T1_standard_muon"}) == 1U);
+    EXPECT_TRUE(seen_builtins.count({"pipeline", "T2_noisy_pedestal_cm"}) == 1U);
+    EXPECT_TRUE(seen_builtins.count({"pipeline", "T9_dut_calibration_bench"}) == 1U);
+    EXPECT_TRUE(seen_builtins.count({"pipeline", "T10_qc_benchmark"}) == 1U);
+    EXPECT_TRUE(seen_builtins.count({"qc", "open_sky_bench"}) == 1U);
+    EXPECT_TRUE(seen_builtins.count({"qc", "underground_science_6p"}) == 1U);
+    EXPECT_TRUE(seen_builtins.count({"conditions", "default_6plane_conditions"}) == 1U);
+
+    // Selecting any seeded built-in profile must pass ValidateStationConfig on a fresh station!
+    for (const char* pid : {"T1_standard_muon", "T2_noisy_pedestal_cm",
+                            "T9_dut_calibration_bench", "T10_qc_benchmark"}) {
+      muon::v1::ValidateStationConfigRequest vreq;
+      vreq.set_active_pipeline_profile(pid);
+      vreq.set_active_qc_profile("underground_science_6p");
+      muon::v1::ValidateStationConfigResponse vresp;
+      svc.ValidateStationConfig(vreq, vresp);
+      EXPECT_TRUE(vresp.valid());
+    }
   }
 
   // 2. ValidateStationConfig: catch broken bus reference & unapproved profile without disk mutation
@@ -178,6 +208,33 @@ void TestValidateApplySafetyLockRollbackAndPublish() {
     svc.PublishApprovedProfile(good_pub, good_resp);
     EXPECT_TRUE(good_resp.ok());
     EXPECT_TRUE(good_resp.published().profile_id() == "T1_approved_custom");
+
+    // User-published profile merges on top of built-in profiles (7 + 1 = 8), and publishing an
+    // override for an existing (kind, profile_id) deduplicates cleanly in-place (still 8)!
+    muon::v1::PublishApprovedProfileRequest override_pub;
+    auto* op = override_pub.mutable_profile();
+    op->set_profile_id("open_sky_bench");
+    op->set_kind("qc");
+    op->set_label("Custom Site Open-Sky Bench");
+    op->set_published_by("commissioner");
+    op->set_content_toml("profile_id = \"open_sky_bench\"\n[stats]\nmin_events_qc = 250\n");
+    muon::v1::PublishApprovedProfileResponse override_resp;
+    svc.PublishApprovedProfile(override_pub, override_resp);
+    EXPECT_TRUE(override_resp.ok());
+
+    muon::v1::GetStationConfigRequest sreq;
+    muon::v1::StationConfigSnapshot snap_after_pub;
+    svc.GetStationConfig(sreq, snap_after_pub);
+    EXPECT_TRUE(snap_after_pub.approved_profiles_size() == 8);
+    int open_sky_count = 0;
+    for (const auto& ap : snap_after_pub.approved_profiles()) {
+      if (ap.kind() == "qc" && ap.profile_id() == "open_sky_bench") {
+        ++open_sky_count;
+        EXPECT_TRUE(ap.label() == "Custom Site Open-Sky Bench");
+        EXPECT_TRUE(ap.published_by() == "commissioner");
+      }
+    }
+    EXPECT_TRUE(open_sky_count == 1);
   }
 
   // 4. ApplyStationConfig when unlocked -> creates baseline + new revision atomically
@@ -318,11 +375,51 @@ void TestStationHostConfigServiceRpcWiring() {
   host.Stop();
 }
 
+void TestShippedGatewayTomlConfigs() {
+  const fs::path src_root(MUON_INSTRUMENT_SOURCE_DIR);
+  struct ExpectedBundle {
+    const char* name;
+    const char* expected_config_rpc;
+  };
+  const ExpectedBundle kBundles[] = {
+      {"shentie_device_3", "config = \"ipc:///tmp/muon_station_rpc.ipc\""},
+      {"muon_150test", "config = \"ipc:///tmp/muon_station_rpc.ipc\""},
+      {"ok3568_replay_bench", "config = \"tcp://127.0.0.1:5570\""},
+  };
+
+  for (const auto& b : kBundles) {
+    const fs::path bundle_dir = src_root / "config" / b.name;
+    const fs::path gw_path = bundle_dir / "gateway.toml";
+    EXPECT_TRUE(fs::is_regular_file(gw_path));
+    std::ifstream ifs(gw_path, std::ios::in | std::ios::binary);
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    const std::string gw_toml = oss.str();
+
+    EXPECT_TRUE(gw_toml.find(b.expected_config_rpc) != std::string::npos);
+    EXPECT_TRUE(gw_toml.find("cors_allowed_origin = \"*\"") != std::string::npos);
+    EXPECT_TRUE(gw_toml.find("default_app = \"operator\"") != std::string::npos);
+    EXPECT_TRUE(gw_toml.find(
+                    "enabled_apps = [\"monitor\", \"operator\", \"workbench\", \"lab\"]") !=
+                std::string::npos);
+
+    muon::config_service::StationConfigServiceOptions opts{};
+    opts.config_dir = bundle_dir.string();
+    muon::config_service::StationConfigService svc(std::move(opts));
+    muon::v1::ValidateStationConfigRequest vreq;
+    vreq.set_gateway_toml(gw_toml);
+    muon::v1::ValidateStationConfigResponse vresp;
+    svc.ValidateStationConfig(vreq, vresp);
+    EXPECT_TRUE(vresp.valid());
+  }
+}
+
 }  // namespace
 
 int main() {
   TestValidateApplySafetyLockRollbackAndPublish();
   TestStationHostConfigServiceRpcWiring();
+  TestShippedGatewayTomlConfigs();
   std::cout << "instrument.config_service_test PASS\n";
   return 0;
 }

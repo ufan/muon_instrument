@@ -700,8 +700,14 @@ void PollSnapshotOnce(muon::bb::BackboneContext& ctx,
       std::lock_guard<std::mutex> lk(state.mu);
       state.scenario_replay_online = true;
       state.scenario_replay = sr.reply;
+    } else {
+      std::lock_guard<std::mutex> lk(state.mu);
+      state.scenario_replay_online = false;
     }
     cli.stop();
+  } else {
+    std::lock_guard<std::mutex> lk(state.mu);
+    state.scenario_replay_online = false;
   }
 
   // Fallback / standalone slow-control domain RPC polling (e.g. per-domain muon_domaind topology
@@ -827,12 +833,15 @@ void PollSnapshotOnce(muon::bb::BackboneContext& ctx,
     }
   }
 
-  if (IsEndpointLikelyReachable(topo.replay_rpc)) {
+  bool got_replay = false;
+  if (!topo.replay_rpc.empty() && topo.replay_rpc != "none" &&
+      IsEndpointLikelyReachable(topo.replay_rpc)) {
     muon::bb::RpcClient cli(ctx, topo.replay_rpc);
     const auto rr = cli.call<muon::v1::GetStatusRequest, muon::v1::ReplayStatus>(
         "replay", "GetReplayStatus", greq, ropts);
     cli.stop();
     if (rr.status.ok) {
+      got_replay = true;
       {
         std::lock_guard<std::mutex> lk(state.mu);
         state.replay_online = true;
@@ -840,6 +849,10 @@ void PollSnapshotOnce(muon::bb::BackboneContext& ctx,
       }
       cache_proto_topic("replay/status", rr.reply);
     }
+  }
+  if (!got_replay) {
+    std::lock_guard<std::mutex> lk(state.mu);
+    state.replay_online = false;
   }
 
   if (IsEndpointLikelyReachable(topo.pipe_rpc)) {
@@ -1152,11 +1165,17 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
   TuiRuntimeState state{};
   // Seed canonical LVC topic directory so F6 is immediately browsable even before messages arrive.
   for (const char* seed_topic : {"station/overview", "coordinator/status", "daq/status",
-                                 "replay/status", "pipeline/metrics", "domains/hv/status",
-                                 "domains/gas/status", "domains/env/internal/status",
-                                 "domains/pose/status"}) {
+                                 "pipeline/metrics", "domains/hv/status", "domains/gas/status",
+                                 "domains/env/internal/status", "domains/pose/status"}) {
     state.lvc_topics[seed_topic] = LvcTopicRecord{seed_topic, 0ULL, 0U, "{}"};
   }
+
+  auto is_replay_pane_visible = [&](const TuiRuntimeState& s) -> bool {
+    if (topo.replay_rpc.empty() || topo.replay_rpc == "none") {
+      return false;
+    }
+    return s.replay_online || s.scenario_replay_online;
+  };
 
   // Initial synchronous snapshot poll (fast non-blocking skip for absent ipc:// sockets).
   PollSnapshotOnce(ctx, topo, catalog, opts.dump_frame ? std::min(300, opts.timeout_ms) : opts.timeout_ms,
@@ -1877,6 +1896,10 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
         }) |
         ftxui::border | ftxui::flex;
 
+    if (!is_replay_pane_visible(snap)) {
+      return daq_pane;
+    }
+
     const bool live_daq_active = (d.state() == muon::v1::DAQ_STATE_RUNNING);
     const bool rep_active =
         (snap.replay_online && snap.replay.state() == muon::v1::DAQ_STATE_RUNNING &&
@@ -2314,12 +2337,13 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
             StyleForSeverity(IsaSeverity::kMuted, ascii_mode),
     });
 
-    static constexpr std::array<const char*, 6> kTabNames = {
-        "F1:Overview",    "F2:DAQ/Replay", "F3:SlowCtrl",
+    const bool show_replay_tab = is_replay_pane_visible(snap);
+    const std::array<const char*, 6> tab_names = {
+        "F1:Overview",    show_replay_tab ? "F2:DAQ/Replay" : "F2:DAQ", "F3:SlowCtrl",
         "F4:Pipeline/Tap", "F5:Physics/QC", "F6:LVC/RPC"};
     ftxui::Elements tab_els;
     for (int i = 0; i < 6; ++i) {
-      auto t = ftxui::text(" " + std::string(kTabNames[static_cast<std::size_t>(i)]) + " ");
+      auto t = ftxui::text(" " + std::string(tab_names[static_cast<std::size_t>(i)]) + " ");
       if (i == active_tab) {
         t = t | ftxui::bold | ftxui::inverted | ftxui::color(ftxui::Color::CyanLight);
       }
@@ -2635,9 +2659,17 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
         return true;
       }
       if (ev == ftxui::Event::Character('p')) {
-        confirm_modal_focus = 0;
-        modal_kind = ActiveModalKind::kReplayToggle;
-        return true;
+        bool replay_visible = false;
+        {
+          std::lock_guard<std::mutex> lk(state.mu);
+          replay_visible = is_replay_pane_visible(state);
+        }
+        if (replay_visible) {
+          confirm_modal_focus = 0;
+          modal_kind = ActiveModalKind::kReplayToggle;
+          return true;
+        }
+        return false;
       }
     } else if (active_tab == 2) {
       if (ev == ftxui::Event::Character('e') || ev == ftxui::Event::Return) {

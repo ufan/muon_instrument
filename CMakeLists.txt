@@ -982,6 +982,9 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     muon_station_host
     muon_config_service_lib
   )
+  target_compile_definitions(instrument_config_service_test PRIVATE
+    MUON_INSTRUMENT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+  )
   if(TARGET Muon::Core)
     target_compile_definitions(instrument_config_service_test PRIVATE MUON_CONFIG_SERVICE_HAS_CORE=1)
   endif()
