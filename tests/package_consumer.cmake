@@ -26,6 +26,16 @@ file(MAKE_DIRECTORY "${area}/consumer")
 get_filename_component(_ws_root_real "${MUON_WORKSPACE_ROOT}" REALPATH)
 
 file(WRITE "${area}/consumer/main.cc" [=[
+#define signals public
+#define slots
+#define emit
+#include "muon/sdk/client_session.hh"
+#include "muon/sdk/instrument_runtime.hh"
+#include "muon/sdk/instrument_sdk.h"
+#undef signals
+#undef slots
+#undef emit
+
 #include "muon/config_service/station_config_service.hh"
 #include "muon/domains/controllers.hh"
 #include "muon/domains/domain_common.hh"
@@ -41,8 +51,6 @@ file(WRITE "${area}/consumer/main.cc" [=[
 #include "muon/online_pipe/tap_bridge.hh"
 #include "muon/online_pipe/telemetry_sink.hh"
 #include "muon/online_pipe/track_sink.hh"
-#include "muon/sdk/instrument_runtime.hh"
-#include "muon/sdk/instrument_sdk.h"
 #include "muon/telem_tap/telem_tap.hh"
 #include "muon/workbench_replay/workbench_replay_service.hh"
 
@@ -156,7 +164,7 @@ int main() {
   hv_srv->Stop();
   shared_ctx.shutdown();
 
-  // 4. Verify exported Muon::InstrumentSdk C++17 runtime in relocated consumer!
+  // 4. Verify exported Muon::InstrumentSdk C++17 runtime + moc-clean IClientSession in relocated consumer!
   muon::sdk::InstrumentRuntimeConfig sdk_cfg{};
   sdk_cfg.station_id = "relocated-cpp-sdk";
   sdk_cfg.frame_source_mode = "external_push";
@@ -165,6 +173,23 @@ int main() {
     std::cerr << "Muon::InstrumentSdk C++ Start failed: " << err << "\n";
     return 10;
   }
+  auto sdk_sess = sdk_rt.CreateClientSession();
+  bool woke = false;
+  sdk_sess->SetWakeupNotifier([&woke]() { woke = true; });
+  const auto sub_id = sdk_sess->Subscribe("daq/", [](const muon::sdk::RawTopicSample&) {});
+  if (!sdk_sess->Start(err) || sub_id == 0ULL || !sdk_sess->CanCloseSafely(nullptr)) {
+    std::cerr << "Muon::InstrumentSdk IClientSession Start failed: " << err << "\n";
+    return 11;
+  }
+  std::vector<std::uint8_t> proto_out;
+  if (!sdk_sess->CallRpcProto("daq", "GetStatus", nullptr, 0U, proto_out, &err) || proto_out.empty()) {
+    std::cerr << "IClientSession::CallRpcProto failed: " << err << "\n";
+    return 12;
+  }
+  (void)sdk_sess->DrainPendingCallbacks(16U);
+  (void)woke;
+  sdk_sess->Unsubscribe(sub_id);
+  sdk_sess->Stop();
   sdk_rt.Stop();
   return 0;
 }
@@ -175,17 +200,31 @@ file(WRITE "${area}/consumer/c_abi_consumer.c" [=[
 #include <stdio.h>
 #include <string.h>
 
+static void dummy_wakeup(void* ud) { *(int*)ud += 1; }
+static void dummy_push(const char* t, const char* pt, const uint8_t* b, size_t sz, uint64_t ms, void* ud) {
+  (void)t; (void)pt; (void)b; (void)sz; (void)ms;
+  *(int*)ud += 1;
+}
+
 int main(void) {
   muon_sdk_config_t cfg;
   muon_sdk_config_init(&cfg);
   cfg.station_id = "relocated-c11-oem";
   cfg.frame_source_mode = "external_push";
   muon_sdk_runtime_t* rt = muon_sdk_create(&cfg);
-  if (rt == NULL || muon_sdk_start(rt) != 0 || muon_sdk_can_close_safely(rt) != 1) {
+  int cnt = 0;
+  if (rt == NULL || muon_sdk_set_wakeup_hook(rt, dummy_wakeup, &cnt) != 0) {
+    muon_sdk_destroy(rt);
+    return 1;
+  }
+  uint64_t sid = muon_sdk_subscribe_push(rt, "daq/", dummy_push, &cnt);
+  if (sid == 0ULL || muon_sdk_start(rt) != 0 || muon_sdk_can_close_safely(rt) != 1) {
     fprintf(stderr, "C11 ABI consumer failed: %s\n", muon_sdk_last_error(rt));
     muon_sdk_destroy(rt);
     return 1;
   }
+  (void)muon_sdk_drain_callbacks(rt, 16U);
+  (void)muon_sdk_unsubscribe_push(rt, sid);
   char* st = muon_sdk_get_status_json(rt);
   if (st == NULL || strstr(st, "relocated-c11-oem") == NULL) {
     muon_sdk_free_string(st);

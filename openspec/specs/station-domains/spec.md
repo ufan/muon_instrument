@@ -33,9 +33,13 @@ Defines optional transport-decoupled station slow-control/sensor domains, `muon_
 - **WHEN** `ApplyStationConfig` stages a `device_map.toml` or hardware topology change while `max_hv_abs_v > 50.0` or `daq_active` is `true`
 - **THEN** `StationConfigService` rejects the mutation with `ok = false` and leaves on-disk configuration files untouched
 
-### Requirement: Daemon-free inproc Host Instrument Runtime SDK
-`Muon::InstrumentSdk` (`libmuon_instrument_sdk.so`) SHALL expose C++17 `muon::sdk::InstrumentRuntime` and C11 ABI `muon/sdk/instrument_sdk.h` over a zero-port `inproc://` `BackboneContext` hosting `OnlinePipeApp`, optional `HvController`, `StationConfigService`, external `WireFx3` frame injection (`muon_sdk_push_wire_fx3`), and active-run/HV window-close safety guards (`FR-009`, `ADR-022`, `WS-004`).
+### Requirement: Daemon-free inproc Host Instrument Runtime SDK and Qt-ready IClientSession seam
+`Muon::InstrumentSdk` (`libmuon_instrument_sdk.so`) SHALL expose Qt `moc`-clean C++17 `InstrumentRuntime`, transport-agnostic `IClientSession` (`inproc://` and `ipc://`/`tcp://` Backbone), and C11 ABI `instrument_sdk.h` providing `WireFx3` frame injection, binary Protobuf push subscriptions with edge-triggered GUI-thread wakeup/drain hooks, and active-run/HV close safety guards (`FR-009`, `ADR-022`, `WS-004`).
 
 #### Scenario: Window-close safety guard blocks close while run active or HV energized
 - **WHEN** `CanCloseSafely` (`muon_sdk_can_close_safely`) is queried during an active acquisition run or while any HV channel exceeds `50.0 V`
 - **THEN** the SDK reports `false` (`0`) until the run stops and HV ramps below `50.0 V`
+
+#### Scenario: Edge-triggered wakeup marshals binary Protobuf push callbacks onto the GUI thread
+- **WHEN** a native C++ or C client registers a wakeup notifier and subscribes to `"pipeline/"` on `IClientSession` or `muon_sdk_subscribe_push`
+- **THEN** background StateBus arrivals trigger an edge wakeup without invoking widget callbacks on the I/O thread, and `DrainPendingCallbacks` (`muon_sdk_drain_callbacks`) delivers `RawTopicSample` binary Protobuf payloads (`muon.v1.PipelineMetricsSnapshot`) strictly on the calling GUI thread

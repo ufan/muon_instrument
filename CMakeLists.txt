@@ -681,6 +681,7 @@ if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND TARGET Muon::Core)
 
   # 6b. Muon::InstrumentSdk — C++17 + C99/C11 ABI Host Instrument Runtime SDK (libmuon_instrument_sdk.so)
   add_library(muon_instrument_sdk SHARED
+    sdk/src/client_session.cc
     sdk/src/instrument_runtime.cc
   )
   add_library(Muon::InstrumentSdk ALIAS muon_instrument_sdk)
@@ -709,6 +710,7 @@ if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND TARGET Muon::Core)
       Muon::ContractsTelemetry
       Muon::ContractsDaq
       Muon::ContractsHv
+      Muon::ContractsRegime
       Muon::ContractsCommon
       Muon::WireFx3
       $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>
@@ -1015,6 +1017,21 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     target_link_libraries(instrument_sdk_c_abi_test PRIVATE muon_instrument_sdk)
     add_test(NAME instrument.sdk_c_abi_test COMMAND instrument_sdk_c_abi_test)
     set_tests_properties(instrument.sdk_c_abi_test PROPERTIES LABELS "instrument:FR-009;WS-004")
+
+    add_executable(sdk_qt_compat_test
+      sdk/tests/sdk_qt_compat_test.cc
+    )
+    target_link_libraries(sdk_qt_compat_test PRIVATE
+      muon_instrument_sdk
+      Muon::Backbone
+      Muon::ContractsTelemetry
+      Muon::ContractsDaq
+      Muon::ContractsCommon
+      Threads::Threads
+    )
+    muon_apply_compile_options(sdk_qt_compat_test PEDANTIC)
+    add_test(NAME instrument.sdk_qt_compat_test COMMAND sdk_qt_compat_test)
+    set_tests_properties(instrument.sdk_qt_compat_test PROPERTIES LABELS "instrument:FR-009;WS-004")
   endif()
 
   if(TARGET muon_workbench_replay_lib)

@@ -1,6 +1,8 @@
 #include "muon/sdk/instrument_runtime.hh"
 #include "muon/sdk/instrument_sdk.h"
 
+#include "sdk_internal.hh"
+
 #include <unistd.h>
 
 #include <algorithm>
@@ -371,81 +373,13 @@ Json ProtoToJsonObj(const TProto& msg) {
   return Json::object();
 }
 
-struct ResolvedRpcProtoBinding {
-  const google::protobuf::ServiceDescriptor* svc{nullptr};
-  const google::protobuf::MethodDescriptor* method{nullptr};
-  std::string wire_service{};
-  bool targets_pipe_ep{false};
-};
-
-bool ResolveGeneratedProtoRpc(std::string_view service_in,
-                              std::string_view method_in,
-                              ResolvedRpcProtoBinding& out) {
-  std::string low;
-  low.reserve(service_in.size());
-  for (char c : service_in) {
-    low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  }
-
-  std::string proto_svc_full;
-  if (low == "station" || low == "coordinator" || low == "instrument" ||
-      low == "stationservice" || low == "muon.v1.stationservice") {
-    proto_svc_full = "muon.v1.StationService";
-    out.wire_service = "station";
-  } else if (low == "daq" || low == "daqservice" || low == "muon.v1.daqservice") {
-    proto_svc_full = "muon.v1.DaqService";
-    out.wire_service = "daq";
-  } else if (low == "hv" || low == "hvservice" || low == "muon.v1.hvservice") {
-    proto_svc_full = "muon.v1.HvService";
-    out.wire_service = "hv";
-  } else if (low == "config" || low == "configservice" || low == "muon.v1.configservice") {
-    proto_svc_full = "muon.v1.ConfigService";
-    out.wire_service = "config";
-  } else if (low == "pipeline" || low == "dqm" || low == "pipelineservice" ||
-             low == "muon.v1.pipelineservice") {
-    proto_svc_full = "muon.v1.PipelineService";
-    out.wire_service = "pipeline";
-    out.targets_pipe_ep = true;
-  } else {
-    proto_svc_full = std::string(service_in);
-    out.wire_service = std::string(service_in);
-  }
-
-  // Force proto descriptor registration in generated_pool() by touching dummy static descriptors.
-  (void)muon::v1::StationOverview::descriptor();
-  (void)muon::v1::DaqStatus::descriptor();
-  (void)muon::v1::HvStatus::descriptor();
-  (void)muon::v1::PipelineMetricsSnapshot::descriptor();
-  (void)muon::v1::StationConfigSnapshot::descriptor();
-
-  const auto* pool = google::protobuf::DescriptorPool::generated_pool();
-  out.svc = pool->FindServiceByName(proto_svc_full);
-  if (out.svc == nullptr) {
-    return false;
-  }
-  for (int i = 0; i < out.svc->method_count(); ++i) {
-    const auto* md = out.svc->method(i);
-    std::string mlow;
-    for (char c : md->name()) {
-      mlow.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-    }
-    std::string in_mlow;
-    for (char c : method_in) {
-      in_mlow.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-    }
-    if (mlow == in_mlow) {
-      out.method = md;
-      return true;
-    }
-  }
-  return false;
-}
-
 }  // namespace
 
 struct InstrumentRuntime::Impl {
   InstrumentRuntimeConfig cfg;
   std::uint64_t instance_seq{NextInstanceSeq()};
+  std::shared_ptr<detail::RuntimeSessionBridge> session_bridge{
+      std::make_shared<detail::RuntimeSessionBridge>()};
 
   std::string rpc_ep;
   std::string state_ep;
@@ -1136,6 +1070,15 @@ bool InstrumentRuntime::Start(std::string& error_out) {
     }
 
     impl_->running.store(true, std::memory_order_release);
+    if (impl_->session_bridge) {
+      std::lock_guard<std::mutex> blk(impl_->session_bridge->mu);
+      impl_->session_bridge->runtime = this;
+      impl_->session_bridge->bb_ctx = impl_->bb_ctx.get();
+      impl_->session_bridge->rpc_ep = impl_->rpc_ep;
+      impl_->session_bridge->pipe_rpc_ep = impl_->pipe_rpc_ep;
+      impl_->session_bridge->state_ep = impl_->state_ep;
+      impl_->session_bridge->pipe_state_ep = impl_->pipe_state_ep;
+    }
     if (impl_->hv_server) {
       (void)impl_->hv_server->TickOnce(0.05);
     }
@@ -1153,6 +1096,30 @@ void InstrumentRuntime::Stop() noexcept {
   impl_->run_active.store(false, std::memory_order_release);
   impl_->stopping.store(true, std::memory_order_release);
   impl_->running.store(false, std::memory_order_release);
+
+  // Detach and stop any attached InprocClientSessions BEFORE shutting down BackboneContext
+  // so zmq_ctx_term() never blocks on an open subscriber/client socket.
+  if (impl_->session_bridge) {
+    std::vector<std::shared_ptr<detail::IAttachedInprocSession>> active_sessions;
+    {
+      std::lock_guard<std::mutex> blk(impl_->session_bridge->mu);
+      impl_->session_bridge->runtime = nullptr;
+      impl_->session_bridge->bb_ctx = nullptr;
+      auto& vec = impl_->session_bridge->sessions;
+      vec.erase(std::remove_if(vec.begin(), vec.end(),
+                               [&](const std::weak_ptr<detail::IAttachedInprocSession>& wp) {
+                                 if (auto sp = wp.lock()) {
+                                   active_sessions.push_back(std::move(sp));
+                                   return false;
+                                 }
+                                 return true;
+                               }),
+                vec.end());
+    }
+    for (auto& s : active_sessions) {
+      s->OnRuntimeStopping();
+    }
+  }
 
   if (impl_->worker_thread.joinable()) {
     impl_->worker_thread.join();
@@ -1446,8 +1413,8 @@ bool InstrumentRuntime::CallRpcJson(std::string_view service,
     return false;
   }
 
-  ResolvedRpcProtoBinding binding{};
-  if (!ResolveGeneratedProtoRpc(service, method, binding) || binding.method == nullptr) {
+  detail::ResolvedRpcProtoBinding binding{};
+  if (!detail::ResolveGeneratedProtoRpc(service, method, binding) || binding.method == nullptr) {
     impl_->RecordError(
         "Unknown RPC service/method: " + std::string(service) + "/" + std::string(method),
         error_out);
@@ -1482,7 +1449,8 @@ bool InstrumentRuntime::CallRpcJson(std::string_view service,
     return false;
   }
 
-  const std::string& target_ep = binding.targets_pipe_ep ? impl_->pipe_rpc_ep : impl_->rpc_ep;
+  const std::string& target_ep =
+      (binding.group_key == "pipeline") ? impl_->pipe_rpc_ep : impl_->rpc_ep;
   muon::bb::RpcClient cli(*impl_->bb_ctx, target_ep);
   muon::bb::RpcCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(3000);
@@ -1520,6 +1488,21 @@ bool InstrumentRuntime::CallRpcJson(std::string_view service,
   return true;
 }
 
+std::unique_ptr<IClientSession> InstrumentRuntime::CreateClientSession() {
+  if (impl_->session_bridge) {
+    std::lock_guard<std::mutex> blk(impl_->session_bridge->mu);
+    if (is_running()) {
+      impl_->session_bridge->runtime = this;
+      impl_->session_bridge->bb_ctx = impl_->bb_ctx.get();
+      impl_->session_bridge->rpc_ep = impl_->rpc_ep;
+      impl_->session_bridge->pipe_rpc_ep = impl_->pipe_rpc_ep;
+      impl_->session_bridge->state_ep = impl_->state_ep;
+      impl_->session_bridge->pipe_state_ep = impl_->pipe_state_ep;
+    }
+  }
+  return detail::MakeInprocClientSession(impl_->session_bridge);
+}
+
 muon::bb::BackboneContext* InstrumentRuntime::backbone_context() noexcept {
   return impl_->bb_ctx.get();
 }
@@ -1546,6 +1529,8 @@ const std::string& InstrumentRuntime::slab_endpoint() const noexcept { return im
 
 struct muon_sdk_runtime {
   muon::sdk::InstrumentRuntime cpp;
+  mutable std::mutex c_session_mu;
+  std::unique_ptr<muon::sdk::IClientSession> c_session;
   mutable std::mutex c_err_mu;
   mutable std::string c_last_err;
 
@@ -1554,6 +1539,22 @@ struct muon_sdk_runtime {
   void SetErr(std::string e) const {
     std::lock_guard<std::mutex> lk(c_err_mu);
     c_last_err = std::move(e);
+  }
+
+  muon::sdk::IClientSession* EnsureSession(std::string* err_out = nullptr) {
+    std::lock_guard<std::mutex> lk(c_session_mu);
+    if (!c_session) {
+      c_session = cpp.CreateClientSession();
+    }
+    if (c_session && cpp.is_running()) {
+      std::string serr;
+      if (!c_session->Start(serr)) {
+        if (err_out != nullptr) *err_out = serr;
+        SetErr(std::move(serr));
+        return nullptr;
+      }
+    }
+    return c_session.get();
   }
 };
 
@@ -1621,11 +1622,27 @@ int muon_sdk_start(muon_sdk_runtime_t* rt) {
     rt->SetErr(std::move(err));
     return -1;
   }
+  {
+    std::lock_guard<std::mutex> lk(rt->c_session_mu);
+    if (rt->c_session) {
+      if (!rt->c_session->Start(err)) {
+        rt->cpp.Stop();
+        rt->SetErr(std::move(err));
+        return -1;
+      }
+    }
+  }
   return 0;
 }
 
 int muon_sdk_stop(muon_sdk_runtime_t* rt) {
   if (rt == nullptr) return -1;
+  {
+    std::lock_guard<std::mutex> lk(rt->c_session_mu);
+    if (rt->c_session) {
+      rt->c_session->Stop();
+    }
+  }
   rt->cpp.Stop();
   return 0;
 }
@@ -1694,6 +1711,123 @@ int muon_sdk_can_close_safely(const muon_sdk_runtime_t* rt) {
   if (rt == nullptr) return 1;
   return rt->cpp.CanCloseSafely(nullptr) ? 1 : 0;
 }
+
+int muon_sdk_set_wakeup_hook(muon_sdk_runtime_t* rt,
+                             muon_sdk_wakeup_fn wakeup_fn,
+                             void* user_data) {
+  if (rt == nullptr) return -1;
+  try {
+    muon::sdk::IClientSession* sess = rt->EnsureSession();
+    if (sess == nullptr) return -1;
+    if (wakeup_fn == nullptr) {
+      sess->SetWakeupNotifier({});
+    } else {
+      sess->SetWakeupNotifier([wakeup_fn, user_data]() { wakeup_fn(user_data); });
+    }
+    return 0;
+  } catch (const std::exception& ex) {
+    rt->SetErr(ex.what());
+    return -1;
+  }
+}
+
+uint64_t muon_sdk_subscribe_push(muon_sdk_runtime_t* rt,
+                                 const char* topic_prefix,
+                                 muon_sdk_push_callback_fn callback_fn,
+                                 void* user_data) {
+  if (rt == nullptr || callback_fn == nullptr) return 0ULL;
+  try {
+    muon::sdk::IClientSession* sess = rt->EnsureSession();
+    if (sess == nullptr) return 0ULL;
+    const std::string_view prefix =
+        (topic_prefix != nullptr) ? std::string_view(topic_prefix) : std::string_view{};
+    return sess->Subscribe(
+        prefix,
+        [callback_fn, user_data](const muon::sdk::RawTopicSample& sample) {
+          callback_fn(sample.topic.c_str(), sample.proto_type.c_str(),
+                      sample.proto_bytes.empty() ? nullptr : sample.proto_bytes.data(),
+                      sample.proto_bytes.size(), sample.received_utc_ms, user_data);
+        },
+        /*deliver_on_drain=*/true);
+  } catch (const std::exception& ex) {
+    rt->SetErr(ex.what());
+    return 0ULL;
+  }
+}
+
+int muon_sdk_unsubscribe_push(muon_sdk_runtime_t* rt, uint64_t sub_id) {
+  if (rt == nullptr || sub_id == 0ULL) return -1;
+  try {
+    muon::sdk::IClientSession* sess = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(rt->c_session_mu);
+      sess = rt->c_session.get();
+    }
+    if (sess != nullptr) {
+      sess->Unsubscribe(sub_id);
+    }
+    return 0;
+  } catch (const std::exception& ex) {
+    rt->SetErr(ex.what());
+    return -1;
+  }
+}
+
+size_t muon_sdk_drain_callbacks(muon_sdk_runtime_t* rt, size_t max_items) {
+  if (rt == nullptr) return 0U;
+  try {
+    muon::sdk::IClientSession* sess = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(rt->c_session_mu);
+      sess = rt->c_session.get();
+    }
+    if (sess == nullptr) return 0U;
+    return sess->DrainPendingCallbacks(max_items);
+  } catch (...) {
+    return 0U;
+  }
+}
+
+int muon_sdk_call_rpc_proto(muon_sdk_runtime_t* rt,
+                            const char* service,
+                            const char* method,
+                            const uint8_t* request_bytes,
+                            size_t request_size,
+                            uint8_t** response_bytes_out,
+                            size_t* response_size_out) {
+  if (rt == nullptr || service == nullptr || method == nullptr || response_bytes_out == nullptr ||
+      response_size_out == nullptr) {
+    return -1;
+  }
+  *response_bytes_out = nullptr;
+  *response_size_out = 0U;
+  try {
+    muon::sdk::IClientSession* sess = rt->EnsureSession();
+    if (sess == nullptr) return -1;
+    std::vector<std::uint8_t> resp;
+    std::string err;
+    if (!sess->CallRpcProto(service, method, request_bytes, request_size, resp, &err)) {
+      rt->SetErr(std::move(err));
+      return -1;
+    }
+    if (!resp.empty()) {
+      auto* buf = static_cast<uint8_t*>(std::malloc(resp.size()));
+      if (buf == nullptr) {
+        rt->SetErr("malloc failed");
+        return -1;
+      }
+      std::memcpy(buf, resp.data(), resp.size());
+      *response_bytes_out = buf;
+      *response_size_out = resp.size();
+    }
+    return 0;
+  } catch (const std::exception& ex) {
+    rt->SetErr(ex.what());
+    return -1;
+  }
+}
+
+void muon_sdk_free_bytes(uint8_t* bytes) { std::free(bytes); }
 
 char* muon_sdk_get_status_json(const muon_sdk_runtime_t* rt) {
   if (rt == nullptr) return nullptr;

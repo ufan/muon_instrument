@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "muon/sdk/instrument_sdk.h"
 
 #if defined(ZMQ_VERSION) || defined(ASIO_VERSION) || defined(LIBUSB_API_VERSION) || \
@@ -8,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define CHECK_C(cond)                                                     \
   do {                                                                    \
@@ -16,6 +18,30 @@
       return 1;                                                           \
     }                                                                     \
   } while (0)
+
+typedef struct c_push_state {
+  volatile int wakeups;
+  volatile int daq_samples;
+} c_push_state_t;
+
+static void on_c_wakeup(void* user_data) {
+  c_push_state_t* st = (c_push_state_t*)user_data;
+  st->wakeups += 1;
+}
+
+static void on_c_push(const char* topic,
+                      const char* proto_type,
+                      const uint8_t* proto_bytes,
+                      size_t proto_size,
+                      uint64_t received_utc_ms,
+                      void* user_data) {
+  c_push_state_t* st = (c_push_state_t*)user_data;
+  if (topic != NULL && strcmp(topic, "daq/status") == 0 && proto_type != NULL &&
+      strcmp(proto_type, "muon.v1.DaqStatus") == 0 && proto_bytes != NULL && proto_size > 0U &&
+      received_utc_ms > 0ULL) {
+    st->daq_samples += 1;
+  }
+}
 
 int main(void) {
   muon_sdk_config_t cfg;
@@ -26,8 +52,21 @@ int main(void) {
 
   muon_sdk_runtime_t* rt = muon_sdk_create(&cfg);
   CHECK_C(rt != NULL);
+  c_push_state_t push_st = {0, 0};
+  CHECK_C(muon_sdk_set_wakeup_hook(rt, on_c_wakeup, &push_st) == 0);
+  uint64_t sub_id = muon_sdk_subscribe_push(rt, "daq/", on_c_push, &push_st);
+  CHECK_C(sub_id > 0ULL);
   CHECK_C(muon_sdk_start(rt) == 0);
   CHECK_C(muon_sdk_can_close_safely(rt) == 1);
+
+  for (int attempt = 0; attempt < 30 && push_st.daq_samples == 0; ++attempt) {
+    struct timespec ts = {0, 15 * 1000 * 1000};
+    nanosleep(&ts, NULL);
+    (void)muon_sdk_drain_callbacks(rt, 32U);
+  }
+  CHECK_C(push_st.wakeups >= 1);
+  CHECK_C(push_st.daq_samples >= 1);
+  CHECK_C(muon_sdk_unsubscribe_push(rt, sub_id) == 0);
 
   CHECK_C(muon_sdk_run_pedestal(rt, 50U) == 0);
   CHECK_C(muon_sdk_start_run(rt, "oem-run-1", "cosmic") == 0);

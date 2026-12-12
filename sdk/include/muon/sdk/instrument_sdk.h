@@ -11,9 +11,26 @@ extern "C" {
 /**
  * Opaque handle to an in-process, daemon-free Muon Host Instrument Runtime (`inproc://`, zero TCP/IPC ports).
  * Suitable for `muon-desktop` Case 2 (direct-host loose testbench), OEM hardware-integration partners,
- * and internal bench tools (`ADR-022`).
+ * native C/C++/Qt6 presenters, and internal bench tools (`ADR-022`).
  */
 typedef struct muon_sdk_runtime muon_sdk_runtime_t;
+
+/**
+ * Edge-triggered event-loop wakeup callback fired from a background I/O thread whenever newly
+ * queued binary Protobuf push samples become available for `muon_sdk_drain_callbacks()`.
+ */
+typedef void (*muon_sdk_wakeup_fn)(void* user_data);
+
+/**
+ * Binary Protobuf push-subscription callback invoked synchronously on the caller/GUI thread
+ * during `muon_sdk_drain_callbacks()`.
+ */
+typedef void (*muon_sdk_push_callback_fn)(const char* topic,
+                                          const char* proto_type,
+                                          const uint8_t* proto_bytes,
+                                          size_t proto_size,
+                                          uint64_t received_utc_ms,
+                                          void* user_data);
 
 /**
  * C99/C11 configuration structure for `muon_sdk_create`.
@@ -78,6 +95,53 @@ int muon_sdk_push_wire_fx3(muon_sdk_runtime_t* rt,
  * or energized HV (`|V| > 50 V`) requires safe standby / ramp-down first.
  */
 int muon_sdk_can_close_safely(const muon_sdk_runtime_t* rt);
+
+/**
+ * Registers (or clears when `wakeup_fn == NULL`) an edge-triggered GUI/main-loop wakeup hook on `rt`.
+ * Returns 0 on success, -1 on error.
+ */
+int muon_sdk_set_wakeup_hook(muon_sdk_runtime_t* rt,
+                             muon_sdk_wakeup_fn wakeup_fn,
+                             void* user_data);
+
+/**
+ * Subscribes to binary Protobuf push updates matching `topic_prefix` (NULL or "" subscribes to all topics).
+ * Pending samples are delivered on the caller's thread during `muon_sdk_drain_callbacks()`.
+ * Returns a non-zero subscription ID (`> 0`) on success, or `0` on failure.
+ */
+uint64_t muon_sdk_subscribe_push(muon_sdk_runtime_t* rt,
+                                 const char* topic_prefix,
+                                 muon_sdk_push_callback_fn callback_fn,
+                                 void* user_data);
+
+/**
+ * Unsubscribes a push subscription created by `muon_sdk_subscribe_push()`.
+ * Guarantees no further queued callbacks for `sub_id` will execute after returning.
+ * Returns 0 on success, -1 on error.
+ */
+int muon_sdk_unsubscribe_push(muon_sdk_runtime_t* rt, uint64_t sub_id);
+
+/**
+ * Drains up to `max_items` (`0` uses default `256`) queued push callbacks on the calling thread.
+ * Returns the number of callbacks invoked.
+ */
+size_t muon_sdk_drain_callbacks(muon_sdk_runtime_t* rt, size_t max_items);
+
+/**
+ * Invokes any hosted Backbone RPC service using binary Protobuf request/response payloads
+ * (zero JSON transcoding). On success (returns 0), `*response_bytes_out` holds a heap-allocated
+ * buffer of `*response_size_out` bytes to be freed via `muon_sdk_free_bytes()`.
+ */
+int muon_sdk_call_rpc_proto(muon_sdk_runtime_t* rt,
+                            const char* service,
+                            const char* method,
+                            const uint8_t* request_bytes,
+                            size_t request_size,
+                            uint8_t** response_bytes_out,
+                            size_t* response_size_out);
+
+/** Releases a heap byte buffer returned by `muon_sdk_call_rpc_proto`. */
+void muon_sdk_free_bytes(uint8_t* bytes);
 
 /**
  * Returns a newly allocated NUL-terminated JSON snapshot of runtime, DAQ, HV, safety-lock, and

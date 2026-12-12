@@ -7,6 +7,8 @@
 #include <string_view>
 #include <vector>
 
+#include "muon/sdk/client_session.hh"
+
 namespace muon::bb {
 class BackboneContext;
 }  // namespace muon::bb
@@ -45,17 +47,10 @@ struct InstrumentRuntimeConfig {
   std::uint32_t telemetry_period_ms{100U};
 };
 
-struct SafetyCloseCheck {
-  bool can_close_safely{true};
-  bool run_active{false};
-  bool hv_energized{false};
-  double max_hv_abs_v{0.0};
-  std::string reason{};
-};
-
-/// Daemon-free, single-process `inproc://` Host Instrument Runtime SDK (`ADR-022` §2, §6).
+/// Daemon-free, single-process `inproc://` Host Instrument Runtime SDK (`ADR-022` §2, §6, §8.1).
 /// Powers `muon-desktop` Case 2 (direct-host loose testbench), strategic OEM hardware-integration
-/// partners (`PushWireFx3`), and internal developer bench tools with zero open TCP/UDS ports.
+/// partners (`PushWireFx3`), native Qt6/C++ presenters (`CreateClientSession`), and developer bench
+/// tools with zero open TCP/UDS ports.
 class InstrumentRuntime {
  public:
   explicit InstrumentRuntime(InstrumentRuntimeConfig config = {});
@@ -108,6 +103,11 @@ class InstrumentRuntime {
                                  std::string_view request_json,
                                  std::string& response_json_out,
                                  std::string* error_out = nullptr);
+
+  /// Creates a transport-agnostic `IClientSession` attached directly over `inproc://` to this
+  /// `InstrumentRuntime` for zero-JSON binary Protobuf push subscriptions, GUI event-loop wakeup
+  /// marshaling (`SetWakeupNotifier` + `DrainPendingCallbacks`), and `CallRpcProto`/`CallRpcJson`.
+  [[nodiscard]] std::unique_ptr<IClientSession> CreateClientSession();
 
   /// Direct `inproc://` Backbone handles for zero-overhead native C++ subscribers.
   [[nodiscard]] muon::bb::BackboneContext* backbone_context() noexcept;
