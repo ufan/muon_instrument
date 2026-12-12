@@ -77,6 +77,12 @@ int main(int argc, char** argv) {
   app.add_option("--telem-sqlite", cfg.telem_sqlite_path,
                  "Optional embedded TelemTap SQLite WAL spool path")
       ->envname("MUON_TELEM_TAP_SQLITE_SPOOL");
+  app.add_option("--config-dir", cfg.config_dir,
+                 "Optional station configuration directory served by muon.v1.ConfigService")
+      ->envname("MUON_CONFIG_DIR");
+  app.add_option("--config-rpc", cfg.config_rpc_endpoint,
+                 "Optional Backbone RPC bind URI (or 'shared'/'none') for muon.v1.ConfigService")
+      ->envname("MUON_CONFIG_RPC");
   app.add_option("--db-dir", cfg.db_dir, "Root directory for regime.db + conditions.db")
       ->envname("MUON_DB_DIR");
   app.add_option("--work-dir", cfg.work_dir, "Calibration cycle working directory")

@@ -78,6 +78,8 @@ std::vector<std::string> CanonicalAliasesForProtoService(std::string_view short_
   if (short_name == "TelemetryHistoryService") {
     return {"telemetry_history", "telem_tap", "history"};
   }
+  if (short_name == "ConfigService") return {"config"};
+  if (short_name == "WorkbenchReplayService") return {"workbench_replay"};
   return {};
 }
 
@@ -134,6 +136,13 @@ std::string CanonicalServiceGroupKey(std::string_view svc) {
   if (low == "history" || low == "telem_tap" || low == "telemetry_history" ||
       low == "telemetryhistoryservice" || low == "muon.v1.telemetryhistoryservice") {
     return "history";
+  }
+  if (low == "config" || low == "configservice" || low == "muon.v1.configservice") {
+    return "config";
+  }
+  if (low == "workbench_replay" || low == "workbenchreplayservice" ||
+      low == "muon.v1.workbenchreplayservice") {
+    return "workbench_replay";
   }
   return std::string(svc);
 }
@@ -547,6 +556,7 @@ bool ResolveMuonctlEndpoints(const MuonctlEndpointOverrides& ov,
   };
 
   bind_default_if_unset("station", resolved.station_rpc);
+  bind_default_if_unset("config", resolved.station_rpc);
   bind_default_if_unset("scenario_replay", resolved.station_rpc);
   bind_default_if_unset("daq", resolved.daq_rpc);
   bind_default_if_unset("pipeline", resolved.pipe_rpc);
@@ -638,6 +648,7 @@ struct DynamicRpcCatalog::Impl {
         {"domains/vibration/", "muon.v1.VibrationStatus"},
         {"domains/pose/", "muon.v1.PoseStatus"},
         {"telemetry/metrics", "muon.v1.MetricBatch"},
+        {"workbench_replay/session", "muon.v1.ReplaySessionSnapshot"},
     };
   }
 };

@@ -20,14 +20,17 @@ struct MuonctlTuiOptions {
   std::string initial_modal{};
 };
 
-/// Returns true when pure 7-bit ASCII 16-color mode must be active:
+/// Returns true when pure 7-bit Serial-ASCII Fallback mode (`--ascii`) must be active:
 /// - force_ascii == true
-/// - TERM in {"", "linux", "vt100", "vt102", "vt220", "dumb"} (unless force_unicode)
-/// - LC_ALL / LC_CTYPE / LANG empty or non-UTF-8 (unless force_unicode)
+/// - stdout TTY is a serial UART (/dev/ttyS*, /dev/ttyAMA*, /dev/ttyFIQ*, /dev/ttyUSB*, /dev/ttyACM*)
+/// - TERM in {"vt100", "vt102", "vt220", "dumb"} (unless force_unicode / --rich)
+/// - LC_ALL / LC_CTYPE / LANG is non-UTF-8 ("C", "POSIX", or empty) (unless force_unicode / --rich)
+/// Note: UTF-8 `TERM=linux`, `xterm-256color`, `tmux`, and `screen` default to Rich Terminal Mode!
 [[nodiscard]] bool ShouldUseAsciiTui(bool force_ascii,
                                      bool force_unicode = false,
                                      const char* term_env = nullptr,
-                                     const char* locale_env = nullptr);
+                                     const char* locale_env = nullptr,
+                                     const char* tty_path_override = nullptr);
 
 /// Maps a single FTXUI Pixel grapheme (UTF-8 box drawing, block, Braille, Greek, etc.)
 /// to a single 7-bit printable ASCII character (0x20..0x7E).

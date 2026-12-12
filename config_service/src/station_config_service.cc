@@ -1,0 +1,1598 @@
+#include "muon/config_service/station_config_service.hh"
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <map>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#pragma GCC diagnostic ignored "-Wshadow"
+#endif
+#include <nlohmann/json.hpp>
+#include <toml.hpp>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+#if defined(MUON_CONFIG_SERVICE_HAS_CORE) && MUON_CONFIG_SERVICE_HAS_CORE
+#include "muon/calibration/calibration_stages.hh"
+#include "muon/conditions/channel_map.hh"
+#include "muon/conditions/detector_geometry.hh"
+#include "muon/edm/column_schema.hh"
+#include "muon/edm/readout_edm.hh"
+#include "muon/monitoring/monitoring_stages.hh"
+#include "muon/pipeline/pipeline_compiler.hh"
+#include "muon/preprocess/preprocess_stages.hh"
+#include "muon/recon/recon_stages.hh"
+#endif
+
+namespace muon::config_service {
+
+namespace {
+
+namespace fs = std::filesystem;
+using Json = nlohmann::json;
+
+std::int64_t NowUtcMs() noexcept {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+std::string ReadTextFileIfExists(const fs::path& p) {
+  std::error_code ec;
+  if (p.empty() || !fs::is_regular_file(p, ec)) {
+    return {};
+  }
+  std::ifstream ifs(p, std::ios::in | std::ios::binary);
+  if (!ifs) {
+    return {};
+  }
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  return oss.str();
+}
+
+bool AtomicWriteFile(const fs::path& dst, std::string_view content, std::string& error_out) {
+  std::error_code ec;
+  const fs::path parent = dst.parent_path();
+  if (!parent.empty()) {
+    fs::create_directories(parent, ec);
+    if (ec) {
+      error_out = "failed to create parent directory '" + parent.string() + "': " + ec.message();
+      return false;
+    }
+  }
+
+  static std::uint64_t s_tmp_seq = 0;
+  const fs::path tmp =
+      parent / (dst.filename().string() + ".tmp." + std::to_string(::getpid()) + "." +
+                std::to_string(++s_tmp_seq));
+  {
+    std::ofstream ofs(tmp, std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+      error_out = "failed to open temp file for atomic write: " + tmp.string();
+      return false;
+    }
+    if (!content.empty()) {
+      ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    }
+    ofs.flush();
+    if (!ofs) {
+      error_out = "failed to flush temp file: " + tmp.string();
+      std::error_code rm_ec;
+      fs::remove(tmp, rm_ec);
+      return false;
+    }
+  }
+  fs::rename(tmp, dst, ec);
+  if (ec) {
+    error_out =
+        "failed to atomically rename '" + tmp.string() + "' -> '" + dst.string() + "': " + ec.message();
+    std::error_code rm_ec;
+    fs::remove(tmp, rm_ec);
+    return false;
+  }
+  return true;
+}
+
+void AddDiag(muon::v1::ValidateStationConfigResponse& resp,
+             std::string_view severity,
+             std::string_view scope,
+             std::string_view field_path,
+             std::string_view message) {
+  auto* d = resp.add_diagnostics();
+  d->set_severity(std::string(severity));
+  d->set_scope(std::string(scope));
+  d->set_field_path(std::string(field_path));
+  d->set_message(std::string(message));
+}
+
+bool HasValidBackboneEndpointScheme(std::string_view uri) {
+  if (uri == "none" || uri == "shared") {
+    return true;
+  }
+  constexpr std::string_view kSchemes[] = {"ipc://", "tcp://", "inproc://"};
+  for (const auto sc : kSchemes) {
+    if (uri.size() > sc.size() && uri.substr(0, sc.size()) == sc) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool HasValidModbusBusScheme(std::string_view uri) {
+  constexpr std::string_view kSchemes[] = {"rtu://", "rtu-tcp://", "tcp://", "sim://", "replay://"};
+  for (const auto sc : kSchemes) {
+    if (uri.size() > sc.size() && uri.substr(0, sc.size()) == sc) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsValidDomainPresence(std::string_view p) {
+  return p == "required" || p == "optional" || p == "disabled" || p == "off" || p == "none";
+}
+
+bool IsKnownBuiltinProfile(std::string_view kind, std::string_view profile_id) {
+  if (profile_id.empty()) {
+    return true;
+  }
+  if (kind == "pipeline") {
+    return profile_id == "T1_standard_muon" || profile_id == "T2_fast_online" ||
+           profile_id == "T3_calibration" || profile_id == "T4_mux_muon" ||
+           profile_id == "T5_aux_fused" || profile_id == "T6_alignment" ||
+           profile_id == "T7_two_tier_mva" || profile_id == "T8_mixed_detector" ||
+           profile_id == "T9_full_dual_wp" || profile_id == "T10_qc_benchmark";
+  }
+  if (kind == "mva") {
+    return profile_id == "balanced" || profile_id == "tight" || profile_id == "high_eff" ||
+           profile_id == "analytic_baseline" || profile_id == "dual_working_points";
+  }
+  if (kind == "qc") {
+    return profile_id == "open_sky_bench" || profile_id == "underground_science_6p" ||
+           profile_id == "telescope_6plane_default" || profile_id == "lab_3sigma_default";
+  }
+  return false;
+}
+
+Json TomlNodeToJson(const toml::node& node);
+
+Json TomlTableToJson(const toml::table& tbl) {
+  Json obj = Json::object();
+  for (const auto& [k, v] : tbl) {
+    obj[std::string(k.str())] = TomlNodeToJson(v);
+  }
+  return obj;
+}
+
+Json TomlArrayToJson(const toml::array& arr) {
+  Json out = Json::array();
+  for (const auto& elem : arr) {
+    out.push_back(TomlNodeToJson(elem));
+  }
+  return out;
+}
+
+Json TomlNodeToJson(const toml::node& node) {
+  if (const auto* tbl = node.as_table()) return TomlTableToJson(*tbl);
+  if (const auto* arr = node.as_array()) return TomlArrayToJson(*arr);
+  if (const auto* s = node.as_string()) return Json(s->get());
+  if (const auto* i = node.as_integer()) return Json(static_cast<std::int64_t>(i->get()));
+  if (const auto* f = node.as_floating_point()) return Json(f->get());
+  if (const auto* b = node.as_boolean()) return Json(b->get());
+  return Json(nullptr);
+}
+
+std::string FormatTomlNumber(double v) {
+  std::ostringstream oss;
+  oss << std::setprecision(10) << v;
+  std::string s = oss.str();
+  if (s.find('.') == std::string::npos && s.find('e') == std::string::npos &&
+      s.find('E') == std::string::npos) {
+    s += ".0";
+  }
+  return s;
+}
+
+bool ApplySiteParamsToTopologyToml(const std::string& base_toml,
+                                   const google::protobuf::Map<std::string, std::string>& site_params,
+                                   std::string& merged_out,
+                                   std::string& err_out) {
+  if (site_params.empty()) {
+    merged_out = base_toml;
+    return true;
+  }
+  try {
+    toml::table root = base_toml.empty() ? toml::table{} : toml::parse(base_toml);
+    if (base_toml.empty()) {
+      root.insert_or_assign("schema_version", 1);
+      root.insert_or_assign("machine_id", "muon-station-01");
+    }
+    toml::table site_tbl;
+    if (const auto* existing_site = root["site"].as_table()) {
+      site_tbl = *existing_site;
+    }
+
+    static const std::set<std::string> kFloatSiteKeys = {
+        "origin_lat_deg", "origin_lon_deg", "origin_height_m", "ring_pitch_m",
+        "lever_arm_x_m",  "lever_arm_y_m",  "lever_arm_z_m",   "static_x_m",
+        "static_y_m",     "static_z_m",     "static_yaw_deg",
+    };
+    static const std::set<std::string> kIntSiteKeys = {"geometry_epoch_id"};
+
+    for (const auto& [k, v] : site_params) {
+      if (k == "machine_id") {
+        root.insert_or_assign("machine_id", v);
+        continue;
+      }
+      if (k == "site_origin_id") {
+        root.insert_or_assign("site_origin_id", v);
+        site_tbl.insert_or_assign("site_origin_id", v);
+        continue;
+      }
+      if (kFloatSiteKeys.count(k) > 0U) {
+        std::size_t pos = 0;
+        const double dv = std::stod(v, &pos);
+        if (pos != v.size() || !std::isfinite(dv)) {
+          err_out = "site_params['" + k + "'] is not a finite number: " + v;
+          return false;
+        }
+        (void)FormatTomlNumber(dv);
+        site_tbl.insert_or_assign(k, dv);
+      } else if (kIntSiteKeys.count(k) > 0U) {
+        std::size_t pos = 0;
+        const long long iv = std::stoll(v, &pos);
+        if (pos != v.size() || iv < 0) {
+          err_out = "site_params['" + k + "'] must be a non-negative integer: " + v;
+          return false;
+        }
+        site_tbl.insert_or_assign(k, static_cast<std::int64_t>(iv));
+      } else {
+        site_tbl.insert_or_assign(k, v);
+      }
+    }
+    root.insert_or_assign("site", std::move(site_tbl));
+    std::ostringstream oss;
+    oss << root << "\n";
+    merged_out = oss.str();
+    return true;
+  } catch (const std::exception& ex) {
+    err_out = std::string("failed to merge site_params into station_topology.toml: ") + ex.what();
+    return false;
+  }
+}
+
+void ExtractSiteParamsFromTopology(const std::string& topo_toml,
+                                   std::string& station_id_out,
+                                   google::protobuf::Map<std::string, std::string>& site_out) {
+  if (topo_toml.empty()) {
+    return;
+  }
+  try {
+    const toml::table root = toml::parse(topo_toml);
+    if (const auto* mid = root["machine_id"].as_string()) {
+      if (!mid->get().empty()) {
+        station_id_out = mid->get();
+      }
+    }
+    if (const auto* sid = root["site_origin_id"].as_string()) {
+      site_out["site_origin_id"] = sid->get();
+    }
+    if (const auto* st = root["site"].as_table()) {
+      for (const auto& [k, v] : *st) {
+        const std::string key(k.str());
+        if (const auto* s = v.as_string()) {
+          site_out[key] = s->get();
+        } else if (const auto* i = v.as_integer()) {
+          site_out[key] = std::to_string(i->get());
+        } else if (const auto* f = v.as_floating_point()) {
+          site_out[key] = FormatTomlNumber(f->get());
+        } else if (const auto* b = v.as_boolean()) {
+          site_out[key] = b->get() ? "true" : "false";
+        }
+      }
+    }
+  } catch (...) {
+  }
+}
+
+/// Checks whether a gateway.toml update changes ONLY safe UI metadata (`[ui]` / `[metadata]`)
+/// while leaving `[http]`, `[backbone]`, `[auth]`, and all transport/RPC bindings untouched.
+bool IsGatewayChangeSafeUiMetadataOnly(const std::string& old_gateway_toml,
+                                       const std::string& new_gateway_toml) {
+  if (old_gateway_toml == new_gateway_toml) {
+    return true;
+  }
+  try {
+    const toml::table old_tbl =
+        old_gateway_toml.empty() ? toml::table{} : toml::parse(old_gateway_toml);
+    const toml::table new_tbl =
+        new_gateway_toml.empty() ? toml::table{} : toml::parse(new_gateway_toml);
+    Json old_j = TomlTableToJson(old_tbl);
+    Json new_j = TomlTableToJson(new_tbl);
+    old_j.erase("ui");
+    new_j.erase("ui");
+    old_j.erase("metadata");
+    new_j.erase("metadata");
+    return old_j == new_j;
+  } catch (...) {
+    return false;
+  }
+}
+
+/// Checks whether a station_topology.toml update changes ONLY safe UI/display metadata (`[ui]` /
+/// `[metadata]`) while leaving `machine_id`, `[site]`, `[safety]`, `[domains]`, and `[backbone]`
+/// untouched.
+bool IsTopologyChangeSafeUiMetadataOnly(const std::string& old_topo_toml,
+                                        const std::string& new_topo_toml) {
+  if (old_topo_toml == new_topo_toml) {
+    return true;
+  }
+  try {
+    const toml::table old_tbl = old_topo_toml.empty() ? toml::table{} : toml::parse(old_topo_toml);
+    const toml::table new_tbl = new_topo_toml.empty() ? toml::table{} : toml::parse(new_topo_toml);
+    Json old_j = TomlTableToJson(old_tbl);
+    Json new_j = TomlTableToJson(new_tbl);
+    old_j.erase("ui");
+    new_j.erase("ui");
+    old_j.erase("metadata");
+    new_j.erase("metadata");
+    return old_j == new_j;
+  } catch (...) {
+    return false;
+  }
+}
+
+#if defined(MUON_CONFIG_SERVICE_HAS_CORE) && MUON_CONFIG_SERVICE_HAS_CORE
+void EnsureCoreStagesRegisteredOnce() {
+  static std::once_flag s_once;
+  std::call_once(s_once, []() {
+    muon::edm::RegisterBuiltinEdmColumns();
+    muon::preprocess::RegisterPreprocessStages();
+    muon::recon::RegisterReconStages();
+    muon::calibration::RegisterCalibrationStages();
+    muon::monitoring::RegisterMonitoringStages();
+    muon::pipeline::PipelineCompiler::RegisterSourceSchemaReader(
+        "raw_dat",
+        [](const muon::pipeline::SourceSpec& spec, muon::edm::BatchSchema& schema,
+           std::string& err) -> bool {
+          const std::string tag = spec.column_tag.empty() ? "raw.bytes" : spec.column_tag;
+          return schema.DeclareColumn(tag, muon::edm::RawBytesSlice::kTypeName, spec.id, &err) !=
+                 muon::edm::kInvalidSlotId;
+        });
+    muon::pipeline::PipelineCompiler::RegisterSourceSchemaReader(
+        "mcap",
+        [](const muon::pipeline::SourceSpec& spec, muon::edm::BatchSchema& schema,
+           std::string& err) -> bool {
+          const std::string tag = spec.column_tag.empty() ? "raw.bytes" : spec.column_tag;
+          return schema.DeclareColumn(tag, muon::edm::RawBytesSlice::kTypeName, spec.id, &err) !=
+                 muon::edm::kInvalidSlotId;
+        });
+  });
+}
+
+std::shared_ptr<const muon::conditions::ChannelMap> BuildFallbackSyntheticChannelMap() {
+  static std::shared_ptr<const muon::conditions::ChannelMap> s_cached = []() {
+    muon::conditions::ChannelMapMeta meta{};
+    meta.schema_version = 1;
+    meta.map_id = "synthetic_6plane_shentie";
+    meta.detector_model = "shentie";
+    meta.site_id = "bench";
+    meta.layer_count = 3U;
+    meta.adm_count = 3U;
+    meta.chips_per_adm = 4U;
+    meta.channels_per_chip = 128U;
+
+    std::vector<muon::conditions::ChannelMappingEntry> entries;
+    entries.reserve(3U * 4U * 128U);
+    for (std::uint8_t adm = 0; adm < 3U; ++adm) {
+      for (std::uint8_t chip = 0; chip < 4U; ++chip) {
+        for (std::uint8_t ch = 0; ch < 128U; ++ch) {
+          muon::conditions::ChannelMappingEntry e{};
+          e.adm = adm;
+          e.chip = chip;
+          e.ch = ch;
+          e.connected = true;
+          e.layer = static_cast<std::int8_t>(adm);
+          e.axis = (chip < 2U) ? 'X' : 'Y';
+          e.strip = static_cast<std::int16_t>((chip % 2U) * 128U + ch);
+          entries.push_back(e);
+        }
+      }
+    }
+    meta.mapped_count = static_cast<std::uint32_t>(entries.size());
+    meta.unconnected_count = 0U;
+
+    auto cmap = std::make_shared<muon::conditions::ChannelMap>();
+    std::string err;
+    if (!muon::conditions::ChannelMap::Build(std::move(meta), std::move(entries), *cmap, err)) {
+      return std::shared_ptr<const muon::conditions::ChannelMap>{};
+    }
+    return std::shared_ptr<const muon::conditions::ChannelMap>(std::move(cmap));
+  }();
+  return s_cached;
+}
+
+bool ValidatePipelineProfileViaCore(std::string_view content_toml,
+                                    const std::string& base_dir,
+                                    std::string& error_out) {
+  EnsureCoreStagesRegisteredOnce();
+  muon::pipeline::PipelineConfig pcfg{};
+  if (!muon::pipeline::LoadPipelineConfigFromTomlString(content_toml, base_dir, pcfg, error_out)) {
+    return false;
+  }
+  if (pcfg.sources.empty()) {
+    muon::pipeline::SourceSpec src{};
+    src.id = "primary";
+    src.kind = "raw_dat";
+    src.batch_frames = 64U;
+    pcfg.sources.push_back(std::move(src));
+  }
+  for (auto& s : pcfg.sources) {
+    if (s.kind.empty()) {
+      s.kind = "raw_dat";
+    }
+  }
+  muon::pipeline::CompileOptions copts{};
+  copts.override_workers = 1U;
+  // Provide an in-memory fallback ConditionsBundle when relative legacy/config paths are absent.
+  std::error_code ec;
+  const bool site_dir_exists =
+      !pcfg.conditions.site_config_dir.empty() &&
+      (fs::is_directory(pcfg.conditions.site_config_dir, ec) ||
+       (!base_dir.empty() &&
+        fs::is_directory(fs::path(base_dir) / pcfg.conditions.site_config_dir, ec)));
+  if (!site_dir_exists && !pcfg.conditions.channel_map) {
+    muon::pipeline::ConditionsBundle fallback = pcfg.conditions;
+    fallback.site_config_dir.clear();
+    fallback.channel_map = BuildFallbackSyntheticChannelMap();
+    fallback.geometry = std::make_shared<const muon::conditions::DetectorGeometry>(
+        muon::conditions::DetectorGeometry::MakeDefaultShentie());
+    copts.override_conditions = std::move(fallback);
+  }
+
+  std::unique_ptr<muon::pipeline::CompiledPipeline> compiled;
+  return muon::pipeline::PipelineCompiler::Compile(pcfg, copts, compiled, error_out);
+}
+#endif
+
+}  // namespace
+
+struct StationConfigService::Impl {
+  mutable std::mutex mu;
+  StationConfigServiceOptions opts;
+
+  fs::path config_dir;
+  fs::path topology_file;
+  fs::path device_map_file;
+  fs::path gateway_file;
+  fs::path approved_profiles_file;
+  fs::path state_meta_file;
+  fs::path revisions_dir;
+
+  std::string current_revision_id{"rev-0000-initial"};
+  std::string active_pipeline_profile{"T1_standard_muon"};
+  std::string active_mva_working_point{"balanced"};
+  std::string active_qc_profile{"open_sky_bench"};
+  std::uint64_t next_rev_seq{1};
+
+  std::vector<muon::v1::ApprovedProfileEntry> approved_profiles;
+  std::vector<muon::v1::ConfigRevisionEntry> history;
+
+  explicit Impl(StationConfigServiceOptions o) : opts(std::move(o)) {
+    if (!opts.config_dir.empty()) {
+      config_dir = fs::path(opts.config_dir);
+    } else if (!opts.topology_path.empty()) {
+      config_dir = fs::path(opts.topology_path).parent_path();
+    } else if (!opts.device_map_path.empty()) {
+      config_dir = fs::path(opts.device_map_path).parent_path();
+    } else {
+      config_dir = fs::path("/tmp/muon_station_config_" + std::to_string(::getpid()));
+    }
+    opts.config_dir = config_dir.string();
+
+    topology_file = !opts.topology_path.empty() ? fs::path(opts.topology_path)
+                                                : (config_dir / "station_topology.toml");
+    device_map_file = !opts.device_map_path.empty() ? fs::path(opts.device_map_path)
+                                                    : (config_dir / "device_map.toml");
+    gateway_file = !opts.gateway_path.empty() ? fs::path(opts.gateway_path)
+                                              : (config_dir / "gateway.toml");
+    approved_profiles_file = config_dir / "approved_profiles.json";
+    revisions_dir = config_dir / ".revisions";
+    state_meta_file = revisions_dir / "index.json";
+
+    LoadPersistedCatalogAndHistoryLocked();
+  }
+
+  void LoadPersistedCatalogAndHistoryLocked() {
+    // Load approved_profiles.json (read-only; never creates files during startup).
+    const std::string prof_text = ReadTextFileIfExists(approved_profiles_file);
+    if (!prof_text.empty()) {
+      const Json j = Json::parse(prof_text, nullptr, false);
+      if (!j.is_discarded()) {
+        const Json* arr = nullptr;
+        if (j.is_array()) {
+          arr = &j;
+        } else if (j.is_object() && j.contains("profiles") && j["profiles"].is_array()) {
+          arr = &j["profiles"];
+          if (j.contains("active_pipeline_profile") && j["active_pipeline_profile"].is_string()) {
+            active_pipeline_profile = j["active_pipeline_profile"].get<std::string>();
+          }
+          if (j.contains("active_mva_working_point") &&
+              j["active_mva_working_point"].is_string()) {
+            active_mva_working_point = j["active_mva_working_point"].get<std::string>();
+          }
+          if (j.contains("active_qc_profile") && j["active_qc_profile"].is_string()) {
+            active_qc_profile = j["active_qc_profile"].get<std::string>();
+          }
+        }
+        if (arr != nullptr) {
+          approved_profiles.clear();
+          for (const auto& item : *arr) {
+            if (!item.is_object()) continue;
+            muon::v1::ApprovedProfileEntry p;
+            p.set_profile_id(item.value("profile_id", ""));
+            p.set_kind(item.value("kind", ""));
+            p.set_label(item.value("label", ""));
+            p.set_description(item.value("description", ""));
+            p.set_content_toml(item.value("content_toml", ""));
+            p.set_published_utc_ms(item.value("published_utc_ms", std::int64_t{0}));
+            p.set_published_by(item.value("published_by", ""));
+            if (!p.profile_id().empty()) {
+              approved_profiles.push_back(std::move(p));
+            }
+          }
+        }
+      }
+    }
+
+    // Load .revisions/index.json if present.
+    const std::string idx_text = ReadTextFileIfExists(state_meta_file);
+    if (!idx_text.empty()) {
+      const Json j = Json::parse(idx_text, nullptr, false);
+      if (j.is_object()) {
+        current_revision_id = j.value("current_revision_id", current_revision_id);
+        active_pipeline_profile = j.value("active_pipeline_profile", active_pipeline_profile);
+        active_mva_working_point = j.value("active_mva_working_point", active_mva_working_point);
+        active_qc_profile = j.value("active_qc_profile", active_qc_profile);
+        next_rev_seq = j.value("next_rev_seq", next_rev_seq);
+        if (j.contains("history") && j["history"].is_array()) {
+          history.clear();
+          for (const auto& hj : j["history"]) {
+            if (!hj.is_object()) continue;
+            muon::v1::ConfigRevisionEntry e;
+            e.set_revision_id(hj.value("revision_id", ""));
+            e.set_created_utc_ms(hj.value("created_utc_ms", std::int64_t{0}));
+            e.set_author(hj.value("author", ""));
+            e.set_summary(hj.value("summary", ""));
+            if (hj.contains("scopes_changed") && hj["scopes_changed"].is_array()) {
+              for (const auto& sc : hj["scopes_changed"]) {
+                if (sc.is_string()) e.add_scopes_changed(sc.get<std::string>());
+              }
+            }
+            if (!e.revision_id().empty()) {
+              history.push_back(std::move(e));
+            }
+          }
+        }
+      }
+    }
+  }
+
+  bool PersistApprovedProfilesLocked(std::string& err_out) {
+    Json arr = Json::array();
+    for (const auto& p : approved_profiles) {
+      arr.push_back({
+          {"profile_id", p.profile_id()},
+          {"kind", p.kind()},
+          {"label", p.label()},
+          {"description", p.description()},
+          {"content_toml", p.content_toml()},
+          {"published_utc_ms", p.published_utc_ms()},
+          {"published_by", p.published_by()},
+      });
+    }
+    Json root = {
+        {"active_pipeline_profile", active_pipeline_profile},
+        {"active_mva_working_point", active_mva_working_point},
+        {"active_qc_profile", active_qc_profile},
+        {"profiles", std::move(arr)},
+    };
+    return AtomicWriteFile(approved_profiles_file, root.dump(2) + "\n", err_out);
+  }
+
+  bool PersistRevisionIndexLocked(std::string& err_out) {
+    Json harr = Json::array();
+    for (const auto& h : history) {
+      Json sc = Json::array();
+      for (const auto& s : h.scopes_changed()) sc.push_back(s);
+      harr.push_back({
+          {"revision_id", h.revision_id()},
+          {"created_utc_ms", h.created_utc_ms()},
+          {"author", h.author()},
+          {"summary", h.summary()},
+          {"scopes_changed", std::move(sc)},
+      });
+    }
+    Json root = {
+        {"current_revision_id", current_revision_id},
+        {"active_pipeline_profile", active_pipeline_profile},
+        {"active_mva_working_point", active_mva_working_point},
+        {"active_qc_profile", active_qc_profile},
+        {"next_rev_seq", next_rev_seq},
+        {"history", std::move(harr)},
+    };
+    return AtomicWriteFile(state_meta_file, root.dump(2) + "\n", err_out);
+  }
+
+  bool WriteRevisionBundleLocked(const std::string& rev_id,
+                                 const std::string& topo_toml,
+                                 const std::string& dev_toml,
+                                 const std::string& gw_toml,
+                                 const std::string& pipe_prof,
+                                 const std::string& mva_wp,
+                                 const std::string& qc_prof,
+                                 std::string& err_out) {
+    const fs::path rdir = revisions_dir / rev_id;
+    std::error_code ec;
+    fs::create_directories(rdir, ec);
+    if (ec) {
+      err_out = "failed to create revision directory '" + rdir.string() + "': " + ec.message();
+      return false;
+    }
+    if (!topo_toml.empty() &&
+        !AtomicWriteFile(rdir / "station_topology.toml", topo_toml, err_out)) {
+      return false;
+    }
+    if (!dev_toml.empty() && !AtomicWriteFile(rdir / "device_map.toml", dev_toml, err_out)) {
+      return false;
+    }
+    if (!gw_toml.empty() && !AtomicWriteFile(rdir / "gateway.toml", gw_toml, err_out)) {
+      return false;
+    }
+    Json meta = {
+        {"revision_id", rev_id},
+        {"has_topology", !topo_toml.empty()},
+        {"has_device_map", !dev_toml.empty()},
+        {"has_gateway", !gw_toml.empty()},
+        {"active_pipeline_profile", pipe_prof},
+        {"active_mva_working_point", mva_wp},
+        {"active_qc_profile", qc_prof},
+    };
+    return AtomicWriteFile(rdir / "meta.json", meta.dump(2) + "\n", err_out);
+  }
+
+  muon::v1::ConfigSafetyLock EvaluateSafetyLock() const {
+    if (opts.safety_lock_callback) {
+      muon::v1::ConfigSafetyLock lk = opts.safety_lock_callback();
+      const bool should_lock = lk.locked() || lk.daq_active() || (std::abs(lk.max_hv_abs_v()) > 50.0);
+      lk.set_locked(should_lock);
+      if (std::abs(lk.max_hv_abs_v()) > 50.0) {
+        lk.set_hv_active(true);
+      }
+      if (should_lock && lk.reason().empty()) {
+        if (lk.daq_active() && std::abs(lk.max_hv_abs_v()) > 50.0) {
+          lk.set_reason("Live safety lock active: DAQ running and |HV| > 50 V");
+        } else if (lk.daq_active()) {
+          lk.set_reason("Live safety lock active: DAQ acquisition running");
+        } else {
+          lk.set_reason("Live safety lock active: |HV| exceeds 50 V threshold");
+        }
+      }
+      return lk;
+    }
+    muon::v1::ConfigSafetyLock unlocked{};
+    unlocked.set_locked(false);
+    unlocked.set_reason("idle");
+    return unlocked;
+  }
+
+  bool IsApprovedOrBuiltinProfileLocked(std::string_view kind, std::string_view id) const {
+    if (id.empty() || IsKnownBuiltinProfile(kind, id)) {
+      return true;
+    }
+    for (const auto& p : approved_profiles) {
+      if (p.profile_id() == id &&
+          (p.kind() == kind || (kind == "mva" && p.kind() == "operating"))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void BuildSnapshotLocked(bool include_raw_toml,
+                           bool include_history,
+                           muon::v1::StationConfigSnapshot& out) const {
+    out.Clear();
+    const std::string topo_toml = ReadTextFileIfExists(topology_file);
+    const std::string dev_toml = ReadTextFileIfExists(device_map_file);
+    const std::string gw_toml = ReadTextFileIfExists(gateway_file);
+
+    std::string station_id = opts.default_station_id;
+    ExtractSiteParamsFromTopology(topo_toml, station_id, *out.mutable_site_params());
+    if (station_id == opts.default_station_id && !dev_toml.empty()) {
+      try {
+        const toml::table dt = toml::parse(dev_toml);
+        if (const auto* mid = dt["machine_id"].as_string()) {
+          if (!mid->get().empty()) station_id = mid->get();
+        }
+      } catch (...) {
+      }
+    }
+
+    out.set_station_id(station_id);
+    out.set_revision_id(current_revision_id);
+    if (include_raw_toml) {
+      out.set_station_topology_toml(topo_toml);
+      out.set_device_map_toml(dev_toml);
+      out.set_gateway_toml(gw_toml);
+    }
+    out.set_active_pipeline_profile(active_pipeline_profile);
+    out.set_active_mva_working_point(active_mva_working_point);
+    out.set_active_qc_profile(active_qc_profile);
+
+    for (const auto& p : approved_profiles) {
+      *out.add_approved_profiles() = p;
+    }
+    if (include_history) {
+      for (const auto& h : history) {
+        *out.add_history() = h;
+      }
+    }
+    *out.mutable_safety_lock() = EvaluateSafetyLock();
+  }
+
+  void ValidateLocked(const muon::v1::ValidateStationConfigRequest& req,
+                      muon::v1::ValidateStationConfigResponse& resp,
+                      std::string* merged_topo_out = nullptr) const {
+    resp.Clear();
+
+    const std::string disk_topo = ReadTextFileIfExists(topology_file);
+    const std::string disk_dev = ReadTextFileIfExists(device_map_file);
+    const std::string disk_gw = ReadTextFileIfExists(gateway_file);
+
+    std::string eff_topo = req.has_station_topology_toml() ? req.station_topology_toml() : disk_topo;
+    if (!req.site_params().empty()) {
+      std::string merge_err;
+      std::string merged;
+      if (!ApplySiteParamsToTopologyToml(eff_topo, req.site_params(), merged, merge_err)) {
+        AddDiag(resp, "ERROR", "site_params", "site", merge_err);
+      } else {
+        eff_topo = std::move(merged);
+      }
+    }
+    if (merged_topo_out != nullptr) {
+      *merged_topo_out = eff_topo;
+    }
+
+    const std::string eff_dev = req.has_device_map_toml() ? req.device_map_toml() : disk_dev;
+    const std::string eff_gw = req.has_gateway_toml() ? req.gateway_toml() : disk_gw;
+    const std::string eff_pipe =
+        req.has_active_pipeline_profile() ? req.active_pipeline_profile() : active_pipeline_profile;
+    const std::string eff_mva = req.has_active_mva_working_point() ? req.active_mva_working_point()
+                                                                   : active_mva_working_point;
+    const std::string eff_qc =
+        req.has_active_qc_profile() ? req.active_qc_profile() : active_qc_profile;
+
+    // Track changed scopes accurately.
+    if ((req.has_station_topology_toml() || !req.site_params().empty()) && eff_topo != disk_topo) {
+      resp.add_changed_scopes("station_topology");
+    }
+    if (!req.site_params().empty()) {
+      resp.add_changed_scopes("site_params");
+    }
+    if (req.has_device_map_toml() && eff_dev != disk_dev) {
+      resp.add_changed_scopes("device_map");
+    }
+    if (req.has_gateway_toml() && eff_gw != disk_gw) {
+      resp.add_changed_scopes("gateway");
+    }
+    if (req.has_active_pipeline_profile() && eff_pipe != active_pipeline_profile) {
+      resp.add_changed_scopes("active_pipeline_profile");
+    }
+    if (req.has_active_mva_working_point() && eff_mva != active_mva_working_point) {
+      resp.add_changed_scopes("active_mva_working_point");
+    }
+    if (req.has_active_qc_profile() && eff_qc != active_qc_profile) {
+      resp.add_changed_scopes("active_qc_profile");
+    }
+
+    std::string topo_machine_id;
+    std::set<std::string> required_slowctrl_domains;
+
+    // 1. Validate station_topology.toml
+    if (req.has_station_topology_toml() || !eff_topo.empty()) {
+      if (eff_topo.empty()) {
+        AddDiag(resp, "ERROR", "station_topology", "root", "station_topology.toml cannot be empty");
+      } else {
+        try {
+          const toml::table root = toml::parse(eff_topo);
+          const auto* sv = root["schema_version"].as_integer();
+          if (sv == nullptr || sv->get() != 1) {
+            AddDiag(resp, "ERROR", "station_topology", "schema_version",
+                    "station_topology.toml must declare integer schema_version = 1");
+          }
+          const auto* mid = root["machine_id"].as_string();
+          if (mid == nullptr || mid->get().empty()) {
+            AddDiag(resp, "ERROR", "station_topology", "machine_id",
+                    "station_topology.toml must declare non-empty string machine_id");
+          } else {
+            topo_machine_id = mid->get();
+          }
+
+          if (const auto* site = root["site"].as_table()) {
+            auto check_range = [&](const char* key, double lo, double hi) {
+              double val = 0.0;
+              bool has = false;
+              if (const auto* f = (*site)[key].as_floating_point()) {
+                val = f->get();
+                has = true;
+              } else if (const auto* i = (*site)[key].as_integer()) {
+                val = static_cast<double>(i->get());
+                has = true;
+              } else if ((*site)[key]) {
+                AddDiag(resp, "ERROR", "station_topology", std::string("site.") + key,
+                        std::string("site.") + key + " must be numeric");
+                return;
+              }
+              if (has && (val < lo || val > hi || !std::isfinite(val))) {
+                AddDiag(resp, "ERROR", "station_topology", std::string("site.") + key,
+                        std::string("site.") + key + " out of valid range [" +
+                            FormatTomlNumber(lo) + ", " + FormatTomlNumber(hi) + "]");
+              }
+            };
+            check_range("origin_lat_deg", -90.0, 90.0);
+            check_range("origin_lon_deg", -180.0, 180.0);
+            check_range("ring_pitch_m", 0.01, 1000.0);
+          }
+
+          if (const auto* sf = root["safety"].as_table()) {
+            if (const auto* ts = (*sf)["time_source"].as_string()) {
+              if (ts->get() != "live" && ts->get() != "replay") {
+                AddDiag(resp, "ERROR", "station_topology", "safety.time_source",
+                        "safety.time_source must be 'live' or 'replay'");
+              }
+            }
+          }
+
+          if (const auto* st = root["station"].as_table()) {
+            for (const char* ek : {"rpc_endpoint", "state_endpoint"}) {
+              if (const auto* ep = (*st)[ek].as_string()) {
+                if (!ep->get().empty() && !HasValidBackboneEndpointScheme(ep->get())) {
+                  AddDiag(resp, "ERROR", "station_topology", std::string("station.") + ek,
+                          "invalid Backbone endpoint URI scheme: " + ep->get());
+                }
+              }
+            }
+          }
+
+          if (const auto* doms = root["domains"].as_table()) {
+            static const std::set<std::string> kSlowCtrlNames = {
+                "lv",           "hv",           "gas",          "env/internal",
+                "env_internal", "env/external", "env_external", "vibration/internal",
+                "vibration_internal", "vibration/external", "vibration_external", "pose",
+            };
+            for (const auto& [dk, dv] : *doms) {
+              const std::string dname(dk.str());
+              const std::string fprefix = "domains." + dname;
+              if (const auto* ps = dv.as_string()) {
+                if (!IsValidDomainPresence(ps->get())) {
+                  AddDiag(resp, "ERROR", "station_topology", fprefix,
+                          "invalid domain presence '" + ps->get() +
+                              "' (expected required|optional|disabled)");
+                }
+                continue;
+              }
+              const auto* dt = dv.as_table();
+              if (dt == nullptr) {
+                AddDiag(resp, "ERROR", "station_topology", fprefix,
+                        "domain entry must be a table or presence string");
+                continue;
+              }
+              std::string presence = "optional";
+              if (const auto* pnode = (*dt)["presence"].as_string()) {
+                presence = pnode->get();
+                if (!IsValidDomainPresence(presence)) {
+                  AddDiag(resp, "ERROR", "station_topology", fprefix + ".presence",
+                          "invalid domain presence '" + presence + "'");
+                }
+              }
+              if (presence == "required" && kSlowCtrlNames.count(dname) > 0U) {
+                std::string canon = dname;
+                std::replace(canon.begin(), canon.end(), '_', '/');
+                required_slowctrl_domains.insert(canon);
+              }
+              for (const char* ek : {"rpc_endpoint", "state_endpoint", "url"}) {
+                if (const auto* ep = (*dt)[ek].as_string()) {
+                  if (!ep->get().empty() && !HasValidBackboneEndpointScheme(ep->get())) {
+                    AddDiag(resp, "ERROR", "station_topology", fprefix + "." + ek,
+                            "invalid Backbone endpoint URI scheme: " + ep->get());
+                  }
+                }
+              }
+            }
+          }
+        } catch (const std::exception& ex) {
+          AddDiag(resp, "ERROR", "station_topology", "syntax",
+                  std::string("TOML syntax error in station_topology.toml: ") + ex.what());
+        }
+      }
+    }
+
+    // 2. Validate device_map.toml
+    if (req.has_device_map_toml() || !eff_dev.empty()) {
+      if (eff_dev.empty()) {
+        AddDiag(resp, "ERROR", "device_map", "root", "device_map.toml cannot be empty");
+      } else {
+        try {
+          const toml::table root = toml::parse(eff_dev);
+          const auto* sv = root["schema_version"].as_integer();
+          if (sv == nullptr || sv->get() != 1) {
+            AddDiag(resp, "ERROR", "device_map", "schema_version",
+                    "device_map.toml must declare integer schema_version = 1");
+          }
+          const auto* mid = root["machine_id"].as_string();
+          if (mid == nullptr || mid->get().empty()) {
+            AddDiag(resp, "ERROR", "device_map", "machine_id",
+                    "device_map.toml must declare non-empty string machine_id");
+          } else if (!topo_machine_id.empty() && mid->get() != topo_machine_id) {
+            AddDiag(resp, "WARN", "device_map", "machine_id",
+                    "device_map.toml machine_id ('" + mid->get() +
+                        "') differs from station_topology.toml ('" + topo_machine_id + "')");
+          }
+
+          std::set<std::string> defined_buses;
+          const auto* buses = root["buses"].as_table();
+          if (buses == nullptr || buses->empty()) {
+            AddDiag(resp, "ERROR", "device_map", "buses",
+                    "device_map.toml must define at least one bus under [buses.<id>]");
+          } else {
+            for (const auto& [bk, bv] : *buses) {
+              const std::string bid(bk.str());
+              const auto* bt = bv.as_table();
+              if (bt == nullptr) {
+                AddDiag(resp, "ERROR", "device_map", "buses." + bid, "bus entry must be a table");
+                continue;
+              }
+              defined_buses.insert(bid);
+              const auto* uri = (*bt)["uri"].as_string();
+              if (uri == nullptr || uri->get().empty()) {
+                AddDiag(resp, "ERROR", "device_map", "buses." + bid + ".uri",
+                        "bus '" + bid + "' missing required string uri");
+              } else if (!HasValidModbusBusScheme(uri->get())) {
+                AddDiag(resp, "ERROR", "device_map", "buses." + bid + ".uri",
+                        "bus '" + bid + "' has unsupported URI scheme: " + uri->get());
+              }
+              const bool shared = (*bt)["shared"].value_or(false);
+              if (const auto* mux = (*bt)["mux_listen_uri"].as_string()) {
+                if (!mux->get().empty() && mux->get().rfind("tcp://", 0U) != 0U) {
+                  AddDiag(resp, "ERROR", "device_map", "buses." + bid + ".mux_listen_uri",
+                          "mux_listen_uri must use tcp:// scheme");
+                }
+              } else if (shared) {
+                AddDiag(resp, "WARN", "device_map", "buses." + bid + ".mux_listen_uri",
+                        "shared bus '" + bid + "' has no mux_listen_uri for muon_mbusd");
+              }
+            }
+          }
+
+          const auto* devs = root["devices"].as_array();
+          if (devs == nullptr) {
+            AddDiag(resp, "ERROR", "device_map", "devices",
+                    "device_map.toml missing [[devices]] array");
+          } else {
+            std::set<std::string> seen_components;
+            std::set<std::pair<std::string, std::int64_t>> seen_bus_units;
+            std::set<std::string> mapped_domains;
+            int idx = 0;
+            for (const auto& dnode : *devs) {
+              const std::string pfx = "devices[" + std::to_string(idx++) + "]";
+              const auto* dt = dnode.as_table();
+              if (dt == nullptr) {
+                AddDiag(resp, "ERROR", "device_map", pfx, "device entry must be a table");
+                continue;
+              }
+              const auto* cid = (*dt)["component_id"].as_string();
+              const auto* dom = (*dt)["domain_instance"].as_string();
+              const auto* bid = (*dt)["bus_id"].as_string();
+              const auto* uid = (*dt)["unit_id"].as_integer();
+              const auto* drv = (*dt)["driver_model"].as_string();
+              if (!cid || cid->get().empty()) {
+                AddDiag(resp, "ERROR", "device_map", pfx + ".component_id",
+                        "missing non-empty component_id");
+              } else if (!seen_components.insert(cid->get()).second) {
+                AddDiag(resp, "ERROR", "device_map", pfx + ".component_id",
+                        "duplicate component_id '" + cid->get() + "'");
+              }
+              if (!dom || dom->get().empty()) {
+                AddDiag(resp, "ERROR", "device_map", pfx + ".domain_instance",
+                        "missing non-empty domain_instance");
+              } else {
+                mapped_domains.insert(dom->get());
+              }
+              if (!bid || bid->get().empty()) {
+                AddDiag(resp, "ERROR", "device_map", pfx + ".bus_id", "missing non-empty bus_id");
+              } else if (defined_buses.count(bid->get()) == 0U) {
+                AddDiag(resp, "ERROR", "device_map", pfx + ".bus_id",
+                        "references undefined bus_id '" + bid->get() + "'");
+              }
+              if (!uid || uid->get() < 1 || uid->get() > 247) {
+                AddDiag(resp, "ERROR", "device_map", pfx + ".unit_id",
+                        "unit_id must be an integer in [1, 247]");
+              } else if (bid && !bid->get().empty() &&
+                         !seen_bus_units.insert({bid->get(), uid->get()}).second) {
+                AddDiag(resp, "ERROR", "device_map", pfx + ".unit_id",
+                        "duplicate slave unit_id " + std::to_string(uid->get()) + " on bus '" +
+                            bid->get() + "'");
+              }
+              if (!drv || drv->get().empty()) {
+                AddDiag(resp, "ERROR", "device_map", pfx + ".driver_model",
+                        "missing non-empty driver_model");
+              }
+            }
+            for (const auto& req_dom : required_slowctrl_domains) {
+              if (mapped_domains.count(req_dom) == 0U) {
+                AddDiag(resp, "WARN", "device_map", "devices",
+                        "required topology domain '" + req_dom +
+                            "' has no device binding in device_map.toml");
+              }
+            }
+          }
+        } catch (const std::exception& ex) {
+          AddDiag(resp, "ERROR", "device_map", "syntax",
+                  std::string("TOML syntax error in device_map.toml: ") + ex.what());
+        }
+      }
+    }
+
+    // 3. Validate gateway.toml (optional)
+    if (req.has_gateway_toml() && !eff_gw.empty()) {
+      try {
+        const toml::table root = toml::parse(eff_gw);
+        if (const auto* http = root["http"].as_table()) {
+          if (const auto* port = (*http)["bind_port"].as_integer()) {
+            if (port->get() < 1 || port->get() > 65535) {
+              AddDiag(resp, "ERROR", "gateway", "http.bind_port",
+                      "http.bind_port must be in [1, 65535]");
+            }
+          }
+        }
+        if (const auto* bb = root["backbone"].as_table()) {
+          if (const auto* se = (*bb)["state_endpoints"].as_array()) {
+            int i = 0;
+            for (const auto& elem : *se) {
+              const auto* s = elem.as_string();
+              if (!s || !HasValidBackboneEndpointScheme(s->get())) {
+                AddDiag(resp, "ERROR", "gateway",
+                        "backbone.state_endpoints[" + std::to_string(i) + "]",
+                        "invalid Backbone StateBus endpoint URI");
+              }
+              ++i;
+            }
+          }
+          if (const auto* rpcs = (*bb)["rpc_endpoints"].as_table()) {
+            for (const auto& [rk, rv] : *rpcs) {
+              const auto* s = rv.as_string();
+              if (!s || !HasValidBackboneEndpointScheme(s->get())) {
+                AddDiag(resp, "ERROR", "gateway",
+                        "backbone.rpc_endpoints." + std::string(rk.str()),
+                        "invalid Backbone RPC endpoint URI");
+              }
+            }
+          }
+        }
+        if (const auto* ui = root["ui"].as_table()) {
+          static const std::set<std::string> kAllowedApps = {
+              "monitor",  "operator", "workbench", "lab",
+              "daq",      "slowctrl", "qc",        "ops",
+              "replay",   "lab-desktop",
+          };
+          if (const auto* da = (*ui)["default_app"].as_string()) {
+            if (!da->get().empty() && kAllowedApps.count(da->get()) == 0U) {
+              AddDiag(resp, "ERROR", "gateway", "ui.default_app",
+                      "unknown UI surface '" + da->get() + "'");
+            }
+          }
+        }
+      } catch (const std::exception& ex) {
+        AddDiag(resp, "ERROR", "gateway", "syntax",
+                std::string("TOML syntax error in gateway.toml: ") + ex.what());
+      }
+    }
+
+    // 4. Validate approved profile references
+    if (!IsApprovedOrBuiltinProfileLocked("pipeline", eff_pipe)) {
+      AddDiag(resp, "ERROR", "approved_profiles", "active_pipeline_profile",
+              "pipeline profile '" + eff_pipe + "' is not in the approved catalog");
+    }
+    if (!IsApprovedOrBuiltinProfileLocked("mva", eff_mva)) {
+      AddDiag(resp, "ERROR", "approved_profiles", "active_mva_working_point",
+              "MVA working point '" + eff_mva + "' is not in the approved catalog");
+    }
+    if (!IsApprovedOrBuiltinProfileLocked("qc", eff_qc)) {
+      AddDiag(resp, "ERROR", "approved_profiles", "active_qc_profile",
+              "QC profile '" + eff_qc + "' is not in the approved catalog");
+    }
+
+    bool has_error = false;
+    for (const auto& d : resp.diagnostics()) {
+      if (d.severity() == "ERROR") {
+        has_error = true;
+        break;
+      }
+    }
+    resp.set_valid(!has_error);
+  }
+};
+
+StationConfigService::StationConfigService(StationConfigServiceOptions options)
+    : impl_(std::make_unique<Impl>(std::move(options))) {}
+
+StationConfigService::~StationConfigService() = default;
+
+const std::string& StationConfigService::config_dir() const noexcept {
+  return impl_->opts.config_dir;
+}
+
+void StationConfigService::SetSafetyLockCallback(std::function<muon::v1::ConfigSafetyLock()> cb) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  impl_->opts.safety_lock_callback = std::move(cb);
+}
+
+void StationConfigService::GetStationConfig(const muon::v1::GetStationConfigRequest& req,
+                                            muon::v1::StationConfigSnapshot& resp) const {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  impl_->BuildSnapshotLocked(req.include_raw_toml(), req.include_history(), resp);
+}
+
+void StationConfigService::ValidateStationConfig(
+    const muon::v1::ValidateStationConfigRequest& req,
+    muon::v1::ValidateStationConfigResponse& resp) const {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  impl_->ValidateLocked(req, resp, nullptr);
+}
+
+void StationConfigService::ApplyStationConfig(const muon::v1::ApplyStationConfigRequest& req,
+                                              muon::v1::ApplyStationConfigResponse& resp) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  resp.Clear();
+
+  std::string merged_topo;
+  impl_->ValidateLocked(req.staged(), *resp.mutable_validation(), &merged_topo);
+  if (!resp.validation().valid()) {
+    resp.set_ok(false);
+    std::string first_err = "Configuration validation failed";
+    for (const auto& d : resp.validation().diagnostics()) {
+      if (d.severity() == "ERROR") {
+        first_err = d.scope() + " (" + d.field_path() + "): " + d.message();
+        break;
+      }
+    }
+    resp.set_message(first_err);
+    impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+    return;
+  }
+
+  const std::string disk_topo = ReadTextFileIfExists(impl_->topology_file);
+  const std::string disk_dev = ReadTextFileIfExists(impl_->device_map_file);
+  const std::string disk_gw = ReadTextFileIfExists(impl_->gateway_file);
+
+  const bool write_topo =
+      req.staged().has_station_topology_toml() || !req.staged().site_params().empty();
+  const std::string next_topo = write_topo ? merged_topo : disk_topo;
+  const std::string next_dev =
+      req.staged().has_device_map_toml() ? req.staged().device_map_toml() : disk_dev;
+  const std::string next_gw =
+      req.staged().has_gateway_toml() ? req.staged().gateway_toml() : disk_gw;
+  const std::string next_pipe = req.staged().has_active_pipeline_profile()
+                                    ? req.staged().active_pipeline_profile()
+                                    : impl_->active_pipeline_profile;
+  const std::string next_mva = req.staged().has_active_mva_working_point()
+                                   ? req.staged().active_mva_working_point()
+                                   : impl_->active_mva_working_point;
+  const std::string next_qc = req.staged().has_active_qc_profile()
+                                  ? req.staged().active_qc_profile()
+                                  : impl_->active_qc_profile;
+
+  // Enforce live safety lock (`daq_active || max_hv_abs_v > 50.0`).
+  const muon::v1::ConfigSafetyLock lock = impl_->EvaluateSafetyLock();
+  if (lock.locked()) {
+    const bool mutates_hw_or_runtime =
+        (next_dev != disk_dev) || !req.staged().site_params().empty() ||
+        !IsTopologyChangeSafeUiMetadataOnly(disk_topo, next_topo) ||
+        !IsGatewayChangeSafeUiMetadataOnly(disk_gw, next_gw) ||
+        (next_pipe != impl_->active_pipeline_profile) ||
+        (next_mva != impl_->active_mva_working_point) ||
+        (next_qc != impl_->active_qc_profile);
+    if (!req.force_safe_only() || mutates_hw_or_runtime) {
+      resp.set_ok(false);
+      resp.set_message(
+          lock.reason().empty()
+              ? "Rejected by live safety lock (DAQ active or |HV| > 50 V)"
+              : (lock.reason() +
+                 (mutates_hw_or_runtime && req.force_safe_only()
+                      ? " [hardware/bus/runtime mutation blocked even with force_safe_only]"
+                      : "")));
+      impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+      return;
+    }
+  }
+
+  std::string err;
+  // Snapshot initial baseline before first mutation so Rollback can always return to baseline!
+  if (impl_->history.empty() &&
+      (!disk_topo.empty() || !disk_dev.empty() || !disk_gw.empty())) {
+    const std::string base_rev = "rev-0000-initial";
+    if (!impl_->WriteRevisionBundleLocked(
+            base_rev, disk_topo, disk_dev, disk_gw, impl_->active_pipeline_profile,
+            impl_->active_mva_working_point, impl_->active_qc_profile, err)) {
+      resp.set_ok(false);
+      resp.set_message(err);
+      impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+      return;
+    }
+    muon::v1::ConfigRevisionEntry base_entry;
+    base_entry.set_revision_id(base_rev);
+    base_entry.set_created_utc_ms(NowUtcMs());
+    base_entry.set_author("system");
+    base_entry.set_summary("Initial baseline snapshot prior to first ConfigService apply");
+    base_entry.add_scopes_changed("baseline");
+    impl_->history.push_back(std::move(base_entry));
+  }
+
+  const std::int64_t now_ms = NowUtcMs();
+  std::ostringstream rev_ss;
+  rev_ss << "rev-" << now_ms << "-" << std::setw(4) << std::setfill('0') << impl_->next_rev_seq++;
+  const std::string new_rev_id = rev_ss.str();
+
+  if (!impl_->WriteRevisionBundleLocked(new_rev_id, next_topo, next_dev, next_gw, next_pipe,
+                                        next_mva, next_qc, err)) {
+    resp.set_ok(false);
+    resp.set_message(err);
+    impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+    return;
+  }
+
+  if (write_topo && !next_topo.empty() &&
+      !AtomicWriteFile(impl_->topology_file, next_topo, err)) {
+    resp.set_ok(false);
+    resp.set_message(err);
+    impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+    return;
+  }
+  if (req.staged().has_device_map_toml() && !next_dev.empty() &&
+      !AtomicWriteFile(impl_->device_map_file, next_dev, err)) {
+    resp.set_ok(false);
+    resp.set_message(err);
+    impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+    return;
+  }
+  if (req.staged().has_gateway_toml() && !next_gw.empty() &&
+      !AtomicWriteFile(impl_->gateway_file, next_gw, err)) {
+    resp.set_ok(false);
+    resp.set_message(err);
+    impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+    return;
+  }
+
+  impl_->active_pipeline_profile = next_pipe;
+  impl_->active_mva_working_point = next_mva;
+  impl_->active_qc_profile = next_qc;
+  impl_->current_revision_id = new_rev_id;
+
+  muon::v1::ConfigRevisionEntry rev_entry;
+  rev_entry.set_revision_id(new_rev_id);
+  rev_entry.set_created_utc_ms(now_ms);
+  rev_entry.set_author(req.author().empty() ? "operator" : req.author());
+  rev_entry.set_summary(req.comment().empty() ? "Applied station configuration" : req.comment());
+  for (const auto& sc : resp.validation().changed_scopes()) {
+    rev_entry.add_scopes_changed(sc);
+  }
+  if (rev_entry.scopes_changed_size() == 0) {
+    rev_entry.add_scopes_changed("no_op_checkpoint");
+  }
+  impl_->history.push_back(std::move(rev_entry));
+
+  (void)impl_->PersistApprovedProfilesLocked(err);
+  if (!impl_->PersistRevisionIndexLocked(err)) {
+    resp.set_ok(false);
+    resp.set_message(err);
+    impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+    return;
+  }
+
+  resp.set_ok(true);
+  resp.set_new_revision_id(new_rev_id);
+  resp.set_message("Configuration applied atomically (" + new_rev_id + ")");
+  impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+}
+
+void StationConfigService::RollbackStationConfig(
+    const muon::v1::RollbackStationConfigRequest& req,
+    muon::v1::ApplyStationConfigResponse& resp) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  resp.Clear();
+
+  const muon::v1::ConfigSafetyLock lock = impl_->EvaluateSafetyLock();
+  if (lock.locked()) {
+    resp.set_ok(false);
+    resp.set_message(lock.reason().empty()
+                         ? "Rollback rejected by live safety lock (DAQ active or |HV| > 50 V)"
+                         : lock.reason());
+    impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+    return;
+  }
+
+  std::string target_rev = req.target_revision_id();
+  if (target_rev.empty() || target_rev == "previous") {
+    if (impl_->history.size() < 2U) {
+      resp.set_ok(false);
+      resp.set_message("No previous revision available to roll back to");
+      impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+      return;
+    }
+    target_rev = impl_->history[impl_->history.size() - 2U].revision_id();
+  }
+
+  const fs::path rdir = impl_->revisions_dir / target_rev;
+  std::error_code ec;
+  if (!fs::is_directory(rdir, ec)) {
+    resp.set_ok(false);
+    resp.set_message("Target revision '" + target_rev + "' not found in .revisions/");
+    impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+    return;
+  }
+
+  const std::string meta_txt = ReadTextFileIfExists(rdir / "meta.json");
+  const Json meta = meta_txt.empty() ? Json::object() : Json::parse(meta_txt, nullptr, false);
+  const std::string rest_topo = ReadTextFileIfExists(rdir / "station_topology.toml");
+  const std::string rest_dev = ReadTextFileIfExists(rdir / "device_map.toml");
+  const std::string rest_gw = ReadTextFileIfExists(rdir / "gateway.toml");
+  const std::string rest_pipe =
+      meta.is_object() ? meta.value("active_pipeline_profile", impl_->active_pipeline_profile)
+                       : impl_->active_pipeline_profile;
+  const std::string rest_mva =
+      meta.is_object() ? meta.value("active_mva_working_point", impl_->active_mva_working_point)
+                       : impl_->active_mva_working_point;
+  const std::string rest_qc =
+      meta.is_object() ? meta.value("active_qc_profile", impl_->active_qc_profile)
+                       : impl_->active_qc_profile;
+
+  muon::v1::ValidateStationConfigRequest vreq;
+  if (!rest_topo.empty()) vreq.set_station_topology_toml(rest_topo);
+  if (!rest_dev.empty()) vreq.set_device_map_toml(rest_dev);
+  if (!rest_gw.empty()) vreq.set_gateway_toml(rest_gw);
+  vreq.set_active_pipeline_profile(rest_pipe);
+  vreq.set_active_mva_working_point(rest_mva);
+  vreq.set_active_qc_profile(rest_qc);
+
+  impl_->ValidateLocked(vreq, *resp.mutable_validation(), nullptr);
+  if (!resp.validation().valid()) {
+    resp.set_ok(false);
+    resp.set_message("Target revision '" + target_rev + "' failed preflight validation");
+    impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+    return;
+  }
+
+  const std::int64_t now_ms = NowUtcMs();
+  std::ostringstream rev_ss;
+  rev_ss << "rev-" << now_ms << "-" << std::setw(4) << std::setfill('0') << impl_->next_rev_seq++;
+  const std::string new_rev_id = rev_ss.str();
+
+  std::string err;
+  if (!impl_->WriteRevisionBundleLocked(new_rev_id, rest_topo, rest_dev, rest_gw, rest_pipe,
+                                        rest_mva, rest_qc, err)) {
+    resp.set_ok(false);
+    resp.set_message(err);
+    impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+    return;
+  }
+
+  if (!rest_topo.empty() && !AtomicWriteFile(impl_->topology_file, rest_topo, err)) {
+    resp.set_ok(false);
+    resp.set_message(err);
+    impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+    return;
+  }
+  if (!rest_dev.empty() && !AtomicWriteFile(impl_->device_map_file, rest_dev, err)) {
+    resp.set_ok(false);
+    resp.set_message(err);
+    impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+    return;
+  }
+  if (!rest_gw.empty() && !AtomicWriteFile(impl_->gateway_file, rest_gw, err)) {
+    resp.set_ok(false);
+    resp.set_message(err);
+    impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+    return;
+  }
+
+  impl_->active_pipeline_profile = rest_pipe;
+  impl_->active_mva_working_point = rest_mva;
+  impl_->active_qc_profile = rest_qc;
+  impl_->current_revision_id = new_rev_id;
+
+  muon::v1::ConfigRevisionEntry rev_entry;
+  rev_entry.set_revision_id(new_rev_id);
+  rev_entry.set_created_utc_ms(now_ms);
+  rev_entry.set_author(req.author().empty() ? "operator" : req.author());
+  rev_entry.set_summary("Rolled back to " + target_rev +
+                        (req.reason().empty() ? "" : (": " + req.reason())));
+  rev_entry.add_scopes_changed("rollback:" + target_rev);
+  impl_->history.push_back(std::move(rev_entry));
+
+  (void)impl_->PersistApprovedProfilesLocked(err);
+  if (!impl_->PersistRevisionIndexLocked(err)) {
+    resp.set_ok(false);
+    resp.set_message(err);
+    impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+    return;
+  }
+
+  resp.set_ok(true);
+  resp.set_new_revision_id(new_rev_id);
+  resp.set_message("Rolled back to " + target_rev + " as " + new_rev_id);
+  impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+}
+
+void StationConfigService::PublishApprovedProfile(
+    const muon::v1::PublishApprovedProfileRequest& req,
+    muon::v1::PublishApprovedProfileResponse& resp) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  resp.Clear();
+
+  const auto& in = req.profile();
+  if (in.profile_id().empty()) {
+    resp.set_ok(false);
+    resp.set_message("profile.profile_id must be non-empty");
+    return;
+  }
+  static const std::set<std::string> kKinds = {"pipeline", "qc", "operating", "conditions"};
+  if (kKinds.count(in.kind()) == 0U) {
+    resp.set_ok(false);
+    resp.set_message("profile.kind must be one of pipeline|qc|operating|conditions");
+    return;
+  }
+  if (in.content_toml().empty()) {
+    resp.set_ok(false);
+    resp.set_message("profile.content_toml must be non-empty");
+    return;
+  }
+
+  // 1. Parse TOML syntax first.
+  try {
+    const toml::table parsed = toml::parse(in.content_toml());
+    if (in.kind() == "qc") {
+      if (parsed.empty()) {
+        resp.set_ok(false);
+        resp.set_message("QC profile TOML must contain at least one section or check threshold");
+        return;
+      }
+    }
+  } catch (const std::exception& ex) {
+    resp.set_ok(false);
+    resp.set_message(std::string("Invalid profile TOML syntax: ") + ex.what());
+    return;
+  }
+
+  // 2. Dry-run compile pipeline DAG via PipelineCompiler when kind == "pipeline".
+  if (in.kind() == "pipeline") {
+    std::string pipe_err;
+    if (impl_->opts.pipeline_validator_callback) {
+      if (!impl_->opts.pipeline_validator_callback(in.content_toml(), pipe_err)) {
+        resp.set_ok(false);
+        resp.set_message("PipelineCompiler validation failed: " + pipe_err);
+        return;
+      }
+    } else {
+#if defined(MUON_CONFIG_SERVICE_HAS_CORE) && MUON_CONFIG_SERVICE_HAS_CORE
+      if (!ValidatePipelineProfileViaCore(in.content_toml(), impl_->config_dir.string(),
+                                          pipe_err)) {
+        resp.set_ok(false);
+        resp.set_message("PipelineCompiler validation failed: " + pipe_err);
+        return;
+      }
+#endif
+    }
+  }
+
+  muon::v1::ApprovedProfileEntry pub = in;
+  if (pub.label().empty()) {
+    pub.set_label(pub.profile_id());
+  }
+  if (pub.published_utc_ms() <= 0) {
+    pub.set_published_utc_ms(NowUtcMs());
+  }
+  if (pub.published_by().empty()) {
+    pub.set_published_by("workbench");
+  }
+
+  bool updated = false;
+  for (auto& existing : impl_->approved_profiles) {
+    if (existing.profile_id() == pub.profile_id() && existing.kind() == pub.kind()) {
+      existing = pub;
+      updated = true;
+      break;
+    }
+  }
+  if (!updated) {
+    impl_->approved_profiles.push_back(pub);
+  }
+
+  std::string err;
+  if (!impl_->PersistApprovedProfilesLocked(err)) {
+    resp.set_ok(false);
+    resp.set_message(err);
+    return;
+  }
+
+  resp.set_ok(true);
+  resp.set_message(updated ? ("Updated approved profile '" + pub.profile_id() + "'")
+                           : ("Published approved profile '" + pub.profile_id() + "'"));
+  *resp.mutable_published() = std::move(pub);
+}
+
+void RegisterConfigServiceRpcHandlers(muon::bb::ServiceEndpoint& endpoint,
+                                      StationConfigService& service) {
+  StationConfigService* svc_ptr = &service;
+  for (const char* svc_name : {"config", "muon.v1.ConfigService"}) {
+    endpoint.register_handler<muon::v1::GetStationConfigRequest, muon::v1::StationConfigSnapshot>(
+        svc_name, "GetStationConfig",
+        [svc_ptr](const muon::bb::RpcContext&, const muon::v1::GetStationConfigRequest& req,
+                  muon::v1::StationConfigSnapshot& rep) {
+          svc_ptr->GetStationConfig(req, rep);
+          return muon::bb::RpcStatus::Ok();
+        });
+    endpoint.register_handler<muon::v1::ValidateStationConfigRequest,
+                              muon::v1::ValidateStationConfigResponse>(
+        svc_name, "ValidateStationConfig",
+        [svc_ptr](const muon::bb::RpcContext&, const muon::v1::ValidateStationConfigRequest& req,
+                  muon::v1::ValidateStationConfigResponse& rep) {
+          svc_ptr->ValidateStationConfig(req, rep);
+          return muon::bb::RpcStatus::Ok();
+        });
+    endpoint
+        .register_handler<muon::v1::ApplyStationConfigRequest, muon::v1::ApplyStationConfigResponse>(
+            svc_name, "ApplyStationConfig",
+            [svc_ptr](const muon::bb::RpcContext&, const muon::v1::ApplyStationConfigRequest& req,
+                      muon::v1::ApplyStationConfigResponse& rep) {
+              svc_ptr->ApplyStationConfig(req, rep);
+              return muon::bb::RpcStatus::Ok();
+            });
+    endpoint.register_handler<muon::v1::RollbackStationConfigRequest,
+                              muon::v1::ApplyStationConfigResponse>(
+        svc_name, "RollbackStationConfig",
+        [svc_ptr](const muon::bb::RpcContext&, const muon::v1::RollbackStationConfigRequest& req,
+                  muon::v1::ApplyStationConfigResponse& rep) {
+          svc_ptr->RollbackStationConfig(req, rep);
+          return muon::bb::RpcStatus::Ok();
+        });
+    endpoint.register_handler<muon::v1::PublishApprovedProfileRequest,
+                              muon::v1::PublishApprovedProfileResponse>(
+        svc_name, "PublishApprovedProfile",
+        [svc_ptr](const muon::bb::RpcContext&, const muon::v1::PublishApprovedProfileRequest& req,
+                  muon::v1::PublishApprovedProfileResponse& rep) {
+          svc_ptr->PublishApprovedProfile(req, rep);
+          return muon::bb::RpcStatus::Ok();
+        });
+  }
+}
+
+}  // namespace muon::config_service

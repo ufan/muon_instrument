@@ -36,6 +36,10 @@ rpc_services:
     methods: [GetStatus, ConfigureTap, RecordStage, GetRecordings, Stop, GetTopology, ValidateTopology, ReloadTopology]
   telemetry_history:
     methods: [QueryRollups]
+  config:
+    methods: [GetStationConfig, ValidateStationConfig, ApplyStationConfig, RollbackStationConfig, PublishApprovedProfile]
+  workbench_replay:
+    methods: [ListArchiveCatalog, StartReplaySession, ControlReplaySession, GetReplaySession]
 state_topics:
   coordinator/status: muon.v1.CoordinatorStatus
   station/overview: muon.v1.StationOverview

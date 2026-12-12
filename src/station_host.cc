@@ -98,6 +98,7 @@ struct StationHost::Impl {
   std::unique_ptr<InstrumentCoordinator> coordinator;
   std::atomic<InstrumentCoordinator*> coord_ptr{nullptr};
   std::unique_ptr<telem_tap::TelemTap> telem_tap;
+  std::unique_ptr<config_service::StationConfigService> config_service;
 
   std::vector<std::unique_ptr<muon::bb::StateSubscriber>> overview_subs;
   std::mutex cache_mu;
@@ -797,6 +798,19 @@ bool StationHost::Start(std::string& error_out) {
         (!eff_history_rpc.empty() && eff_history_rpc != "none") || !c.telem_sqlite_path.empty();
     const bool history_rpc_is_inproc =
         (eff_history_rpc == "shared") || IsInprocEndpoint(eff_history_rpc);
+    const bool config_rpc_is_inproc =
+        (c.config_rpc_endpoint == "shared") || IsInprocEndpoint(c.config_rpc_endpoint);
+
+    const bool daq_is_inproc =
+        static_cast<bool>(c.daq_client_factory) ||
+        (coord_opts.topology.daq.presence == DomainPresence::kDisabled) ||
+        (IsInprocEndpoint(coord_opts.topology.daq.effective_rpc_endpoint()) &&
+         IsInprocEndpoint(coord_opts.topology.daq.state_endpoint));
+    const bool dqm_is_inproc =
+        static_cast<bool>(c.dqm_client_factory) ||
+        (coord_opts.topology.dqm.presence == DomainPresence::kDisabled) ||
+        (IsInprocEndpoint(coord_opts.topology.dqm.effective_rpc_endpoint()) &&
+         IsInprocEndpoint(coord_opts.topology.dqm.state_endpoint));
 
     const bool all_inproc = c.ipc_dir.empty() && IsInprocEndpoint(impl_->rpc_ep) &&
                             IsInprocEndpoint(impl_->state_ep) &&
@@ -805,7 +819,10 @@ bool StationHost::Start(std::string& error_out) {
                             IsInprocEndpoint(c.pipe_rpc_endpoint) &&
                             IsInprocEndpoint(c.pipe_state_endpoint) &&
                             IsInprocEndpoint(c.replay_daq_rpc_endpoint) &&
-                            history_rpc_is_inproc;
+                            daq_is_inproc &&
+                            dqm_is_inproc &&
+                            history_rpc_is_inproc &&
+                            config_rpc_is_inproc;
 
     // 1. Create single shared BackboneContext + NodeHost + StatePublisher.
     impl_->bb_ctx = std::make_unique<muon::bb::BackboneContext>(all_inproc ? 0 : 1);
@@ -983,6 +1000,83 @@ bool StationHost::Start(std::string& error_out) {
                 : &impl_->node_host->add_endpoint("telemetry_history", eff_history_rpc);
         telem_tap::RegisterTelemetryHistoryRpcHandlers(*hist_ep, *impl_->telem_tap);
       }
+    }
+
+    // 4b. Register StationConfigService ("config" / "muon.v1.ConfigService") when config_dir or
+    // topology/device_map path is available (unless disabled via config_rpc_endpoint == "none").
+    std::string eff_config_dir = c.config_dir;
+    if (eff_config_dir.empty() && !c.topology_path.empty()) {
+      eff_config_dir = std::filesystem::path(c.topology_path).parent_path().string();
+    } else if (eff_config_dir.empty() && !c.device_map_path.empty()) {
+      eff_config_dir = std::filesystem::path(c.device_map_path).parent_path().string();
+    }
+    if (c.config_rpc_endpoint != "none" &&
+        (!eff_config_dir.empty() || !c.config_rpc_endpoint.empty())) {
+      config_service::StationConfigServiceOptions cs_opts{};
+      cs_opts.config_dir =
+          !eff_config_dir.empty() ? eff_config_dir : (c.db_dir + "/station_config");
+      cs_opts.topology_path = c.topology_path;
+      cs_opts.device_map_path = c.device_map_path;
+      cs_opts.default_station_id = coord_opts.topology.machine_id;
+      cs_opts.safety_lock_callback = [this, safe_coord]() {
+        muon::v1::ConfigSafetyLock lock;
+        bool daq_active = false;
+        double max_hv_abs_v = 0.0;
+        if (auto* p = safe_coord()) {
+          const auto st = p->SnapshotStatus();
+          if (st.lifecycle == CampaignLifecycleState::kCalibrating ||
+              st.lifecycle == CampaignLifecycleState::kCanaryVerify ||
+              st.lifecycle == CampaignLifecycleState::kRunningPhysics) {
+            daq_active = true;
+          }
+        }
+        {
+          std::lock_guard<std::mutex> lk(impl_->cache_mu);
+          auto dit = impl_->cached_topic_bytes.find("daq/status");
+          if (dit != impl_->cached_topic_bytes.end()) {
+            muon::v1::DaqStatus ds;
+            if (ds.ParseFromString(dit->second) && ds.state() == muon::v1::DAQ_STATE_RUNNING) {
+              daq_active = true;
+            }
+          }
+          auto hit = impl_->cached_topic_bytes.find("domains/hv/status");
+          if (hit != impl_->cached_topic_bytes.end()) {
+            muon::v1::HvStatus hs;
+            if (hs.ParseFromString(hit->second)) {
+              for (const auto& ch : hs.channels()) {
+                max_hv_abs_v = std::max(max_hv_abs_v, std::abs(ch.voltage_v()));
+                if (ch.state() == muon::v1::HV_STATE_ON ||
+                    ch.state() == muon::v1::HV_STATE_RAMPING_UP) {
+                  max_hv_abs_v = std::max(max_hv_abs_v, std::abs(ch.setpoint_v()));
+                }
+              }
+            }
+          }
+        }
+        lock.set_daq_active(daq_active);
+        lock.set_max_hv_abs_v(max_hv_abs_v);
+        lock.set_hv_active(max_hv_abs_v > 50.0);
+        lock.set_locked(daq_active || (max_hv_abs_v > 50.0));
+        if (lock.locked()) {
+          std::string reason = "Live safety lock active:";
+          if (daq_active) reason += " DAQ running";
+          if (max_hv_abs_v > 50.0) {
+            reason += " |HV|=" + std::to_string(static_cast<int>(std::llround(max_hv_abs_v))) +
+                      " V > 50 V";
+          }
+          lock.set_reason(reason);
+        } else {
+          lock.set_reason("idle");
+        }
+        return lock;
+      };
+      impl_->config_service = std::make_unique<config_service::StationConfigService>(std::move(cs_opts));
+      muon::bb::ServiceEndpoint* cfg_ep =
+          (c.config_rpc_endpoint.empty() || c.config_rpc_endpoint == "shared" ||
+           c.config_rpc_endpoint == impl_->rpc_ep)
+              ? impl_->rpc_endpoint_ptr
+              : &impl_->node_host->add_endpoint("config", c.config_rpc_endpoint);
+      config_service::RegisterConfigServiceRpcHandlers(*cfg_ep, *impl_->config_service);
     }
 
     // 5. Bind ALL Backbone sockets BEFORE any StateSubscriber or RpcClient connects (ZMQ inproc:// rule!).
@@ -1199,6 +1293,7 @@ void StationHost::Stop() {
     impl_->bb_ctx->shutdown();
     impl_->bb_ctx.reset();
   }
+  impl_->config_service.reset();
   impl_->telem_tap.reset();
 }
 
@@ -1227,6 +1322,10 @@ regime::RegimeEngine* StationHost::regime_engine() noexcept {
 
 telem_tap::TelemTap* StationHost::telem_tap() noexcept {
   return impl_->telem_tap.get();
+}
+
+config_service::StationConfigService* StationHost::config_service() noexcept {
+  return impl_->config_service.get();
 }
 
 }  // namespace muon::instrument

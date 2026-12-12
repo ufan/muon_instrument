@@ -7,6 +7,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <sstream>
@@ -30,6 +31,7 @@
 #include "muon/v1/regime.pb.h"
 #include "muon/v1/telemetry.pb.h"
 #include "muon/v1/vibration.pb.h"
+#include "muonctl_hw.hh"
 #include "muonctl_support.hh"
 #include "muonctl_tui.hh"
 
@@ -498,7 +500,8 @@ int main(int argc, char** argv) {
   std::string rep_lease;
   std::string rep_sub_rpc;
   auto* sc_replay = app.add_subcommand(
-      "replay", "Control ReplayService over Backbone RPC with Live-DAQ mutual-exclusion pre-check");
+      "replay",
+      "[DEPRECATED: use WorkbenchReplayService / muon-sim] Control HIL/legacy ReplayService");
   sc_replay->add_option("op", rep_op, "status | start | pause | resume | stop");
   auto* opt_rep_src = sc_replay->add_option("--source", rep_source, "MCAP/raw replay source path");
   auto* opt_rep_pac = sc_replay->add_option("--pacing", rep_pacing, "original | scaled | max");
@@ -507,6 +510,116 @@ int main(int argc, char** argv) {
   auto* opt_rep_loop = sc_replay->add_flag("--loop,!--no-loop", rep_loop, "Loop replay at EOF");
   sc_replay->add_option("--lease-token", rep_lease, "Optional lease token");
   sc_replay->add_option("--rpc", rep_sub_rpc, "Override ReplayService RPC endpoint");
+
+  // ---- Hardware Ground-Truth Introspection Plane (`muonctl hw`) ----
+  auto* sc_hw = app.add_subcommand(
+      "hw", "Hardware ground-truth introspection plane (usb|modbus|ipc|sqlite|clock|status)");
+  sc_hw->require_subcommand(1);
+  sc_hw->fallthrough();
+
+  muon::ctl::HwUsbOptions hw_usb_opts{};
+  muon::ctl::HwModbusOptions hw_mb_opts{};
+  muon::ctl::HwIpcOptions hw_ipc_opts{};
+  muon::ctl::HwSqliteOptions hw_sql_opts{};
+
+  auto* sc_hw_status =
+      sc_hw->add_subcommand("status", "Unified hardware ground-truth report (usb+modbus+ipc+sqlite+clock)");
+  sc_hw_status->add_option("--sysfs-root", hw_usb_opts.sysfs_root, "Override Linux USB sysfs root");
+  sc_hw_status->add_option("--devbus-root", hw_usb_opts.devbus_root, "Override /dev/bus/usb root");
+  sc_hw_status->add_option("--device-map", hw_mb_opts.device_map_path, "Station device_map.toml");
+  sc_hw_status->add_option("--db", hw_sql_opts.db_paths, "SQLite database path(s) to check");
+
+  auto* sc_hw_usb =
+      sc_hw->add_subcommand("usb", "Inspect Linux sysfs Cypress FX3 USB3/USB2 link speed & driver");
+  sc_hw_usb->add_option("--sysfs-root", hw_usb_opts.sysfs_root, "Override Linux USB sysfs root");
+  sc_hw_usb->add_option("--devbus-root", hw_usb_opts.devbus_root, "Override /dev/bus/usb root");
+
+  auto* sc_hw_modbus = sc_hw->add_subcommand(
+      "modbus", "Inspect device_map.toml buses, muon_mbusd TCP mux, and safe read-only slave registers");
+  sc_hw_modbus->add_option("--device-map", hw_mb_opts.device_map_path, "Station device_map.toml");
+  sc_hw_modbus->add_option("--bus", hw_mb_opts.filter_bus_id, "Filter to specific bus_id");
+  sc_hw_modbus->add_flag("--probe", hw_mb_opts.probe_registers,
+                         "Probe read-only registers across mapped slave devices via muon_mbusd/TCP");
+  sc_hw_modbus->add_option("--unit", hw_mb_opts.explicit_unit_id,
+                           "Explicit slave unit_id (1..247) for read-only register probe");
+  sc_hw_modbus->add_flag("--input,!--holding", hw_mb_opts.read_input_regs,
+                         "Read input registers (--input) instead of holding registers");
+  sc_hw_modbus->add_option("--addr", hw_mb_opts.reg_addr, "Starting register address (default 0)");
+  sc_hw_modbus->add_option("--count", hw_mb_opts.reg_count, "Register count to read (1..32)");
+  sc_hw_modbus->add_flag(
+      "--direct-maintenance", hw_mb_opts.direct_maintenance,
+      "Allow direct maintenance open of serial RTU /dev/ttyS* when live daemons are stopped");
+
+  auto* sc_hw_ipc =
+      sc_hw->add_subcommand("ipc", "Inspect UDS socket files & ZMQ Backbone endpoint liveness");
+  sc_hw_ipc->add_flag("--no-zmq-probe", [&](std::int64_t c) { hw_ipc_opts.probe_zmq_rpc = (c == 0); },
+                      "Skip active ZMQ GetStatus probe");
+
+  auto* sc_hw_sqlite = sc_hw->add_subcommand(
+      "sqlite", "Run SQLITE_OPEN_READONLY PRAGMA quick_check, WAL size & table row counts");
+  sc_hw_sqlite->add_option("--db", hw_sql_opts.db_paths,
+                           "SQLite database path(s) (e.g. telem_spool.sqlite, conditions.db)");
+
+  auto* sc_hw_clock = sc_hw->add_subcommand(
+      "clock", "Inspect UTC/monotonic clocks and kernel adjtimex synchronization state");
+
+  // ---- Role-Partitioned ConfigService CLI (`muonctl config`) ----
+  auto* sc_cfg = app.add_subcommand(
+      "config", "Inspect, validate, atomically apply, or roll back station configs via ConfigService");
+  sc_cfg->require_subcommand(1);
+  sc_cfg->fallthrough();
+  std::string cfg_rpc_override;
+  sc_cfg->add_option("--rpc", cfg_rpc_override, "Override ConfigService Backbone RPC endpoint");
+
+  bool cfg_include_raw = true;
+  bool cfg_include_hist = true;
+  auto* sc_cfg_get = sc_cfg->add_subcommand("get", "Fetch active StationConfigSnapshot");
+  sc_cfg_get->add_flag("--raw-toml,!--no-raw-toml", cfg_include_raw, "Include raw TOML contents");
+  sc_cfg_get->add_flag("--history,!--no-history", cfg_include_hist, "Include revision history");
+
+  std::string cfg_topo_file;
+  std::string cfg_dev_file;
+  std::string cfg_gw_file;
+  std::string cfg_pipe_prof;
+  std::string cfg_mva_wp;
+  std::string cfg_qc_prof;
+  std::string cfg_author = "muonctl";
+  std::string cfg_comment;
+  bool cfg_force_safe_only = false;
+
+  auto* sc_cfg_val = sc_cfg->add_subcommand(
+      "validate", "Dry-run validate staged TOML files & profile selections without disk mutation");
+  sc_cfg_val->add_option("--topology-file", cfg_topo_file, "Staged station_topology.toml path");
+  sc_cfg_val->add_option("--device-map-file", cfg_dev_file, "Staged device_map.toml path");
+  sc_cfg_val->add_option("--gateway-file", cfg_gw_file, "Staged gateway.toml path");
+  auto* opt_cv_pp =
+      sc_cfg_val->add_option("--pipeline-profile", cfg_pipe_prof, "Active pipeline profile ID");
+  auto* opt_cv_mva =
+      sc_cfg_val->add_option("--mva-wp", cfg_mva_wp, "Active MVA working point ID");
+  auto* opt_cv_qc = sc_cfg_val->add_option("--qc-profile", cfg_qc_prof, "Active QC profile ID");
+
+  auto* sc_cfg_apply = sc_cfg->add_subcommand(
+      "apply", "Validate and atomically apply staged station configuration (safety-lock guarded)");
+  sc_cfg_apply->add_option("--topology-file", cfg_topo_file, "Staged station_topology.toml path");
+  sc_cfg_apply->add_option("--device-map-file", cfg_dev_file, "Staged device_map.toml path");
+  sc_cfg_apply->add_option("--gateway-file", cfg_gw_file, "Staged gateway.toml path");
+  auto* opt_ca_pp =
+      sc_cfg_apply->add_option("--pipeline-profile", cfg_pipe_prof, "Active pipeline profile ID");
+  auto* opt_ca_mva =
+      sc_cfg_apply->add_option("--mva-wp", cfg_mva_wp, "Active MVA working point ID");
+  auto* opt_ca_qc = sc_cfg_apply->add_option("--qc-profile", cfg_qc_prof, "Active QC profile ID");
+  sc_cfg_apply->add_option("--author", cfg_author, "Revision author");
+  sc_cfg_apply->add_option("--comment", cfg_comment, "Revision summary comment");
+  sc_cfg_apply->add_flag("--force-safe-only", cfg_force_safe_only,
+                         "Allow strictly safe UI metadata changes while DAQ/HV safety lock is active");
+
+  std::string cfg_rb_rev;
+  std::string cfg_rb_reason;
+  auto* sc_cfg_rb = sc_cfg->add_subcommand(
+      "rollback", "Atomically roll back station configuration to a previous revision");
+  sc_cfg_rb->add_option("revision_id", cfg_rb_rev, "Target revision_id (omit or 'previous' for prior)");
+  sc_cfg_rb->add_option("--author", cfg_author, "Rollback author");
+  sc_cfg_rb->add_option("--reason", cfg_rb_reason, "Rollback reason");
 
   bool rpc_list_only = false;
   std::string rpc_desc_path;
@@ -525,11 +638,11 @@ int main(int argc, char** argv) {
 
   muon::ctl::MuonctlTuiOptions tui_opts{};
   auto* sc_tui = app.add_subcommand(
-      "tui", "Full-screen 6-tab FTXUI underground tunnel console (16-color fbcon/UART --ascii)");
+      "tui", "Full-screen 6-tab FTXUI console (Rich UTF-8/Braille default; Serial-ASCII --ascii fallback)");
   sc_tui->add_flag("--ascii", tui_opts.force_ascii,
-                   "Force pure 7-bit ASCII 16-color mode (auto-enabled on TERM=linux/vt100/dumb)");
-  sc_tui->add_flag("--unicode", tui_opts.force_unicode,
-                   "Force UTF-8 box-drawing mode regardless of TERM/locale");
+                   "Force pure 7-bit Serial-ASCII 16-color fallback (auto on UART ttyS*/vt100/dumb/LANG=C)");
+  sc_tui->add_flag("--rich,--unicode", tui_opts.force_unicode,
+                   "Force Rich UTF-8 box-drawing, Braille 2x4 plots & TrueColor ISA-101 palette");
   sc_tui->add_flag("--dump-frame", tui_opts.dump_frame,
                    "Render one 120x36 frame off-screen to stdout and exit 0 (no PTY required)");
   sc_tui->add_option("--tab", tui_opts.initial_tab, "Initial / dumped tab (1..6)")
@@ -1307,6 +1420,9 @@ int main(int argc, char** argv) {
       }
     }
   } else if (*sc_replay) {
+    std::cerr << "[DEPRECATED] 'muonctl replay' targets HIL/legacy ReplayService; use "
+                 "WorkbenchReplayService (muon_workbench_replayd) for analyst replay or muon-sim "
+                 "for target board HIL verification.\n";
     const std::string target_rep_ep = topo.RpcForService("replay", rep_sub_rpc);
     if (rep_op == "start" || rep_op == "resume") {
       std::string conflict;
@@ -1401,6 +1517,220 @@ int main(int argc, char** argv) {
         std::cout << "\n";
       }
     }
+  } else if (*sc_hw) {
+    hw_mb_opts.topology_path = topo.topology_path;
+    hw_mb_opts.timeout_ms = std::clamp(timeout_ms, 80, 2000);
+    hw_ipc_opts.timeout_ms = std::clamp(timeout_ms, 80, 1000);
+
+    if (*sc_hw_usb) {
+      const auto rep = muon::ctl::InspectHwUsb(hw_usb_opts);
+      if (as_json) {
+        std::cout << rep.dump(2) << "\n";
+      } else {
+        std::cout << muon::ctl::FormatHwUsbHuman(rep);
+      }
+    } else if (*sc_hw_modbus) {
+      const auto rep = muon::ctl::InspectHwModbus(hw_mb_opts);
+      if (as_json) {
+        std::cout << rep.dump(2) << "\n";
+      } else {
+        std::cout << muon::ctl::FormatHwModbusHuman(rep);
+      }
+      if (!rep.value("ok", false)) exit_code = 1;
+    } else if (*sc_hw_ipc) {
+      const auto rep = muon::ctl::InspectHwIpc(ctx, topo, hw_ipc_opts);
+      if (as_json) {
+        std::cout << rep.dump(2) << "\n";
+      } else {
+        std::cout << muon::ctl::FormatHwIpcHuman(rep);
+      }
+    } else if (*sc_hw_sqlite) {
+      bool sql_ok = true;
+      const auto rep = muon::ctl::InspectHwSqlite(hw_sql_opts, &sql_ok);
+      if (as_json) {
+        std::cout << rep.dump(2) << "\n";
+      } else {
+        std::cout << muon::ctl::FormatHwSqliteHuman(rep);
+      }
+      if (!sql_ok) exit_code = 1;
+    } else if (*sc_hw_clock) {
+      const auto rep = muon::ctl::InspectHwClock();
+      if (as_json) {
+        std::cout << rep.dump(2) << "\n";
+      } else {
+        std::cout << muon::ctl::FormatHwClockHuman(rep);
+      }
+    } else if (*sc_hw_status) {
+      const auto r_usb = muon::ctl::InspectHwUsb(hw_usb_opts);
+      const auto r_mb = muon::ctl::InspectHwModbus(hw_mb_opts);
+      const auto r_ipc = muon::ctl::InspectHwIpc(ctx, topo, hw_ipc_opts);
+      bool sql_ok = true;
+      const auto r_sql = muon::ctl::InspectHwSqlite(hw_sql_opts, &sql_ok);
+      const auto r_clk = muon::ctl::InspectHwClock();
+      if (as_json) {
+        std::cout << Json{
+            {"usb", r_usb},
+            {"modbus", r_mb},
+            {"ipc", r_ipc},
+            {"sqlite", r_sql},
+            {"clock", r_clk},
+        }.dump(2) << "\n";
+      } else {
+        std::cout << muon::ctl::FormatHwUsbHuman(r_usb) << "\n"
+                  << muon::ctl::FormatHwModbusHuman(r_mb) << "\n"
+                  << muon::ctl::FormatHwIpcHuman(r_ipc) << "\n"
+                  << muon::ctl::FormatHwSqliteHuman(r_sql) << "\n"
+                  << muon::ctl::FormatHwClockHuman(r_clk);
+      }
+      if (!sql_ok) exit_code = 1;
+    }
+  } else if (*sc_cfg) {
+    const std::string target_cfg_ep = topo.RpcForService("config", cfg_rpc_override);
+    muon::bb::RpcClient rpc(ctx, target_cfg_ep);
+
+    auto read_staged_file = [&](const std::string& path, std::string& out) -> bool {
+      std::ifstream ifs(path, std::ios::in | std::ios::binary);
+      if (!ifs) {
+        if (as_json) {
+          std::cout << Json{{"ok", false},
+                            {"error_code", "FILE_READ_ERROR"},
+                            {"detail", "Cannot open file: " + path}}
+                           .dump(2)
+                    << "\n";
+        } else {
+          std::cerr << "Cannot open file: " << path << "\n";
+        }
+        return false;
+      }
+      std::ostringstream oss;
+      oss << ifs.rdbuf();
+      out = oss.str();
+      return true;
+    };
+
+    auto populate_staged_req = [&](muon::v1::ValidateStationConfigRequest& vreq,
+                                   bool is_apply) -> bool {
+      std::string content;
+      if (!cfg_topo_file.empty()) {
+        if (!read_staged_file(cfg_topo_file, content)) return false;
+        vreq.set_station_topology_toml(content);
+      }
+      if (!cfg_dev_file.empty()) {
+        if (!read_staged_file(cfg_dev_file, content)) return false;
+        vreq.set_device_map_toml(content);
+      }
+      if (!cfg_gw_file.empty()) {
+        if (!read_staged_file(cfg_gw_file, content)) return false;
+        vreq.set_gateway_toml(content);
+      }
+      if ((is_apply ? opt_ca_pp->count() : opt_cv_pp->count()) > 0) {
+        vreq.set_active_pipeline_profile(cfg_pipe_prof);
+      }
+      if ((is_apply ? opt_ca_mva->count() : opt_cv_mva->count()) > 0) {
+        vreq.set_active_mva_working_point(cfg_mva_wp);
+      }
+      if ((is_apply ? opt_ca_qc->count() : opt_cv_qc->count()) > 0) {
+        vreq.set_active_qc_profile(cfg_qc_prof);
+      }
+      return true;
+    };
+
+    if (*sc_cfg_get) {
+      muon::v1::GetStationConfigRequest req;
+      req.set_include_raw_toml(cfg_include_raw);
+      req.set_include_history(cfg_include_hist);
+      const auto res =
+          rpc.call<muon::v1::GetStationConfigRequest, muon::v1::StationConfigSnapshot>(
+              "config", "GetStationConfig", req, make_opts());
+      if (!res.status.ok) {
+        PrintRpcFailure(res.status, as_json);
+        exit_code = 1;
+      } else if (as_json) {
+        std::cout << ProtoToJson(res.reply).dump(2) << "\n";
+      } else {
+        const auto& s = res.reply;
+        std::cout << "Station Config: station_id=" << s.station_id()
+                  << " revision=" << s.revision_id()
+                  << " pipeline=" << s.active_pipeline_profile()
+                  << " mva_wp=" << s.active_mva_working_point()
+                  << " qc=" << s.active_qc_profile()
+                  << " locked=" << (s.safety_lock().locked() ? "YES" : "no")
+                  << " approved_profiles=" << s.approved_profiles_size()
+                  << " revisions=" << s.history_size() << "\n";
+      }
+    } else if (*sc_cfg_val) {
+      muon::v1::ValidateStationConfigRequest req;
+      if (!populate_staged_req(req, false)) {
+        exit_code = 1;
+      } else {
+        const auto res = rpc.call<muon::v1::ValidateStationConfigRequest,
+                                  muon::v1::ValidateStationConfigResponse>(
+            "config", "ValidateStationConfig", req, make_opts());
+        if (!res.status.ok) {
+          PrintRpcFailure(res.status, as_json);
+          exit_code = 1;
+        } else {
+          if (as_json) {
+            std::cout << ProtoToJson(res.reply).dump(2) << "\n";
+          } else {
+            std::cout << (res.reply.valid() ? "VALID" : "INVALID")
+                      << " (diagnostics=" << res.reply.diagnostics_size() << ")\n";
+            for (const auto& d : res.reply.diagnostics()) {
+              std::cout << "  [" << d.severity() << "] " << d.scope() << " (" << d.field_path()
+                        << "): " << d.message() << "\n";
+            }
+          }
+          if (!res.reply.valid()) exit_code = 1;
+        }
+      }
+    } else if (*sc_cfg_apply) {
+      muon::v1::ApplyStationConfigRequest req;
+      if (!populate_staged_req(*req.mutable_staged(), true)) {
+        exit_code = 1;
+      } else {
+        req.set_author(cfg_author);
+        req.set_comment(cfg_comment);
+        req.set_force_safe_only(cfg_force_safe_only);
+        const auto res =
+            rpc.call<muon::v1::ApplyStationConfigRequest, muon::v1::ApplyStationConfigResponse>(
+                "config", "ApplyStationConfig", req, make_opts());
+        if (!res.status.ok) {
+          PrintRpcFailure(res.status, as_json);
+          exit_code = 1;
+        } else {
+          if (as_json) {
+            std::cout << ProtoToJson(res.reply).dump(2) << "\n";
+          } else {
+            std::cout << (res.reply.ok() ? "APPLIED" : "REJECTED")
+                      << " rev=" << (res.reply.new_revision_id().empty() ? "-" : res.reply.new_revision_id())
+                      << " message=\"" << res.reply.message() << "\"\n";
+          }
+          if (!res.reply.ok()) exit_code = 1;
+        }
+      }
+    } else if (*sc_cfg_rb) {
+      muon::v1::RollbackStationConfigRequest req;
+      req.set_target_revision_id(cfg_rb_rev);
+      req.set_author(cfg_author);
+      req.set_reason(cfg_rb_reason);
+      const auto res =
+          rpc.call<muon::v1::RollbackStationConfigRequest, muon::v1::ApplyStationConfigResponse>(
+              "config", "RollbackStationConfig", req, make_opts());
+      if (!res.status.ok) {
+        PrintRpcFailure(res.status, as_json);
+        exit_code = 1;
+      } else {
+        if (as_json) {
+          std::cout << ProtoToJson(res.reply).dump(2) << "\n";
+        } else {
+          std::cout << (res.reply.ok() ? "ROLLED_BACK" : "REJECTED")
+                    << " rev=" << (res.reply.new_revision_id().empty() ? "-" : res.reply.new_revision_id())
+                    << " message=\"" << res.reply.message() << "\"\n";
+        }
+        if (!res.reply.ok()) exit_code = 1;
+      }
+    }
+    rpc.stop();
   } else if (*sc_tui) {
     tui_opts.timeout_ms = timeout_ms;
     exit_code = muon::ctl::RunMuonctlTui(ctx, topo, tui_opts);

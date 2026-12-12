@@ -2,20 +2,23 @@
 
 Implements `ADR-015`, `ADR-016`, `ADR-017`, `ADR-018`, `ADR-019`, `ADR-020`, `ADR-021`, and `ADR-022` (Platform v3):
 
-1. **Consolidated Station Host (`muon_stationd`) & Coordinator (`muon_instrumentd`)**:
+1. **Consolidated Station Host (`muon_stationd`), Coordinator (`muon_instrumentd`) & `ConfigService`**:
    - Runs `asio::io_context` + serialized `asio::strand` driving campaign ticks, 24/7 safety polling, lease renewals, manual auto-revert, and TTL `maintenance_bypass` strictly via `asio::steady_timer` (`CLOCK_MONOTONIC` only), with `systemd` `Type=notify` + `WatchdogSec=15s` keepalive.
-   - `muon_stationd` shares one `muon::bb::BackboneContext` (`io_threads=0` in pure `inproc://` mode or `io_threads=1` with `--ipc-dir`) across all domain controllers, `RegimeEngine`, and `InstrumentCoordinator`, zero `libhv` anywhere.
+   - `muon_stationd` shares one `muon::bb::BackboneContext` (`io_threads=0` in pure `inproc://` mode or `io_threads=1` with `--ipc-dir`) across all domain controllers, `RegimeEngine`, `InstrumentCoordinator`, embedded `TelemTap`, and `StationConfigService` (`muon.v1.ConfigService`), with zero `libhv` or `libusb` anywhere (`ADR-019`).
+   - `config_service/` (`StationConfigService`) enforces preflight `tomlplusplus` + cross-file bus/domain/profile validation, live `daq_active || max_hv_abs_v > 50.0` safety interlocks (`force_safe_only` permitting strictly safe `[ui]` metadata edits), `PipelineCompiler::Compile` profile publishing, and atomic `.revisions/` snapshots & rollback (`ADR-022` §4).
    - Consumes `Muon::Qc` `RECALIBRATION_NEEDED` status from `pipeline/metrics` into `InstrumentCoordinator` (`alignment_policy = "stage_for_approval"`).
 2. **Three-Region Statechart (`HFSM2`)**:
    - `M::OrthogonalPeerRoot<SafetyRegion, LifecycleRegion, OperationalContextRegion>` enforcing `ContextT<CampaignContext&>`, `static_assert`-checked `ChangeTo<S>()`, `HFSM2_ENABLE_TRANSITION_HISTORY` ON, and `HFSM2_ENABLE_STRUCTURE_REPORT` OFF.
 3. **Two-Horizon Epoch-Blanked Feedback & Single-Writer `ConditionsBridge`**:
    - Separates Fast (`1-30 s` runaway ring buffer) from Slow (`EWMA + CUSUM + Hysteresis`), writing deadband-compressed `gas_gain_env`, `detector_attitude`, `station_extrinsics`, and `context_interval` IOVs into `conditions.db` (`SQLite3` WAL).
-4. **Station Processes, Bounded 7x24 Retention & Replay Tools**:
+4. **Station Processes, `Muon::InstrumentSdk`, `Workbench Replay` vs. `muon-sim` HIL & Dual-Plane `muonctl`**:
    - `hal/` (`muon_hal` + `muon_mbusd` `Modbus-TCP` multiplexer + `TraceReplayAdapter`).
    - `domains/` (`muon_domaind`: Gen-1 Modbus / Sim / Replay controllers over `BackboneDomainServer`).
    - `regime/` (`muon_regimed`: dual-timestamp context & TBM ring fusion over `BackboneRegimeServer`).
    - `online_pipe/` (`muon_online_pipe`: bounded `SlabSubscriber` queue with `drop_oldest_on_overflow` & per-slab `host_mono_ns` -> `MuonCore` `oneTBB` pipeline + `Muon::Qc` -> bounded rotated track MCAP segments + StateBus `pipeline/tracks` [plus dual working-point categories `pipeline/tracks/tight` and `pipeline/tracks/mva` when `quality_scorer = "dual_working_points"`] + `XPUB` `NodeTap` + `PipelineService` DAG Studio `GetTopology`/`ValidateTopology`/idle-guarded `ReloadTopology` generation swap + `SIGTERM` drain watchdog).
-   - `telem_tap/` (`muon_telem_tap`: `StateSubscriber` -> bounded SQLite WAL spool with periodic `PRAGMA wal_checkpoint(TRUNCATE)`, `1m`/`10m` rollup tables served read-only via `TelemetryHistoryService/QueryRollups` when `history_rpc_endpoint` is configured in `telem_tap` or `stationd`, + bounded JSONL/InfluxLP + non-blocking `AF_UNIX`).
-   - `muon_plant_replayd` + `tools/replay_feeder/` (direct read-only MySQL/MongoDB chunked replay server for `OK3568-C` bench verification).
+   - `telem_tap/` (`muon_telem_tap`: `StateSubscriber` -> bounded SQLite WAL spool with periodic `PRAGMA wal_checkpoint(TRUNCATE)`, `1m`/`10m` rollup tables served read-only via `TelemetryHistoryService/QueryRollups`, + bounded JSONL/InfluxLP + non-blocking `AF_UNIX`).
+   - `sdk/` (`Muon::InstrumentSdk` / `libmuon_instrument_sdk.so`): daemon-free `inproc://` C++17 (`muon::sdk::InstrumentRuntime`) and C99/C11 ABI (`muon/sdk/instrument_sdk.h`) Host Instrument Runtime SDK orchestrating `OnlinePipeApp`, optional `HvController`, `StationConfigService`, external OEM `WireFx3` frame injection (`muon_sdk_push_wire_fx3`), file replay, and a 6-plane cosmic generator with active-run/HV close safety guards (`ADR-022` §2, §6).
+   - `workbench_replay/` (`Muon::WorkbenchReplay` + `muon_workbench_replayd`): workstation/server analyst replay service (`muon.v1.WorkbenchReplayService`) running `MuonCore` natively over read-only fleet raw archives (`/data/muon/shentie/device_*/run/*`) and local `.dat`/`.mcap` datasets with side-by-side A/B `comparison_topology_toml` differential parity and legacy zenith comparison (`ADR-022` §3).
+   - **`Instrument HIL Simulator` (`muon-sim`)**: `muon_plant_replayd` + `tools/replay_feeder/` emulates FX3 slabs and Gen-1 Modbus-TCP slaves strictly for target-board (`OK3568-C`) Hardware-in-the-Loop and daemon FSM verification — hard-separated from analyst `muon_workbench_replayd` (`ADR-022` §3).
    - `config/{shentie_device_3,muon_150test,ok3568_replay_bench}/` (per-station bundles including standalone `gateway.toml`, validated via `muon station validate`).
-   - `apps/muonctl_main.cc` (`muonctl`: unified Backbone RPC & StateBus operator CLI).
+   - `apps/muonctl_*` (`muonctl`: dual-plane Backbone service & `muonctl hw` Linux/Modbus/IPC/SQLite/clock ground-truth CLI + `muonctl config` + 2-mode Rich UTF-8/Braille default & 7-bit Serial-ASCII `--ascii` fallback `FTXUI` console).

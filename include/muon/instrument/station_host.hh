@@ -7,6 +7,7 @@
 #include <string>
 
 #include "muon/backbone/backbone.hh"
+#include "muon/config_service/station_config_service.hh"
 #include "muon/domains/domain_server.hh"
 #include "muon/hal/device_map.hh"
 #include "muon/hal/modbus_client.hh"
@@ -54,6 +55,10 @@ struct StationHostConfig {
   // Optional embedded TelemTap SQLite spool & TelemetryHistoryService RPC bind endpoint.
   std::string history_rpc_endpoint{};
   std::string telem_sqlite_path{};
+
+  // Optional StationConfigService directory & RPC bind endpoint (auto-enabled when config_dir or topology_path is set).
+  std::string config_dir{};
+  std::string config_rpc_endpoint{};
 
   std::string db_dir{"/tmp/muon_stationd"};
   std::string work_dir{};
@@ -103,6 +108,7 @@ class StationHost {
   [[nodiscard]] domains::IDomainServer* domain_server(std::string_view domain) const;
   [[nodiscard]] regime::RegimeEngine* regime_engine() noexcept;
   [[nodiscard]] telem_tap::TelemTap* telem_tap() noexcept;
+  [[nodiscard]] config_service::StationConfigService* config_service() noexcept;
 
  private:
   struct Impl;

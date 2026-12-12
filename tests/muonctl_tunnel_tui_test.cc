@@ -1,4 +1,6 @@
 #include "muon/backbone/backbone.hh"
+#include "muon/config_service/station_config_service.hh"
+#include "muon/hal/mbusd_server.hh"
 #include "muon/v1/common.pb.h"
 #include "muon/v1/daq.pb.h"
 #include "muon/v1/env.pb.h"
@@ -8,9 +10,11 @@
 #include "muon/v1/lv.pb.h"
 #include "muon/v1/pose.pb.h"
 #include "muon/v1/telemetry.pb.h"
+#include "muonctl_hw.hh"
 #include "muonctl_support.hh"
 #include "muonctl_tui.hh"
 
+#include <sqlite3.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -138,6 +142,21 @@ std::size_t CountHighBytes(std::string_view s) {
     }
   }
   return count;
+}
+
+bool ContainsBrailleUtf8Glyph(std::string_view s) {
+  for (std::size_t i = 0U; i + 2U < s.size(); ++i) {
+    const auto b0 = static_cast<unsigned char>(s[i]);
+    const auto b1 = static_cast<unsigned char>(s[i + 1U]);
+    const auto b2 = static_cast<unsigned char>(s[i + 2U]);
+    // Unicode Braille Patterns U+2800..U+28FF encode as E2 A0..A3 80..BF in UTF-8
+    if (b0 == 0xE2U && (b1 >= 0xA0U && b1 <= 0xA3U) && (b2 >= 0x80U && b2 <= 0xBFU)) {
+      if (!(b1 == 0xA0U && b2 == 0x80U)) {  // non-empty Braille dot mask U+2801..U+28FF
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 void TestTopologyParsingAndAutoDiscovery() {
@@ -788,14 +807,17 @@ void TestLiveIpcSubcommandsAndTuiDumpFrames() {
       "STATEBUS LVC TOPICS",
   };
   for (int tab = 1; tab <= 6; ++tab) {
-    // 1. Unicode mode
-    const auto uni = RunMuonctlProcess(
-        {"--topology", topo_path, "tui", "--dump-frame", "--unicode", "--tab",
-         std::to_string(tab)},
+    // 1. Rich Terminal Mode (`--rich` and default UTF-8 PTY): UTF-8 box-drawing + Braille glyphs!
+    const auto rich = RunMuonctlProcess(
+        {"--topology", topo_path, "tui", "--dump-frame", "--rich", "--tab", std::to_string(tab)},
         {{"TERM", "xterm-256color"}, {"LC_ALL", "C.UTF-8"}});
-    EXPECT_TRUE(uni.exit_code == 0);
-    EXPECT_TRUE(CountHighBytes(uni.out) > 0U);
-    EXPECT_TRUE(uni.out.find(expected_tab_markers[tab - 1]) != std::string::npos);
+    EXPECT_TRUE(rich.exit_code == 0);
+    EXPECT_TRUE(CountHighBytes(rich.out) > 0U);
+    EXPECT_TRUE(rich.out.find("[RICH-UTF8]") != std::string::npos);
+    EXPECT_TRUE(rich.out.find(expected_tab_markers[tab - 1]) != std::string::npos);
+    if (tab == 1 || tab == 4 || tab == 5) {
+      EXPECT_TRUE(ContainsBrailleUtf8Glyph(rich.out));
+    }
 
     // 2. Explicit --ascii mode: ZERO bytes >= 0x80 and ZERO ANSI green codes!
     const auto asc = RunMuonctlProcess(
@@ -815,23 +837,38 @@ void TestLiveIpcSubcommandsAndTuiDumpFrames() {
     EXPECT_TRUE(asc.out.find("\x1b[42m") == std::string::npos);
     EXPECT_TRUE(asc.out.find("\x1b[102m") == std::string::npos);
 
-    // 3. Automatic TERM=linux fbcon fallback (NO --ascii flag passed!): ZERO bytes >= 0x80!
-    const auto fbcon = RunMuonctlProcess(
+    // 3. UTF-8 TERM=linux now defaults to Rich Terminal Mode (while LC_ALL=C auto-falls back to 7-bit ASCII)!
+    const auto linux_utf8 = RunMuonctlProcess(
         {"--topology", topo_path, "tui", "--dump-frame", "--tab", std::to_string(tab)},
         {{"TERM", "linux"}, {"LC_ALL", "C.UTF-8"}});
-    EXPECT_TRUE(fbcon.exit_code == 0);
-    EXPECT_TRUE(CountHighBytes(fbcon.out) == 0U);
+    EXPECT_TRUE(linux_utf8.exit_code == 0);
+    EXPECT_TRUE(CountHighBytes(linux_utf8.out) > 0U);
+
+    const auto vt100_fb = RunMuonctlProcess(
+        {"--topology", topo_path, "tui", "--dump-frame", "--tab", std::to_string(tab)},
+        {{"TERM", "vt100"}, {"LC_ALL", "C.UTF-8"}});
+    EXPECT_TRUE(vt100_fb.exit_code == 0);
+    EXPECT_TRUE(CountHighBytes(vt100_fb.out) == 0U);
   }
 
-  // Verify TERM=vt100, TERM=dumb, and non-UTF-8 LC_ALL=C auto-trigger 7-bit ASCII mode!
-  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "linux", "en_US.UTF-8"));
-  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "vt100", "en_US.UTF-8"));
-  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "vt102", "en_US.UTF-8"));
-  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "vt220", "en_US.UTF-8"));
-  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "dumb", "en_US.UTF-8"));
-  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "", "en_US.UTF-8"));
-  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "xterm-256color", "C"));
-  EXPECT_TRUE(!muon::ctl::ShouldUseAsciiTui(false, false, "xterm-256color", "en_US.UTF-8"));
+  // Verify 2-mode ShouldUseAsciiTui matrix: Rich default for SSH/tmux/screen/UTF-8 TERM=linux;
+  // Serial-ASCII fallback ONLY on --ascii, serial UART (/dev/ttyS*, ttyAMA*, ttyFIQ*, ttyUSB*, ttyACM*),
+  // TERM=vt100|vt102|vt220|dumb, or non-UTF-8 C/POSIX locales!
+  EXPECT_TRUE(!muon::ctl::ShouldUseAsciiTui(false, false, "xterm-256color", "en_US.UTF-8", "/dev/pts/0"));
+  EXPECT_TRUE(!muon::ctl::ShouldUseAsciiTui(false, false, "tmux-256color", "C.UTF-8", "/dev/pts/1"));
+  EXPECT_TRUE(!muon::ctl::ShouldUseAsciiTui(false, false, "screen-256color", "C.UTF-8", "/dev/pts/2"));
+  EXPECT_TRUE(!muon::ctl::ShouldUseAsciiTui(false, false, "linux", "en_US.UTF-8", "/dev/tty1"));
+  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "xterm-256color", "en_US.UTF-8", "/dev/ttyS0"));
+  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "xterm-256color", "en_US.UTF-8", "/dev/ttyAMA0"));
+  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "xterm-256color", "en_US.UTF-8", "/dev/ttyFIQ0"));
+  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "xterm-256color", "en_US.UTF-8", "/dev/ttyUSB0"));
+  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "xterm-256color", "en_US.UTF-8", "/dev/ttyACM0"));
+  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "vt100", "en_US.UTF-8", "/dev/pts/0"));
+  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "vt102", "en_US.UTF-8", "/dev/pts/0"));
+  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "vt220", "en_US.UTF-8", "/dev/pts/0"));
+  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "dumb", "en_US.UTF-8", "/dev/pts/0"));
+  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "xterm-256color", "C", "/dev/pts/0"));
+  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "xterm-256color", "POSIX", "/dev/pts/0"));
 
   // Verify [ Cancel ] is strictly default-focused across Safe Standby, Abort, and Setpoint modals!
   for (const char* modal_name : {"safe_standby", "abort", "slowctrl_edit"}) {
@@ -1004,6 +1041,191 @@ void TestStandaloneDomainEndpointsWithoutStationd() {
   std::cout << "  [PASS] Standalone per-domain slow-control RPC fallback without stationd\n";
 }
 
+void TestDualPlaneHwAndConfigCli() {
+  const std::string base = "/tmp/muonctl_hw_cfg_" + std::to_string(::getpid());
+  fs::remove_all(base);
+  fs::create_directories(base + "/sysfs/2-1");
+  fs::create_directories(base + "/sysfs/1-4");
+  fs::create_directories(base + "/devbus/002");
+  fs::create_directories(base + "/devbus/001");
+  fs::create_directories(base + "/cfg");
+
+  auto write_f = [](const std::string& p, const std::string& s) {
+    std::ofstream ofs(p, std::ios::trunc);
+    ofs << s;
+  };
+
+  // 1. Mock USB3 SuperSpeed FX3 (04b4:00f1 @ 5000 Mbps) + degraded USB2 FX3 (04b4:00f3 @ 480 Mbps)
+  write_f(base + "/sysfs/2-1/idVendor", "04b4\n");
+  write_f(base + "/sysfs/2-1/idProduct", "00f1\n");
+  write_f(base + "/sysfs/2-1/busnum", "2\n");
+  write_f(base + "/sysfs/2-1/devnum", "3\n");
+  write_f(base + "/sysfs/2-1/speed", "5000\n");
+  write_f(base + "/sysfs/2-1/product", "FX3 Streamer\n");
+  write_f(base + "/devbus/002/003", "");
+
+  write_f(base + "/sysfs/1-4/idVendor", "04b4\n");
+  write_f(base + "/sysfs/1-4/idProduct", "00f3\n");
+  write_f(base + "/sysfs/1-4/busnum", "1\n");
+  write_f(base + "/sysfs/1-4/devnum", "7\n");
+  write_f(base + "/sysfs/1-4/speed", "480\n");
+  write_f(base + "/devbus/001/007", "");
+
+  const auto usb_cap = RunMuonctlProcess(
+      {"hw", "usb", "--sysfs-root", base + "/sysfs", "--devbus-root", base + "/devbus", "--json"});
+  EXPECT_TRUE(usb_cap.exit_code == 0);
+  const auto usb_j = Json::parse(usb_cap.out);
+  EXPECT_TRUE(usb_j["fx3_count"] == 2);
+  EXPECT_TRUE(usb_j["status"] == "DEGRADED_USB2");
+  bool saw_ss = false;
+  bool saw_usb2 = false;
+  for (const auto& d : usb_j["devices"]) {
+    if (d["negotiated_speed"] == "5000 Mbps SuperSpeed Gen1" && !d["degraded"].get<bool>()) {
+      saw_ss = true;
+    }
+    if (d["negotiated_speed"] == "480 Mbps USB2 DEGRADED" && d["degraded"].get<bool>()) {
+      saw_usb2 = true;
+    }
+  }
+  EXPECT_TRUE(saw_ss && saw_usb2);
+
+  // 2. Spin up a real MbusdServer TCP mux backed by SimModbusBus + guarded RTU bus in device_map.toml
+  auto sim_bus = std::make_shared<muon::hal::SimModbusBus>(0);
+  sim_bus->SetHoldingRegister(8U, 0U, 0x1234U);
+  sim_bus->SetHoldingRegister(8U, 1U, 0x5678U);
+  muon::hal::MbusdConfig mcfg{};
+  mcfg.listen_host = "127.0.0.1";
+  mcfg.listen_port = 0;
+  mcfg.upstream_uri = "sim://hw_test";
+  muon::hal::MbusdServer mbusd(
+      mcfg, std::make_unique<muon::hal::SimModbusClient>(sim_bus), sim_bus);
+  std::string merr;
+  EXPECT_TRUE(mbusd.Start(merr));
+
+  const std::string dm_path = base + "/cfg/device_map.toml";
+  write_f(dm_path,
+          "schema_version = 1\n"
+          "machine_id = \"hw-plane-station\"\n"
+          "[buses.bus_mux]\n"
+          "uri = \"rtu:///dev/ttyS5?baud=19200\"\n"
+          "shared = true\n"
+          "mux_listen_uri = \"tcp://127.0.0.1:" +
+              std::to_string(mbusd.bound_port()) +
+              "\"\n"
+              "[buses.bus_raw_rtu]\n"
+              "uri = \"rtu:///dev/ttyS9?baud=9600\"\n"
+              "shared = false\n"
+              "[[devices]]\n"
+              "component_id = \"hv_4ch\"\n"
+              "domain_instance = \"hv\"\n"
+              "bus_id = \"bus_mux\"\n"
+              "unit_id = 8\n"
+              "driver_model = \"gen1_hv_4ch\"\n"
+              "[[devices]]\n"
+              "component_id = \"gas_mfc\"\n"
+              "domain_instance = \"gas\"\n"
+              "bus_id = \"bus_raw_rtu\"\n"
+              "unit_id = 4\n"
+              "driver_model = \"gen1_gas_mfc\"\n");
+
+  const auto mb_cap =
+      RunMuonctlProcess({"hw", "modbus", "--device-map", dm_path, "--probe", "--count", "2", "--json"});
+  EXPECT_TRUE(mb_cap.exit_code == 0);
+  const auto mb_j = Json::parse(mb_cap.out);
+  EXPECT_TRUE(mb_j["ok"].get<bool>());
+  EXPECT_TRUE(mb_j["probes"].size() == 2U);
+  EXPECT_TRUE(mb_j["probes"][0]["ok"].get<bool>());
+  EXPECT_TRUE(mb_j["probes"][0]["registers"][0] == 0x1234U);
+  EXPECT_TRUE(mb_j["probes"][1]["skipped"].get<bool>());  // RTU collision guard active!
+  mbusd.Stop();
+
+  // 3. SQLite WAL read-only quick_check + table counts
+  const std::string sql_path = base + "/telem_test.sqlite";
+  {
+    ::sqlite3* db = nullptr;
+    EXPECT_TRUE(::sqlite3_open(sql_path.c_str(), &db) == SQLITE_OK);
+    EXPECT_TRUE(::sqlite3_exec(db,
+                               "PRAGMA journal_mode=WAL;"
+                               "CREATE TABLE telem_rollup_1m(k TEXT, v REAL);"
+                               "INSERT INTO telem_rollup_1m VALUES('hv.v', 880.0), ('daq.hz', 42.0);",
+                               nullptr, nullptr, nullptr) == SQLITE_OK);
+    ::sqlite3_close(db);
+  }
+  const auto sq_cap = RunMuonctlProcess({"hw", "sqlite", "--db", sql_path, "--json"});
+  EXPECT_TRUE(sq_cap.exit_code == 0);
+  const auto sq_j = Json::parse(sq_cap.out);
+  EXPECT_TRUE(sq_j["ok"].get<bool>());
+  EXPECT_TRUE(sq_j["databases"][0]["quick_check"] == "ok");
+  EXPECT_TRUE(sq_j["databases"][0]["table_rows"]["telem_rollup_1m"] == 2);
+
+  // 4. Clock adjtimex ground-truth
+  const auto clk_cap = RunMuonctlProcess({"hw", "clock", "--json"});
+  EXPECT_TRUE(clk_cap.exit_code == 0);
+  const auto clk_j = Json::parse(clk_cap.out);
+  EXPECT_TRUE(clk_j.contains("sync_state") && clk_j.contains("est_error_us"));
+
+  // 5. `muonctl hw ipc` & `muonctl config get|validate|apply|rollback` over live IPC ConfigService
+  const std::string cfg_rpc = "ipc://" + base + "/station_rpc.ipc";
+  const std::string topo_path = base + "/cfg/station_topology.toml";
+  write_f(topo_path,
+          "schema_version = 1\n"
+          "machine_id = \"hw-plane-station\"\n"
+          "[station]\n"
+          "rpc_endpoint = \"" +
+              cfg_rpc +
+              "\"\n"
+              "[domains.daq]\n"
+              "presence = \"optional\"\n");
+
+  muon::config_service::StationConfigServiceOptions cs_opts{};
+  cs_opts.config_dir = base + "/cfg";
+  muon::config_service::StationConfigService cfg_svc(std::move(cs_opts));
+
+  muon::bb::BackboneContext ctx(1);
+  muon::bb::NodeHost host(ctx);
+  auto& ep = host.add_endpoint("station_cfg_ep", cfg_rpc);
+  ep.register_handler<muon::v1::GetStatusRequest, muon::v1::CoordinatorStatus>(
+      "station", "GetStatus",
+      [](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+         muon::v1::CoordinatorStatus& rep) {
+        rep.set_health(muon::v1::HEALTH_OK);
+        return muon::bb::RpcStatus::Ok();
+      });
+  muon::config_service::RegisterConfigServiceRpcHandlers(ep, cfg_svc);
+  host.start_all();
+
+  const auto ipc_cap = RunMuonctlProcess({"--topology", topo_path, "hw", "ipc", "--json"});
+  EXPECT_TRUE(ipc_cap.exit_code == 0);
+  EXPECT_TRUE(Json::parse(ipc_cap.out)["reachable_count"].get<int>() >= 1);
+
+  const auto cget = RunMuonctlProcess({"--topology", topo_path, "config", "get", "--json"});
+  EXPECT_TRUE(cget.exit_code == 0);
+  EXPECT_TRUE(Json::parse(cget.out)["station_id"] == "hw-plane-station");
+
+  const auto cval = RunMuonctlProcess(
+      {"--topology", topo_path, "config", "validate", "--mva-wp", "tight", "--json"});
+  EXPECT_TRUE(cval.exit_code == 0);
+  EXPECT_TRUE(Json::parse(cval.out)["valid"].get<bool>());
+
+  const auto capp = RunMuonctlProcess(
+      {"--topology", topo_path, "config", "apply", "--mva-wp", "tight", "--comment", "cli-test",
+       "--json"});
+  EXPECT_TRUE(capp.exit_code == 0);
+  EXPECT_TRUE(Json::parse(capp.out)["ok"].get<bool>());
+  EXPECT_TRUE(Json::parse(capp.out)["snapshot"]["active_mva_working_point"] == "tight");
+
+  const auto crb =
+      RunMuonctlProcess({"--topology", topo_path, "config", "rollback", "previous", "--json"});
+  EXPECT_TRUE(crb.exit_code == 0);
+  EXPECT_TRUE(Json::parse(crb.out)["ok"].get<bool>());
+  EXPECT_TRUE(Json::parse(crb.out)["snapshot"]["active_mva_working_point"] == "balanced");
+
+  host.stop_all();
+  ctx.shutdown();
+  fs::remove_all(base);
+  std::cout << "  [PASS] Dual-plane muonctl hw (usb/modbus/ipc/sqlite/clock) & muonctl config CLI\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1011,6 +1233,7 @@ int main() {
   TestInprocDynamicRpcAndQcHelpers();
   TestLiveIpcSubcommandsAndTuiDumpFrames();
   TestStandaloneDomainEndpointsWithoutStationd();
+  TestDualPlaneHwAndConfigCli();
   std::cout << "instrument.muonctl_tunnel_tui_test PASS\n";
   return 0;
 }

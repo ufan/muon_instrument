@@ -22,7 +22,18 @@ def main() -> int:
         print(f"FAIL: expected contract_version 3, got {doc.get('contract_version')}", file=sys.stderr)
         return 1
 
-    expected_services = {"station", "regime", "hv", "lv", "gas", "pose", "env", "vibration"}
+    expected_services = {
+        "station",
+        "regime",
+        "hv",
+        "lv",
+        "gas",
+        "pose",
+        "env",
+        "vibration",
+        "config",
+        "workbench_replay",
+    }
     actual_services = set(doc.get("rpc_services", {}).keys())
     if not expected_services.issubset(actual_services):
         print(f"FAIL: missing Backbone RPC services {expected_services - actual_services}", file=sys.stderr)
@@ -94,6 +105,8 @@ def main() -> int:
             "PipelineMetricsSnapshot",
             "PipelineTopologySnapshot",
             "QueryRollupsResponse",
+            "StationConfigSnapshot",
+            "ReplaySessionSnapshot",
         ):
             if f"message {msg}" not in proto_text:
                 print(f"FAIL: sibling contracts proto missing message {msg}", file=sys.stderr)

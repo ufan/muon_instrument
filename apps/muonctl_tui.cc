@@ -1,5 +1,7 @@
 #include "muonctl_tui.hh"
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -207,14 +209,109 @@ std::string MakeSparkline(const std::deque<double>& samples, std::size_t width, 
   return out;
 }
 
+std::string EncodeBrailleCellUtf8(std::uint8_t dot_mask) {
+  const std::uint32_t cp = 0x2800U + static_cast<std::uint32_t>(dot_mask);
+  std::string out(3U, '\0');
+  out[0] = static_cast<char>(0xE0U | ((cp >> 12U) & 0x0FU));
+  out[1] = static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU));
+  out[2] = static_cast<char>(0x80U | (cp & 0x3FU));
+  return out;
+}
+
+void SetBrailleSubpixel(std::vector<std::vector<std::uint8_t>>& masks,
+                        int px_x,
+                        int px_y,
+                        int cols,
+                        int rows) {
+  if (px_x < 0 || px_y < 0 || px_x >= cols * 2 || px_y >= rows * 4) {
+    return;
+  }
+  static constexpr std::uint8_t kBrailleBit[2][4] = {
+      {0x01U, 0x02U, 0x04U, 0x40U},
+      {0x08U, 0x10U, 0x20U, 0x80U},
+  };
+  const int cx = px_x / 2;
+  const int dx = px_x % 2;
+  const int cy = px_y / 4;
+  const int dy = px_y % 4;
+  masks[static_cast<std::size_t>(cy)][static_cast<std::size_t>(cx)] |= kBrailleBit[dx][dy];
+}
+
+std::string RenderBrailleRowString(const std::vector<std::uint8_t>& row_masks) {
+  std::string out;
+  out.reserve(row_masks.size() * 3U);
+  for (std::uint8_t m : row_masks) {
+    out += EncodeBrailleCellUtf8(m);
+  }
+  return out;
+}
+
+/// Renders a 1-row (2x4 sub-cell) Unicode Braille waveform (`U+2800..U+28FF`) in Rich mode,
+/// or a pure 7-bit ASCII sparkline in `--ascii` fallback mode.
+std::string MakeBrailleTrace1Row(const std::deque<double>& samples,
+                                 std::size_t width_cells,
+                                 bool ascii_mode) {
+  if (ascii_mode) {
+    return MakeSparkline(samples, width_cells, true);
+  }
+  const int cols = static_cast<int>(std::max<std::size_t>(2U, width_cells));
+  std::vector<std::vector<std::uint8_t>> masks(1U, std::vector<std::uint8_t>(static_cast<std::size_t>(cols), 0U));
+  const int px_w = cols * 2;
+  double hi = 0.0;
+  for (double v : samples) {
+    if (std::isfinite(v) && v > hi) hi = v;
+  }
+  for (int x = 0; x < px_w; ++x) {
+    // Baseline reference dot at bottom sub-row (dy=3) so empty/idle trace renders crisp Braille baseline
+    SetBrailleSubpixel(masks, x, 3, cols, 1);
+    if (!samples.empty() && hi > 1e-9) {
+      const std::size_t idx =
+          (samples.size() * static_cast<std::size_t>(x)) / static_cast<std::size_t>(px_w);
+      const double v = std::clamp(samples[std::min(idx, samples.size() - 1U)] / hi, 0.0, 1.0);
+      const int py = std::clamp(3 - static_cast<int>(std::round(v * 3.0)), 0, 3);
+      for (int fill_y = py; fill_y <= 3; ++fill_y) {
+        SetBrailleSubpixel(masks, x, fill_y, cols, 1);
+      }
+    }
+  }
+  return RenderBrailleRowString(masks[0]);
+}
+
+bool IsSerialUartTtyPath(std::string_view tty_path) {
+  if (tty_path.empty()) {
+    return false;
+  }
+  std::string_view base = tty_path;
+  const auto slash = base.rfind('/');
+  if (slash != std::string_view::npos) {
+    base = base.substr(slash + 1U);
+  }
+  return base.rfind("ttyS", 0U) == 0U || base.rfind("ttyAMA", 0U) == 0U ||
+         base.rfind("ttyFIQ", 0U) == 0U || base.rfind("ttyUSB", 0U) == 0U ||
+         base.rfind("ttyACM", 0U) == 0U;
+}
+
 enum class IsaSeverity {
-  kNominal,  // Calm default monochrome (ZERO GREEN per ISA-101!)
-  kWarn,     // Yellow / Amber
-  kFault,    // Red / Crimson
-  kMuted,    // Unequipped / Offline gray
+  kNominal,  // Calm slate / default monochrome (ZERO GREEN per ISA-101!)
+  kWarn,     // ISA-101 Amber (#f59e0b) / Yellow
+  kFault,    // ISA-101 Crimson (#ef4444) / Red
+  kMuted,    // Unequipped / Offline slate (#64748b) / GrayDark
 };
 
-ftxui::Decorator StyleForSeverity(IsaSeverity sev) {
+ftxui::Decorator StyleForSeverity(IsaSeverity sev, bool ascii_mode = true) {
+  if (!ascii_mode) {
+    switch (sev) {
+      case IsaSeverity::kWarn:
+        return ftxui::color(ftxui::Color::RGB(245, 158, 11)) | ftxui::bold;
+      case IsaSeverity::kFault:
+        return ftxui::color(ftxui::Color::RGB(239, 68, 68)) | ftxui::bold;
+      case IsaSeverity::kMuted:
+        return ftxui::color(ftxui::Color::RGB(100, 116, 139));
+      case IsaSeverity::kNominal:
+      default:
+        return ftxui::color(ftxui::Color::RGB(203, 213, 225));
+    }
+  }
   switch (sev) {
     case IsaSeverity::kWarn:
       return ftxui::color(ftxui::Color::YellowLight) | ftxui::bold;
@@ -226,6 +323,10 @@ ftxui::Decorator StyleForSeverity(IsaSeverity sev) {
     default:
       return ftxui::color(ftxui::Color::Default);
   }
+}
+
+ftxui::Color PhysicsTraceColor(bool ascii_mode) {
+  return ascii_mode ? ftxui::Color(ftxui::Color::CyanLight) : ftxui::Color::RGB(56, 189, 248);
 }
 
 IsaSeverity SeverityFromHealth(muon::v1::Health h, bool online) {
@@ -826,7 +927,63 @@ ftxui::Element RenderProjectionGrid(const muon::v1::PipelineTapSample* tap,
 
   const std::string title = is_xz ? "6-Plane X-Z View (L0X/L1X/L2X)"
                                   : "6-Plane Y-Z View (L0Y/L1Y/L2Y)";
-  (void)ascii_mode;
+  if (!ascii_mode) {
+    // Rich Terminal Mode: high-resolution 2x4 sub-cell Unicode Braille (`U+2800..U+28FF`) chamber canvas!
+    constexpr int kBCols = 25;
+    constexpr int kBRows = 5;
+    std::vector<std::vector<std::uint8_t>> bmasks(
+        static_cast<std::size_t>(kBRows),
+        std::vector<std::uint8_t>(static_cast<std::size_t>(kBCols), 0U));
+    // Chamber Micromegas plane guides (L0 at py=1, L1 at py=9, L2 at py=17) + centerline
+    for (int px = 0; px < kBCols * 2; px += 2) {
+      SetBrailleSubpixel(bmasks, px, 1, kBCols, kBRows);
+      SetBrailleSubpixel(bmasks, px, 9, kBCols, kBRows);
+      SetBrailleSubpixel(bmasks, px, 17, kBCols, kBRows);
+    }
+    for (int py = 0; py < kBRows * 4; py += 2) {
+      SetBrailleSubpixel(bmasks, kBCols, py, kBCols, kBRows);
+    }
+    auto mm_to_bpx = [&](double mm) -> int {
+      const double norm =
+          (std::clamp(mm, -kHalfSpanMm, kHalfSpanMm) + kHalfSpanMm) / (2.0 * kHalfSpanMm);
+      return std::clamp(static_cast<int>(std::round(norm * static_cast<double>(kBCols * 2 - 1))),
+                        0, kBCols * 2 - 1);
+    };
+    if (has_tap && tap != nullptr) {
+      const double z_top = is_xz ? 0.0 : 18.0;
+      const double z_bot = is_xz ? 322.0 : 340.0;
+      for (const auto& tr : tap->tracks()) {
+        for (int py = 0; py < kBRows * 4; ++py) {
+          const double frac = static_cast<double>(py) / static_cast<double>(kBRows * 4 - 1);
+          const double z = z_top + frac * (z_bot - z_top);
+          const double dz = z - tr.ref_z_mm();
+          const double coord = is_xz ? (tr.x0_mm() + tr.kx() * dz) : (tr.y0_mm() + tr.ky() * dz);
+          SetBrailleSubpixel(bmasks, mm_to_bpx(coord), py, kBCols, kBRows);
+        }
+      }
+      for (const auto& sp : tap->spacepoints()) {
+        const int py = std::clamp(sp.layer(), 0, 2) * 8 + 1;
+        const double coord = is_xz ? sp.x_mm() : sp.y_mm();
+        const int px = mm_to_bpx(coord);
+        SetBrailleSubpixel(bmasks, px, py, kBCols, kBRows);
+        SetBrailleSubpixel(bmasks, px, std::min(kBRows * 4 - 1, py + 1), kBCols, kBRows);
+      }
+    }
+    return ftxui::vbox({
+        ftxui::text(title) | ftxui::bold | ftxui::color(PhysicsTraceColor(false)),
+        ftxui::text("L0 [" + RenderBrailleRowString(bmasks[0]) + "]") |
+            ftxui::color(PhysicsTraceColor(false)),
+        ftxui::text("   [" + RenderBrailleRowString(bmasks[1]) + "]") |
+            ftxui::color(PhysicsTraceColor(false)),
+        ftxui::text("L1 [" + RenderBrailleRowString(bmasks[2]) + "]") |
+            ftxui::color(PhysicsTraceColor(false)),
+        ftxui::text("   [" + RenderBrailleRowString(bmasks[3]) + "]") |
+            ftxui::color(PhysicsTraceColor(false)),
+        ftxui::text("L2 [" + RenderBrailleRowString(bmasks[4]) + "]") |
+            ftxui::color(PhysicsTraceColor(false)),
+        ftxui::text("   -200mm       0       +200mm") | StyleForSeverity(IsaSeverity::kMuted, false),
+    });
+  }
   return ftxui::vbox({
       ftxui::text(title) | ftxui::bold | ftxui::color(ftxui::Color::CyanLight),
       ftxui::text("L0 [" + rows[0] + "]"),
@@ -843,20 +1000,36 @@ ftxui::Element RenderProjectionGrid(const muon::v1::PipelineTapSample* tap,
 bool ShouldUseAsciiTui(bool force_ascii,
                        bool force_unicode,
                        const char* term_env,
-                       const char* locale_env) {
+                       const char* locale_env,
+                       const char* tty_path_override) {
   if (force_ascii) {
     return true;
   }
   if (force_unicode) {
     return false;
   }
-  const char* term_c = (term_env != nullptr) ? term_env : std::getenv("TERM");
-  const std::string term = (term_c != nullptr) ? ToLowerStr(term_c) : std::string{};
-  if (term.empty() || term == "linux" || term == "vt100" || term == "vt102" ||
-      term == "vt220" || term == "dumb") {
+
+  // 1. Hardware serial UART console auto-detection (/dev/ttyS*, ttyAMA*, ttyFIQ*, ttyUSB*, ttyACM*).
+  std::string tty_str;
+  if (tty_path_override != nullptr) {
+    tty_str = tty_path_override;
+  } else if (::isatty(STDOUT_FILENO) == 1) {
+    if (const char* tn = ::ttyname(STDOUT_FILENO); tn != nullptr) {
+      tty_str = tn;
+    }
+  }
+  if (IsSerialUartTtyPath(tty_str)) {
     return true;
   }
 
+  // 2. Legacy 7-bit terminal types (note: UTF-8 TERM=linux, xterm-256color, tmux, screen stay Rich!).
+  const char* term_c = (term_env != nullptr) ? term_env : std::getenv("TERM");
+  const std::string term = (term_c != nullptr) ? ToLowerStr(term_c) : std::string{};
+  if (term == "vt100" || term == "vt102" || term == "vt220" || term == "dumb") {
+    return true;
+  }
+
+  // 3. Non-UTF-8 locale ("C", "POSIX", or missing UTF-8 tag).
   std::string loc;
   if (locale_env != nullptr) {
     loc = locale_env;
@@ -868,7 +1041,8 @@ bool ShouldUseAsciiTui(bool force_ascii,
     loc = lang;
   }
 
-  if (loc.empty() || !ContainsUtf8Tag(loc)) {
+  const std::string loc_low = ToLowerStr(loc);
+  if (loc_low.empty() || loc_low == "c" || loc_low == "posix" || !ContainsUtf8Tag(loc_low)) {
     return true;
   }
   return false;
@@ -1488,11 +1662,13 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
             ftxui::separator(),
             ftxui::hbox({
                 ftxui::text("Event Hz : " + PadOrTrim(FmtFixed(ev_hz, 2), 9, true) + " ["),
-                ftxui::text(MakeSparkline(snap.event_rate_hist, 28U, ascii_mode)) |
-                    ftxui::color(ftxui::Color::CyanLight),
+                ftxui::text(MakeBrailleTrace1Row(snap.event_rate_hist, 14U, ascii_mode) +
+                            MakeSparkline(snap.event_rate_hist, 14U, ascii_mode)) |
+                    ftxui::color(PhysicsTraceColor(ascii_mode)),
                 ftxui::text("]   Clean Track Hz: " + PadOrTrim(FmtFixed(trk_hz, 2), 8, true) + " ["),
-                ftxui::text(MakeSparkline(snap.clean_track_hist, 28U, ascii_mode)) |
-                    ftxui::color(ftxui::Color::CyanLight),
+                ftxui::text(MakeBrailleTrace1Row(snap.clean_track_hist, 14U, ascii_mode) +
+                            MakeSparkline(snap.clean_track_hist, 14U, ascii_mode)) |
+                    ftxui::color(PhysicsTraceColor(ascii_mode)),
                 ftxui::text("]"),
             }),
         }) |
@@ -1619,9 +1795,9 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
     for (const auto& er : env_rows) {
       bar_lines.push_back(ftxui::hbox({
           ftxui::text(" " + PadOrTrim(er.name, 6)) | ftxui::bold,
-          ftxui::text(PadOrTrim(er.state, 15)) | StyleForSeverity(er.sev),
+          ftxui::text(PadOrTrim(er.state, 15)) | StyleForSeverity(er.sev, ascii_mode),
           ftxui::text(" " + MakeGaugeBar(er.ratio, 30, ascii_mode) + " ") |
-              StyleForSeverity(er.sev),
+              StyleForSeverity(er.sev, ascii_mode),
           ftxui::text(PadOrTrim(er.metric, 56)),
       }));
     }
@@ -1959,10 +2135,17 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
     for (double c : zenith_bins) max_bin = std::max(max_bin, c);
 
     ftxui::Elements z_lines;
+    std::deque<double> zenith_dq(zenith_bins.begin(), zenith_bins.end());
     z_lines.push_back(
         ftxui::text("ZENITH 0" + deg_sym + "-90" + deg_sym + " DISTRIBUTION (N=" +
                     std::to_string(total_entries) + ")") |
-        ftxui::bold | ftxui::color(ftxui::Color::CyanLight));
+        ftxui::bold | ftxui::color(PhysicsTraceColor(ascii_mode)));
+    if (!ascii_mode) {
+      z_lines.push_back(
+          ftxui::text("Curve [" + MakeBrailleTrace1Row(zenith_dq, 15U, false) + " " +
+                      MakeSparkline(zenith_dq, 14U, false) + "]") |
+          ftxui::color(PhysicsTraceColor(false)));
+    }
     z_lines.push_back(ftxui::separator());
     for (std::size_t b = 0; b < 15U; ++b) {
       const int lo = static_cast<int>(b * 6U);
@@ -2123,12 +2306,12 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
     auto top_bar = ftxui::hbox({
         ftxui::text(" MUONCTL TUNNEL TUI ") | ftxui::bold | ftxui::inverted,
         ftxui::text(" " + st_name + " | MODE: "),
-        ftxui::text(acq_mode) | StyleForSeverity(acq_sev),
+        ftxui::text(acq_mode) | StyleForSeverity(acq_sev, ascii_mode),
         ftxui::filler(),
-        ftxui::text("[s] SAFE STANDBY ") | ftxui::color(ftxui::Color::YellowLight),
-        ftxui::text("[a] ABORT ") | ftxui::color(ftxui::Color::RedLight) | ftxui::bold,
-        ftxui::text(ascii_mode ? "[ASCII-16C] " : "[UTF8] ") |
-            ftxui::color(ftxui::Color::GrayDark),
+        ftxui::text("[s] SAFE STANDBY ") | StyleForSeverity(IsaSeverity::kWarn, ascii_mode),
+        ftxui::text("[a] ABORT ") | StyleForSeverity(IsaSeverity::kFault, ascii_mode),
+        ftxui::text(ascii_mode ? "[ASCII-16C] " : "[RICH-UTF8] ") |
+            StyleForSeverity(IsaSeverity::kMuted, ascii_mode),
     });
 
     static constexpr std::array<const char*, 6> kTabNames = {

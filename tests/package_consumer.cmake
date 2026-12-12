@@ -26,6 +26,7 @@ file(MAKE_DIRECTORY "${area}/consumer")
 get_filename_component(_ws_root_real "${MUON_WORKSPACE_ROOT}" REALPATH)
 
 file(WRITE "${area}/consumer/main.cc" [=[
+#include "muon/config_service/station_config_service.hh"
 #include "muon/domains/controllers.hh"
 #include "muon/domains/domain_common.hh"
 #include "muon/domains/domain_server.hh"
@@ -40,7 +41,10 @@ file(WRITE "${area}/consumer/main.cc" [=[
 #include "muon/online_pipe/tap_bridge.hh"
 #include "muon/online_pipe/telemetry_sink.hh"
 #include "muon/online_pipe/track_sink.hh"
+#include "muon/sdk/instrument_runtime.hh"
+#include "muon/sdk/instrument_sdk.h"
 #include "muon/telem_tap/telem_tap.hh"
+#include "muon/workbench_replay/workbench_replay_service.hh"
 
 #if defined(ZMQ_VERSION) || defined(ASIO_VERSION) || defined(LIBUSB_API_VERSION) || \
     defined(HV_VERSION_H_) || defined(NLOHMANN_JSON_VERSION_MAJOR)
@@ -151,18 +155,61 @@ int main() {
   slab_pub.stop();
   hv_srv->Stop();
   shared_ctx.shutdown();
+
+  // 4. Verify exported Muon::InstrumentSdk C++17 runtime in relocated consumer!
+  muon::sdk::InstrumentRuntimeConfig sdk_cfg{};
+  sdk_cfg.station_id = "relocated-cpp-sdk";
+  sdk_cfg.frame_source_mode = "external_push";
+  muon::sdk::InstrumentRuntime sdk_rt(sdk_cfg);
+  if (!sdk_rt.Start(err) || !sdk_rt.CanCloseSafely(nullptr)) {
+    std::cerr << "Muon::InstrumentSdk C++ Start failed: " << err << "\n";
+    return 10;
+  }
+  sdk_rt.Stop();
+  return 0;
+}
+]=])
+
+file(WRITE "${area}/consumer/c_abi_consumer.c" [=[
+#include "muon/sdk/instrument_sdk.h"
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+  muon_sdk_config_t cfg;
+  muon_sdk_config_init(&cfg);
+  cfg.station_id = "relocated-c11-oem";
+  cfg.frame_source_mode = "external_push";
+  muon_sdk_runtime_t* rt = muon_sdk_create(&cfg);
+  if (rt == NULL || muon_sdk_start(rt) != 0 || muon_sdk_can_close_safely(rt) != 1) {
+    fprintf(stderr, "C11 ABI consumer failed: %s\n", muon_sdk_last_error(rt));
+    muon_sdk_destroy(rt);
+    return 1;
+  }
+  char* st = muon_sdk_get_status_json(rt);
+  if (st == NULL || strstr(st, "relocated-c11-oem") == NULL) {
+    muon_sdk_free_string(st);
+    muon_sdk_destroy(rt);
+    return 2;
+  }
+  muon_sdk_free_string(st);
+  muon_sdk_stop(rt);
+  muon_sdk_destroy(rt);
   return 0;
 }
 ]=])
 
 file(WRITE "${area}/consumer/CMakeLists.txt" [=[
 cmake_minimum_required(VERSION 3.20)
-project(instrument_desktop_consumer LANGUAGES CXX)
+project(instrument_desktop_consumer LANGUAGES C CXX)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(MuonInstrument CONFIG REQUIRED)
-find_package(MuonInstrument CONFIG REQUIRED COMPONENTS OnlinePipe Domains Hal TelemTap)
+find_package(MuonInstrument CONFIG REQUIRED COMPONENTS
+  InstrumentSdk ConfigService WorkbenchReplay OnlinePipe Domains Hal TelemTap)
 
 foreach(_tgt IN ITEMS
   Threads::Threads
@@ -171,7 +218,10 @@ foreach(_tgt IN ITEMS
   Muon::Hal
   Muon::Domains
   Muon::TelemTap
-  Muon::OnlinePipe)
+  Muon::ConfigService
+  Muon::OnlinePipe
+  Muon::InstrumentSdk
+  Muon::WorkbenchReplay)
   if(NOT TARGET "${_tgt}")
     message(FATAL_ERROR "WS-004 violation: missing imported target ${_tgt}")
   endif()
@@ -182,13 +232,21 @@ target_compile_definitions(instrument_consumer PRIVATE
   CONSUMER_WORKSPACE_ROOT="${CONSUMER_WS_ROOT}"
 )
 target_link_libraries(instrument_consumer PRIVATE
+  Muon::InstrumentSdk
+  Muon::ConfigService
+  Muon::WorkbenchReplay
   Muon::OnlinePipe
   Muon::Domains
   Muon::Hal
   Muon::TelemTap
 )
+
+add_executable(instrument_c_abi_consumer c_abi_consumer.c)
+target_link_libraries(instrument_c_abi_consumer PRIVATE Muon::InstrumentSdk)
+
 enable_testing()
-add_test(NAME smoke COMMAND instrument_consumer)
+add_test(NAME smoke_cpp COMMAND instrument_consumer)
+add_test(NAME smoke_c_abi COMMAND instrument_c_abi_consumer)
 ]=])
 
 set(_prefix_list "${area}/relocated")

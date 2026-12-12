@@ -5,18 +5,27 @@ set(_muon_instrument_supported
   Hal
   Domains
   TelemTap
+  ConfigService
   OnlinePipe
+  InstrumentSdk
+  WorkbenchReplay
 )
 
 set(_muon_inst_want_domains FALSE)
 set(_muon_inst_want_telem_tap FALSE)
+set(_muon_inst_want_config_service FALSE)
 set(_muon_inst_want_online_pipe FALSE)
+set(_muon_inst_want_sdk FALSE)
+set(_muon_inst_want_wb_replay FALSE)
 
 if(NOT MuonInstrument_FIND_COMPONENTS)
   set(_muon_inst_want_domains TRUE)
   set(_muon_inst_want_telem_tap TRUE)
+  set(_muon_inst_want_config_service TRUE)
   if("@_muon_instrument_has_online_pipe@" STREQUAL "ON")
     set(_muon_inst_want_online_pipe TRUE)
+    set(_muon_inst_want_sdk TRUE)
+    set(_muon_inst_want_wb_replay TRUE)
   endif()
 else()
   foreach(_c IN LISTS MuonInstrument_FIND_COMPONENTS)
@@ -24,8 +33,14 @@ else()
       set(_muon_inst_want_domains TRUE)
     elseif(_c STREQUAL "TelemTap")
       set(_muon_inst_want_telem_tap TRUE)
+    elseif(_c STREQUAL "ConfigService")
+      set(_muon_inst_want_config_service TRUE)
     elseif(_c STREQUAL "OnlinePipe")
       set(_muon_inst_want_online_pipe TRUE)
+    elseif(_c STREQUAL "InstrumentSdk")
+      set(_muon_inst_want_sdk TRUE)
+    elseif(_c STREQUAL "WorkbenchReplay")
+      set(_muon_inst_want_wb_replay TRUE)
     elseif(NOT _c STREQUAL "Hal")
       set(MuonInstrument_${_c}_FOUND FALSE)
       set(MuonInstrument_NOT_FOUND_MESSAGE
@@ -38,7 +53,8 @@ if(NOT TARGET Threads::Threads)
   find_dependency(Threads)
 endif()
 
-if(_muon_inst_want_domains OR _muon_inst_want_telem_tap OR _muon_inst_want_online_pipe)
+if(_muon_inst_want_domains OR _muon_inst_want_telem_tap OR _muon_inst_want_config_service OR
+   _muon_inst_want_online_pipe OR _muon_inst_want_sdk OR _muon_inst_want_wb_replay)
   if(NOT TARGET Muon::ContractsInstrument OR NOT TARGET Muon::ContractsTelemetry OR
      NOT TARGET Muon::ContractsDaq OR NOT TARGET Muon::ContractsLv OR
      NOT TARGET Muon::ContractsHv OR NOT TARGET Muon::ContractsGas OR
@@ -57,7 +73,7 @@ if(_muon_inst_want_domains OR _muon_inst_want_telem_tap OR _muon_inst_want_onlin
 endif()
 
 if("@_muon_instrument_has_online_pipe@" STREQUAL "ON")
-  if(_muon_inst_want_online_pipe)
+  if(_muon_inst_want_online_pipe OR _muon_inst_want_sdk OR _muon_inst_want_wb_replay)
     if(NOT TARGET Muon::Core)
       find_dependency(MuonCore CONFIG COMPONENTS
         Edm Conditions Pipeline Preprocess Recon Calibration Monitoring Qc Io Core)
@@ -80,6 +96,9 @@ endforeach()
 
 unset(_muon_inst_want_domains)
 unset(_muon_inst_want_telem_tap)
+unset(_muon_inst_want_config_service)
 unset(_muon_inst_want_online_pipe)
+unset(_muon_inst_want_sdk)
+unset(_muon_inst_want_wb_replay)
 
 check_required_components(MuonInstrument)

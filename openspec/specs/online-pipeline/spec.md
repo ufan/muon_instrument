@@ -22,3 +22,10 @@ Defines `muon_online_pipe` live `SlabSubscriber` → `MuonCore` reconstruction, 
 #### Scenario: ReloadTopology swaps topology cleanly when idle
 - **WHEN** `ReloadTopology` is invoked with valid TOML while `active_run` is `false`
 - **THEN** `muon_online_pipe` validates via `PipelineCompiler`, optionally persists to writable `config_path`, atomically swaps the active compiled generation, and returns `ok = true`
+
+### Requirement: Workstation WorkbenchReplayService and side-by-side A/B parity
+`muon_workbench_replayd` (`muon.v1.WorkbenchReplayService`) SHALL scan read-only raw archive and dataset directories without modifying files or exposing credential environment values, and SHALL execute workstation-native `MuonCore` replay sessions supporting optional side-by-side A/B `comparison_topology_toml` over identical raw frame batches (`FR-010`, `ADR-022`).
+
+#### Scenario: Side-by-side A/B replay feeds identical raw frames to primary and comparison pipelines
+- **WHEN** `StartReplaySession` is called with both `primary_topology_toml` and `comparison_topology_toml`
+- **THEN** `WorkbenchReplayService` executes both `MuonCore` pipelines over the exact same raw frame batches and populates both `primary_metrics` and `comparison_metrics` without mutating the source dataset

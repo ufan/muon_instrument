@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(muon_instrument VERSION 0.3.0 LANGUAGES CXX)
+project(muon_instrument VERSION 0.3.0 LANGUAGES C CXX)
 
 include(CTest)
 include(GNUInstallDirs)
@@ -457,6 +457,38 @@ target_link_libraries(muon_telem_tap PRIVATE
 )
 muon_apply_compile_options(muon_telem_tap PEDANTIC)
 
+# ---------------- 4b. muon_config_service (muon.v1.ConfigService) ----------------
+add_library(muon_config_service_lib SHARED
+  config_service/src/station_config_service.cc
+)
+add_library(Muon::ConfigService ALIAS muon_config_service_lib)
+set_target_properties(muon_config_service_lib PROPERTIES
+  OUTPUT_NAME muon_config_service
+  EXPORT_NAME ConfigService
+  VERSION "${PROJECT_VERSION}"
+  SOVERSION 0
+)
+target_include_directories(muon_config_service_lib
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/config_service/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+)
+target_link_libraries(muon_config_service_lib
+  PUBLIC
+    Muon::Backbone
+    Muon::ContractsInstrument
+    Muon::ContractsCommon
+    Threads::Threads
+  PRIVATE
+    $<BUILD_INTERFACE:Muon::TomlPlusPlus>
+    $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>
+)
+if(TARGET Muon::Core)
+  target_link_libraries(muon_config_service_lib PRIVATE Muon::Core)
+  target_compile_definitions(muon_config_service_lib PRIVATE MUON_CONFIG_SERVICE_HAS_CORE=1)
+endif()
+muon_apply_compile_options(muon_config_service_lib PEDANTIC)
+
 # ---------------- 5. muon_instrument_core + adapters + daemons + muonctl ----------------
 add_library(muon_instrument_core STATIC
   src/campaign_config.cc
@@ -536,6 +568,7 @@ target_link_libraries(muon_station_host
     muon_domains
     muon_regime_server
     muon_telem_tap_lib
+    muon_config_service_lib
     Threads::Threads
   PRIVATE
     nlohmann_json::nlohmann_json
@@ -583,6 +616,7 @@ target_link_libraries(muon_plant_replayd PRIVATE
 muon_apply_compile_options(muon_plant_replayd PEDANTIC)
 
 add_library(muonctl_lib STATIC
+  apps/muonctl_hw.cc
   apps/muonctl_support.cc
   apps/muonctl_tui.cc
 )
@@ -593,6 +627,8 @@ target_include_directories(muonctl_lib PUBLIC
 target_link_libraries(muonctl_lib
   PUBLIC
     muon_instrument_core
+    muon_hal
+    SQLite3::SQLite3
     Muon::Backbone
     Muon::ContractsInstrument
     Muon::ContractsTelemetry
@@ -632,7 +668,7 @@ target_link_libraries(muonctl PRIVATE
 )
 muon_apply_compile_options(muonctl PEDANTIC)
 
-# ---------------- 6. Integrated online_pipe (when MuonCore is available) ----------------
+# ---------------- 6. Integrated online_pipe, InstrumentSdk & WorkbenchReplay ----------------
 if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND TARGET Muon::Core)
   if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     set(_online_pipe_tests ON)
@@ -642,6 +678,84 @@ if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND TARGET Muon::Core)
   set(MUON_ONLINE_PIPE_BUILD_TESTS ${_online_pipe_tests} CACHE BOOL "" FORCE)
   unset(_online_pipe_tests)
   add_subdirectory(online_pipe)
+
+  # 6b. Muon::InstrumentSdk — C++17 + C99/C11 ABI Host Instrument Runtime SDK (libmuon_instrument_sdk.so)
+  add_library(muon_instrument_sdk SHARED
+    sdk/src/instrument_runtime.cc
+  )
+  add_library(Muon::InstrumentSdk ALIAS muon_instrument_sdk)
+  set_target_properties(muon_instrument_sdk PROPERTIES
+    OUTPUT_NAME muon_instrument_sdk
+    EXPORT_NAME InstrumentSdk
+    VERSION "${PROJECT_VERSION}"
+    SOVERSION 0
+  )
+  target_include_directories(muon_instrument_sdk
+    PUBLIC
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/sdk/include>
+      $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  )
+  target_link_libraries(muon_instrument_sdk
+    PUBLIC
+      Threads::Threads
+    PRIVATE
+      muon_online_pipe_lib
+      muon_domains
+      muon_hal
+      muon_config_service_lib
+      Muon::Backbone
+      Muon::Core
+      Muon::ContractsInstrument
+      Muon::ContractsTelemetry
+      Muon::ContractsDaq
+      Muon::ContractsHv
+      Muon::ContractsCommon
+      Muon::WireFx3
+      $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>
+  )
+  muon_apply_compile_options(muon_instrument_sdk PEDANTIC)
+
+  # 6c. Muon::WorkbenchReplay + muon_workbench_replayd (Workstation/Server Archive/DB/Portal Replay)
+  add_library(muon_workbench_replay_lib SHARED
+    workbench_replay/src/workbench_replay_service.cc
+  )
+  add_library(Muon::WorkbenchReplay ALIAS muon_workbench_replay_lib)
+  set_target_properties(muon_workbench_replay_lib PROPERTIES
+    OUTPUT_NAME muon_workbench_replay
+    EXPORT_NAME WorkbenchReplay
+    VERSION "${PROJECT_VERSION}"
+    SOVERSION 0
+  )
+  target_include_directories(muon_workbench_replay_lib
+    PUBLIC
+      $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/workbench_replay/include>
+      $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  )
+  target_link_libraries(muon_workbench_replay_lib
+    PUBLIC
+      Muon::Backbone
+      Muon::ContractsTelemetry
+      Muon::ContractsCommon
+      Threads::Threads
+    PRIVATE
+      muon_online_pipe_lib
+      Muon::Core
+      Muon::WireFx3
+      $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>
+  )
+  muon_apply_compile_options(muon_workbench_replay_lib PEDANTIC)
+
+  add_executable(muon_workbench_replayd
+    workbench_replay/apps/muon_workbench_replayd_main.cc
+  )
+  target_include_directories(muon_workbench_replayd PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(muon_workbench_replayd PRIVATE
+    muon_workbench_replay_lib
+    Muon::Quill
+    CLI11::CLI11
+    Threads::Threads
+  )
+  muon_apply_compile_options(muon_workbench_replayd PEDANTIC)
 endif()
 
 # ADR-019 DAG purity guard: zero libhv or libusb anywhere inside instrument/!
@@ -653,8 +767,15 @@ install(DIRECTORY
   hal/include/
   domains/include/
   telem_tap/include/
+  config_service/include/
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
+if(TARGET muon_instrument_sdk)
+  install(DIRECTORY sdk/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+endif()
+if(TARGET muon_workbench_replay_lib)
+  install(DIRECTORY workbench_replay/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+endif()
 
 install(TARGETS
   muon_mbusd
@@ -670,6 +791,9 @@ install(TARGETS
 if(TARGET muon_online_pipe)
   install(TARGETS muon_online_pipe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
+if(TARGET muon_workbench_replayd)
+  install(TARGETS muon_workbench_replayd RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 
 if(TARGET muon_online_pipe_lib)
   set(_muon_instrument_has_online_pipe "ON")
@@ -677,15 +801,25 @@ else()
   set(_muon_instrument_has_online_pipe "OFF")
 endif()
 
+set(_muon_instrument_export_targets
+  muon_hal
+  muon_domains
+  muon_telem_tap_lib
+  muon_config_service_lib
+)
+if(TARGET muon_instrument_sdk)
+  list(APPEND _muon_instrument_export_targets muon_instrument_sdk)
+endif()
+if(TARGET muon_workbench_replay_lib)
+  list(APPEND _muon_instrument_export_targets muon_workbench_replay_lib)
+endif()
+
 muon_install_package_config(
   PACKAGE_NAME MuonInstrument
   VERSION "${PROJECT_VERSION}"
   CONFIG_IN "${CMAKE_CURRENT_SOURCE_DIR}/cmake/MuonInstrumentConfig.cmake.in"
   NAMESPACE Muon::
-  TARGETS
-    muon_hal
-    muon_domains
-    muon_telem_tap_lib
+  TARGETS ${_muon_instrument_export_targets}
 )
 
 # ---------------- CTest Suite ----------------
@@ -826,6 +960,7 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
   )
   target_link_libraries(muonctl_tunnel_tui_test PRIVATE
     muonctl_lib
+    muon_config_service_lib
   )
   muon_apply_compile_options(muonctl_tunnel_tui_test PEDANTIC)
   target_compile_definitions(muonctl_tunnel_tui_test PRIVATE
@@ -837,6 +972,66 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
   set_tests_properties(instrument.muonctl_tunnel_tui_test PROPERTIES
     LABELS "instrument:FR-004;instrument:FR-005;instrument:FR-006;instrument:FR-007"
   )
+
+  add_executable(instrument_config_service_test
+    config_service/tests/config_service_test.cc
+  )
+  target_link_libraries(instrument_config_service_test PRIVATE
+    muon_station_host
+    muon_config_service_lib
+  )
+  if(TARGET Muon::Core)
+    target_compile_definitions(instrument_config_service_test PRIVATE MUON_CONFIG_SERVICE_HAS_CORE=1)
+  endif()
+  muon_apply_compile_options(instrument_config_service_test PEDANTIC)
+  add_test(NAME instrument.config_service_test COMMAND instrument_config_service_test)
+  set_tests_properties(instrument.config_service_test PROPERTIES LABELS "instrument:FR-008")
+
+  if(TARGET muon_instrument_sdk)
+    add_executable(instrument_sdk_cpp_test
+      sdk/tests/instrument_sdk_cpp_test.cc
+    )
+    target_link_libraries(instrument_sdk_cpp_test PRIVATE
+      muon_instrument_sdk
+      Muon::WireFx3
+      nlohmann_json::nlohmann_json
+      Threads::Threads
+    )
+    muon_apply_compile_options(instrument_sdk_cpp_test PEDANTIC)
+    add_test(NAME instrument.sdk_cpp_test COMMAND instrument_sdk_cpp_test)
+    set_tests_properties(instrument.sdk_cpp_test PROPERTIES LABELS "instrument:FR-009;WS-004")
+
+    add_executable(instrument_sdk_c_abi_test
+      sdk/tests/instrument_sdk_c_abi_test.c
+    )
+    set_target_properties(instrument_sdk_c_abi_test PROPERTIES
+      C_STANDARD 11
+      C_STANDARD_REQUIRED ON
+      C_EXTENSIONS OFF
+    )
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+      target_compile_options(instrument_sdk_c_abi_test PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    target_link_libraries(instrument_sdk_c_abi_test PRIVATE muon_instrument_sdk)
+    add_test(NAME instrument.sdk_c_abi_test COMMAND instrument_sdk_c_abi_test)
+    set_tests_properties(instrument.sdk_c_abi_test PROPERTIES LABELS "instrument:FR-009;WS-004")
+  endif()
+
+  if(TARGET muon_workbench_replay_lib)
+    add_executable(instrument_workbench_replay_test
+      workbench_replay/tests/workbench_replay_test.cc
+    )
+    target_link_libraries(instrument_workbench_replay_test PRIVATE
+      muon_workbench_replay_lib
+      Threads::Threads
+    )
+    target_compile_definitions(instrument_workbench_replay_test PRIVATE
+      MUON_WORKSPACE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/.."
+    )
+    muon_apply_compile_options(instrument_workbench_replay_test PEDANTIC)
+    add_test(NAME instrument.workbench_replay_test COMMAND instrument_workbench_replay_test)
+    set_tests_properties(instrument.workbench_replay_test PROPERTIES LABELS "instrument:FR-010")
+  endif()
 
   set(_inst_pkg_prefixes "${CMAKE_PREFIX_PATH}")
   if(DEFINED MuonContracts_DIR AND EXISTS "${MuonContracts_DIR}")

@@ -25,3 +25,17 @@ Defines optional transport-decoupled station slow-control/sensor domains, `muon_
 #### Scenario: QueryRollups serves filtered 1m and auto-selected 10m series
 - **WHEN** a Backbone RPC client calls `TelemetryHistoryService/QueryRollups` with `metric_keys` and a time range
 - **THEN** `TelemTap` returns `source = "telem_tap_sqlite"` series with bucketed `count`, `min_val`, `max_val`, and `mean_val = sum / count`
+
+### Requirement: Role-partitioned station configuration governance and live safety lock
+`StationConfigService` (`muon.v1.ConfigService`) SHALL validate staged TOML and profile references without mutating disk, enforce live `daq_active || max_hv_abs_v > 50.0` safety locks on apply and rollback (`force_safe_only` permitting `[ui]` metadata only), write `.revisions/` snapshots atomically, and compile-check pipeline profiles (`FR-008`, `ADR-022`).
+
+#### Scenario: Live HV above 50 V blocks hardware bus mutations even with force_safe_only
+- **WHEN** `ApplyStationConfig` stages a `device_map.toml` or hardware topology change while `max_hv_abs_v > 50.0` or `daq_active` is `true`
+- **THEN** `StationConfigService` rejects the mutation with `ok = false` and leaves on-disk configuration files untouched
+
+### Requirement: Daemon-free inproc Host Instrument Runtime SDK
+`Muon::InstrumentSdk` (`libmuon_instrument_sdk.so`) SHALL expose C++17 `muon::sdk::InstrumentRuntime` and C11 ABI `muon/sdk/instrument_sdk.h` over a zero-port `inproc://` `BackboneContext` hosting `OnlinePipeApp`, optional `HvController`, `StationConfigService`, external `WireFx3` frame injection (`muon_sdk_push_wire_fx3`), and active-run/HV window-close safety guards (`FR-009`, `ADR-022`, `WS-004`).
+
+#### Scenario: Window-close safety guard blocks close while run active or HV energized
+- **WHEN** `CanCloseSafely` (`muon_sdk_can_close_safely`) is queried during an active acquisition run or while any HV channel exceeds `50.0 V`
+- **THEN** the SDK reports `false` (`0`) until the run stops and HV ramps below `50.0 V`
