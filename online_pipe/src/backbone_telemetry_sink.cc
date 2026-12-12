@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <deque>
 #include <fstream>
 #include <mutex>
@@ -23,6 +24,83 @@ namespace {
 
 double EstimateP99ExecUs(const muon::pipeline::StageMetricsSnapshot& snap) noexcept {
   return snap.PercentileExecUs(0.99);
+}
+
+std::int64_t NowUtcMs() noexcept {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+void FillPlaneEffProto(const muon::qc::PlaneEfficiencySummary& src,
+                       muon::v1::QcPlaneEfficiencyProto* dst) {
+  dst->set_layer(src.layer);
+  dst->set_axis(std::string(1U, src.axis));
+  dst->set_plane_name(src.plane_name);
+  dst->set_tags_2d(src.tags_2d);
+  dst->set_net_eff_2d(src.net_eff_2d);
+  dst->set_stat_err_2d(src.stat_err_2d);
+  dst->set_tags_single_axis(src.tags_single_axis);
+  dst->set_net_eff_single_axis(src.net_eff_single_axis);
+  dst->set_stat_err_single_axis(src.stat_err_single_axis);
+  dst->set_raw_eff_2d(src.raw_eff_2d);
+  dst->set_acc_prob_2d(src.acc_prob_2d);
+  dst->set_raw_eff_single_axis(src.raw_eff_single_axis);
+  dst->set_acc_prob_single_axis(src.acc_prob_single_axis);
+}
+
+void FillDeltaPlaneEffProto(const muon::qc::PlaneEfficiencySummary& cur,
+                            const muon::qc::PlaneEfficiencySummary* old,
+                            muon::v1::QcPlaneEfficiencyProto* dst) {
+  if (old == nullptr) {
+    FillPlaneEffProto(cur, dst);
+    return;
+  }
+  dst->set_layer(cur.layer);
+  dst->set_axis(std::string(1U, cur.axis));
+  dst->set_plane_name(cur.plane_name);
+
+  auto compute_delta = [](std::uint64_t cur_t, double cur_raw, double cur_acc,
+                          std::uint64_t old_t, double old_raw, double old_acc,
+                          std::uint64_t& d_t_out, double& raw_out, double& acc_out,
+                          double& net_out, double& err_out) {
+    d_t_out = (cur_t >= old_t) ? (cur_t - old_t) : cur_t;
+    if (d_t_out == 0U) {
+      raw_out = acc_out = net_out = err_out = 0.0;
+      return;
+    }
+    const double cur_hits = cur_raw * static_cast<double>(cur_t);
+    const double old_hits = old_raw * static_cast<double>(old_t);
+    const double d_hits = std::clamp(cur_hits - old_hits, 0.0, static_cast<double>(d_t_out));
+    raw_out = d_hits / static_cast<double>(d_t_out);
+
+    const double cur_acc_n = cur_acc * static_cast<double>(cur_t);
+    const double old_acc_n = old_acc * static_cast<double>(old_t);
+    acc_out = std::clamp((cur_acc_n - old_acc_n) / static_cast<double>(d_t_out), 0.0, 0.99);
+    net_out = std::clamp((raw_out - acc_out) / std::max(1e-6, 1.0 - acc_out), 0.0, 1.0);
+    err_out = std::sqrt(std::max(0.0, raw_out * (1.0 - raw_out)) / static_cast<double>(d_t_out));
+  };
+
+  std::uint64_t dt2 = 0U, dt1 = 0U;
+  double raw2 = 0.0, acc2 = 0.0, net2 = 0.0, err2 = 0.0;
+  double raw1 = 0.0, acc1 = 0.0, net1 = 0.0, err1 = 0.0;
+  compute_delta(cur.tags_2d, cur.raw_eff_2d, cur.acc_prob_2d,
+                old->tags_2d, old->raw_eff_2d, old->acc_prob_2d,
+                dt2, raw2, acc2, net2, err2);
+  compute_delta(cur.tags_single_axis, cur.raw_eff_single_axis, cur.acc_prob_single_axis,
+                old->tags_single_axis, old->raw_eff_single_axis, old->acc_prob_single_axis,
+                dt1, raw1, acc1, net1, err1);
+
+  dst->set_tags_2d(dt2);
+  dst->set_raw_eff_2d(raw2);
+  dst->set_acc_prob_2d(acc2);
+  dst->set_net_eff_2d(net2);
+  dst->set_stat_err_2d(err2);
+  dst->set_tags_single_axis(dt1);
+  dst->set_raw_eff_single_axis(raw1);
+  dst->set_acc_prob_single_axis(acc1);
+  dst->set_net_eff_single_axis(net1);
+  dst->set_stat_err_single_axis(err1);
 }
 
 }  // namespace
@@ -60,6 +138,22 @@ struct BackboneTelemetrySink::Impl {
   };
   mutable std::mutex win_mu;
   mutable std::deque<WindowSample> window_samples;
+
+  struct QcCheckpoint {
+    std::chrono::steady_clock::time_point tp;
+    std::int64_t utc_ms{0};
+    std::uint64_t events_eval{0};
+    std::uint64_t tracks_eval{0};
+    std::uint64_t tracks_full{0};
+    std::uint64_t ontrack_q_entries{0};
+    std::uint64_t ontrack_clip_entries{0};
+    std::vector<muon::qc::PlaneEfficiencySummary> plane_effs{};
+    std::vector<muon::pipeline::ExportedHist1D> hists_1d{};
+    std::vector<muon::pipeline::ExportedHist2D> hists_2d{};
+  };
+  mutable std::mutex qc_ring_mu;
+  mutable std::deque<QcCheckpoint> qc_checkpoints;
+  std::atomic<std::int64_t> last_reset_utc_ms{NowUtcMs()};
 
   Impl(muon::bb::StatePublisher* pub,
        std::string pname,
@@ -378,6 +472,8 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
     lqc->set_events_evaluated(rep.events_evaluated);
     lqc->set_tracks_evaluated(rep.tracks_total);
     lqc->set_geometry_epoch_id(rep.geometry_epoch_id);
+    lqc->set_on_track_adc_clip_fraction(rep.on_track_adc_clip_fraction);
+    lqc->set_last_reset_utc_ms(impl_->last_reset_utc_ms.load(std::memory_order_relaxed));
     for (const auto& f : rep.findings) {
       auto* pf = lqc->add_findings();
       pf->set_component_id(f.component_id);
@@ -386,6 +482,196 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
       pf->set_observed_value(f.observed_value);
       pf->set_threshold_expr(f.threshold_expr);
       pf->set_message(f.message);
+    }
+    for (const auto& pe : rep.plane_efficiencies) {
+      FillPlaneEffProto(pe, lqc->add_plane_efficiencies());
+    }
+    if (rep.detector_aperture_x_mm > 0.0 && rep.detector_aperture_y_mm > 0.0 &&
+        rep.detector_lever_arm_z_mm > 0.0) {
+      auto* dg = lqc->mutable_detector_geometry();
+      dg->set_aperture_x_mm(rep.detector_aperture_x_mm);
+      dg->set_aperture_y_mm(rep.detector_aperture_y_mm);
+      dg->set_lever_arm_z_mm(rep.detector_lever_arm_z_mm);
+      dg->set_pitch_tilt_deg(rep.detector_pitch_tilt_deg);
+      dg->set_adc_clip_charge_fc(rep.adc_clip_charge_fc);
+    }
+
+    // Maintain a 10-second checkpoint ring (up to 2h + 60s) and emit pre-computed rolling windows
+    // {5m, 15m, 30m, 2h} so browser refreshes immediately render the selected rolling window.
+    const std::int64_t now_utc_ms = NowUtcMs();
+    std::lock_guard<std::mutex> qlk(impl_->qc_ring_mu);
+    if (impl_->qc_checkpoints.empty() ||
+        std::chrono::duration<double>(now - impl_->qc_checkpoints.back().tp).count() >= 10.0) {
+      Impl::QcCheckpoint cp{};
+      cp.tp = now;
+      cp.utc_ms = now_utc_ms;
+      cp.events_eval = rep.events_evaluated;
+      cp.tracks_eval = rep.tracks_total;
+      cp.tracks_full = rep.tracks_full_planes;
+      cp.ontrack_q_entries = rep.on_track_charge_entries;
+      cp.ontrack_clip_entries = rep.on_track_adc_clip_entries;
+      cp.plane_effs = rep.plane_efficiencies;
+      cp.hists_1d = rep.histograms_1d;
+      for (const auto& h2 : rep.histograms_2d) {
+        if (h2.id == "sky" || cp.hists_2d.empty()) {
+          cp.hists_2d.push_back(h2);
+          break;
+        }
+      }
+      impl_->qc_checkpoints.push_back(std::move(cp));
+      while (impl_->qc_checkpoints.size() > 730U ||
+             (impl_->qc_checkpoints.size() > 2U &&
+              std::chrono::duration<double>(now - impl_->qc_checkpoints.front().tp).count() >
+                  7260.0)) {
+        impl_->qc_checkpoints.pop_front();
+      }
+    }
+
+    static constexpr std::array<std::uint32_t, 4> kWindowsSec{300U, 900U, 1800U, 7200U};
+    for (const std::uint32_t win_s : kWindowsSec) {
+      const Impl::QcCheckpoint* ref_cp = nullptr;
+      if (!impl_->qc_checkpoints.empty()) {
+        const double total_ring_s =
+            std::chrono::duration<double>(now - impl_->qc_checkpoints.front().tp).count();
+        if (total_ring_s >= static_cast<double>(win_s)) {
+          // Pick the oldest checkpoint whose age is <= win_s (closest to now - win_s).
+          const Impl::QcCheckpoint* best = &impl_->qc_checkpoints.front();
+          double best_diff = std::fabs(total_ring_s - static_cast<double>(win_s));
+          for (const auto& c : impl_->qc_checkpoints) {
+            const double age = std::chrono::duration<double>(now - c.tp).count();
+            const double diff = std::fabs(age - static_cast<double>(win_s));
+            if (diff <= best_diff) {
+              best_diff = diff;
+              best = &c;
+            }
+          }
+          ref_cp = best;
+        }
+      }
+
+      auto* qw = out.add_qc_windows();
+      qw->set_window_seconds(win_s);
+      if (ref_cp == nullptr) {
+        // Elapsed time since reset is shorter than win_s -> window equals full run since reset.
+        const std::int64_t reset_ms = impl_->last_reset_utc_ms.load(std::memory_order_relaxed);
+        qw->set_window_span_ms(std::max<std::int64_t>(0, now_utc_ms - reset_ms));
+        qw->set_events_in_window(rep.events_evaluated);
+        qw->set_tracks_in_window(rep.tracks_total);
+        qw->set_six_plane_fraction(rep.full_plane_fraction);
+        qw->set_on_track_adc_clip_fraction(rep.on_track_adc_clip_fraction);
+        for (const auto& h1 : rep.histograms_1d) {
+          auto* ph = qw->add_histograms_1d();
+          ph->set_id(h1.id);
+          fill_axis(h1.axis, ph->mutable_axis());
+          ph->set_entries(h1.entries);
+          ph->set_underflow(h1.underflow);
+          ph->set_overflow(h1.overflow);
+          for (double c : h1.counts) ph->add_counts(c);
+        }
+        for (const auto& h2 : rep.histograms_2d) {
+          if (h2.id != "sky" && qw->histograms_2d_size() > 0) continue;
+          auto* ph = qw->add_histograms_2d();
+          ph->set_id(h2.id);
+          fill_axis(h2.x_axis, ph->mutable_x_axis());
+          fill_axis(h2.y_axis, ph->mutable_y_axis());
+          ph->set_entries(h2.entries);
+          for (double c : h2.counts) ph->add_counts(c);
+          break;
+        }
+        for (const auto& pe : rep.plane_efficiencies) {
+          FillPlaneEffProto(pe, qw->add_plane_efficiencies());
+        }
+      } else {
+        qw->set_window_span_ms(std::max<std::int64_t>(0, now_utc_ms - ref_cp->utc_ms));
+        const std::uint64_t d_ev = (rep.events_evaluated >= ref_cp->events_eval)
+                                       ? (rep.events_evaluated - ref_cp->events_eval)
+                                       : rep.events_evaluated;
+        const std::uint64_t d_tr = (rep.tracks_total >= ref_cp->tracks_eval)
+                                       ? (rep.tracks_total - ref_cp->tracks_eval)
+                                       : rep.tracks_total;
+        const std::uint64_t d_6p = (rep.tracks_full_planes >= ref_cp->tracks_full)
+                                       ? (rep.tracks_full_planes - ref_cp->tracks_full)
+                                       : rep.tracks_full_planes;
+        const std::uint64_t d_oq = (rep.on_track_charge_entries >= ref_cp->ontrack_q_entries)
+                                       ? (rep.on_track_charge_entries - ref_cp->ontrack_q_entries)
+                                       : rep.on_track_charge_entries;
+        const std::uint64_t d_cl =
+            (rep.on_track_adc_clip_entries >= ref_cp->ontrack_clip_entries)
+                ? (rep.on_track_adc_clip_entries - ref_cp->ontrack_clip_entries)
+                : rep.on_track_adc_clip_entries;
+        qw->set_events_in_window(d_ev);
+        qw->set_tracks_in_window(d_tr);
+        qw->set_six_plane_fraction(
+            d_tr > 0U ? std::clamp(static_cast<double>(d_6p) / static_cast<double>(d_tr), 0.0, 1.0)
+                      : 0.0);
+        qw->set_on_track_adc_clip_fraction(
+            d_oq > 0U ? std::clamp(static_cast<double>(d_cl) / static_cast<double>(d_oq), 0.0, 1.0)
+                      : 0.0);
+
+        for (const auto& h1 : rep.histograms_1d) {
+          const muon::pipeline::ExportedHist1D* old_h = nullptr;
+          for (const auto& oh : ref_cp->hists_1d) {
+            if (oh.id == h1.id && oh.counts.size() == h1.counts.size()) {
+              old_h = &oh;
+              break;
+            }
+          }
+          auto* ph = qw->add_histograms_1d();
+          ph->set_id(h1.id);
+          fill_axis(h1.axis, ph->mutable_axis());
+          if (old_h == nullptr) {
+            ph->set_entries(h1.entries);
+            ph->set_underflow(h1.underflow);
+            ph->set_overflow(h1.overflow);
+            for (double c : h1.counts) ph->add_counts(c);
+          } else {
+            ph->set_entries(h1.entries >= old_h->entries ? (h1.entries - old_h->entries)
+                                                         : h1.entries);
+            ph->set_underflow(h1.underflow >= old_h->underflow ? (h1.underflow - old_h->underflow)
+                                                               : h1.underflow);
+            ph->set_overflow(h1.overflow >= old_h->overflow ? (h1.overflow - old_h->overflow)
+                                                            : h1.overflow);
+            for (std::size_t bi = 0U; bi < h1.counts.size(); ++bi) {
+              ph->add_counts(std::max(0.0, h1.counts[bi] - old_h->counts[bi]));
+            }
+          }
+        }
+        for (const auto& h2 : rep.histograms_2d) {
+          if (h2.id != "sky" && qw->histograms_2d_size() > 0) continue;
+          const muon::pipeline::ExportedHist2D* old_h = nullptr;
+          for (const auto& oh : ref_cp->hists_2d) {
+            if (oh.id == h2.id && oh.counts.size() == h2.counts.size()) {
+              old_h = &oh;
+              break;
+            }
+          }
+          auto* ph = qw->add_histograms_2d();
+          ph->set_id(h2.id);
+          fill_axis(h2.x_axis, ph->mutable_x_axis());
+          fill_axis(h2.y_axis, ph->mutable_y_axis());
+          if (old_h == nullptr) {
+            ph->set_entries(h2.entries);
+            for (double c : h2.counts) ph->add_counts(c);
+          } else {
+            ph->set_entries(h2.entries >= old_h->entries ? (h2.entries - old_h->entries)
+                                                         : h2.entries);
+            for (std::size_t bi = 0U; bi < h2.counts.size(); ++bi) {
+              ph->add_counts(std::max(0.0, h2.counts[bi] - old_h->counts[bi]));
+            }
+          }
+          break;
+        }
+        for (const auto& pe : rep.plane_efficiencies) {
+          const muon::qc::PlaneEfficiencySummary* old_pe = nullptr;
+          for (const auto& ope : ref_cp->plane_effs) {
+            if (ope.plane_name == pe.plane_name) {
+              old_pe = &ope;
+              break;
+            }
+          }
+          FillDeltaPlaneEffProto(pe, old_pe, qw->add_plane_efficiencies());
+        }
+      }
     }
   }
   return out;
@@ -463,6 +749,30 @@ void BackboneTelemetrySink::SetRunId(std::string run_id) {
   if (run_id.empty()) return;
   std::lock_guard<std::mutex> lk(impl_->mu);
   impl_->run_id = std::move(run_id);
+}
+
+void BackboneTelemetrySink::ResetQcAndWindows(const std::string& new_run_id) {
+  std::shared_ptr<muon::qc::QcEngine> qc_eng;
+  std::string eff_run_id;
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (!new_run_id.empty()) {
+      impl_->run_id = new_run_id;
+    }
+    eff_run_id = impl_->run_id;
+    qc_eng = impl_->qc_engine;
+  }
+  if (qc_eng) {
+    qc_eng->Reset();
+    if (!eff_run_id.empty()) {
+      qc_eng->SetRunMetadata(eff_run_id, "", 0U, 1U);
+    }
+  }
+  {
+    std::lock_guard<std::mutex> qlk(impl_->qc_ring_mu);
+    impl_->qc_checkpoints.clear();
+  }
+  impl_->last_reset_utc_ms.store(NowUtcMs(), std::memory_order_relaxed);
 }
 
 void BackboneTelemetrySink::AddCleanTracks(std::uint64_t count) noexcept {

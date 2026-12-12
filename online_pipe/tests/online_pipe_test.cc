@@ -1445,6 +1445,38 @@ ports = { spacepoints = "digis.raw" }
       std::cerr << "Reloaded pipeline did not reconstruct events from streamed slabs\n";
       return false;
     }
+
+    // Verify qc_windows, detector_geometry, plane_efficiencies, and PipelineService/ResetQc RPC.
+    const auto pre_reset =
+        rpc.call<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
+            "muon.v1.PipelineService", "GetStatus", greq, ropts);
+    if (!pre_reset.status.ok || pre_reset.reply.qc_windows_size() != 4 ||
+        !pre_reset.reply.has_live_qc() || pre_reset.reply.live_qc().events_evaluated() == 0U ||
+        !pre_reset.reply.live_qc().has_detector_geometry()) {
+      stop_and_join();
+      std::cerr << "Pre-ResetQc snapshot missing qc_windows/live_qc/detector_geometry\n";
+      return false;
+    }
+    muon::v1::ResetQcRequest rq_req;
+    rq_req.set_reason("unit_test_reset");
+    rq_req.set_issued_by("online_pipe_test");
+    const auto rq_res = rpc.call<muon::v1::ResetQcRequest, muon::v1::CommandResponse>(
+        "muon.v1.PipelineService", "ResetQc", rq_req, ropts);
+    if (!rq_res.status.ok || !rq_res.reply.accepted()) {
+      stop_and_join();
+      std::cerr << "PipelineService/ResetQc RPC failed\n";
+      return false;
+    }
+    const auto post_reset =
+        rpc.call<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
+            "muon.v1.PipelineService", "GetStatus", greq, ropts);
+    if (!post_reset.status.ok || !post_reset.reply.has_live_qc() ||
+        post_reset.reply.live_qc().events_evaluated() != 0U ||
+        post_reset.reply.live_qc().last_reset_utc_ms() <= 0) {
+      stop_and_join();
+      std::cerr << "Post-ResetQc snapshot did not clear live_qc.events_evaluated\n";
+      return false;
+    }
   }
 
   // Cleanly stop via PipelineService/Stop RPC.

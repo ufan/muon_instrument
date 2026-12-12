@@ -138,6 +138,8 @@ class OnlinePipeApp {
                       muon::v1::ReloadTopologyResponse& out);
   bool ConfigureTap(const muon::v1::ConfigureTapRequest& req,
                     muon::v1::CommandResponse& out);
+  bool ResetQc(const muon::v1::ResetQcRequest& req,
+               muon::v1::CommandResponse& out);
   [[nodiscard]] muon::v1::RecordStageStatus RecordStage(const muon::v1::RecordStageRequest& req);
   [[nodiscard]] muon::v1::GetRecordingsResponse GetRecordings() const;
 

@@ -42,6 +42,7 @@ class BackboneTelemetrySink final : public muon::pipeline::ITelemetrySink {
                            std::string& error_out);
 
   void SetRunId(std::string run_id);
+  void ResetQcAndWindows(const std::string& new_run_id = {});
   void SetLayerCount(std::size_t n_layers);
   void SetQcEngine(std::shared_ptr<muon::qc::QcEngine> qc_engine);
   void SetSlabStatsCallback(std::function<SlabSourceStats()> cb);

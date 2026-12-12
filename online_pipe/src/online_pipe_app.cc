@@ -1451,9 +1451,17 @@ struct OnlinePipeApp::Impl {
         lvc_daq_running_ = is_running;
       }
       if (!ds.run_id().empty() && cfg_.run_id.empty()) {
+        const bool run_changed =
+            !observed_daq_run_id_.empty() && observed_daq_run_id_ != ds.run_id();
         observed_daq_run_id_ = ds.run_id();
         if (active_gen_ != nullptr) {
-          if (active_gen_->telemetry_sink) active_gen_->telemetry_sink->SetRunId(ds.run_id());
+          if (run_changed) {
+            if (active_gen_->telemetry_sink) {
+              active_gen_->telemetry_sink->ResetQcAndWindows(ds.run_id());
+            }
+          } else {
+            if (active_gen_->telemetry_sink) active_gen_->telemetry_sink->SetRunId(ds.run_id());
+          }
           if (active_gen_->track_sink) active_gen_->track_sink->SetRunId(ds.run_id());
         }
       }
@@ -1497,6 +1505,28 @@ struct OnlinePipeApp::Impl {
       return false;
     }
     return tap_bridge_->ConfigureTap(req, rep);
+  }
+
+  bool ResetQc(const muon::v1::ResetQcRequest& req,
+               muon::v1::CommandResponse& rep) {
+    std::lock_guard<std::mutex> lk(pipe_mu_);
+    if (shutting_down_.load(std::memory_order_acquire) || active_gen_ == nullptr ||
+        !active_gen_->telemetry_sink) {
+      rep.set_accepted(false);
+      rep.set_error_code("SHUTTING_DOWN");
+      rep.set_message("online_pipe shutting down");
+      rep.set_health(muon::v1::HEALTH_FAULT);
+      return false;
+    }
+    active_gen_->telemetry_sink->ResetQcAndWindows();
+    if (active_gen_->pipe) {
+      active_gen_->telemetry_sink->PublishSnapshot(*active_gen_->pipe);
+    }
+    rep.set_accepted(true);
+    rep.set_state("qc_reset");
+    rep.set_action_summary(req.reason().empty() ? "QC accumulators reset" : req.reason());
+    rep.set_health(muon::v1::HEALTH_OK);
+    return true;
   }
 
   muon::v1::RecordStageStatus RecordStage(const muon::v1::RecordStageRequest& req) {
@@ -1758,6 +1788,17 @@ struct OnlinePipeApp::Impl {
                    const muon::v1::ReloadTopologyRequest& req,
                    muon::v1::ReloadTopologyResponse& rep) {
               (void)ReloadTopology(req.topology_toml(), req.persist_to_active_path(), rep);
+              return muon::bb::RpcStatus::Ok();
+            }));
+
+    register_pipe_rpc(
+        "ResetQc",
+        muon::bb::ServiceEndpoint::TypedHandler<muon::v1::ResetQcRequest,
+                                                muon::v1::CommandResponse>(
+            [this](const muon::bb::RpcContext&,
+                   const muon::v1::ResetQcRequest& req,
+                   muon::v1::CommandResponse& rep) {
+              (void)ResetQc(req, rep);
               return muon::bb::RpcStatus::Ok();
             }));
   }
@@ -2315,6 +2356,11 @@ bool OnlinePipeApp::ReloadTopology(std::string_view topology_toml,
 bool OnlinePipeApp::ConfigureTap(const muon::v1::ConfigureTapRequest& req,
                                  muon::v1::CommandResponse& out) {
   return impl_->ConfigureTap(req, out);
+}
+
+bool OnlinePipeApp::ResetQc(const muon::v1::ResetQcRequest& req,
+                            muon::v1::CommandResponse& out) {
+  return impl_->ResetQc(req, out);
 }
 
 muon::v1::RecordStageStatus OnlinePipeApp::RecordStage(const muon::v1::RecordStageRequest& req) {
