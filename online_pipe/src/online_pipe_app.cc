@@ -1518,13 +1518,37 @@ struct OnlinePipeApp::Impl {
       rep.set_health(muon::v1::HEALTH_FAULT);
       return false;
     }
-    active_gen_->telemetry_sink->ResetQcAndWindows();
+    if (req.has_qc_profile() && !req.qc_profile().empty()) {
+      muon::qc::QcProfile next_prof{};
+      std::string qerr;
+      const std::string qc_dir = !cfg_.qc_configs_dir.empty()
+                                     ? cfg_.qc_configs_dir
+                                     : std::string(MUON_DEFAULT_QC_CONFIGS_DIR);
+      if (!muon::qc::LoadQcProfile(req.qc_profile(), next_prof, qerr, qc_dir)) {
+        rep.set_accepted(false);
+        rep.set_error_code("INVALID_QC_PROFILE");
+        rep.set_message(qerr.empty() ? "Unknown QC profile" : qerr);
+        rep.set_health(muon::v1::HEALTH_DEGRADED);
+        return false;
+      }
+      cfg_.qc_profile = next_prof.profile_id;
+      if (active_gen_->qc_engine) {
+        active_gen_->qc_engine->SetProfile(next_prof);
+      }
+    }
+    const bool preserve = req.has_preserve_accumulators() && req.preserve_accumulators();
+    if (!preserve) {
+      active_gen_->telemetry_sink->ResetQcAndWindows();
+    }
     if (active_gen_->pipe) {
       active_gen_->telemetry_sink->PublishSnapshot(*active_gen_->pipe);
     }
     rep.set_accepted(true);
-    rep.set_state("qc_reset");
-    rep.set_action_summary(req.reason().empty() ? "QC accumulators reset" : req.reason());
+    rep.set_state(preserve ? "qc_profile_updated" : "qc_reset");
+    rep.set_action_summary(req.reason().empty()
+                               ? (preserve ? ("QC profile set to " + cfg_.qc_profile)
+                                           : "QC accumulators reset")
+                               : req.reason());
     rep.set_health(muon::v1::HEALTH_OK);
     return true;
   }

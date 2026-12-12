@@ -1457,6 +1457,30 @@ ports = { spacepoints = "digis.raw" }
       std::cerr << "Pre-ResetQc snapshot missing qc_windows/live_qc/detector_geometry\n";
       return false;
     }
+    // Verify live QC profile hot-swap preserving accumulators (field_target -> open_sky_bench).
+    const auto pre_events = pre_reset.reply.live_qc().events_evaluated();
+    muon::v1::ResetQcRequest switch_req;
+    switch_req.set_reason("unit_test_profile_switch");
+    switch_req.set_issued_by("online_pipe_test");
+    switch_req.set_qc_profile("open_sky_bench");
+    switch_req.set_preserve_accumulators(true);
+    const auto sw_res = rpc.call<muon::v1::ResetQcRequest, muon::v1::CommandResponse>(
+        "muon.v1.PipelineService", "ResetQc", switch_req, ropts);
+    if (!sw_res.status.ok || !sw_res.reply.accepted()) {
+      stop_and_join();
+      std::cerr << "PipelineService/ResetQc profile hot-swap failed\n";
+      return false;
+    }
+    const auto post_switch =
+        rpc.call<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
+            "muon.v1.PipelineService", "GetStatus", greq, ropts);
+    if (!post_switch.status.ok || post_switch.reply.live_qc().profile_id() != "open_sky_bench" ||
+        post_switch.reply.live_qc().events_evaluated() < pre_events) {
+      stop_and_join();
+      std::cerr << "Post-profile-switch snapshot lost accumulators or wrong profile_id\n";
+      return false;
+    }
+
     muon::v1::ResetQcRequest rq_req;
     rq_req.set_reason("unit_test_reset");
     rq_req.set_issued_by("online_pipe_test");

@@ -169,7 +169,8 @@ bool IsKnownBuiltinProfile(std::string_view kind, std::string_view profile_id) {
            profile_id == "analytic_baseline" || profile_id == "dual_working_points";
   }
   if (kind == "qc") {
-    return profile_id == "open_sky_bench" || profile_id == "underground_science_6p" ||
+    return profile_id == "field_target" || profile_id == "universal_field" ||
+           profile_id == "open_sky_bench" || profile_id == "underground_science_6p" ||
            profile_id == "telescope_6plane_default" || profile_id == "lab_3sigma_default" ||
            profile_id == "tunnel_quiet" || profile_id == "tunnel_excavating" ||
            profile_id == "dut_calibration_bench" || profile_id == "canary_fast" ||
@@ -288,19 +289,48 @@ const std::vector<muon::v1::ApprovedProfileEntry>& GetBuiltinApprovedProfiles() 
         "6-plane reconstruction DAG paired with online 9-check Muon::Qc benchmarking",
         t10.c_str()));
     out.push_back(make_entry(
-        "open_sky_bench", "qc", "Open-Sky Bench QC",
-        "Standard open-sky cosmic-ray bench QC profile with cos^2(theta) acceptance check",
+        "field_target", "qc", "Universal Field Target QC",
+        "Universal field-deployment QC profile with target object in view (target-invariant efficiency, 2D MIP charge, RMSE & pulls; open-sky cos^2 TVD disabled)",
+        "profile_id = \"field_target\"\n"
+        "[stats]\nmin_events_qc = 200\nmin_tracks_qc = 80\n"
+        "[thresholds]\nmin_plane_balance_ratio = 0.55\nmax_rmse_p90_mm = 2.5\n"
+        "min_ontrack_charge_mpv_fc = 15.0\nmax_ontrack_charge_mpv_fc = 180.0\n"
+        "[angular]\nenable_angular_tvd_check = false\nmax_angular_tvd_vs_cos2 = 1.0\n"));
+    out.push_back(make_entry(
+        "open_sky_bench", "qc", "Open-Sky Calibration QC",
+        "Open-sky calibration campaign QC profile with cos^2(theta) acceptance check",
         "profile_id = \"open_sky_bench\"\n"
         "[stats]\nmin_events_qc = 200\nmin_tracks_qc = 100\n"
         "[thresholds]\nmin_plane_balance_ratio = 0.55\nmax_rmse_p90_mm = 2.5\n"
         "[angular]\nenable_angular_tvd_check = true\nmax_angular_tvd_vs_cos2 = 0.18\n"));
     out.push_back(make_entry(
+        "tunnel_quiet", "qc", "Tunnel Quiet Overburden QC",
+        "Underground tunnel quiet-operations QC profile (overburden angular spectrum; cos^2 TVD disabled)",
+        "profile_id = \"tunnel_quiet\"\n"
+        "[stats]\nmin_events_qc = 100\nmin_tracks_qc = 40\n"
+        "[thresholds]\nmin_plane_balance_ratio = 0.55\nmax_rmse_p90_mm = 2.5\n"
+        "[angular]\nenable_angular_tvd_check = false\nmax_angular_tvd_vs_cos2 = 1.0\n"));
+    out.push_back(make_entry(
+        "tunnel_excavating", "qc", "Tunnel Active Excavation QC",
+        "Underground tunnel active-excavation QC profile (microphonics/vibration tolerant; cos^2 TVD disabled)",
+        "profile_id = \"tunnel_excavating\"\n"
+        "[stats]\nmin_events_qc = 100\nmin_tracks_qc = 40\n"
+        "[thresholds]\nmin_plane_balance_ratio = 0.50\nmax_rmse_p90_mm = 3.2\n"
+        "[angular]\nenable_angular_tvd_check = false\nmax_angular_tvd_vs_cos2 = 1.0\n"));
+    out.push_back(make_entry(
+        "canary_fast", "qc", "Fast Post-Calib Canary QC",
+        "Fast online / post-calibration canary QC profile with low-latency statistical floors",
+        "profile_id = \"canary_fast\"\n"
+        "[stats]\nmin_events_qc = 50\nmin_tracks_qc = 20\n"
+        "[thresholds]\nmin_plane_balance_ratio = 0.50\nmax_rmse_p90_mm = 2.8\n"
+        "[angular]\nenable_angular_tvd_check = false\nmax_angular_tvd_vs_cos2 = 1.0\n"));
+    out.push_back(make_entry(
         "underground_science_6p", "qc", "Underground Science 6-Plane QC",
-        "Underground overburden muography 9-check science-readiness QC thresholds",
+        "Underground overburden muography science-readiness QC thresholds (open-sky cos^2 TVD disabled)",
         "profile_id = \"underground_science_6p\"\n"
         "[stats]\nmin_events_qc = 150\nmin_tracks_qc = 80\n"
-        "[thresholds]\nmin_plane_balance_ratio = 0.50\nmax_rmse_p90_mm = 1.8\n"
-        "[angular]\nenable_angular_tvd_check = true\nmax_angular_tvd_vs_cos2 = 0.25\n"));
+        "[thresholds]\nmin_plane_balance_ratio = 0.50\nmax_rmse_p90_mm = 2.2\n"
+        "[angular]\nenable_angular_tvd_check = false\nmax_angular_tvd_vs_cos2 = 1.0\n"));
     out.push_back(make_entry(
         "default_6plane_conditions", "conditions", "Default 6-Plane Conditions",
         "Baseline 6-plane Micromegas channel map, geometry, and negative strip polarity",
@@ -648,7 +678,7 @@ struct StationConfigService::Impl {
   std::string current_revision_id{"rev-0000-initial"};
   std::string active_pipeline_profile{"T1_standard_muon"};
   std::string active_mva_working_point{"balanced"};
-  std::string active_qc_profile{"open_sky_bench"};
+  std::string active_qc_profile{"field_target"};
   std::uint64_t next_rev_seq{1};
 
   std::vector<muon::v1::ApprovedProfileEntry> approved_profiles;

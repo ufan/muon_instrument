@@ -36,7 +36,7 @@ int main(int argc, char** argv) {
   app.add_option("--conditions-db", cfg.conditions_db_dir, "Conditions SQLite store directory")
       ->envname("MUON_CONDITIONS_DB");
   app.add_option("--qc-profile", cfg.qc_profile,
-                 "Live QC profile preset or TOML path (open_sky_bench|tunnel_quiet|tunnel_excavating|canary_fast|mixed_testbench)")
+                 "Live QC profile preset or TOML path (field_target|open_sky_bench|tunnel_quiet|tunnel_excavating|canary_fast|mixed_testbench|dut_calibration_bench)")
       ->envname("MUON_QC_PROFILE");
   app.add_option("--pedestal", cfg.pedestal_csv, "Override pedestal calibration CSV path")
       ->envname("MUON_PIPE_PEDESTAL");

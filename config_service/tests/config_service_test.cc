@@ -122,7 +122,7 @@ void TestValidateApplySafetyLockRollbackAndPublish() {
     EXPECT_TRUE(!snap.safety_lock().locked());
     EXPECT_TRUE(snap.site_params().at("site_origin_id") == "tunnel-a");
 
-    EXPECT_TRUE(snap.approved_profiles_size() == 7);
+    EXPECT_TRUE(snap.approved_profiles_size() == 11);
     std::set<std::pair<std::string, std::string>> seen_builtins;
     for (const auto& ap : snap.approved_profiles()) {
       seen_builtins.emplace(ap.kind(), ap.profile_id());
@@ -133,7 +133,11 @@ void TestValidateApplySafetyLockRollbackAndPublish() {
     EXPECT_TRUE(seen_builtins.count({"pipeline", "T2_noisy_pedestal_cm"}) == 1U);
     EXPECT_TRUE(seen_builtins.count({"pipeline", "T9_dut_calibration_bench"}) == 1U);
     EXPECT_TRUE(seen_builtins.count({"pipeline", "T10_qc_benchmark"}) == 1U);
+    EXPECT_TRUE(seen_builtins.count({"qc", "field_target"}) == 1U);
     EXPECT_TRUE(seen_builtins.count({"qc", "open_sky_bench"}) == 1U);
+    EXPECT_TRUE(seen_builtins.count({"qc", "tunnel_quiet"}) == 1U);
+    EXPECT_TRUE(seen_builtins.count({"qc", "tunnel_excavating"}) == 1U);
+    EXPECT_TRUE(seen_builtins.count({"qc", "canary_fast"}) == 1U);
     EXPECT_TRUE(seen_builtins.count({"qc", "underground_science_6p"}) == 1U);
     EXPECT_TRUE(seen_builtins.count({"conditions", "default_6plane_conditions"}) == 1U);
 
@@ -209,8 +213,8 @@ void TestValidateApplySafetyLockRollbackAndPublish() {
     EXPECT_TRUE(good_resp.ok());
     EXPECT_TRUE(good_resp.published().profile_id() == "T1_approved_custom");
 
-    // User-published profile merges on top of built-in profiles (7 + 1 = 8), and publishing an
-    // override for an existing (kind, profile_id) deduplicates cleanly in-place (still 8)!
+    // User-published profile merges on top of built-in profiles (11 + 1 = 12), and publishing an
+    // override for an existing (kind, profile_id) deduplicates cleanly in-place (still 12)!
     muon::v1::PublishApprovedProfileRequest override_pub;
     auto* op = override_pub.mutable_profile();
     op->set_profile_id("open_sky_bench");
@@ -225,7 +229,7 @@ void TestValidateApplySafetyLockRollbackAndPublish() {
     muon::v1::GetStationConfigRequest sreq;
     muon::v1::StationConfigSnapshot snap_after_pub;
     svc.GetStationConfig(sreq, snap_after_pub);
-    EXPECT_TRUE(snap_after_pub.approved_profiles_size() == 8);
+    EXPECT_TRUE(snap_after_pub.approved_profiles_size() == 12);
     int open_sky_count = 0;
     for (const auto& ap : snap_after_pub.approved_profiles()) {
       if (ap.kind() == "qc" && ap.profile_id() == "open_sky_bench") {

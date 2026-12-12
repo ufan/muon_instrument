@@ -23,7 +23,7 @@ struct OnlinePipeConfig {
   std::string detector{};
   std::string site_config_dir{};
   std::string conditions_db_dir{};
-  std::string qc_profile{"open_sky_bench"};
+  std::string qc_profile{"field_target"};
   std::string qc_configs_dir{};
   std::string pedestal_csv{};
   std::string gain_csv{};
