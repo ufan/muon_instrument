@@ -155,6 +155,7 @@ class TelemTap {
   ::sqlite3_stmt* stmt_rollup_10m_{nullptr};
   std::size_t sqlite_row_count_{0};
   std::vector<PendingSqliteRecord> pending_sqlite_;
+  std::map<std::string, std::pair<std::string, std::uint64_t>> last_topic_event_ns_by_instance_;
   std::chrono::steady_clock::time_point last_sqlite_flush_tp_{std::chrono::steady_clock::now()};
   std::chrono::steady_clock::time_point last_wal_checkpoint_tp_{};
   int unix_fd_{-1};

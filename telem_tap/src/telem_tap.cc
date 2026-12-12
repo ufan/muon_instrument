@@ -913,6 +913,24 @@ void TelemTap::OnStateMessage(std::string_view topic, std::string_view payload) 
     return;
   }
   for (const auto& pt : pts) {
+    if (pt.has_source_event_time && pt.event_time_utc_ns > 0ULL && !pt.instance_id.empty()) {
+      bool is_alias_dup = false;
+      {
+        std::lock_guard<std::mutex> lk(sink_mu_);
+        const std::string key = pt.measurement + ":" + pt.domain + ":" + pt.instance_id;
+        auto it = last_topic_event_ns_by_instance_.find(key);
+        if (it != last_topic_event_ns_by_instance_.end() &&
+            it->second.second == pt.event_time_utc_ns &&
+            it->second.first != topic) {
+          is_alias_dup = true;
+        } else {
+          last_topic_event_ns_by_instance_[key] = {std::string(topic), pt.event_time_utc_ns};
+        }
+      }
+      if (is_alias_dup) {
+        continue;
+      }
+    }
     (void)EmitPoint(pt);
   }
 }
@@ -1258,36 +1276,74 @@ std::string InferRollupUnit(std::string_view field_key) {
   return {};
 }
 
+std::string_view StripDomainPrefixFromInstance(std::string_view domain,
+                                                std::string_view instance_id) noexcept {
+  if (!domain.empty() && instance_id.size() > domain.size() + 1U &&
+      instance_id.compare(0U, domain.size(), domain) == 0) {
+    const char sep = instance_id[domain.size()];
+    if (sep == '/' || sep == '-' || sep == '.') {
+      return instance_id.substr(domain.size() + 1U);
+    }
+  }
+  return instance_id;
+}
+
+bool IsExternalZoneInstance(std::string_view domain, std::string_view instance_id) noexcept {
+  const std::string_view short_inst = StripDomainPrefixFromInstance(domain, instance_id);
+  return short_inst == "external" || instance_id == "external" ||
+         EndsWith(instance_id, "/external") || EndsWith(instance_id, "-external");
+}
+
 bool MetricKeyMatchesRow(std::string_view req_key,
                          std::string_view measurement,
                          std::string_view domain,
                          std::string_view instance_id,
                          std::string_view field_key) {
   if (req_key.empty()) return false;
-  if (req_key == field_key) return true;
+  const std::string_view short_inst = StripDomainPrefixFromInstance(domain, instance_id);
+  const bool is_external = IsExternalZoneInstance(domain, instance_id);
+
   auto match2 = [&](std::string_view pfx, char sep, std::string_view sfx) {
-    return req_key.size() == pfx.size() + 1U + sfx.size() &&
+    return !pfx.empty() && req_key.size() == pfx.size() + 1U + sfx.size() &&
            req_key.compare(0U, pfx.size(), pfx) == 0 &&
            req_key[pfx.size()] == sep &&
            req_key.compare(pfx.size() + 1U, sfx.size(), sfx) == 0;
   };
-  if (match2(domain, '.', field_key) || match2(domain, '/', field_key)) return true;
-  if (match2(measurement, '.', field_key) || match2(instance_id, '.', field_key)) return true;
-
   auto match3 = [&](std::string_view a, char s1, std::string_view b, char s2,
                     std::string_view c) {
-    return req_key.size() == a.size() + 1U + b.size() + 1U + c.size() &&
+    return !a.empty() && !b.empty() &&
+           req_key.size() == a.size() + 1U + b.size() + 1U + c.size() &&
            req_key.compare(0U, a.size(), a) == 0 &&
            req_key[a.size()] == s1 &&
            req_key.compare(a.size() + 1U, b.size(), b) == 0 &&
            req_key[a.size() + 1U + b.size()] == s2 &&
            req_key.compare(a.size() + 1U + b.size() + 1U, c.size(), c) == 0;
   };
+
+  // Explicit instance / zone matches (e.g. `env.internal.temperature_c`, `env.external.temperature_c`)
+  if (match2(instance_id, '.', field_key) || match2(instance_id, '/', field_key)) {
+    return true;
+  }
   if (match3(domain, '.', instance_id, '.', field_key) ||
       match3(domain, '/', instance_id, '.', field_key) ||
       match3(domain, '/', instance_id, '/', field_key)) {
     return true;
   }
+  if (short_inst != instance_id &&
+      (match3(domain, '.', short_inst, '.', field_key) ||
+       match3(domain, '/', short_inst, '.', field_key) ||
+       match3(domain, '/', short_inst, '/', field_key))) {
+    return true;
+  }
+
+  // Unzoned primary domain queries (`env.temperature_c`, `vibration.sample_peak_g`) exclude
+  // outdoor/external sensor instances so ambient external sensors never corrupt internal chamber series.
+  if (is_external) {
+    return false;
+  }
+  if (req_key == field_key) return true;
+  if (match2(domain, '.', field_key) || match2(domain, '/', field_key)) return true;
+  if (match2(measurement, '.', field_key)) return true;
   return false;
 }
 
@@ -1413,7 +1469,9 @@ bool ExecuteQueryRollupsOnSqlite(::sqlite3* db,
         }
       }
     } else {
-      const std::string canonical = dom.empty() ? fld : (dom + "." + fld);
+      const bool is_external = IsExternalZoneInstance(dom, inst);
+      const std::string canonical =
+          dom.empty() ? fld : (is_external ? (dom + ".external." + fld) : (dom + "." + fld));
       merge_point(canonical, fld, bucket_s, min_v, max_v, sum_v, cnt);
     }
   }

@@ -514,6 +514,41 @@ void TestQueryRollupsAndTelemetryHistoryRpc() {
     EXPECT_TRUE(resp1h.series(0).buckets(0).count() == 6U);
   }
 
+  // 5. Zoned `env/internal` vs `env/external` isolation: `env.temperature_c` and
+  //    `env.internal.temperature_c` resolve solely to internal chamber temperature (never mixed
+  //    with outdoor `env/external`), while `env.external.temperature_c` resolves to outdoor temp.
+  {
+    const std::uint64_t kZoneOffsetS = 1800ULL;
+    emit_sample("env", "env/internal", "muon_env", kZoneOffsetS + 2ULL, "temperature_c", 26.0);
+    emit_sample("env", "env/external", "muon_env", kZoneOffsetS + 3ULL, "temperature_c", 16.5);
+
+    muon::v1::QueryRollupsRequest zreq;
+    zreq.add_metric_keys("env.internal.temperature_c");
+    zreq.add_metric_keys("env.temperature_c");
+    zreq.add_metric_keys("env.external.temperature_c");
+    zreq.set_since_utc_ms(static_cast<std::int64_t>((kBaseS + kZoneOffsetS) * 1000ULL));
+    zreq.set_until_utc_ms(static_cast<std::int64_t>((kBaseS + kZoneOffsetS + 10ULL) * 1000ULL));
+    zreq.set_resolution("10s");
+
+    muon::v1::QueryRollupsResponse zresp;
+    EXPECT_TRUE(tap.QueryRollups(zreq, zresp, &err));
+    EXPECT_TRUE(zresp.series_size() == 3);
+    EXPECT_TRUE(zresp.series(0).metric_key() == "env.internal.temperature_c");
+    EXPECT_TRUE(zresp.series(0).buckets_size() == 1);
+    EXPECT_TRUE(zresp.series(0).buckets(0).count() == 1U);
+    EXPECT_TRUE(std::fabs(zresp.series(0).buckets(0).mean_val() - 26.0) < 1e-6);
+
+    EXPECT_TRUE(zresp.series(1).metric_key() == "env.temperature_c");
+    EXPECT_TRUE(zresp.series(1).buckets_size() == 1);
+    EXPECT_TRUE(zresp.series(1).buckets(0).count() == 1U);
+    EXPECT_TRUE(std::fabs(zresp.series(1).buckets(0).mean_val() - 26.0) < 1e-6);
+
+    EXPECT_TRUE(zresp.series(2).metric_key() == "env.external.temperature_c");
+    EXPECT_TRUE(zresp.series(2).buckets_size() == 1);
+    EXPECT_TRUE(zresp.series(2).buckets(0).count() == 1U);
+    EXPECT_TRUE(std::fabs(zresp.series(2).buckets(0).mean_val() - 16.5) < 1e-6);
+  }
+
   tap.Stop();
   std::filesystem::remove_all(base);
   std::cout << "  [PASS] Test 4: SQLite 10s/1m/5m/10m/1h QueryRollups + TelemetryHistoryService Backbone RPC\n";
