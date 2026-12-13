@@ -59,7 +59,8 @@ void AppendUniqueEndpoint(std::vector<std::string>& vec, const std::string& ep) 
 }
 
 std::vector<std::string> CanonicalAliasesForProtoService(std::string_view short_name) {
-  if (short_name == "StationService") return {"station", "coordinator", "instrument"};
+  if (short_name == "InstrumentControlService") return {"instrument"};
+  if (short_name == "StationService") return {"station"};
   if (short_name == "DaqService") return {"daq"};
   if (short_name == "ReplayService") return {"replay"};
   if (short_name == "ScenarioReplayService") return {"scenario_replay"};
@@ -85,7 +86,11 @@ std::vector<std::string> CanonicalAliasesForProtoService(std::string_view short_
 
 std::string CanonicalServiceGroupKey(std::string_view svc) {
   const std::string low = ToLowerAscii(svc);
-  if (low == "station" || low == "coordinator" || low == "instrument" ||
+  if (low == "instrument" || low == "instrumentcontrolservice" ||
+      low == "muon.v1.instrumentcontrolservice") {
+    return "instrument";
+  }
+  if (low == "station" || low == "coordinator" ||
       low == "stationservice" || low == "muon.v1.stationservice") {
     return "station";
   }
@@ -555,6 +560,7 @@ bool ResolveMuonctlEndpoints(const MuonctlEndpointOverrides& ov,
     }
   };
 
+  bind_default_if_unset("instrument", resolved.station_rpc);
   bind_default_if_unset("station", resolved.station_rpc);
   bind_default_if_unset("config", resolved.station_rpc);
   bind_default_if_unset("scenario_replay", resolved.station_rpc);
@@ -628,6 +634,9 @@ struct DynamicRpcCatalog::Impl {
 
   Impl() {
     topic_prefix_types = {
+        {"instrument/status", "muon.v1.InstrumentStatus"},
+        {"instrument/journal", "muon.v1.JournalEntry"},
+        {"station/capabilities", "muon.v1.CapabilityDescriptor"},
         {"coordinator/status", "muon.v1.CoordinatorStatus"},
         {"station/overview", "muon.v1.StationOverview"},
         {"station/context", "muon.v1.ContextState"},
@@ -1434,7 +1443,8 @@ bool CheckLiveDaqInactiveForReplay(muon::bb::BackboneContext& ctx,
     return true;
   }
 
-  if (res.reply.state() == muon::v1::DAQ_STATE_RUNNING) {
+  if (res.reply.state() == muon::v1::DAQ_STATE_RUNNING ||
+      res.reply.state() == muon::v1::DAQ_STATE_STARTING) {
     conflict_reason_out = "Mutual exclusion violation: Live DAQ is currently RUNNING on " +
                           topo.daq_rpc +
                           (res.reply.run_id().empty() ? "" : (" (run_id=" + res.reply.run_id() + ")")) +
@@ -1458,7 +1468,9 @@ bool CheckReplayInactiveForLiveDaq(muon::bb::BackboneContext& ctx,
     const auto rres = rep_cli.call<muon::v1::GetStatusRequest, muon::v1::ReplayStatus>(
         "replay", "GetReplayStatus", req, ropts);
     rep_cli.stop();
-    if (rres.status.ok && rres.reply.state() == muon::v1::DAQ_STATE_RUNNING &&
+    if (rres.status.ok &&
+        (rres.reply.state() == muon::v1::DAQ_STATE_RUNNING ||
+         rres.reply.state() == muon::v1::DAQ_STATE_STARTING) &&
         !rres.reply.paused()) {
       conflict_reason_out =
           "Mutual exclusion violation: ReplayService is actively playing on " + topo.replay_rpc +

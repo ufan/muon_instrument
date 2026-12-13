@@ -64,12 +64,20 @@ std::string DaqStateToString(muon::v1::DaqFsmState s) {
   switch (s) {
     case muon::v1::DAQ_STATE_OFFLINE:
       return "disconnected";
+    case muon::v1::DAQ_STATE_INITIALIZING:
+      return "initializing";
     case muon::v1::DAQ_STATE_IDLE:
       return "connected";
+    case muon::v1::DAQ_STATE_CONFIGURING:
+      return "configuring";
     case muon::v1::DAQ_STATE_CONFIGURED:
       return "configured";
+    case muon::v1::DAQ_STATE_STARTING:
+      return "starting";
     case muon::v1::DAQ_STATE_RUNNING:
       return "running";
+    case muon::v1::DAQ_STATE_STOPPING:
+      return "stopping";
     case muon::v1::DAQ_STATE_FAULT:
       return "fault";
     default:

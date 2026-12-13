@@ -1441,7 +1441,8 @@ struct OnlinePipeApp::Impl {
     if (topic == "daq/status") {
       muon::v1::DaqStatus ds;
       if (!muon::bb::StateSubscriber::parse_proto(payload, ds)) return;
-      const bool is_running = (ds.state() == muon::v1::DAQ_STATE_RUNNING);
+      const bool is_running = (ds.state() == muon::v1::DAQ_STATE_RUNNING ||
+                               ds.state() == muon::v1::DAQ_STATE_STARTING);
       const bool is_replay_dom = from_replay_ep || (ds.identity().domain() == "replay");
       std::lock_guard<std::mutex> lk(pipe_mu_);
       lvc_state_seen_ = true;

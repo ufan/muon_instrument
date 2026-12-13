@@ -20,6 +20,7 @@
 
 #include "muon/backbone/backbone.hh"
 #include "muon/instrument/cli_config_env.hh"
+#include "muon/instrument/overview_helpers.hh"
 #include "muon/v1/common.pb.h"
 #include "muon/v1/daq.pb.h"
 #include "muon/v1/env.pb.h"
@@ -101,8 +102,14 @@ std::string DecodeStatePayloadSummary(std::string_view topic, std::string_view p
     return "[" + std::string(topic) + "] " + ProtoToJson(msg).dump();
   };
 
-  if (topic == "coordinator/status") {
+  if (topic == "instrument/status") {
+    muon::v1::InstrumentStatus m;
+    if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
+  } else if (topic == "coordinator/status") {
     muon::v1::CoordinatorStatus m;
+    if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
+  } else if (topic == "station/capabilities") {
+    muon::v1::CapabilityDescriptor m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
   } else if (topic == "station/overview") {
     muon::v1::StationOverview m;
@@ -916,14 +923,20 @@ int main(int argc, char** argv) {
       std::cout << ProtoToJson(res.reply).dump(2) << "\n";
     } else {
       const auto& ov = res.reply;
-      std::cout << "Overview: coordinator=" << ov.coordinator().lifecycle_state()
-                << " safety=" << ov.coordinator().safety_state()
-                << " hv=" << HealthName(ov.hv().health())
-                << " lv=" << HealthName(ov.lv().health())
-                << " gas=" << HealthName(ov.gas().health())
-                << " envs=" << ov.envs_size()
-                << " vibrations=" << ov.vibrations_size()
-                << " regime=" << ov.regime().state().regime_label()
+      const auto* hv = muon::instrument::FindSnapshotHv(ov);
+      const auto* lv = muon::instrument::FindSnapshotLv(ov);
+      const auto* gas = muon::instrument::FindSnapshotGas(ov);
+      const auto* reg = muon::instrument::FindSnapshotRegime(ov);
+      const auto envs = muon::instrument::CollectSnapshotEnvs(ov);
+      const auto vibs = muon::instrument::CollectSnapshotVibrations(ov);
+      std::cout << "Overview: instrument=" << muon::v1::LifecycleState_Name(ov.instrument().lifecycle())
+                << " safety=" << muon::v1::SafetyState_Name(ov.instrument().safety())
+                << " hv=" << HealthName(hv ? hv->health() : muon::v1::HEALTH_UNSPECIFIED)
+                << " lv=" << HealthName(lv ? lv->health() : muon::v1::HEALTH_UNSPECIFIED)
+                << " gas=" << HealthName(gas ? gas->health() : muon::v1::HEALTH_UNSPECIFIED)
+                << " envs=" << envs.size()
+                << " vibrations=" << vibs.size()
+                << " regime=" << (reg ? reg->state().regime_label() : std::string("-"))
                 << "\n";
     }
   } else if (*sc_start) {

@@ -23,6 +23,7 @@ def main() -> int:
         return 1
 
     expected_services = {
+        "instrument",
         "station",
         "regime",
         "hv",
@@ -40,6 +41,9 @@ def main() -> int:
         return 1
 
     expected_topics = {
+        "instrument/status",
+        "instrument/journal",
+        "station/capabilities",
         "coordinator/status",
         "station/overview",
         "station/context",
@@ -91,6 +95,10 @@ def main() -> int:
             p.read_text(encoding="utf-8") for p in sorted(proto_dir.glob("*.proto"))
         )
         for msg in (
+            "InstrumentStatus",
+            "CapabilityDescriptor",
+            "ActionCatalogSpec",
+            "ListActionsResponse",
             "CoordinatorStatus",
             "StationOverview",
             "ScenarioReplayStatus",

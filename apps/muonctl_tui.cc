@@ -31,6 +31,7 @@
 #include <ftxui/screen/screen.hpp>
 #include <nlohmann/json.hpp>
 
+#include "muon/instrument/overview_helpers.hh"
 #include "muon/v1/common.pb.h"
 #include "muon/v1/daq.pb.h"
 #include "muon/v1/env.pb.h"
@@ -342,9 +343,13 @@ IsaSeverity SeverityFromHealth(muon::v1::Health h, bool online) {
 std::string DaqStateLabel(muon::v1::DaqFsmState s) {
   switch (s) {
     case muon::v1::DAQ_STATE_OFFLINE: return "OFFLINE";
+    case muon::v1::DAQ_STATE_INITIALIZING: return "INITIALIZING";
     case muon::v1::DAQ_STATE_IDLE: return "IDLE";
+    case muon::v1::DAQ_STATE_CONFIGURING: return "CONFIGURING";
     case muon::v1::DAQ_STATE_CONFIGURED: return "CONFIGURED";
+    case muon::v1::DAQ_STATE_STARTING: return "STARTING";
     case muon::v1::DAQ_STATE_RUNNING: return "RUNNING";
+    case muon::v1::DAQ_STATE_STOPPING: return "STOPPING";
     case muon::v1::DAQ_STATE_FAULT: return "FAULT";
     default: return "UNSPECIFIED";
   }
@@ -426,10 +431,14 @@ std::string AcquisitionModeText(const TuiRuntimeState& st, bool ascii_mode, IsaS
     sev_out = IsaSeverity::kWarn;
     return ascii_mode ? "REPLAY * VIRTUAL" : "REPLAY \xC2\xB7 VIRTUAL";
   }
+  const auto* ov_daq = muon::instrument::FindSnapshotDaq(st.overview);
   const bool live_daq =
-      (st.daq_online && st.daq.state() == muon::v1::DAQ_STATE_RUNNING) ||
-      (st.station_online &&
-       st.overview.daq().state() == muon::v1::DAQ_STATE_RUNNING);
+      (st.daq_online &&
+       (st.daq.state() == muon::v1::DAQ_STATE_RUNNING ||
+        st.daq.state() == muon::v1::DAQ_STATE_STARTING)) ||
+      (st.station_online && ov_daq != nullptr &&
+       (ov_daq->state() == muon::v1::DAQ_STATE_RUNNING ||
+        ov_daq->state() == muon::v1::DAQ_STATE_STARTING));
   if (live_daq) {
     sev_out = IsaSeverity::kNominal;
     return "LIVE DAQ";
@@ -461,10 +470,12 @@ std::vector<SlowCtrlRow> BuildSlowCtrlRows(const MuonctlResolvedTopology& topo,
 
   // 1. HV
   {
-    const bool has_hv = (st.hv_online || st.station_online) && ov.hv().channels_size() > 0;
+    const auto* hv_snap = muon::instrument::FindSnapshotHv(ov);
+    const bool has_hv = (st.hv_online || st.station_online) && hv_snap != nullptr &&
+                        hv_snap->channels_size() > 0;
     const bool eq = is_eq(topo.topology.hv.presence, has_hv);
     if (has_hv) {
-      for (const auto& ch : ov.hv().channels()) {
+      for (const auto& ch : hv_snap->channels()) {
         SlowCtrlRow r{};
         r.domain_key = "hv";
         r.display_name = "HV/" + ch.channel_id();
@@ -473,7 +484,7 @@ std::vector<SlowCtrlRow> BuildSlowCtrlRows(const MuonctlResolvedTopology& topo,
         r.equipped = true;
         r.editable = true;
         r.severity = ch.tripped() ? IsaSeverity::kFault
-                                  : SeverityFromHealth(ov.hv().health(), true);
+                                  : SeverityFromHealth(hv_snap->health(), true);
         const bool is_on = (ch.state() == muon::v1::HV_STATE_ON ||
                             ch.state() == muon::v1::HV_STATE_RAMPING_UP);
         r.state_text = ch.tripped() ? "TRIPPED" : (is_on ? "ON" : "OFF");
@@ -504,7 +515,8 @@ std::vector<SlowCtrlRow> BuildSlowCtrlRows(const MuonctlResolvedTopology& topo,
 
   // 2. Gas
   {
-    const bool has_gas = st.gas_online || (st.station_online && ov.has_gas());
+    const auto* gas_snap = muon::instrument::FindSnapshotGas(ov);
+    const bool has_gas = st.gas_online || (st.station_online && gas_snap != nullptr);
     const bool eq = is_eq(topo.topology.gas.presence, has_gas);
     SlowCtrlRow r{};
     r.domain_key = "gas";
@@ -513,13 +525,13 @@ std::vector<SlowCtrlRow> BuildSlowCtrlRows(const MuonctlResolvedTopology& topo,
     r.presence = pres_str(topo.topology.gas.presence);
     r.equipped = eq;
     r.editable = eq;
-    if (has_gas && eq) {
-      r.severity = SeverityFromHealth(ov.gas().health(), true);
-      r.state_text = ov.gas().mfc_open() ? "FLOWING" : "CLOSED";
-      r.readback_text = FmtFixed(ov.gas().flow_in_sccm(), 1) + " sccm / " +
-                        FmtFixed(ov.gas().box_pressure_kpa(), 2) + " kPa";
-      r.setpoint_text = FmtFixed(ov.gas().flow_set_sccm(), 1) + " sccm";
-      r.current_value = ov.gas().flow_set_sccm();
+    if (has_gas && eq && gas_snap != nullptr) {
+      r.severity = SeverityFromHealth(gas_snap->health(), true);
+      r.state_text = gas_snap->mfc_open() ? "FLOWING" : "CLOSED";
+      r.readback_text = FmtFixed(gas_snap->flow_in_sccm(), 1) + " sccm / " +
+                        FmtFixed(gas_snap->box_pressure_kpa(), 2) + " kPa";
+      r.setpoint_text = FmtFixed(gas_snap->flow_set_sccm(), 1) + " sccm";
+      r.current_value = gas_snap->flow_set_sccm();
     } else {
       r.severity = IsaSeverity::kMuted;
       r.state_text = eq ? "OFFLINE" : "UNEQUIPPED";
@@ -533,7 +545,8 @@ std::vector<SlowCtrlRow> BuildSlowCtrlRows(const MuonctlResolvedTopology& topo,
 
   // 3. Env
   {
-    const bool has_env = (st.env_online || st.station_online) && ov.envs_size() > 0;
+    const auto env_snaps = muon::instrument::CollectSnapshotEnvs(ov);
+    const bool has_env = (st.env_online || st.station_online) && !env_snaps.empty();
     const bool eq = is_eq(topo.topology.env_internal.presence, has_env);
     SlowCtrlRow r{};
     r.domain_key = "env";
@@ -543,7 +556,7 @@ std::vector<SlowCtrlRow> BuildSlowCtrlRows(const MuonctlResolvedTopology& topo,
     r.equipped = eq;
     r.editable = false;
     if (has_env) {
-      const auto& e0 = ov.envs(0);
+      const auto& e0 = *env_snaps.front();
       const bool cond_risk =
           (e0.humidity_rh() >= 85.0) || ((e0.temperature_c() - e0.dewpoint_c()) <= 2.0 &&
                                          e0.humidity_rh() > 0.0);
@@ -564,7 +577,8 @@ std::vector<SlowCtrlRow> BuildSlowCtrlRows(const MuonctlResolvedTopology& topo,
 
   // 4. Pose
   {
-    const bool has_pose = st.pose_online || (st.station_online && ov.has_pose());
+    const auto* pose_snap = muon::instrument::FindSnapshotPose(ov);
+    const bool has_pose = st.pose_online || (st.station_online && pose_snap != nullptr);
     const bool eq = is_eq(topo.topology.pose.presence, has_pose);
     SlowCtrlRow r{};
     r.domain_key = "pose";
@@ -573,9 +587,9 @@ std::vector<SlowCtrlRow> BuildSlowCtrlRows(const MuonctlResolvedTopology& topo,
     r.presence = pres_str(topo.topology.pose.presence);
     r.equipped = eq;
     r.editable = false;
-    if (has_pose && eq) {
-      const auto& att = ov.pose().attitude();
-      r.severity = SeverityFromHealth(ov.pose().health(), true);
+    if (has_pose && eq && pose_snap != nullptr) {
+      const auto& att = pose_snap->attitude();
+      r.severity = SeverityFromHealth(pose_snap->health(), true);
       r.state_text = att.tare_locked() ? "TARED" : "NOMINAL";
       r.readback_text = "R=" + FmtFixed(att.roll_deg(), 2) + " P=" +
                         FmtFixed(att.pitch_deg(), 2) + " deg";
@@ -591,18 +605,20 @@ std::vector<SlowCtrlRow> BuildSlowCtrlRows(const MuonctlResolvedTopology& topo,
 
   // 5. LV
   {
-    const bool has_lv = (st.lv_online || st.station_online) && ov.lv().rails_size() > 0;
+    const auto* lv_snap = muon::instrument::FindSnapshotLv(ov);
+    const bool has_lv = (st.lv_online || st.station_online) && lv_snap != nullptr &&
+                        lv_snap->rails_size() > 0;
     const bool eq = is_eq(topo.topology.lv.presence, has_lv);
     SlowCtrlRow r{};
     r.domain_key = "lv";
     if (has_lv) {
-      const auto& rail = ov.lv().rails(0);
+      const auto& rail = lv_snap->rails(0);
       r.display_name = "LV/" + rail.rail_id();
       r.target_id = rail.rail_id();
       r.presence = pres_str(topo.topology.lv.presence);
       r.equipped = true;
       r.editable = true;
-      r.severity = SeverityFromHealth(ov.lv().health(), true);
+      r.severity = SeverityFromHealth(lv_snap->health(), true);
       r.state_text = rail.enabled() ? "ON" : "OFF";
       r.readback_text =
           FmtFixed(rail.voltage_v(), 2) + " V / " + FmtFixed(rail.current_a(), 2) + " A";
@@ -663,23 +679,32 @@ void PollSnapshotOnce(muon::bb::BackboneContext& ctx,
   if (IsEndpointLikelyReachable(topo.station_rpc)) {
     muon::bb::RpcClient cli(ctx, topo.station_rpc);
     const auto ov = cli.call<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
-        "station", "GetOverview", greq, ropts);
+        "instrument", "GetOverview", greq, ropts);
     if (ov.status.ok) {
+      const auto* hv_s = muon::instrument::FindSnapshotHv(ov.reply);
+      const auto* gas_s = muon::instrument::FindSnapshotGas(ov.reply);
+      const auto env_s = muon::instrument::CollectSnapshotEnvs(ov.reply);
+      const auto* pose_s = muon::instrument::FindSnapshotPose(ov.reply);
+      const auto* lv_s = muon::instrument::FindSnapshotLv(ov.reply);
       got_station_overview = true;
-      hv_populated = (ov.reply.hv().channels_size() > 0 ||
-                      ov.reply.hv().health() != muon::v1::HEALTH_UNSPECIFIED);
+      hv_populated = (hv_s != nullptr &&
+                      (hv_s->channels_size() > 0 ||
+                       hv_s->health() != muon::v1::HEALTH_UNSPECIFIED));
       gas_populated =
-          (ov.reply.has_gas() &&
-           (ov.reply.gas().health() != muon::v1::HEALTH_UNSPECIFIED ||
-            ov.reply.gas().mfc_open() || ov.reply.gas().flow_set_sccm() > 0.0 ||
-            ov.reply.gas().flow_in_sccm() > 0.0));
-      env_populated = (ov.reply.envs_size() > 0);
+          (gas_s != nullptr &&
+           (gas_s->health() != muon::v1::HEALTH_UNSPECIFIED ||
+            gas_s->mfc_open() || gas_s->flow_set_sccm() > 0.0 ||
+            gas_s->flow_in_sccm() > 0.0));
+      env_populated = !env_s.empty();
       pose_populated =
-          (ov.reply.has_pose() &&
-           (ov.reply.pose().health() != muon::v1::HEALTH_UNSPECIFIED ||
-            ov.reply.pose().has_attitude()));
-      lv_populated = (ov.reply.lv().rails_size() > 0 ||
-                      ov.reply.lv().health() != muon::v1::HEALTH_UNSPECIFIED);
+          (pose_s != nullptr &&
+           (pose_s->health() != muon::v1::HEALTH_UNSPECIFIED ||
+            pose_s->has_attitude()));
+      lv_populated = (lv_s != nullptr &&
+                      (lv_s->rails_size() > 0 ||
+                       lv_s->health() != muon::v1::HEALTH_UNSPECIFIED));
+      const auto coord_compat =
+          muon::instrument::CoordinatorStatusFromInstrumentStatus(ov.reply.instrument());
       {
         std::lock_guard<std::mutex> lk(state.mu);
         state.station_online = true;
@@ -689,10 +714,11 @@ void PollSnapshotOnce(muon::bb::BackboneContext& ctx,
         state.pose_online = state.pose_online || pose_populated;
         state.lv_online = state.lv_online || lv_populated;
         state.overview = ov.reply;
-        state.coordinator = ov.reply.coordinator();
+        state.coordinator = coord_compat;
       }
       cache_proto_topic("station/overview", ov.reply);
-      cache_proto_topic("coordinator/status", ov.reply.coordinator());
+      cache_proto_topic("instrument/status", ov.reply.instrument());
+      cache_proto_topic("coordinator/status", coord_compat);
     }
     const auto sr = cli.call<muon::v1::GetStatusRequest, muon::v1::ScenarioReplayStatus>(
         "scenario_replay", "GetStatus", greq, ropts);
@@ -740,7 +766,7 @@ void PollSnapshotOnce(muon::bb::BackboneContext& ctx,
           {
             std::lock_guard<std::mutex> lk(state.mu);
             state.hv_online = true;
-            *state.overview.mutable_hv() = r.reply;
+            muon::instrument::UpsertSnapshotHv(state.overview, r.reply);
           }
           cache_proto_topic("domains/hv/status", r.reply);
         }
@@ -755,7 +781,7 @@ void PollSnapshotOnce(muon::bb::BackboneContext& ctx,
           {
             std::lock_guard<std::mutex> lk(state.mu);
             state.gas_online = true;
-            *state.overview.mutable_gas() = r.reply;
+            muon::instrument::UpsertSnapshotGas(state.overview, r.reply);
           }
           cache_proto_topic("domains/gas/status", r.reply);
         }
@@ -774,8 +800,8 @@ void PollSnapshotOnce(muon::bb::BackboneContext& ctx,
           {
             std::lock_guard<std::mutex> lk(state.mu);
             state.env_online = true;
-            state.overview.clear_envs();
-            *state.overview.add_envs() = r.reply;
+            muon::instrument::UpsertSnapshotEnv(state.overview, r.reply,
+                                                "domains/env/internal/status", "env/internal");
           }
           cache_proto_topic("domains/env/internal/status", r.reply);
         }
@@ -790,7 +816,7 @@ void PollSnapshotOnce(muon::bb::BackboneContext& ctx,
           {
             std::lock_guard<std::mutex> lk(state.mu);
             state.pose_online = true;
-            *state.overview.mutable_pose() = r.reply;
+            muon::instrument::UpsertSnapshotPose(state.overview, r.reply);
           }
           cache_proto_topic("domains/pose/status", r.reply);
         }
@@ -805,7 +831,7 @@ void PollSnapshotOnce(muon::bb::BackboneContext& ctx,
           {
             std::lock_guard<std::mutex> lk(state.mu);
             state.lv_online = true;
-            *state.overview.mutable_lv() = r.reply;
+            muon::instrument::UpsertSnapshotLv(state.overview, r.reply);
           }
           cache_proto_topic("domains/lv/status", r.reply);
         }
@@ -1164,9 +1190,10 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
 
   TuiRuntimeState state{};
   // Seed canonical LVC topic directory so F6 is immediately browsable even before messages arrive.
-  for (const char* seed_topic : {"station/overview", "coordinator/status", "daq/status",
-                                 "pipeline/metrics", "domains/hv/status", "domains/gas/status",
-                                 "domains/env/internal/status", "domains/pose/status"}) {
+  for (const char* seed_topic : {"station/overview", "instrument/status", "coordinator/status",
+                                 "daq/status", "pipeline/metrics", "domains/hv/status",
+                                 "domains/gas/status", "domains/env/internal/status",
+                                 "domains/pose/status"}) {
     state.lvc_topics[seed_topic] = LvcTopicRecord{seed_topic, 0ULL, 0U, "{}"};
   }
 
@@ -1644,10 +1671,12 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
             ? (snap.coordinator.lease().holder() +
                (snap.coordinator.lease().manual_override() ? " (manual)" : " (auto)"))
             : "autonomous (unheld)";
+    const auto* ov_reg_snap = muon::instrument::FindSnapshotRegime(snap.overview);
     const std::string regime_txt =
-        snap.station_online && !snap.overview.regime().state().regime_label().empty()
-            ? (snap.overview.regime().state().regime_label() + " ring=" +
-               std::to_string(snap.overview.regime().state().ring_no()))
+        snap.station_online && ov_reg_snap != nullptr &&
+                !ov_reg_snap->state().regime_label().empty()
+            ? (ov_reg_snap->state().regime_label() + " ring=" +
+               std::to_string(ov_reg_snap->state().ring_no()))
             : "idle";
 
     const double ev_hz = snap.pipe.window_event_rate_hz() > 0.0 ? snap.pipe.window_event_rate_hz()
@@ -1704,9 +1733,14 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
     std::vector<EnvRow> env_rows;
 
     // DAQ envelope
+    const auto* ov_daq_snap = muon::instrument::FindSnapshotDaq(snap.overview);
+    const auto* ov_hv_snap = muon::instrument::FindSnapshotHv(snap.overview);
+    const auto* ov_gas_snap = muon::instrument::FindSnapshotGas(snap.overview);
+    const auto ov_env_snaps = muon::instrument::CollectSnapshotEnvs(snap.overview);
+    const auto* ov_pose_snap = muon::instrument::FindSnapshotPose(snap.overview);
     {
-      const auto& d = snap.daq_online ? snap.daq : snap.overview.daq();
-      const bool on = snap.daq_online || (snap.station_online && snap.overview.has_daq());
+      const auto& d = (snap.daq_online || ov_daq_snap == nullptr) ? snap.daq : *ov_daq_snap;
+      const bool on = snap.daq_online || (snap.station_online && ov_daq_snap != nullptr);
       const double slab_ratio =
           d.slab_total() > 0U
               ? (static_cast<double>(d.slab_total() - std::min(d.slab_free(), d.slab_total())) /
@@ -1724,44 +1758,54 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
     // HV envelope (uses unsigned magnitude |voltage_v| scaled to 2000 V drift ceiling so signed
     // negative Micromegas mesh/drift HV readbacks never report Vmax=0.0 V).
     {
-      const bool on = (snap.hv_online || snap.station_online) && snap.overview.hv().channels_size() > 0;
+      const bool on =
+          (snap.hv_online || snap.station_online) && ov_hv_snap != nullptr &&
+          ov_hv_snap->channels_size() > 0;
       double vmax = 0.0;
       bool trip = false;
-      for (const auto& c : snap.overview.hv().channels()) {
-        vmax = std::max(vmax, std::abs(c.voltage_v()));
-        trip = trip || c.tripped();
+      if (ov_hv_snap != nullptr) {
+        for (const auto& c : ov_hv_snap->channels()) {
+          vmax = std::max(vmax, std::abs(c.voltage_v()));
+          trip = trip || c.tripped();
+        }
       }
-      IsaSeverity sev = trip ? IsaSeverity::kFault
-                             : SeverityFromHealth(snap.overview.hv().health(), on);
+      IsaSeverity sev =
+          trip ? IsaSeverity::kFault
+               : SeverityFromHealth(
+                     ov_hv_snap ? ov_hv_snap->health() : muon::v1::HEALTH_UNSPECIFIED, on);
       env_rows.push_back(EnvRow{"HV", !on ? "OFFLINE" : (trip ? "TRIP" : "NOMINAL"),
                                 std::clamp(vmax / 2000.0, 0.0, 1.0), sev,
                                 on ? ("Vmax=" + FmtFixed(vmax, 1) + " V (" +
-                                      std::to_string(snap.overview.hv().channels_size()) + " ch)")
+                                      std::to_string(ov_hv_snap->channels_size()) + " ch)")
                                    : std::string("awaiting HV readback")});
     }
     // GAS envelope
     {
-      const bool on = snap.gas_online || (snap.station_online && snap.overview.has_gas());
-      const double flow = snap.overview.gas().flow_in_sccm();
-      IsaSeverity sev = SeverityFromHealth(snap.overview.gas().health(), on);
+      const bool on = snap.gas_online || (snap.station_online && ov_gas_snap != nullptr);
+      const double flow = (ov_gas_snap != nullptr) ? ov_gas_snap->flow_in_sccm() : 0.0;
+      IsaSeverity sev = SeverityFromHealth(
+          ov_gas_snap ? ov_gas_snap->health() : muon::v1::HEALTH_UNSPECIFIED, on);
       env_rows.push_back(EnvRow{
-          "GAS", !on ? "OFFLINE" : (snap.overview.gas().mfc_open() ? "NOMINAL" : "CLOSED"),
+          "GAS",
+          !on ? "OFFLINE"
+              : ((ov_gas_snap != nullptr && ov_gas_snap->mfc_open()) ? "NOMINAL" : "CLOSED"),
           std::clamp(flow / 50.0, 0.0, 1.0), sev,
-          on ? (FmtFixed(flow, 1) + " sccm / " +
-                FmtFixed(snap.overview.gas().box_pressure_kpa(), 2) + " kPa")
-             : std::string("awaiting Gas readback")});
+          (on && ov_gas_snap != nullptr)
+              ? (FmtFixed(flow, 1) + " sccm / " +
+                 FmtFixed(ov_gas_snap->box_pressure_kpa(), 2) + " kPa")
+              : std::string("awaiting Gas readback")});
     }
     // ENV envelope
     {
-      const bool on = (snap.env_online || snap.station_online) && snap.overview.envs_size() > 0;
-      const double rh = on ? snap.overview.envs(0).humidity_rh() : 0.0;
-      const double tc = on ? snap.overview.envs(0).temperature_c() : 0.0;
-      const double dp = on ? snap.overview.envs(0).dewpoint_c() : -100.0;
+      const bool on = (snap.env_online || snap.station_online) && !ov_env_snaps.empty();
+      const double rh = on ? ov_env_snaps.front()->humidity_rh() : 0.0;
+      const double tc = on ? ov_env_snaps.front()->temperature_c() : 0.0;
+      const double dp = on ? ov_env_snaps.front()->dewpoint_c() : -100.0;
       const bool cond = on && (rh >= 85.0 || ((tc - dp) <= 2.0 && rh > 0.0));
       IsaSeverity sev = cond ? IsaSeverity::kFault
                              : (rh > 75.0 ? IsaSeverity::kWarn
                                           : SeverityFromHealth(
-                                                on ? snap.overview.envs(0).health()
+                                                on ? ov_env_snaps.front()->health()
                                                    : muon::v1::HEALTH_UNSPECIFIED,
                                                 on));
       env_rows.push_back(EnvRow{
@@ -1772,13 +1816,15 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
     }
     // POSE envelope
     {
-      const bool on = snap.pose_online || (snap.station_online && snap.overview.has_pose());
-      const auto& att = snap.overview.pose().attitude();
-      const double tilt = on ? std::hypot(att.roll_deg(), att.pitch_deg()) : 0.0;
-      IsaSeverity sev = SeverityFromHealth(snap.overview.pose().health(), on);
+      const bool on = snap.pose_online || (snap.station_online && ov_pose_snap != nullptr);
+      const double roll = on ? ov_pose_snap->attitude().roll_deg() : 0.0;
+      const double pitch = on ? ov_pose_snap->attitude().pitch_deg() : 0.0;
+      const double tilt = on ? std::hypot(roll, pitch) : 0.0;
+      IsaSeverity sev = SeverityFromHealth(
+          ov_pose_snap ? ov_pose_snap->health() : muon::v1::HEALTH_UNSPECIFIED, on);
       env_rows.push_back(EnvRow{
           "POSE", on ? "NOMINAL" : "OFFLINE", std::clamp(tilt / 90.0, 0.0, 1.0), sev,
-          on ? ("R=" + FmtFixed(att.roll_deg(), 1) + " P=" + FmtFixed(att.pitch_deg(), 1) + " deg")
+          on ? ("R=" + FmtFixed(roll, 1) + " P=" + FmtFixed(pitch, 1) + " deg")
              : std::string("awaiting Pose readback")});
     }
     // QC envelope
@@ -1828,8 +1874,9 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
   };
 
   auto render_f2_daq_replay = [&](const TuiRuntimeState& snap) -> ftxui::Element {
-    const auto& d = snap.daq_online ? snap.daq : snap.overview.daq();
-    const bool daq_on = snap.daq_online || (snap.station_online && snap.overview.has_daq());
+    const auto* ov_daq_ptr = muon::instrument::FindSnapshotDaq(snap.overview);
+    const auto& d = (snap.daq_online || ov_daq_ptr == nullptr) ? snap.daq : *ov_daq_ptr;
+    const bool daq_on = snap.daq_online || (snap.station_online && ov_daq_ptr != nullptr);
     const std::uint64_t total_f = d.valid_frames() + d.dropped_frames();
     const double deadtime_pct =
         total_f > 0U ? (100.0 * static_cast<double>(d.dropped_frames()) / static_cast<double>(total_f))
@@ -2428,7 +2475,14 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
           if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
             state.station_online = true;
             state.overview = m;
-            state.coordinator = m.coordinator();
+            state.coordinator =
+                muon::instrument::CoordinatorStatusFromInstrumentStatus(m.instrument());
+          }
+        } else if (topic == "instrument/status") {
+          muon::v1::InstrumentStatus m;
+          if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+            state.station_online = true;
+            state.coordinator = muon::instrument::CoordinatorStatusFromInstrumentStatus(m);
           }
         } else if (topic == "daq/status") {
           muon::v1::DaqStatus m;
@@ -2454,32 +2508,31 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
           muon::v1::HvStatus m;
           if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
             state.hv_online = true;
-            *state.overview.mutable_hv() = std::move(m);
+            muon::instrument::UpsertSnapshotHv(state.overview, m, topic);
           }
         } else if (topic == "domains/gas/status") {
           muon::v1::GasStatus m;
           if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
             state.gas_online = true;
-            *state.overview.mutable_gas() = std::move(m);
+            muon::instrument::UpsertSnapshotGas(state.overview, m, topic);
           }
         } else if (topic.rfind("domains/env/", 0U) == 0U) {
           muon::v1::EnvStatus m;
           if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
             state.env_online = true;
-            state.overview.clear_envs();
-            *state.overview.add_envs() = std::move(m);
+            muon::instrument::UpsertSnapshotEnv(state.overview, m, topic);
           }
         } else if (topic == "domains/pose/status") {
           muon::v1::PoseStatus m;
           if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
             state.pose_online = true;
-            *state.overview.mutable_pose() = std::move(m);
+            muon::instrument::UpsertSnapshotPose(state.overview, m, topic);
           }
         } else if (topic == "domains/lv/status") {
           muon::v1::LvStatus m;
           if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
             state.lv_online = true;
-            *state.overview.mutable_lv() = std::move(m);
+            muon::instrument::UpsertSnapshotLv(state.overview, m, topic);
           }
         }
       }

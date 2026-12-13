@@ -26,6 +26,7 @@ state_endpoints = [
 ]
 
 [backbone.rpc_endpoints]
+instrument = "tcp://127.0.0.1:5570"
 station = "tcp://127.0.0.1:5570"
 config = "tcp://127.0.0.1:5570"
 lv = "tcp://127.0.0.1:5570"

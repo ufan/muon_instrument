@@ -38,6 +38,7 @@
 #endif
 
 #include "muon/backbone/backbone.hh"
+#include "../../include/muon/instrument/overview_helpers.hh"
 #include "muon/conditions/channel_map.hh"
 #include "muon/conditions/detector_geometry.hh"
 #include "muon/config_service/station_config_service.hh"
@@ -962,48 +963,150 @@ bool InstrumentRuntime::Start(std::string& error_out) {
               });
     }
 
-    for (const char* st_svc : {"station", "muon.v1.StationService"}) {
+    auto fill_inst_status = [this](muon::v1::InstrumentStatus& is) {
+      is.mutable_identity()->set_domain("instrument");
+      is.mutable_identity()->set_instance_id(impl_->cfg.station_id);
+      is.mutable_identity()->set_target_id(impl_->cfg.station_id);
+      is.mutable_identity()->set_contract_version(2U);
+      is.set_health(muon::v1::HEALTH_OK);
+      is.set_safety(muon::v1::SAFETY_STATE_NORMAL);
+      const bool active = impl_->run_active.load(std::memory_order_acquire);
+      is.set_lifecycle(active ? muon::v1::LIFECYCLE_STATE_ACQUIRING
+                              : muon::v1::LIFECYCLE_STATE_IDLE);
+      is.mutable_authority()->set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
+      is.mutable_authority()->set_principal("sdk");
+      {
+        std::lock_guard<std::mutex> lk(impl_->run_mu);
+        is.set_current_run_id(impl_->current_run_id);
+      }
+      is.set_threshold_epoch_id(1ULL + impl_->pedestal_runs.load());
+      is.set_geometry_epoch_id(1ULL);
+      is.mutable_profile()->set_profile_id("lab");
+      is.mutable_profile()->set_product(muon::v1::PRODUCT_PROFILE_LAB);
+      const auto cat = muon::instrument::BuildActionCatalogFromDescriptor(&is);
+      for (const auto& a : cat.current_allowed()) {
+        *is.add_allowed_actions() = a;
+      }
+    };
+
+    for (const char* inst_svc :
+         {"instrument", "InstrumentControlService", "muon.v1.InstrumentControlService"}) {
+      impl_->shared_rpc_ep
+          ->register_handler<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
+              inst_svc, "GetStatus",
+              [fill_inst_status](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+                                 muon::v1::InstrumentStatus& rep) {
+                fill_inst_status(rep);
+                return muon::bb::RpcStatus::Ok();
+              });
+      impl_->shared_rpc_ep->register_handler<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
+          inst_svc, "GetOverview",
+          [this, fill_inst_status](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+                                   muon::v1::StationOverview& ov) {
+            fill_inst_status(*ov.mutable_instrument());
+            muon::instrument::UpsertSnapshotDaq(ov, impl_->BuildDaqStatusProto());
+            if (impl_->cfg.enable_hv_controller) {
+              muon::instrument::UpsertSnapshotHv(ov, impl_->QueryHvStatusBestEffort());
+            }
+            return muon::bb::RpcStatus::Ok();
+          });
+      impl_->shared_rpc_ep
+          ->register_handler<muon::v1::GetStatusRequest, muon::v1::CapabilityDescriptor>(
+              inst_svc, "GetCapabilities",
+              [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+                     muon::v1::CapabilityDescriptor& rep) {
+                rep.set_station_id(impl_->cfg.station_id);
+                rep.set_station_label(impl_->cfg.station_id);
+                rep.set_product(muon::v1::PRODUCT_PROFILE_LAB);
+                rep.add_equipped_services("muon.v1.InstrumentControlService");
+                return muon::bb::RpcStatus::Ok();
+              });
+      impl_->shared_rpc_ep
+          ->register_handler<muon::v1::ListActionsRequest, muon::v1::ListActionsResponse>(
+              inst_svc, "ListActions",
+              [fill_inst_status](const muon::bb::RpcContext&, const muon::v1::ListActionsRequest&,
+                                 muon::v1::ListActionsResponse& rep) {
+                muon::v1::InstrumentStatus is;
+                fill_inst_status(is);
+                rep = muon::instrument::BuildActionCatalogFromDescriptor(&is);
+                return muon::bb::RpcStatus::Ok();
+              });
+      impl_->shared_rpc_ep->register_handler<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
+          inst_svc, "SafetyPreempt",
+          [this](const muon::bb::RpcContext&, const muon::v1::SafetyCommandRequest&,
+                 muon::v1::CommandResponse& rep) {
+            (void)StopRun();
+            (void)RampAllHvOff();
+            rep.set_accepted(true);
+            rep.set_state("SAFE_STANDBY");
+            rep.set_message("Stopped active run and ramped HV to 0 V");
+            return muon::bb::RpcStatus::Ok();
+          });
+      impl_->shared_rpc_ep->register_handler<muon::v1::StartRecipeRequest, muon::v1::CommandResponse>(
+          inst_svc, "StartRecipe",
+          [this](const muon::bb::RpcContext&, const muon::v1::StartRecipeRequest& req,
+                 muon::v1::CommandResponse& rep) {
+            std::string err;
+            if (req.recipe_id() == "pedestal_calibration") {
+              const bool ok = RunPedestal(350U, &err);
+              rep.set_accepted(ok);
+              rep.set_state(ok ? "CALIBRATION_COMPLETE" : "FAULT");
+              rep.set_message(ok ? "Pedestal calibration run complete" : err);
+              return muon::bb::RpcStatus::Ok();
+            }
+            const bool ok = StartRun("", "cosmic", &err);
+            rep.set_accepted(ok);
+            rep.set_state(ok ? "ACQUIRING" : "FAULT");
+            rep.set_message(ok ? "Started SDK run" : err);
+            return ok ? muon::bb::RpcStatus::Ok()
+                      : muon::bb::RpcStatus::FromErrorCode(muon::v1::ERROR_CODE_GUARD_REJECTED,
+                                                           err);
+          });
+      impl_->shared_rpc_ep->register_handler<muon::v1::StopRecipeRequest, muon::v1::CommandResponse>(
+          inst_svc, "StopRecipe",
+          [this](const muon::bb::RpcContext&, const muon::v1::StopRecipeRequest&,
+                 muon::v1::CommandResponse& rep) {
+            std::string err;
+            const bool ok = StopRun(&err);
+            rep.set_accepted(ok);
+            rep.set_state(ok ? "IDLE" : "FAULT");
+            rep.set_message(ok ? "Stopped SDK run" : err);
+            return muon::bb::RpcStatus::Ok();
+          });
+      for (const char* m3_meth : {"PauseRecipe", "ResumeRecipe", "ValidateRecipe", "FaultReset",
+                                  "DomainCommand", "AckAlarm", "SignOffQc"}) {
+        impl_->shared_rpc_ep->register_raw_handler(
+            inst_svc, m3_meth,
+            [m = std::string(m3_meth)](const muon::bb::RpcContext& rctx,
+                                         const std::string&) -> muon::bb::RawRpcResponse {
+              auto st = muon::bb::RpcStatus::FromErrorCode(
+                  muon::v1::ERROR_CODE_NOT_IMPLEMENTED,
+                  m + " lands in M3 InstrumentCore");
+              st.request_id = rctx.request_id;
+              return {std::move(st), {}};
+            });
+      }
+    }
+
+    for (const char* st_svc : {"station", "StationService", "muon.v1.StationService"}) {
       impl_->shared_rpc_ep
           ->register_handler<muon::v1::GetStatusRequest, muon::v1::CoordinatorStatus>(
               st_svc, "GetStatus",
-              [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
-                     muon::v1::CoordinatorStatus& rep) {
-                rep.mutable_identity()->set_domain("coordinator");
-                rep.mutable_identity()->set_instance_id(impl_->cfg.station_id);
-                rep.mutable_identity()->set_target_id(impl_->cfg.station_id);
-                rep.set_health(muon::v1::HEALTH_OK);
-                rep.set_safety_state("normal");
-                rep.set_lifecycle_state(
-                    impl_->run_active.load(std::memory_order_acquire) ? "running_physics" : "idle");
-                {
-                  std::lock_guard<std::mutex> lk(impl_->run_mu);
-                  rep.set_current_run_id(impl_->current_run_id);
-                }
-                rep.set_threshold_epoch_id(1ULL + impl_->pedestal_runs.load());
-                rep.set_geometry_epoch_id(1ULL);
+              [fill_inst_status](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+                                 muon::v1::CoordinatorStatus& rep) {
+                muon::v1::InstrumentStatus is;
+                fill_inst_status(is);
+                rep = muon::instrument::CoordinatorStatusFromInstrumentStatus(is);
                 return muon::bb::RpcStatus::Ok();
               });
       impl_->shared_rpc_ep->register_handler<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
           st_svc, "GetOverview",
-          [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
-                 muon::v1::StationOverview& ov) {
-            auto* cs = ov.mutable_coordinator();
-            cs->mutable_identity()->set_domain("coordinator");
-            cs->mutable_identity()->set_instance_id(impl_->cfg.station_id);
-            cs->mutable_identity()->set_target_id(impl_->cfg.station_id);
-            cs->set_health(muon::v1::HEALTH_OK);
-            cs->set_safety_state("normal");
-            cs->set_lifecycle_state(
-                impl_->run_active.load(std::memory_order_acquire) ? "running_physics" : "idle");
-            {
-              std::lock_guard<std::mutex> lk(impl_->run_mu);
-              cs->set_current_run_id(impl_->current_run_id);
-            }
-            cs->set_threshold_epoch_id(1ULL + impl_->pedestal_runs.load());
-            cs->set_geometry_epoch_id(1ULL);
-            *ov.mutable_daq() = impl_->BuildDaqStatusProto();
+          [this, fill_inst_status](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+                                   muon::v1::StationOverview& ov) {
+            fill_inst_status(*ov.mutable_instrument());
+            muon::instrument::UpsertSnapshotDaq(ov, impl_->BuildDaqStatusProto());
             if (impl_->cfg.enable_hv_controller) {
-              *ov.mutable_hv() = impl_->QueryHvStatusBestEffort();
+              muon::instrument::UpsertSnapshotHv(ov, impl_->QueryHvStatusBestEffort());
             }
             return muon::bb::RpcStatus::Ok();
           });

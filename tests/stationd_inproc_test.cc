@@ -1,5 +1,6 @@
 #include "muon/backbone/backbone.hh"
 #include "muon/hal/modbus_client.hh"
+#include "muon/instrument/overview_helpers.hh"
 #include "muon/instrument/station_host.hh"
 #include "muon/v1/common.pb.h"
 #include "muon/v1/daq.pb.h"
@@ -266,7 +267,7 @@ void TestZeroIoThreadInprocStationd() {
     if (topic == "station/overview") {
       muon::v1::StationOverview ov;
       if (muon::bb::StateSubscriber::parse_proto(payload, ov) &&
-          ov.coordinator().identity().instance_id() == "station-inproc-0") {
+          ov.instrument().identity().instance_id() == "station-inproc-0") {
         overview_msgs.fetch_add(1, std::memory_order_relaxed);
       }
     } else if (topic == "domains/hv/status") {
@@ -316,17 +317,41 @@ void TestZeroIoThreadInprocStationd() {
   EXPECT_TRUE(host.coordinator()->SnapshotStatus().lifecycle ==
               CampaignLifecycleState::kRunningPhysics);
 
-  // Verify GetOverview over inproc:// contains live HV + Gas + Regime protos!
+  // Verify GetOverview & InstrumentControlService over inproc://!
   {
     muon::v1::GetStatusRequest qreq;
     qreq.set_request_id("stationd-test-overview");
     const auto ov = rpc.call<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
-        "station", "GetOverview", qreq, ropts);
+        "instrument", "GetOverview", qreq, ropts);
     EXPECT_TRUE(ov.status.ok);
-    EXPECT_TRUE(ov.reply.hv().channels_size() == 4);
-    EXPECT_TRUE(ov.reply.gas().mfc_open());
-    EXPECT_TRUE(ov.reply.envs_size() >= 1);
-    EXPECT_TRUE(ov.reply.coordinator().lifecycle_state() == "running_physics");
+    const auto* hv_s = muon::instrument::FindSnapshotHv(ov.reply);
+    const auto* gas_s = muon::instrument::FindSnapshotGas(ov.reply);
+    const auto envs_s = muon::instrument::CollectSnapshotEnvs(ov.reply);
+    EXPECT_TRUE(hv_s != nullptr && hv_s->channels_size() == 4);
+    EXPECT_TRUE(gas_s != nullptr && gas_s->mfc_open());
+    EXPECT_TRUE(!envs_s.empty());
+    EXPECT_TRUE(ov.reply.instrument().lifecycle() == muon::v1::LIFECYCLE_STATE_ACQUIRING);
+
+    const auto st2 = rpc.call<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
+        "instrument", "GetStatus", qreq, ropts);
+    EXPECT_TRUE(st2.status.ok);
+    EXPECT_TRUE(st2.reply.lifecycle() == muon::v1::LIFECYCLE_STATE_ACQUIRING);
+    EXPECT_TRUE(st2.reply.allowed_actions_size() == 20);
+
+    muon::v1::ListActionsRequest areq;
+    areq.set_request_id("stationd-list-actions");
+    const auto acts = rpc.call<muon::v1::ListActionsRequest, muon::v1::ListActionsResponse>(
+        "instrument", "ListActions", areq, ropts);
+    EXPECT_TRUE(acts.status.ok);
+    EXPECT_TRUE(acts.reply.actions_size() == 20);
+
+    muon::v1::PauseRecipeRequest preq;
+    preq.set_reason("m2_check");
+    const auto p_res = rpc.call<muon::v1::PauseRecipeRequest, muon::v1::CommandResponse>(
+        "instrument", "PauseRecipe", preq, ropts);
+    EXPECT_TRUE(!p_res.status.ok);
+    EXPECT_TRUE(p_res.status.status == 501);
+    EXPECT_TRUE(p_res.status.code == muon::v1::ERROR_CODE_NOT_IMPLEMENTED);
   }
 
   // Trigger condensation risk on SimModbusBus uid=5 (env/internal -> 26 C, 95% RH) ->

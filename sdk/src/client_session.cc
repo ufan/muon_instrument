@@ -23,6 +23,7 @@
 #include <google/protobuf/util/json_util.h>
 
 #include "muon/backbone/backbone.hh"
+#include "../../include/muon/instrument/overview_helpers.hh"
 #include "muon/sdk/instrument_runtime.hh"
 #include "muon/v1/common.pb.h"
 #include "muon/v1/daq.pb.h"
@@ -63,6 +64,8 @@ bool IsInprocEndpoint(std::string_view ep) noexcept {
 }
 
 void TouchAllCompiledContractDescriptors() {
+  (void)muon::v1::InstrumentStatus::descriptor();
+  (void)muon::v1::CapabilityDescriptor::descriptor();
   (void)muon::v1::StationOverview::descriptor();
   (void)muon::v1::StationConfigSnapshot::descriptor();
   (void)muon::v1::ScenarioReplayStatus::descriptor();
@@ -86,8 +89,13 @@ bool ResolveGeneratedProtoRpc(std::string_view service_in,
   out = ResolvedRpcProtoBinding{};
   const std::string low = ToLowerAscii(service_in);
 
-  if (low == "station" || low == "coordinator" || low == "instrument" ||
-      low == "stationservice" || low == "muon.v1.stationservice") {
+  if (low == "instrument" || low == "instrumentcontrolservice" ||
+      low == "muon.v1.instrumentcontrolservice") {
+    out.proto_svc_full = "muon.v1.InstrumentControlService";
+    out.wire_service = "instrument";
+    out.group_key = "station";
+  } else if (low == "station" || low == "coordinator" ||
+             low == "stationservice" || low == "muon.v1.stationservice") {
     out.proto_svc_full = "muon.v1.StationService";
     out.wire_service = "station";
     out.group_key = "station";
@@ -202,6 +210,15 @@ std::string InferProtoTypeForTopic(std::string_view topic, std::string_view payl
   }
   if (topic == "scenario_replay/status") {
     return "muon.v1.ScenarioReplayStatus";
+  }
+  if (topic == "instrument/status") {
+    return "muon.v1.InstrumentStatus";
+  }
+  if (topic == "instrument/journal") {
+    return "muon.v1.JournalEntry";
+  }
+  if (topic == "station/capabilities") {
+    return "muon.v1.CapabilityDescriptor";
   }
   if (topic == "coordinator/status" || topic == "station/status") {
     return "muon.v1.CoordinatorStatus";
@@ -701,7 +718,8 @@ class ClientSessionEngine {
     if (topic == "daq/status") {
       muon::v1::DaqStatus ds;
       if (ds.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
-        observed_run_active_.store(ds.state() == muon::v1::DAQ_STATE_RUNNING,
+        observed_run_active_.store(ds.state() == muon::v1::DAQ_STATE_RUNNING ||
+                                       ds.state() == muon::v1::DAQ_STATE_STARTING,
                                    std::memory_order_release);
       }
     } else if (topic == "domains/hv/status" || topic == "hv/status") {
@@ -720,13 +738,14 @@ class ClientSessionEngine {
     } else if (topic == "station/overview") {
       muon::v1::StationOverview ov;
       if (ov.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
-        if (ov.has_daq()) {
-          observed_run_active_.store(ov.daq().state() == muon::v1::DAQ_STATE_RUNNING,
+        if (const auto* ds = muon::instrument::FindSnapshotDaq(ov)) {
+          observed_run_active_.store(ds->state() == muon::v1::DAQ_STATE_RUNNING ||
+                                         ds->state() == muon::v1::DAQ_STATE_STARTING,
                                      std::memory_order_release);
         }
-        if (ov.has_hv()) {
+        if (const auto* hv = muon::instrument::FindSnapshotHv(ov)) {
           double vmax = 0.0;
-          for (const auto& ch : ov.hv().channels()) {
+          for (const auto& ch : hv->channels()) {
             vmax = std::max(vmax, std::abs(ch.voltage_v()));
             if (ch.state() == muon::v1::HV_STATE_ON ||
                 ch.state() == muon::v1::HV_STATE_RAMPING_UP) {

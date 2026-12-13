@@ -18,6 +18,7 @@
 #include <nlohmann/json.hpp>
 
 #include "muon/regime/tbm_replay.hh"
+#include "muon/instrument/overview_helpers.hh"
 #include "muon/v1/common.pb.h"
 #include "muon/v1/daq.pb.h"
 #include "muon/v1/env.pb.h"
@@ -130,77 +131,138 @@ struct StationHost::Impl {
     const auto s = c->SnapshotStatus();
     muon::v1::StationOverview ov;
     {
-      auto* cs = ov.mutable_coordinator();
-      cs->mutable_identity()->set_domain("coordinator");
-      cs->mutable_identity()->set_instance_id(s.instance_id);
-      cs->mutable_identity()->set_target_id(s.machine_id);
-      cs->set_health(s.health == "fault" ? muon::v1::HEALTH_FAULT
+      auto* is = ov.mutable_instrument();
+      is->mutable_identity()->set_domain("instrument");
+      is->mutable_identity()->set_instance_id(s.instance_id);
+      is->mutable_identity()->set_target_id(s.machine_id);
+      is->set_health(s.health == "fault" ? muon::v1::HEALTH_FAULT
                                          : (s.health == "degraded" ? muon::v1::HEALTH_DEGRADED
                                                                    : muon::v1::HEALTH_OK));
-      cs->set_safety_state(std::string(CampaignStateMachine::ToString(s.safety)));
-      cs->set_lifecycle_state(std::string(CampaignStateMachine::ToString(s.lifecycle)));
-      cs->set_context_state(s.regime_label);
-      cs->set_campaign_id(s.campaign_id);
-      cs->set_current_run_id(!s.current_run_id.empty() ? s.current_run_id : s.last_baseline_run_id);
-      cs->set_threshold_epoch_id(s.threshold_epoch_id);
-      cs->set_geometry_epoch_id(std::max<std::uint64_t>(1U, s.geometry_epoch_id));
-      cs->mutable_lease()->set_holder(
+      switch (s.safety) {
+        case SafetySupervisorState::kNormal:
+          is->set_safety(s.maintenance_bypass_active ? muon::v1::SAFETY_STATE_BYPASSED
+                                                     : muon::v1::SAFETY_STATE_NORMAL);
+          break;
+        case SafetySupervisorState::kDegraded:
+          is->set_safety(muon::v1::SAFETY_STATE_DEGRADED);
+          break;
+        case SafetySupervisorState::kInterlocked:
+          is->set_safety(muon::v1::SAFETY_STATE_INTERLOCKED);
+          break;
+        case SafetySupervisorState::kSafeShutdown:
+          is->set_safety(muon::v1::SAFETY_STATE_SAFE_SHUTDOWN);
+          break;
+      }
+      switch (s.lifecycle) {
+        case CampaignLifecycleState::kIdle:
+          is->set_lifecycle(muon::v1::LIFECYCLE_STATE_IDLE);
+          break;
+        case CampaignLifecycleState::kBootstrap:
+          is->set_lifecycle(muon::v1::LIFECYCLE_STATE_PREPARING);
+          break;
+        case CampaignLifecycleState::kCalibrating:
+          is->set_lifecycle(muon::v1::LIFECYCLE_STATE_CALIBRATING);
+          break;
+        case CampaignLifecycleState::kCanaryVerify:
+          is->set_lifecycle(muon::v1::LIFECYCLE_STATE_VERIFYING);
+          break;
+        case CampaignLifecycleState::kRollbackPending:
+          is->set_lifecycle(muon::v1::LIFECYCLE_STATE_ROLLING_BACK);
+          break;
+        case CampaignLifecycleState::kRunningPhysics:
+          is->set_lifecycle(muon::v1::LIFECYCLE_STATE_ACQUIRING);
+          break;
+        case CampaignLifecycleState::kManualHold:
+        case CampaignLifecycleState::kPausedExcavating:
+        case CampaignLifecycleState::kPausedMoving:
+        case CampaignLifecycleState::kEmiBackoff:
+          is->set_lifecycle(muon::v1::LIFECYCLE_STATE_PAUSED);
+          break;
+        case CampaignLifecycleState::kSafeFault:
+          is->set_lifecycle(muon::v1::LIFECYCLE_STATE_FAULT);
+          break;
+      }
+      is->mutable_context()->set_regime_label(s.regime_label);
+      is->set_campaign_id(s.campaign_id);
+      is->set_current_run_id(!s.current_run_id.empty() ? s.current_run_id : s.last_baseline_run_id);
+      is->set_threshold_epoch_id(s.threshold_epoch_id);
+      is->set_geometry_epoch_id(std::max<std::uint64_t>(1U, s.geometry_epoch_id));
+      is->mutable_authority()->set_kind(
+          (s.mode == "manual" || s.lifecycle == CampaignLifecycleState::kManualHold)
+              ? muon::v1::AUTHORITY_KIND_OPERATOR
+              : muon::v1::AUTHORITY_KIND_AUTONOMOUS);
+      is->mutable_authority()->set_principal(
           s.lease_held ? s.instance_id
                        : (s.mode == "manual" ? std::string{"manual"} : std::string{}));
-      cs->mutable_lease()->set_manual_override(s.mode == "manual");
-      cs->mutable_maintenance_bypass()->set_active(s.maintenance_bypass_active);
-      cs->mutable_maintenance_bypass()->set_reason(s.maintenance_bypass_reason);
-      cs->mutable_maintenance_bypass()->set_issued_by(s.maintenance_bypass_operator_id);
-      cs->mutable_maintenance_bypass()->set_remaining_seconds(s.maintenance_bypass_remaining_s);
-      if (!s.domains.degraded_detail.empty()) cs->add_degraded_domains(s.domains.degraded_detail);
-      if (!s.safety_reason.empty()) cs->add_fault_domains(s.safety_reason);
+      is->mutable_maintenance_bypass()->set_active(s.maintenance_bypass_active);
+      is->mutable_maintenance_bypass()->set_reason(s.maintenance_bypass_reason);
+      is->mutable_maintenance_bypass()->set_issued_by(s.maintenance_bypass_operator_id);
+      is->mutable_maintenance_bypass()->set_remaining_seconds(s.maintenance_bypass_remaining_s);
+      for (const auto& sc : s.maintenance_bypass_scope) {
+        is->mutable_maintenance_bypass()->add_scopes(sc);
+      }
+      if (!s.domains.degraded_detail.empty()) is->add_degraded_domains(s.domains.degraded_detail);
+      if (!s.safety_reason.empty()) is->add_fault_domains(s.safety_reason);
     }
 
     std::lock_guard<std::mutex> lk(cache_mu);
-    auto parse_into = [&](const std::string& topic, auto* msg) {
-      auto it = cached_topic_bytes.find(topic);
-      if (it != cached_topic_bytes.end() && !it->second.empty()) {
-        (void)msg->ParseFromString(it->second);
+    for (const auto& kv : cached_topic_bytes) {
+      const std::string& t = kv.first;
+      const std::string& bytes = kv.second;
+      if (bytes.empty()) {
+        continue;
       }
-    };
-    if (cached_topic_bytes.count("daq/status") > 0U) {
-      parse_into("daq/status", ov.mutable_daq());
-    }
-    if (cached_topic_bytes.count("domains/hv/status") > 0U) {
-      parse_into("domains/hv/status", ov.mutable_hv());
-    }
-    if (cached_topic_bytes.count("domains/lv/status") > 0U) {
-      parse_into("domains/lv/status", ov.mutable_lv());
-    }
-    if (cached_topic_bytes.count("domains/gas/status") > 0U) {
-      parse_into("domains/gas/status", ov.mutable_gas());
-    }
-    if (cached_topic_bytes.count("regime/status") > 0U) {
-      parse_into("regime/status", ov.mutable_regime());
-    }
-    if (cached_topic_bytes.count("domains/pose/status") > 0U) {
-      parse_into("domains/pose/status", ov.mutable_pose());
-    }
-    for (const char* et : {"domains/env/internal/status", "domains/env/external/status"}) {
-      auto it = cached_topic_bytes.find(et);
-      if (it != cached_topic_bytes.end()) {
-        (void)ov.add_envs()->ParseFromString(it->second);
-      }
-    }
-    for (const char* vt :
-         {"domains/vibration/internal/status", "domains/vibration/external/status"}) {
-      auto it = cached_topic_bytes.find(vt);
-      if (it != cached_topic_bytes.end()) {
-        (void)ov.add_vibrations()->ParseFromString(it->second);
+      if (t == "daq/status") {
+        muon::v1::DaqStatus m;
+        if (m.ParseFromString(bytes)) UpsertSnapshotDaq(ov, m, t);
+      } else if (t == "domains/hv/status") {
+        muon::v1::HvStatus m;
+        if (m.ParseFromString(bytes)) UpsertSnapshotHv(ov, m, t);
+      } else if (t == "domains/lv/status") {
+        muon::v1::LvStatus m;
+        if (m.ParseFromString(bytes)) UpsertSnapshotLv(ov, m, t);
+      } else if (t == "domains/gas/status") {
+        muon::v1::GasStatus m;
+        if (m.ParseFromString(bytes)) UpsertSnapshotGas(ov, m, t);
+      } else if (t == "regime/status") {
+        muon::v1::RegimeStatus m;
+        if (m.ParseFromString(bytes)) UpsertSnapshotRegime(ov, m, t);
+      } else if (t == "domains/pose/status") {
+        muon::v1::PoseStatus m;
+        if (m.ParseFromString(bytes)) UpsertSnapshotPose(ov, m, t);
+      } else if (t.rfind("domains/env/", 0U) == 0U) {
+        muon::v1::EnvStatus m;
+        if (m.ParseFromString(bytes)) {
+          std::string inst;
+          static constexpr std::string_view kSuffix = "/status";
+          if (t.size() > 8U + kSuffix.size()) {
+            inst = t.substr(8U, t.size() - 8U - kSuffix.size());
+          }
+          UpsertSnapshotEnv(ov, m, t, inst);
+        }
+      } else if (t.rfind("domains/vibration/", 0U) == 0U) {
+        muon::v1::VibrationStatus m;
+        if (m.ParseFromString(bytes)) {
+          std::string inst;
+          static constexpr std::string_view kSuffix = "/status";
+          if (t.size() > 8U + kSuffix.size()) {
+            inst = t.substr(8U, t.size() - 8U - kSuffix.size());
+          }
+          UpsertSnapshotVibration(ov, m, t, inst);
+        }
       }
     }
 
-    if (ov.has_daq() && ov.daq().state() == muon::v1::DAQ_STATE_RUNNING &&
-        ov.daq().mode() == muon::v1::DAQ_MODE_COSMIC) {
+    const auto* daq_st = FindSnapshotDaq(ov);
+    if (daq_st != nullptr &&
+        (daq_st->state() == muon::v1::DAQ_STATE_RUNNING ||
+         daq_st->state() == muon::v1::DAQ_STATE_STARTING) &&
+        daq_st->mode() == muon::v1::DAQ_MODE_COSMIC) {
       bool low_gain = false;
       std::string detail;
-      if (ov.has_hv() && ov.hv().channels_size() > 0) {
-        for (const auto& ch : ov.hv().channels()) {
+      const auto* hv_st = FindSnapshotHv(ov);
+      if (hv_st != nullptr && hv_st->channels_size() > 0) {
+        for (const auto& ch : hv_st->channels()) {
           const std::string& cid = ch.channel_id();
           const bool is_mesh = (cid.find("mesh") != std::string::npos) || cid == "0" ||
                                cid == "1" || cid == "2";
@@ -223,10 +285,10 @@ struct StationHost::Impl {
                  "%)";
       }
       if (low_gain) {
-        if (ov.coordinator().health() == muon::v1::HEALTH_OK) {
-          ov.mutable_coordinator()->set_health(muon::v1::HEALTH_DEGRADED);
+        if (ov.instrument().health() == muon::v1::HEALTH_OK) {
+          ov.mutable_instrument()->set_health(muon::v1::HEALTH_DEGRADED);
         }
-        ov.mutable_coordinator()->add_degraded_domains(detail);
+        ov.mutable_instrument()->add_degraded_domains(detail);
       }
     }
 
@@ -1043,7 +1105,9 @@ bool StationHost::Start(std::string& error_out) {
           auto dit = impl_->cached_topic_bytes.find("daq/status");
           if (dit != impl_->cached_topic_bytes.end()) {
             muon::v1::DaqStatus ds;
-            if (ds.ParseFromString(dit->second) && ds.state() == muon::v1::DAQ_STATE_RUNNING) {
+            if (ds.ParseFromString(dit->second) &&
+                (ds.state() == muon::v1::DAQ_STATE_RUNNING ||
+                 ds.state() == muon::v1::DAQ_STATE_STARTING)) {
               daq_active = true;
             }
           }

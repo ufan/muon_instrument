@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 
 #include "muon/backbone/backbone.hh"
+#include "muon/instrument/overview_helpers.hh"
 #include "muon/v1/common.pb.h"
 #include "muon/v1/instrument.pb.h"
 
@@ -65,13 +66,151 @@ void FillDomainSummary(muon::v1::StationOverview& ov,
                        const std::string& detail,
                        const std::string& state = {}) {
   if (!configured) return;
-  auto* ds = ov.add_domains();
-  ds->set_domain(domain);
-  ds->set_instance_id(domain);
-  ds->set_health(online ? muon::v1::HEALTH_OK : muon::v1::HEALTH_DEGRADED);
-  ds->set_state(!state.empty() ? state : (online ? "online" : "stale"));
-  ds->set_summary(detail);
-  ds->set_observed_utc_ns(NowUtcNs());
+  UpsertDomainSummary(ov, domain, domain,
+                      online ? muon::v1::HEALTH_OK : muon::v1::HEALTH_DEGRADED,
+                      !state.empty() ? state : (online ? "online" : "stale"), detail, NowUtcNs());
+}
+
+muon::v1::SafetyState ToProtoSafetyState(const InstrumentStatusSnapshot& s) noexcept {
+  switch (s.safety) {
+    case SafetySupervisorState::kNormal:
+      return s.maintenance_bypass_active ? muon::v1::SAFETY_STATE_BYPASSED
+                                         : muon::v1::SAFETY_STATE_NORMAL;
+    case SafetySupervisorState::kDegraded:
+      return muon::v1::SAFETY_STATE_DEGRADED;
+    case SafetySupervisorState::kInterlocked:
+      return muon::v1::SAFETY_STATE_INTERLOCKED;
+    case SafetySupervisorState::kSafeShutdown:
+      return muon::v1::SAFETY_STATE_SAFE_SHUTDOWN;
+  }
+  return muon::v1::SAFETY_STATE_UNSPECIFIED;
+}
+
+muon::v1::LifecycleState ToProtoLifecycleState(CampaignLifecycleState lc) noexcept {
+  switch (lc) {
+    case CampaignLifecycleState::kIdle:
+      return muon::v1::LIFECYCLE_STATE_IDLE;
+    case CampaignLifecycleState::kBootstrap:
+      return muon::v1::LIFECYCLE_STATE_PREPARING;
+    case CampaignLifecycleState::kCalibrating:
+      return muon::v1::LIFECYCLE_STATE_CALIBRATING;
+    case CampaignLifecycleState::kCanaryVerify:
+      return muon::v1::LIFECYCLE_STATE_VERIFYING;
+    case CampaignLifecycleState::kRollbackPending:
+      return muon::v1::LIFECYCLE_STATE_ROLLING_BACK;
+    case CampaignLifecycleState::kRunningPhysics:
+      return muon::v1::LIFECYCLE_STATE_ACQUIRING;
+    case CampaignLifecycleState::kManualHold:
+    case CampaignLifecycleState::kPausedExcavating:
+    case CampaignLifecycleState::kPausedMoving:
+    case CampaignLifecycleState::kEmiBackoff:
+      return muon::v1::LIFECYCLE_STATE_PAUSED;
+    case CampaignLifecycleState::kSafeFault:
+      return muon::v1::LIFECYCLE_STATE_FAULT;
+  }
+  return muon::v1::LIFECYCLE_STATE_UNSPECIFIED;
+}
+
+muon::v1::InstrumentStatus SnapshotToInstrumentStatusProto(const InstrumentStatusSnapshot& s) {
+  muon::v1::InstrumentStatus out;
+  auto* id = out.mutable_identity();
+  id->set_domain("instrument");
+  id->set_instance_id(s.instance_id);
+  id->set_target_id(s.machine_id);
+  id->set_git_sha(MUON_INSTRUMENT_GIT_SHA);
+  id->set_contract_version(2U);
+
+  out.set_health(ToProtoHealth(s.health));
+  auto* ts = out.mutable_observed_at();
+  ts->set_utc_ns(NowUtcNs());
+  ts->set_mono_ns(NowMonoNs());
+  ts->set_sync_state(muon::v1::SYNC_STATE_NTP);
+
+  out.set_safety(ToProtoSafetyState(s));
+  out.set_lifecycle(ToProtoLifecycleState(s.lifecycle));
+
+  auto* auth = out.mutable_authority();
+  auth->set_kind((s.mode == "manual" || s.lifecycle == CampaignLifecycleState::kManualHold)
+                     ? muon::v1::AUTHORITY_KIND_OPERATOR
+                     : muon::v1::AUTHORITY_KIND_AUTONOMOUS);
+  auth->set_principal(
+      s.lease_held ? s.instance_id
+                   : (s.mode == "manual" ? std::string{"manual"} : std::string{}));
+  auth->set_auto_revert_enabled(s.manual_auto_revert_armed);
+  auth->set_remaining_ttl_seconds(
+      s.manual_auto_revert_remaining_s > 0.0
+          ? static_cast<std::uint32_t>(s.manual_auto_revert_remaining_s)
+          : 0U);
+
+  auto* ctx = out.mutable_context();
+  ctx->set_regime_label(
+      !s.regime_label.empty()
+          ? s.regime_label
+          : (std::string(CampaignStateMachine::ToString(s.noise_level)) + ":" +
+             std::string(CampaignStateMachine::ToString(s.motion_state))));
+
+  if (s.lifecycle == CampaignLifecycleState::kManualHold) {
+    out.add_pause_reasons(muon::v1::PAUSE_REASON_OPERATOR);
+  } else if (s.lifecycle == CampaignLifecycleState::kPausedExcavating) {
+    out.add_pause_reasons(muon::v1::PAUSE_REASON_MICROPHONICS);
+  } else if (s.lifecycle == CampaignLifecycleState::kPausedMoving) {
+    out.add_pause_reasons(muon::v1::PAUSE_REASON_MOTION);
+  } else if (s.lifecycle == CampaignLifecycleState::kEmiBackoff) {
+    out.add_pause_reasons(muon::v1::PAUSE_REASON_EMI_RUNAWAY);
+  }
+
+  auto* flt = out.mutable_fault();
+  const bool fault_latched = (s.lifecycle == CampaignLifecycleState::kSafeFault);
+  flt->set_latched(fault_latched);
+  flt->set_cause(fault_latched ? muon::v1::FAULT_CAUSE_SAFETY_INTERLOCK
+                               : muon::v1::FAULT_CAUSE_NONE);
+  if (!s.safety_reason.empty()) {
+    flt->set_detail(s.safety_reason);
+  } else if (!s.last_error.empty()) {
+    flt->set_detail(s.last_error);
+  }
+  flt->set_requires_safety_ack(s.safety == SafetySupervisorState::kInterlocked ||
+                               s.safety == SafetySupervisorState::kSafeShutdown);
+  flt->set_requires_fault_reset(fault_latched);
+
+  auto* bp = out.mutable_maintenance_bypass();
+  bp->set_active(s.maintenance_bypass_active);
+  bp->set_reason(s.maintenance_bypass_reason);
+  bp->set_issued_by(s.maintenance_bypass_operator_id);
+  bp->set_remaining_seconds(s.maintenance_bypass_remaining_s);
+  for (const auto& sc : s.maintenance_bypass_scope) {
+    bp->add_scopes(sc);
+  }
+
+  out.set_campaign_id(s.campaign_id);
+  out.set_current_run_id(!s.current_run_id.empty() ? s.current_run_id : s.last_baseline_run_id);
+  out.set_threshold_epoch_id(s.threshold_epoch_id);
+  out.set_geometry_epoch_id(std::max<std::uint64_t>(1U, s.geometry_epoch_id));
+  if (!s.domains.degraded_detail.empty()) {
+    out.add_degraded_domains(s.domains.degraded_detail);
+  }
+  if (!s.safety_reason.empty()) {
+    out.add_fault_domains(s.safety_reason);
+  }
+
+  if (s.lifecycle != CampaignLifecycleState::kIdle &&
+      s.lifecycle != CampaignLifecycleState::kSafeFault) {
+    auto* rec = out.mutable_active_recipe();
+    rec->set_recipe_id(s.lifecycle == CampaignLifecycleState::kCalibrating
+                           ? "pedestal_calibration"
+                           : "continuous_campaign");
+    rec->set_current_step_id(std::string(CampaignStateMachine::ToString(s.lifecycle)));
+    rec->set_current_step_type("legacy_coordinator_phase");
+  }
+  auto* prof = out.mutable_profile();
+  prof->set_profile_id("continuous_campaign");
+  prof->set_product(muon::v1::PRODUCT_PROFILE_FIELD);
+
+  const auto catalog = BuildActionCatalogFromDescriptor(&out);
+  for (const auto& a : catalog.current_allowed()) {
+    *out.add_allowed_actions() = a;
+  }
+  return out;
 }
 
 muon::v1::ScenarioReplayStatus ToScenarioReplayProto(const ScenarioReplaySnapshot& s) {
@@ -94,56 +233,12 @@ muon::v1::ScenarioReplayStatus ToScenarioReplayProto(const ScenarioReplaySnapsho
 }
 
 muon::v1::CoordinatorStatus SnapshotToCoordinatorProto(const InstrumentStatusSnapshot& s) {
-  muon::v1::CoordinatorStatus out;
-  auto* id = out.mutable_identity();
-  id->set_domain("coordinator");
-  id->set_instance_id(s.instance_id);
-  id->set_target_id(s.machine_id);
-  id->set_git_sha(MUON_INSTRUMENT_GIT_SHA);
-  id->set_contract_version(1U);
-
-  out.set_health(ToProtoHealth(s.health));
-  auto* ts = out.mutable_observed_at();
-  ts->set_utc_ns(NowUtcNs());
-  ts->set_mono_ns(NowMonoNs());
-  ts->set_sync_state(muon::v1::SYNC_STATE_NTP);
-
-  out.set_safety_state(std::string(CampaignStateMachine::ToString(s.safety)));
-  out.set_lifecycle_state(std::string(CampaignStateMachine::ToString(s.lifecycle)));
-  out.set_context_state(
-      !s.regime_label.empty()
-          ? s.regime_label
-          : (std::string(CampaignStateMachine::ToString(s.noise_level)) + ":" +
-             std::string(CampaignStateMachine::ToString(s.motion_state))));
-  out.set_campaign_id(s.campaign_id);
-  out.set_current_run_id(!s.current_run_id.empty() ? s.current_run_id : s.last_baseline_run_id);
-  out.set_threshold_epoch_id(s.threshold_epoch_id);
-  out.set_geometry_epoch_id(std::max<std::uint64_t>(1U, s.geometry_epoch_id));
-
-  auto* lease = out.mutable_lease();
-  lease->set_holder(
-      s.lease_held ? s.instance_id
-                   : (s.mode == "manual" ? std::string{"manual"} : std::string{}));
-  lease->set_manual_override(s.mode == "manual");
-
-  auto* bp = out.mutable_maintenance_bypass();
-  bp->set_active(s.maintenance_bypass_active);
-  bp->set_reason(s.maintenance_bypass_reason);
-  bp->set_issued_by(s.maintenance_bypass_operator_id);
-  bp->set_remaining_seconds(s.maintenance_bypass_remaining_s);
-
-  if (!s.domains.degraded_detail.empty()) {
-    out.add_degraded_domains(s.domains.degraded_detail);
-  }
-  if (!s.safety_reason.empty()) {
-    out.add_fault_domains(s.safety_reason);
-  }
-  return out;
+  return CoordinatorStatusFromInstrumentStatus(SnapshotToInstrumentStatusProto(s));
 }
 
 muon::v1::StationOverview BuildDefaultOverview(const InstrumentStatusSnapshot& s) {
   muon::v1::StationOverview ov;
-  *ov.mutable_coordinator() = SnapshotToCoordinatorProto(s);
+  *ov.mutable_instrument() = SnapshotToInstrumentStatusProto(s);
   FillDomainSummary(ov, "lv", s.domains.lv_online, s.domains.lv_online, "");
   FillDomainSummary(ov, "hv", s.domains.hv_online, s.domains.hv_online,
                     "mean=" + std::to_string(static_cast<int>(s.domains.mean_mesh_voltage_v)) + "V");
@@ -292,8 +387,10 @@ class BackboneInstrumentServer final : public IInstrumentServer {
       return;
     }
     const auto snap = cb_.get_status();
-    const auto proto = SnapshotToCoordinatorProto(snap);
-    state_pub_->publish_proto("coordinator/status", proto);
+    const auto inst_proto = SnapshotToInstrumentStatusProto(snap);
+    state_pub_->publish_proto("instrument/status", inst_proto);
+    state_pub_->publish_proto("coordinator/status",
+                              CoordinatorStatusFromInstrumentStatus(inst_proto));
 
     if (cb_.get_scenario_replay_status) {
       state_pub_->publish_proto("scenario_replay/status",
@@ -331,13 +428,277 @@ class BackboneInstrumentServer final : public IInstrumentServer {
   }
 
   void RegisterHandlers(muon::bb::ServiceEndpoint& ep) {
+    // Canonical v2 InstrumentControlService (exclusive owner of `"instrument"` service key).
+    for (const char* isvc :
+         {"instrument", "InstrumentControlService", "muon.v1.InstrumentControlService"}) {
+      ep.register_handler<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
+          isvc, "GetStatus",
+          [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+                 muon::v1::InstrumentStatus& rep) {
+            if (!cb_.get_status) {
+              return MakeRpcError(500, "NO_CALLBACK", "get_status missing");
+            }
+            rep = SnapshotToInstrumentStatusProto(cb_.get_status());
+            return muon::bb::RpcStatus::Ok();
+          });
+
+      ep.register_handler<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
+          isvc, "GetOverview",
+          [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+                 muon::v1::StationOverview& rep) {
+            if (!cb_.get_status) {
+              return MakeRpcError(500, "NO_CALLBACK", "get_status missing");
+            }
+            if (cb_.fill_overview_proto_bytes) {
+              const std::string bytes = cb_.fill_overview_proto_bytes();
+              if (!bytes.empty() && rep.ParseFromString(bytes)) {
+                return muon::bb::RpcStatus::Ok();
+              }
+            }
+            rep = BuildDefaultOverview(cb_.get_status());
+            return muon::bb::RpcStatus::Ok();
+          });
+
+      ep.register_handler<muon::v1::GetStatusRequest, muon::v1::CapabilityDescriptor>(
+          isvc, "GetCapabilities",
+          [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+                 muon::v1::CapabilityDescriptor& rep) {
+            const auto snap = cb_.get_status ? cb_.get_status() : InstrumentStatusSnapshot{};
+            rep.set_station_id(snap.instance_id.empty() ? cfg_.instance_id : snap.instance_id);
+            rep.set_station_label(rep.station_id());
+            rep.set_product(muon::v1::PRODUCT_PROFILE_FIELD);
+            rep.add_equipped_services("muon.v1.InstrumentControlService");
+            return muon::bb::RpcStatus::Ok();
+          });
+
+      ep.register_handler<muon::v1::ListActionsRequest, muon::v1::ListActionsResponse>(
+          isvc, "ListActions",
+          [this](const muon::bb::RpcContext&, const muon::v1::ListActionsRequest&,
+                 muon::v1::ListActionsResponse& rep) {
+            if (cb_.get_status) {
+              const auto inst = SnapshotToInstrumentStatusProto(cb_.get_status());
+              rep = BuildActionCatalogFromDescriptor(&inst);
+            } else {
+              rep = BuildActionCatalogFromDescriptor(nullptr);
+            }
+            return muon::bb::RpcStatus::Ok();
+          });
+
+      ep.register_handler<muon::v1::RequestAuthorityRequest, muon::v1::RequestAuthorityResponse>(
+          isvc, "RequestAuthority",
+          [this](const muon::bb::RpcContext& rctx,
+                 const muon::v1::RequestAuthorityRequest& req,
+                 muon::v1::RequestAuthorityResponse& rep) {
+            if (req.kind() == muon::v1::AUTHORITY_KIND_MAINTENANCE ||
+                req.kind() == muon::v1::AUTHORITY_KIND_EXTERNAL) {
+              auto st = muon::bb::RpcStatus::FromErrorCode(
+                  muon::v1::ERROR_CODE_NOT_IMPLEMENTED,
+                  "Maintenance and External authority locks land in M3/M4");
+              st.request_id = rctx.request_id;
+              return st;
+            }
+            if (!cb_.set_mode) {
+              return MakeRpcError(500, "NO_CALLBACK", "set_mode missing", rctx.request_id);
+            }
+            ModeChangeRequest mreq{};
+            mreq.mode = (req.kind() == muon::v1::AUTHORITY_KIND_AUTONOMOUS) ? "autonomous" : "manual";
+            mreq.reason = !req.reason().empty() ? req.reason()
+                                                : ("RequestAuthority by " + req.principal());
+            if (req.ttl_seconds() > 0U && mreq.mode == "manual") {
+              mreq.has_auto_revert_override = true;
+              mreq.auto_revert_seconds = req.ttl_seconds();
+            }
+            const auto r = cb_.set_mode(mreq);
+            PublishCurrentState();
+            const auto inst = SnapshotToInstrumentStatusProto(r.snapshot);
+            rep.set_granted(r.ok);
+            rep.set_code(r.ok ? muon::v1::ERROR_CODE_UNSPECIFIED
+                              : muon::v1::ERROR_CODE_GUARD_REJECTED);
+            rep.set_message(r.detail);
+            *rep.mutable_authority() = inst.authority();
+            return StatusFromControlAction(r, rctx.request_id);
+          });
+
+      ep.register_handler<muon::v1::ReleaseAuthorityRequest, muon::v1::ReleaseAuthorityResponse>(
+          isvc, "ReleaseAuthority",
+          [this](const muon::bb::RpcContext& rctx,
+                 const muon::v1::ReleaseAuthorityRequest& req,
+                 muon::v1::ReleaseAuthorityResponse& rep) {
+            if (!cb_.set_mode) {
+              return MakeRpcError(500, "NO_CALLBACK", "set_mode missing", rctx.request_id);
+            }
+            ModeChangeRequest mreq{};
+            mreq.mode = "autonomous";
+            mreq.reason = !req.reason().empty() ? req.reason() : "ReleaseAuthority";
+            const auto r = cb_.set_mode(mreq);
+            PublishCurrentState();
+            const auto inst = SnapshotToInstrumentStatusProto(r.snapshot);
+            rep.set_released(r.ok);
+            rep.set_code(r.ok ? muon::v1::ERROR_CODE_UNSPECIFIED
+                              : muon::v1::ERROR_CODE_GUARD_REJECTED);
+            rep.set_message(r.detail);
+            *rep.mutable_authority() = inst.authority();
+            return StatusFromControlAction(r, rctx.request_id);
+          });
+
+      ep.register_handler<muon::v1::StartRecipeRequest, muon::v1::CommandResponse>(
+          isvc, "StartRecipe",
+          [this](const muon::bb::RpcContext& rctx,
+                 const muon::v1::StartRecipeRequest& req,
+                 muon::v1::CommandResponse& rep) {
+            const std::string rid = rctx.request_id;
+            const std::string& recipe = req.recipe_id();
+            if (recipe.empty() || recipe == "continuous_campaign") {
+              if (!cb_.start_campaign) {
+                return MakeRpcError(500, "NO_CALLBACK", "start_campaign missing", rid);
+              }
+              const auto r = cb_.start_campaign();
+              PublishCurrentState();
+              FillControlReply(rid, r, rep);
+              return StatusFromControlAction(r, rid);
+            }
+            if (recipe == "pedestal_calibration") {
+              if (!cb_.run_calibration) {
+                auto st = muon::bb::RpcStatus::FromErrorCode(
+                    muon::v1::ERROR_CODE_NOT_IMPLEMENTED, "run_calibration callback missing");
+                st.request_id = rid;
+                return st;
+              }
+              CalibrationRunParams params{};
+              params.kind = "pedestal";
+              const auto r = cb_.run_calibration(params);
+              PublishCurrentState();
+              FillControlReply(rid, r, rep);
+              return StatusFromControlAction(r, rid);
+            }
+            auto st = muon::bb::RpcStatus::FromErrorCode(
+                muon::v1::ERROR_CODE_NOT_FOUND, "Unknown recipe_id '" + recipe + "'");
+            st.request_id = rid;
+            return st;
+          });
+
+      ep.register_handler<muon::v1::StopRecipeRequest, muon::v1::CommandResponse>(
+          isvc, "StopRecipe",
+          [this](const muon::bb::RpcContext& rctx,
+                 const muon::v1::StopRecipeRequest&,
+                 muon::v1::CommandResponse& rep) {
+            const std::string rid = rctx.request_id;
+            if (!cb_.stop_campaign) {
+              return MakeRpcError(500, "NO_CALLBACK", "stop_campaign missing", rid);
+            }
+            const auto r = cb_.stop_campaign();
+            PublishCurrentState();
+            FillControlReply(rid, r, rep);
+            return StatusFromControlAction(r, rid);
+          });
+
+      ep.register_handler<muon::v1::ListRecipesRequest, muon::v1::ListRecipesResponse>(
+          isvc, "ListRecipes",
+          [this](const muon::bb::RpcContext&, const muon::v1::ListRecipesRequest&,
+                 muon::v1::ListRecipesResponse& rep) {
+            auto* camp = rep.add_recipes();
+            camp->set_recipe_id("continuous_campaign");
+            camp->set_label("Continuous Campaign");
+            camp->set_description("Bootstrap, baseline/threshold calibration, canary, acquisition");
+            camp->add_supported_products(muon::v1::PRODUCT_PROFILE_FIELD);
+            auto* cal = rep.add_recipes();
+            cal->set_recipe_id("pedestal_calibration");
+            cal->set_label("Pedestal Calibration");
+            cal->set_description("HV off pedestal baseline capture and threshold extraction");
+            cal->add_supported_products(muon::v1::PRODUCT_PROFILE_FIELD);
+            cal->add_supported_products(muon::v1::PRODUCT_PROFILE_LAB);
+            if (cb_.get_status) {
+              const auto inst = SnapshotToInstrumentStatusProto(cb_.get_status());
+              *rep.mutable_active() = inst.active_recipe();
+            }
+            return muon::bb::RpcStatus::Ok();
+          });
+
+      ep.register_handler<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
+          isvc, "SafetyPreempt",
+          [this](const muon::bb::RpcContext& rctx,
+                 const muon::v1::SafetyCommandRequest& req,
+                 muon::v1::CommandResponse& rep) {
+            const std::string verb =
+                (req.verb() == muon::v1::SAFETY_PREEMPTION_ABORT) ? "abort" : "safe_standby";
+            if (!cb_.safety_preempt) {
+              return MakeRpcError(500, "NO_CALLBACK", "safety_preempt callback missing",
+                                  rctx.request_id);
+            }
+            const auto r = cb_.safety_preempt(verb, req.issued_by(), req.reason());
+            PublishCurrentState();
+            FillControlReply(rctx.request_id, r, rep);
+            return StatusFromControlAction(r, rctx.request_id);
+          });
+
+      ep.register_handler<muon::v1::SafetyAckRequest, muon::v1::CommandResponse>(
+          isvc, "SafetyAck",
+          [this](const muon::bb::RpcContext& rctx,
+                 const muon::v1::SafetyAckRequest& req,
+                 muon::v1::CommandResponse& rep) {
+            if (!cb_.safety_ack) {
+              return MakeRpcError(500, "NO_CALLBACK", "safety_ack missing", rctx.request_id);
+            }
+            muon::instrument::SafetyAckRequest sreq{};
+            sreq.reason = req.has_reason() && !req.reason().empty() ? req.reason()
+                                                                    : std::string{"operator_ack"};
+            const auto r = cb_.safety_ack(sreq);
+            PublishCurrentState();
+            FillControlReply(rctx.request_id, r, rep);
+            return StatusFromControlAction(r, rctx.request_id);
+          });
+
+      ep.register_handler<muon::v1::SetBypassRequest, muon::v1::CommandResponse>(
+          isvc, "SetBypass",
+          [this](const muon::bb::RpcContext& rctx,
+                 const muon::v1::SetBypassRequest& req,
+                 muon::v1::CommandResponse& rep) {
+            if (!cb_.safety_bypass) {
+              return MakeRpcError(500, "NO_CALLBACK", "safety_bypass missing", rctx.request_id);
+            }
+            SafetyBypassRequest breq{};
+            breq.ttl_seconds = req.enable() ? req.ttl_seconds() : 0U;
+            breq.reason = req.reason();
+            breq.operator_id = !req.issued_by().empty() ? req.issued_by() : rctx.caller;
+            for (const auto& sc : req.scopes()) {
+              breq.scope.push_back(sc);
+            }
+            const auto r = cb_.safety_bypass(breq);
+            PublishCurrentState();
+            FillControlReply(rctx.request_id, r, rep);
+            return StatusFromControlAction(r, rctx.request_id);
+          });
+
+      ep.register_handler<muon::v1::QueryJournalRequest, muon::v1::QueryJournalResponse>(
+          isvc, "QueryJournal",
+          [](const muon::bb::RpcContext&, const muon::v1::QueryJournalRequest&,
+             muon::v1::QueryJournalResponse&) {
+            return muon::bb::RpcStatus::Ok();
+          });
+
+      auto reg_not_impl = [&](const char* meth_name) {
+        ep.register_raw_handler(
+            isvc, meth_name,
+            [m = std::string(meth_name)](const muon::bb::RpcContext& rctx,
+                                         const std::string&) -> muon::bb::RawRpcResponse {
+              auto st = muon::bb::RpcStatus::FromErrorCode(
+                  muon::v1::ERROR_CODE_NOT_IMPLEMENTED,
+                  m + " lands in M3 InstrumentCore");
+              st.request_id = rctx.request_id;
+              return {std::move(st), {}};
+            });
+      };
+      for (const char* m3_meth : {"PauseRecipe", "ResumeRecipe", "ValidateRecipe", "FaultReset",
+                                  "DomainCommand", "AckAlarm", "SignOffQc"}) {
+        reg_not_impl(m3_meth);
+      }
+    }
+
+    // 1-release backward-compatibility shim for deprecated StationService.
     const std::vector<const char*> services = {
         "station",
-        "coordinator",
-        "instrument",
         "StationService",
         "muon.v1.StationService",
-        "muon.v1.CoordinatorService",
     };
 
     for (const char* svc : services) {

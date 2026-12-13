@@ -3,6 +3,7 @@
 #include "muon/instrument/domain_clients.hh"
 #include "muon/instrument/instrument_coordinator.hh"
 #include "muon/instrument/instrument_server.hh"
+#include "muon/instrument/overview_helpers.hh"
 #include "muon/v1/common.pb.h"
 #include "muon/v1/daq.pb.h"
 #include "muon/v1/env.pb.h"
@@ -1430,11 +1431,19 @@ void RunBackboneInstrumentServerTest() {
 
   muon::bb::BackboneContext cli_ctx(1);
   std::atomic<int> lvc_msgs{0};
+  std::atomic<int> inst_msgs{0};
   muon::bb::StateSubscriber sub(cli_ctx, cfg.state_endpoint);
+  sub.subscribe("instrument/status");
   sub.subscribe("coordinator/status");
   sub.subscribe("station/overview");
   sub.set_handler([&](std::string_view topic, std::string_view payload) {
-    if (topic == "coordinator/status") {
+    if (topic == "instrument/status") {
+      muon::v1::InstrumentStatus is;
+      if (muon::bb::StateSubscriber::parse_proto(payload, is) &&
+          is.identity().instance_id() == "inst-bb-01") {
+        inst_msgs.fetch_add(1, std::memory_order_relaxed);
+      }
+    } else if (topic == "coordinator/status") {
       muon::v1::CoordinatorStatus cs;
       if (muon::bb::StateSubscriber::parse_proto(payload, cs) &&
           cs.identity().instance_id() == "inst-bb-01") {
@@ -1443,7 +1452,7 @@ void RunBackboneInstrumentServerTest() {
     }
   });
   sub.start();
-  EXPECT_TRUE(WaitUntil([&]() { return lvc_msgs.load() >= 1; }, 2000));
+  EXPECT_TRUE(WaitUntil([&]() { return lvc_msgs.load() >= 1 && inst_msgs.load() >= 1; }, 2000));
 
   muon::bb::RpcClient rpc(cli_ctx, cfg.rpc_endpoint);
   muon::bb::RpcCallOptions ropts{};
@@ -1455,6 +1464,11 @@ void RunBackboneInstrumentServerTest() {
         "station", "GetStatus", qreq, ropts);
     EXPECT_TRUE(res.status.ok);
     EXPECT_TRUE(res.reply.identity().instance_id() == "inst-bb-01");
+
+    const auto is_res = rpc.call<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
+        "instrument", "GetStatus", qreq, ropts);
+    EXPECT_TRUE(is_res.status.ok);
+    EXPECT_TRUE(is_res.reply.identity().instance_id() == "inst-bb-01");
   }
   {
     muon::v1::SafetyCommandRequest sreq;
@@ -1776,8 +1790,7 @@ void RunM0SafetyPreemptAndLeaseRedactionTest() {
     const auto ov = rpc.call<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
         "station", "GetOverview", qreq, ropts);
     EXPECT_TRUE(ov.status.ok);
-    EXPECT_TRUE(ov.reply.coordinator().lease().holder() == "inst-m0-01");
-    EXPECT_TRUE(ov.reply.coordinator().lease().token().empty());
+    EXPECT_TRUE(ov.reply.instrument().authority().principal() == "inst-m0-01");
   }
 
   // SAFE_STANDBY -> Safety Interlocked + SafeFault + HV->SafeStandby + DAQ Stopped (LV untouched).

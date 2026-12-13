@@ -2,6 +2,28 @@ contract_version: 3
 transport: Muon::Backbone (Protobuf + ZeroMQ + Standalone Asio; ADR-019)
 proto_package: muon.v1
 rpc_services:
+  instrument:
+    methods:
+      - GetStatus
+      - GetOverview
+      - GetCapabilities
+      - ListActions
+      - RequestAuthority
+      - ReleaseAuthority
+      - StartRecipe
+      - StopRecipe
+      - PauseRecipe
+      - ResumeRecipe
+      - ListRecipes
+      - ValidateRecipe
+      - SafetyPreempt
+      - SafetyAck
+      - FaultReset
+      - SetBypass
+      - DomainCommand
+      - AckAlarm
+      - QueryJournal
+      - SignOffQc
   station:
     methods:
       - GetStatus
@@ -41,6 +63,9 @@ rpc_services:
   workbench_replay:
     methods: [ListArchiveCatalog, StartReplaySession, ControlReplaySession, GetReplaySession]
 state_topics:
+  instrument/status: muon.v1.InstrumentStatus
+  instrument/journal: muon.v1.JournalEntry
+  station/capabilities: muon.v1.CapabilityDescriptor
   coordinator/status: muon.v1.CoordinatorStatus
   station/overview: muon.v1.StationOverview
   station/context: muon.v1.ContextState

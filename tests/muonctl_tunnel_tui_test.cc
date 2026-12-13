@@ -1,6 +1,7 @@
 #include "muon/backbone/backbone.hh"
 #include "muon/config_service/station_config_service.hh"
 #include "muon/hal/mbusd_server.hh"
+#include "muon/instrument/overview_helpers.hh"
 #include "muon/v1/common.pb.h"
 #include "muon/v1/daq.pb.h"
 #include "muon/v1/env.pb.h"
@@ -486,36 +487,53 @@ void TestLiveIpcSubcommandsAndTuiDumpFrames() {
         rep.set_geometry_epoch_id(3);
         return muon::bb::RpcStatus::Ok();
       });
+  auto build_ov = [&](muon::v1::StationOverview& ov) {
+    ov.mutable_instrument()->mutable_identity()->set_instance_id("tunnel-station-e2e");
+    ov.mutable_instrument()->set_health(muon::v1::HEALTH_OK);
+    ov.mutable_instrument()->set_safety(muon::v1::SAFETY_STATE_NORMAL);
+    ov.mutable_instrument()->set_lifecycle(muon::v1::LIFECYCLE_STATE_ACQUIRING);
+    ov.mutable_instrument()->set_current_run_id("run-tunnel-007");
+    muon::v1::DaqStatus dq;
+    dq.set_state(
+        static_cast<muon::v1::DaqFsmState>(daq_state_code.load(std::memory_order_relaxed)));
+    dq.set_valid_frames(4200);
+    muon::instrument::UpsertSnapshotDaq(ov, dq);
+    muon::v1::HvStatus hv;
+    hv.set_health(muon::v1::HEALTH_OK);
+    auto* ch = hv.add_channels();
+    ch->set_channel_id("mesh_top");
+    ch->set_state(muon::v1::HV_STATE_ON);
+    ch->set_setpoint_v(last_hv_setpoint_v.load(std::memory_order_relaxed));
+    ch->set_voltage_v(last_hv_setpoint_v.load(std::memory_order_relaxed));
+    ch->set_current_na(9.5);
+    muon::instrument::UpsertSnapshotHv(ov, hv);
+    muon::v1::GasStatus gas;
+    gas.set_health(muon::v1::HEALTH_OK);
+    gas.set_mfc_open(true);
+    gas.set_flow_in_sccm(15.0);
+    gas.set_flow_set_sccm(15.0);
+    gas.set_box_pressure_kpa(9.45);
+    muon::instrument::UpsertSnapshotGas(ov, gas);
+    muon::v1::EnvStatus env;
+    env.set_health(muon::v1::HEALTH_OK);
+    env.set_zone("internal");
+    env.set_temperature_c(24.8);
+    env.set_humidity_rh(44.0);
+    env.set_dewpoint_c(11.7);
+    muon::instrument::UpsertSnapshotEnv(ov, env);
+  };
+  st_ep.register_handler<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
+      "instrument", "GetOverview",
+      [&](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+          muon::v1::StationOverview& ov) {
+        build_ov(ov);
+        return muon::bb::RpcStatus::Ok();
+      });
   st_ep.register_handler<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
       "station", "GetOverview",
       [&](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
           muon::v1::StationOverview& ov) {
-        ov.mutable_coordinator()->mutable_identity()->set_instance_id("tunnel-station-e2e");
-        ov.mutable_coordinator()->set_health(muon::v1::HEALTH_OK);
-        ov.mutable_coordinator()->set_safety_state("normal");
-        ov.mutable_coordinator()->set_lifecycle_state("running_physics");
-        ov.mutable_coordinator()->set_current_run_id("run-tunnel-007");
-        ov.mutable_daq()->set_state(
-            static_cast<muon::v1::DaqFsmState>(daq_state_code.load(std::memory_order_relaxed)));
-        ov.mutable_daq()->set_valid_frames(4200);
-        ov.mutable_hv()->set_health(muon::v1::HEALTH_OK);
-        auto* ch = ov.mutable_hv()->add_channels();
-        ch->set_channel_id("mesh_top");
-        ch->set_state(muon::v1::HV_STATE_ON);
-        ch->set_setpoint_v(last_hv_setpoint_v.load(std::memory_order_relaxed));
-        ch->set_voltage_v(last_hv_setpoint_v.load(std::memory_order_relaxed));
-        ch->set_current_na(9.5);
-        ov.mutable_gas()->set_health(muon::v1::HEALTH_OK);
-        ov.mutable_gas()->set_mfc_open(true);
-        ov.mutable_gas()->set_flow_in_sccm(15.0);
-        ov.mutable_gas()->set_flow_set_sccm(15.0);
-        ov.mutable_gas()->set_box_pressure_kpa(9.45);
-        auto* env = ov.add_envs();
-        env->set_health(muon::v1::HEALTH_OK);
-        env->set_zone("internal");
-        env->set_temperature_c(24.8);
-        env->set_humidity_rh(44.0);
-        env->set_dewpoint_c(11.7);
+        build_ov(ov);
         return muon::bb::RpcStatus::Ok();
       });
   st_ep.register_handler<muon::v1::HvSetChannelRequest, muon::v1::CommandResponse>(

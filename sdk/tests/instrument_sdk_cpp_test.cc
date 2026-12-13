@@ -169,8 +169,14 @@ int main() {
 
   std::string rpc_out;
   EXPECT_TRUE(rt.CallRpcJson("station", "GetOverview", "{}", rpc_out, &err));
-  EXPECT_TRUE(Json::parse(rpc_out)["coordinator"]["identity"]["instance_id"] ==
+  EXPECT_TRUE(Json::parse(rpc_out)["instrument"]["identity"]["instance_id"] ==
               "desktop-case2-bench");
+
+  EXPECT_TRUE(rt.CallRpcJson("instrument", "GetStatus", "{}", rpc_out, &err));
+  EXPECT_TRUE(Json::parse(rpc_out)["identity"]["instance_id"] == "desktop-case2-bench");
+
+  EXPECT_TRUE(rt.CallRpcJson("instrument", "ListActions", "{}", rpc_out, &err));
+  EXPECT_TRUE(Json::parse(rpc_out)["actions"].size() == 20U);
 
   EXPECT_TRUE(rt.CallRpcJson("pipeline", "GetTopology", "{}", rpc_out, &err));
   EXPECT_TRUE(Json::parse(rpc_out)["nodes"].size() >= 10U);
