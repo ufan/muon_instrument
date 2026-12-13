@@ -1,0 +1,27 @@
+# Tasks
+
+Iteration: `platform/iterations/2026-12-instrument-control-iteration-1/` (`M1` baseline + `M3`/`M4`/`M6`).
+
+## 1. Pre-M3 Golden Trace & M3 `Muon::InstrumentCore` Extraction
+
+- [x] 1.1 Capture and verify pre-M3 deterministic coordinator HIL trace (`instrument/tests/fixtures/coordinator_v1_golden_trace.json`, `RunCoordinatorV1GoldenTraceParityTest`, `FR-001`, `FR-002`, `FR-004`).
+- [ ] 1.2 Extract `Muon::InstrumentCore` (`instrument/instrument_core/`, zero HTTP/`libusb`) with 4-region `HFSM2` (`Authority | Lifecycle | Safety | Context`), latched `Fault(cause)`, Action Catalog guard layer, and ownership-guarded `Shutdown()` (`FR-001`, `FR-004`, `ADR-023`).
+- [ ] 1.3 Port policy plug-ins (`microphonics_backoff`, `motion_pause`, `emi_runaway`, `baseline_cadence`, `drift_recal`, `hot_strip_overlay`, `alignment_staging`) and implement `P1` `HFSM2 + IStep` recipe engine + `continuous_campaign` recipe passing `RunCoordinatorV1GoldenTraceParityTest` (`FR-002`, `FR-003`).
+- [ ] 1.4 Implement async non-blocking executor, SQLite WAL Instrument Journal (`QueryJournal`, `AckAlarm` ISA-18.2), T2 `deployment_profile`/`recipe` support in `ConfigService`, `muon_stationd --role=coordinator` consolidation (retiring `muon_instrumentd`), and full 9-state DAQ `Starting`/`Stopping` coordination (`FR-001`, `FR-005`, `FR-008`).
+
+## 2. M4 Authority, Principal Propagation & 5-Tier `muonctl`
+
+- [ ] 2.1 Consume `RpcEnvelope` caller principal/role, enforce core-held domain leases (`require_lease_for_commands = true`) & `FORCE_RECLAIM` restriction across domain servers (`FR-004`, `ADR-025`).
+- [ ] 2.2 Implement 5-tier `muonctl` (`Normal`, `maint` under `Maintenance` scope, lease-exempt direct `Safety`, local `ipc://` `SO_PEERCRED` `--break-glass` with fallback journal + `Fault(break_glass)` recovery, and Action Catalog-generated verb tables in M7) (`FR-007`, `ADR-025`).
+
+## 3. M6 SDK, `nanobind` Python Bindings & Open HAL Drivers
+
+- [ ] 3.1 Embed `Muon::InstrumentCore` inside `InstrumentRuntime` (retiring stub FSM, supporting `daq_only`), add optional `Muon::InstrumentSdk::Fx3` `.so`, evolvable C ABI v1 (`struct_size`, `SOVERSION 1`), and typed `InstrumentClient`/`DomainClient` facades (`FR-009`, `ADR-019`, `ADR-023`).
+- [ ] 3.2 Vendor `platform/third_party/nanobind/` and build `P1` `nanobind` `abi3` Python bindings with GIL-release wrappers across all locking `IClientSession` calls + destructor (`x86_64` + `aarch64` wheel verification, `FR-009`).
+- [ ] 3.3 Extract slow-control HAL interfaces (`IHvDriver`..`IPoseDriver`) + versioned `.so` plugin registry (`MuonPluginInfo`) + N-instance topology support (`FR-005`).
+
+## Verification
+
+- [ ] V.1 Run `openspec validate --all --strict` inside `instrument/` and verify 0 errors across `campaign-coordinator` and `station-domains`.
+- [ ] V.2 Run `muon verify instrument` covering `RunCoordinatorV1GoldenTraceParityTest`, FSM/guard/safety/authority tests (`FR-001`..`FR-009`), `ldd` zero-`libusb` check on `libmuon_instrument_sdk.so`, and GIL-deadlock Python regression suite.
+- [ ] V.3 Deploy to `shentie-device-3` (`field_tbm` + `continuous_campaign`) and verify `Station` status, authority handover, and live telemetry. *(Hardware tests skipped during automated runs: destructive live physical HV `SafetyPreempt(ABORT)` / over-voltage trips against energized Micromegas chambers `~879–985 V` run only in explicitly scheduled supervised hardware test windows.)*

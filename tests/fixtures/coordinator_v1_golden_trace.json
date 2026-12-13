@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "description": "Pre-M3 InstrumentCoordinator v1 canonical CloudEvent trace across Idle->Bootstrap->Calibrating->CanaryVerify->RunningPhysics->PausedExcavating->RunningPhysics->RollbackPending->RunningPhysics->SafetyInterlocked->SafetyAck->Idle",
+  "expected_events": [
+    {"type": "muon.instrument.campaign_started", "severity": "info"},
+    {"type": "muon.instrument.baseline_started", "severity": "info"},
+    {"type": "muon.instrument.canary_started", "severity": "info"},
+    {"type": "muon.instrument.canary_passed", "severity": "info"},
+    {"type": "muon.instrument.regime_changed", "severity": "warning"},
+    {"type": "muon.instrument.excavating_backoff", "severity": "warning"},
+    {"type": "muon.instrument.regime_changed", "severity": "info"},
+    {"type": "muon.instrument.excavating_resumed", "severity": "info"},
+    {"type": "muon.instrument.calibration_requested", "severity": "info"},
+    {"type": "muon.instrument.baseline_started", "severity": "info"},
+    {"type": "muon.instrument.canary_started", "severity": "info"},
+    {"type": "muon.instrument.canary_failed", "severity": "critical"},
+    {"type": "muon.instrument.canary_failed_rollback", "severity": "critical"},
+    {"type": "muon.instrument.safety_preempted", "severity": "critical"},
+    {"type": "muon.instrument.safety_acknowledged", "severity": "info"}
+  ],
+  "expected_final": {
+    "safety": "normal",
+    "lifecycle": "idle",
+    "baselines_completed": 2,
+    "canaries_passed": 1,
+    "canaries_failed": 1,
+    "rollbacks_executed": 1,
+    "safety_preemptions_executed": 1
+  }
+}

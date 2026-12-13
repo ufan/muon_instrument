@@ -32,6 +32,7 @@
 #include <vector>
 
 #include <asio/io_context.hpp>
+#include <nlohmann/json.hpp>
 
 #define EXPECT_TRUE(cond)                                                              \
   do {                                                                                 \
@@ -1849,11 +1850,177 @@ void RunM0SafetyPreemptAndLeaseRedactionTest() {
   std::cout << "  [PASS] M0 SafetyPreempt dispatch, NO_CALLBACK check & lease token redaction\n";
 }
 
+void RunCoordinatorV1GoldenTraceParityTest() {
+  // Pre-M3 M1 baseline: capture/verify deterministic v1 coordinator CloudEvent trace
+  // for M3.9 differential parity when porting the campaign loop into continuous_campaign recipe.
+  const std::filesystem::path fixture_path =
+      std::filesystem::path(MUON_INSTRUMENT_SOURCE_DIR) / "tests" / "fixtures" /
+      "coordinator_v1_golden_trace.json";
+  nlohmann::json golden;
+  {
+    std::ifstream ifs(fixture_path);
+    EXPECT_TRUE(ifs.is_open());
+    ifs >> golden;
+  }
+
+  const std::string base = "/tmp/muon_inst_golden_trace_" + std::to_string(::getpid());
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+
+  auto env = std::make_shared<FakeEnvState>();
+  auto* hv_raw = new FakeHvClient(env);
+  auto* lv_raw = new FakeLvClient();
+  StationDomainClients doms{};
+  doms.hv.reset(hv_raw);
+  doms.lv.reset(lv_raw);
+
+  CampaignConfig cfg = MakeDefaultLab3SigmaConfig();
+  cfg.deployment_profile = DeploymentProfile::kFieldTbm;
+  cfg.hardware_threshold_policy = HardwareThresholdPolicy::kAdaptiveBounded;
+  cfg.rethreshold_policy = RethresholdPolicy::kDriftDeadband;
+  cfg.microphonics.policy = MicrophonicsMode::kStandbyVibrationBackoff;
+  cfg.baseline_schedule.startup_baseline = true;
+  cfg.baseline_schedule.duration_seconds = 1U;
+  cfg.baseline_schedule.interval_seconds = 3600U;
+  cfg.rate_bands.canary_duration_seconds = 1U;
+  cfg.rate_bands.abs_min_hz = 5.0;
+  cfg.rate_bands.abs_max_hz = 200.0;
+  cfg.thresholds.drift_deadband_mean_adc = 20.0;
+
+  CoordinatorOptions opts{};
+  opts.instance_id = "inst-golden-01";
+  opts.campaign_id = "camp-golden-v1";
+  opts.work_dir = base + "/work";
+  opts.poll_interval_ms = 40U;
+  opts.baseline_poll_step_ms = 40U;
+  opts.canary_poll_step_ms = 40U;
+  opts.topology.safety.poll_interval_ms = 40U;
+
+  asio::io_context io_ctx;
+  auto guard = asio::make_work_guard(io_ctx);
+  RecordingServer rec_server;
+  InstrumentCoordinator coord(io_ctx,
+                              opts,
+                              cfg,
+                              std::make_unique<FakeDaqClient>(env),
+                              std::make_unique<FakeDqmClient>(env),
+                              std::make_unique<FakeCalibRunner>(env),
+                              &rec_server,
+                              std::move(doms));
+  std::thread io_thread([&io_ctx]() { io_ctx.run(); });
+
+  // 1. Idle -> Bootstrap -> Calibrating -> CanaryVerify -> RunningPhysics
+  EXPECT_TRUE(coord.RequestStartCampaign().ok);
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        const auto s = coord.SnapshotStatus();
+        return s.lifecycle == CampaignLifecycleState::kRunningPhysics && s.canaries_passed == 1U;
+      },
+      6000));
+
+  // 2. RunningPhysics -> PausedExcavating
+  {
+    std::lock_guard<std::mutex> lk(env->mu);
+    env->dqm_regime = AcousticRegime::kExcavating;
+  }
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        return coord.SnapshotStatus().lifecycle == CampaignLifecycleState::kPausedExcavating &&
+               rec_server.HasEventType("muon.instrument.excavating_backoff");
+      },
+      4000));
+
+  // 3. PausedExcavating -> RunningPhysics
+  {
+    std::lock_guard<std::mutex> lk(env->mu);
+    env->dqm_regime = AcousticRegime::kQuiet;
+  }
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        return coord.SnapshotStatus().lifecycle == CampaignLifecycleState::kRunningPhysics &&
+               rec_server.HasEventType("muon.instrument.excavating_resumed");
+      },
+      4000));
+
+  // 4. RunningPhysics -> Calibrating -> CanaryVerify (fail) -> RollbackPending -> RunningPhysics
+  {
+    std::lock_guard<std::mutex> lk(env->mu);
+    env->next_median_mean = 10200.0;
+    env->dqm_rate_1s_hz = 999.0;
+  }
+  EXPECT_TRUE(coord.RequestRunCalibration({"full"}).ok);
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        const auto s = coord.SnapshotStatus();
+        return s.rollbacks_executed == 1U &&
+               s.lifecycle == CampaignLifecycleState::kRunningPhysics &&
+               rec_server.HasEventType("muon.instrument.canary_failed_rollback");
+      },
+      8000));
+
+  // 5. RunningPhysics -> SafetyInterlocked (SafeFault) -> SafetyAck -> Idle
+  {
+    std::lock_guard<std::mutex> lk(env->mu);
+    env->dqm_rate_1s_hz = 65.0;
+  }
+  const auto sp = coord.RequestSafetyPreempt("safe_standby", "golden_test", "golden_preempt");
+  EXPECT_TRUE(sp.ok);
+  EXPECT_TRUE(sp.snapshot.safety == SafetySupervisorState::kInterlocked);
+  EXPECT_TRUE(sp.snapshot.lifecycle == CampaignLifecycleState::kSafeFault);
+
+  const auto ack = coord.RequestSafetyAck({"golden_test_cleared"});
+  EXPECT_TRUE(ack.ok);
+  EXPECT_TRUE(ack.snapshot.safety == SafetySupervisorState::kNormal);
+  EXPECT_TRUE(ack.snapshot.lifecycle == CampaignLifecycleState::kIdle);
+  EXPECT_TRUE(WaitUntil([&]() { return rec_server.HasEventType("muon.instrument.safety_acknowledged"); }, 2000));
+
+  // Verify exact ordered event sequence and counters against committed golden fixture!
+  std::vector<InstrumentCloudEvent> captured;
+  {
+    std::lock_guard<std::mutex> lk(rec_server.mu);
+    captured = rec_server.events;
+  }
+  const auto& expected_events = golden.at("expected_events");
+  if (captured.size() != expected_events.size()) {
+    std::cerr << "Golden trace event count mismatch: got " << captured.size() << " expected "
+              << expected_events.size() << "\n";
+    for (std::size_t i = 0; i < captured.size(); ++i) {
+      std::cerr << "  [" << i << "] " << captured[i].type << " (" << captured[i].severity << ")\n";
+    }
+    std::exit(1);
+  }
+  for (std::size_t i = 0; i < expected_events.size(); ++i) {
+    EXPECT_TRUE(captured[i].type == expected_events[i].at("type").get<std::string>());
+    EXPECT_TRUE(captured[i].severity == expected_events[i].at("severity").get<std::string>());
+  }
+  const auto fin = coord.SnapshotStatus();
+  const auto& ef = golden.at("expected_final");
+  EXPECT_TRUE(std::string(CampaignStateMachine::ToString(fin.safety)) ==
+              ef.at("safety").get<std::string>());
+  EXPECT_TRUE(std::string(CampaignStateMachine::ToString(fin.lifecycle)) ==
+              ef.at("lifecycle").get<std::string>());
+  EXPECT_TRUE(fin.baselines_completed == ef.at("baselines_completed").get<std::uint64_t>());
+  EXPECT_TRUE(fin.canaries_passed == ef.at("canaries_passed").get<std::uint64_t>());
+  EXPECT_TRUE(fin.canaries_failed == ef.at("canaries_failed").get<std::uint64_t>());
+  EXPECT_TRUE(fin.rollbacks_executed == ef.at("rollbacks_executed").get<std::uint64_t>());
+  EXPECT_TRUE(fin.safety_preemptions_executed ==
+              ef.at("safety_preemptions_executed").get<std::uint64_t>());
+
+  coord.Shutdown();
+  guard.reset();
+  io_ctx.stop();
+  io_thread.join();
+  std::filesystem::remove_all(base);
+  std::cout << "  [PASS] Pre-M3 coordinator v1 golden trace parity (" << captured.size()
+            << " CloudEvents)\n";
+}
+
 int main() {
   RunCampaignConfigSchemaParityAndValidationTest();
   RunMuon150TestConfigAndQcRecalibAuditTest();
   RunBackboneInstrumentServerTest();
   RunM0SafetyPreemptAndLeaseRedactionTest();
+  RunCoordinatorV1GoldenTraceParityTest();
   RunDeterministicScenarios();
   RunConditionsBridgeAppendOnlyAndMonotonicTest();
   RunThresholdEpochPersistenceAcrossRestartTest();
