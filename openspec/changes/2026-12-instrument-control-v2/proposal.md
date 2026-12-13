@@ -30,4 +30,6 @@ Current `instrument/` orchestration couples TBM/moving/EMI lifecycle states into
 
 ## Approval
 
-Status: pending
+Status: approved
+By: owner (human, authority: owner; approved at M1 gate: "yes, go ahead")
+Date: 2026-12-14
