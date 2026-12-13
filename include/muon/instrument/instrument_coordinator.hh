@@ -70,6 +70,9 @@ class InstrumentCoordinator {
   ControlActionResult RequestStartCampaign();
   ControlActionResult RequestStopCampaign();
   ControlActionResult RequestSetMode(const ModeChangeRequest& req);
+  ControlActionResult RequestSafetyPreempt(const std::string& verb,
+                                           const std::string& issued_by,
+                                           const std::string& reason);
   ControlActionResult RequestSafetyAck(const SafetyAckRequest& req);
   ControlActionResult RequestSafetyBypass(const SafetyBypassRequest& req);
   ControlActionResult RequestRunCalibration(const CalibrationRunParams& req);

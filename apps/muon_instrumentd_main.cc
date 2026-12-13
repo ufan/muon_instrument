@@ -254,6 +254,11 @@ int main(int argc, char** argv) {
   cb.safety_ack = [&coordinator](const muon::instrument::SafetyAckRequest& req) {
     return coordinator.RequestSafetyAck(req);
   };
+  cb.safety_preempt = [&coordinator](const std::string& verb,
+                                     const std::string& issued_by,
+                                     const std::string& reason) {
+    return coordinator.RequestSafetyPreempt(verb, issued_by, reason);
+  };
   cb.safety_bypass = [&coordinator](const muon::instrument::SafetyBypassRequest& req) {
     return coordinator.RequestSafetyBypass(req);
   };

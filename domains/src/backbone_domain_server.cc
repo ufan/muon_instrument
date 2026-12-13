@@ -142,10 +142,16 @@ muon::bb::RpcStatus MakeRpcError(int status,
   return st;
 }
 
-void FillProtoLease(const LeaseSnapshot& src, muon::v1::ControlLease* dst) {
+void FillProtoLease(const LeaseSnapshot& src,
+                    muon::v1::ControlLease* dst,
+                    bool include_token = true) {
   if (!dst) return;
   dst->set_holder(src.owner);
-  dst->set_token(src.lease_id);
+  if (include_token) {
+    dst->set_token(src.lease_id);
+  } else {
+    dst->clear_token();
+  }
   const auto now_mono = std::chrono::steady_clock::now().time_since_epoch();
   const std::uint64_t mono_ns = static_cast<std::uint64_t>(std::max<std::int64_t>(
       0, std::chrono::duration_cast<std::chrono::nanoseconds>(now_mono).count()));
@@ -167,11 +173,14 @@ void FillProtoBypass(const MaintenanceBypassSnapshot& src, muon::v1::Maintenance
   dst->set_remaining_seconds(src.remaining_seconds);
 }
 
-Json LeaseSnapshotToJson(const LeaseSnapshot& s) {
-  return Json{{"active", s.active},
+Json LeaseSnapshotToJson(const LeaseSnapshot& s, bool include_token = true) {
+  Json out = {{"active", s.active},
               {"owner", s.owner},
-              {"lease_id", s.lease_id},
               {"remaining_seconds", s.remaining_seconds}};
+  if (include_token) {
+    out["lease_id"] = s.lease_id;
+  }
+  return out;
 }
 
 Json BypassSnapshotToJson(const MaintenanceBypassSnapshot& s) {
@@ -742,7 +751,7 @@ class BackboneDomainServer final : public IDomainServer {
     }
     FillProtoAlarms(hv_->alarms(), out.mutable_alarms());
     out.set_local_env_interlocked(hv_->local_env_interlocked());
-    FillProtoLease(lease_.GetSnapshot(), out.mutable_lease());
+    FillProtoLease(lease_.GetSnapshot(), out.mutable_lease(), /*include_token=*/false);
     FillProtoBypass(bypass_.GetSnapshot(), out.mutable_maintenance_bypass());
     return out;
   }
@@ -1009,7 +1018,7 @@ class BackboneDomainServer final : public IDomainServer {
     rep.set_previous_state(CurrentStateSummaryLocked());
     rep.set_state(CurrentStateSummaryLocked());
     rep.set_health(ToProtoHealth(CurrentHealthLocked()));
-    rep.set_action_summary(LeaseSnapshotToJson(res.snapshot).dump());
+    rep.set_action_summary(LeaseSnapshotToJson(res.snapshot, action != "status").dump());
     rep.set_error_code(res.error_code);
     rep.set_message(res.message);
     if (!res.ok) {
@@ -1319,7 +1328,9 @@ class BackboneDomainServer final : public IDomainServer {
             rep.set_ok(res.ok);
             rep.set_error_code(res.error_code);
             rep.set_message(res.message);
-            FillProtoLease(res.snapshot, rep.mutable_lease());
+            const bool is_get = (req.action() == muon::v1::LEASE_ACTION_GET ||
+                                 req.action() == muon::v1::LEASE_ACTION_UNSPECIFIED);
+            FillProtoLease(res.snapshot, rep.mutable_lease(), !is_get);
             if (!res.ok) {
               const int code = res.locked_by_other ? 423 : 400;
               return MakeRpcError(code, res.error_code, res.message, "Control Lease Error",

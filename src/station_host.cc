@@ -144,8 +144,9 @@ struct StationHost::Impl {
       cs->set_current_run_id(!s.current_run_id.empty() ? s.current_run_id : s.last_baseline_run_id);
       cs->set_threshold_epoch_id(s.threshold_epoch_id);
       cs->set_geometry_epoch_id(std::max<std::uint64_t>(1U, s.geometry_epoch_id));
-      cs->mutable_lease()->set_holder(s.lease_held ? s.instance_id : std::string{"manual"});
-      cs->mutable_lease()->set_token(s.lease_id);
+      cs->mutable_lease()->set_holder(
+          s.lease_held ? s.instance_id
+                       : (s.mode == "manual" ? std::string{"manual"} : std::string{}));
       cs->mutable_lease()->set_manual_override(s.mode == "manual");
       cs->mutable_maintenance_bypass()->set_active(s.maintenance_bypass_active);
       cs->mutable_maintenance_bypass()->set_reason(s.maintenance_bypass_reason);
@@ -947,6 +948,13 @@ bool StationHost::Start(std::string& error_out) {
     icb.safety_ack = [safe_coord](const SafetyAckRequest& r) {
       auto* p = safe_coord();
       return p ? p->RequestSafetyAck(r)
+               : ControlActionResult{false, 503, "STARTING", "coordinator starting", {}};
+    };
+    icb.safety_preempt = [safe_coord](const std::string& verb,
+                                      const std::string& issued_by,
+                                      const std::string& reason) {
+      auto* p = safe_coord();
+      return p ? p->RequestSafetyPreempt(verb, issued_by, reason)
                : ControlActionResult{false, 503, "STARTING", "coordinator starting", {}};
     };
     icb.safety_bypass = [safe_coord](const SafetyBypassRequest& r) {

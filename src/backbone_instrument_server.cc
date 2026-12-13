@@ -121,8 +121,9 @@ muon::v1::CoordinatorStatus SnapshotToCoordinatorProto(const InstrumentStatusSna
   out.set_geometry_epoch_id(std::max<std::uint64_t>(1U, s.geometry_epoch_id));
 
   auto* lease = out.mutable_lease();
-  lease->set_holder(s.lease_held ? s.instance_id : std::string{"manual"});
-  lease->set_token(s.lease_id);
+  lease->set_holder(
+      s.lease_held ? s.instance_id
+                   : (s.mode == "manual" ? std::string{"manual"} : std::string{}));
   lease->set_manual_override(s.mode == "manual");
 
   auto* bp = out.mutable_maintenance_bypass();
@@ -181,9 +182,10 @@ void FillControlReply(const std::string& req_id,
       {"safety", CampaignStateMachine::ToString(r.snapshot.safety)},
       {"lifecycle", CampaignStateMachine::ToString(r.snapshot.lifecycle)},
       {"lease_held", r.snapshot.lease_held},
-      {"lease_id", r.snapshot.lease_id},
-      {"token", r.snapshot.lease_id},
-      {"holder", r.snapshot.lease_held ? r.snapshot.instance_id : std::string{"manual"}},
+      {"holder",
+       r.snapshot.lease_held
+           ? r.snapshot.instance_id
+           : (r.snapshot.mode == "manual" ? std::string{"manual"} : std::string{})},
       {"threshold_epoch_id", r.snapshot.threshold_epoch_id},
   };
   rep.set_action_summary(summary.dump());
@@ -562,14 +564,11 @@ class BackboneInstrumentServer final : public IInstrumentServer {
                                   muon::v1::CommandResponse& rep) {
         const std::string verb =
             (req.verb() == muon::v1::SAFETY_PREEMPTION_ABORT) ? "abort" : "safe_standby";
-        ControlActionResult r{};
-        if (cb_.safety_preempt) {
-          r = cb_.safety_preempt(verb, req.issued_by(), req.reason());
-        } else if (cb_.stop_campaign) {
-          r = cb_.stop_campaign();
-        } else {
-          return MakeRpcError(500, "NO_CALLBACK", "safety_preempt callback missing", rctx.request_id);
+        if (!cb_.safety_preempt) {
+          return MakeRpcError(500, "NO_CALLBACK", "safety_preempt callback missing",
+                              rctx.request_id);
         }
+        const auto r = cb_.safety_preempt(verb, req.issued_by(), req.reason());
         PublishCurrentState();
         FillControlReply(rctx.request_id, r, rep);
         return StatusFromControlAction(r, rctx.request_id);

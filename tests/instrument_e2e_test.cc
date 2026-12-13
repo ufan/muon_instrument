@@ -1170,6 +1170,11 @@ void RunLiveWorkspaceProcessE2E() {
   cb.stop_campaign = [&]() { return coord.RequestStopCampaign(); };
   cb.set_mode = [&](const ModeChangeRequest& r) { return coord.RequestSetMode(r); };
   cb.safety_ack = [&](const SafetyAckRequest& r) { return coord.RequestSafetyAck(r); };
+  cb.safety_preempt = [&](const std::string& verb,
+                          const std::string& issued_by,
+                          const std::string& reason) {
+    return coord.RequestSafetyPreempt(verb, issued_by, reason);
+  };
   cb.safety_bypass = [&](const SafetyBypassRequest& r) { return coord.RequestSafetyBypass(r); };
   cb.get_openmetrics = [&]() { return coord.RenderOpenMetrics(); };
 
@@ -1579,10 +1584,276 @@ void RunMuon150TestConfigAndQcRecalibAuditTest() {
   std::cout << "  [PASS] muon_150test configs, safety hazards & Muon::Qc RECALIBRATION_NEEDED audit\n";
 }
 
+class FakeLvClient final : public ILvDomainClient {
+ public:
+  LvStatusDto GetStatus() override {
+    LvStatusDto d{};
+    d.ok = true;
+    d.health = "ok";
+    d.observed_utc_ns = TestNowUtcNs();
+    return d;
+  }
+  DomainSafetyActionDto SafeStandby(const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++safe_standby_calls;
+    return {true, 200, ""};
+  }
+  DomainSafetyActionDto Abort(const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++abort_calls;
+    return {true, 200, ""};
+  }
+  DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t, const std::string&) override {
+    return {true, 200, ""};
+  }
+  std::mutex mu_;
+  int safe_standby_calls{0};
+  int abort_calls{0};
+};
+
+void RunM0SafetyPreemptAndLeaseRedactionTest() {
+  // M0.1, M0.2 & M0.6a:
+  // 1) StationService/SafetyPreempt dispatches downward HV/LV/DAQ cutoffs via InstrumentCoordinator;
+  // 2) Lease token is never leaked in GetStatus/GetOverview/action_summary and Idle holder is empty;
+  // 3) Unwired safety_preempt callback fails hard with 500 NO_CALLBACK (never StopCampaign fallback).
+  const std::string base = "/tmp/muon_inst_m0_safety_" + std::to_string(::getpid());
+  std::filesystem::remove_all(base);
+  std::filesystem::create_directories(base);
+
+  // Part A: Unwired safety_preempt must NOT call stop_campaign.
+  {
+    InstrumentServerConfig ucfg{};
+    ucfg.rpc_endpoint = "ipc://" + base + "/unwired_rpc.ipc";
+    ucfg.state_endpoint = "none";
+    bool stop_called = false;
+    InstrumentStatusSnapshot dummy{};
+    dummy.instance_id = "inst-unwired";
+    InstrumentServerCallbacks ucb{};
+    ucb.get_status = [&]() { return dummy; };
+    ucb.stop_campaign = [&]() {
+      stop_called = true;
+      return ControlActionResult{true, 200, "", "stopped", dummy};
+    };
+    auto usrv = MakeBackboneInstrumentServer(ucfg, std::move(ucb));
+    std::string uerr;
+    EXPECT_TRUE(usrv->Start(uerr));
+    muon::bb::BackboneContext bb(1);
+    muon::bb::RpcClient rpc(bb, ucfg.rpc_endpoint);
+    muon::bb::RpcCallOptions ropts{};
+    ropts.timeout = std::chrono::milliseconds(1500);
+
+    muon::v1::SafetyCommandRequest sreq;
+    sreq.set_verb(muon::v1::SAFETY_PREEMPTION_ABORT);
+    sreq.set_issued_by("test");
+    sreq.set_reason("unwired_check");
+    const auto sres = rpc.call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
+        "station", "SafetyPreempt", sreq, ropts);
+    EXPECT_TRUE(!sres.status.ok);
+    EXPECT_TRUE(sres.status.status == 500);
+    EXPECT_TRUE(sres.status.error_code == "NO_CALLBACK");
+    EXPECT_TRUE(!stop_called);
+
+    rpc.stop();
+    bb.shutdown();
+    usrv->Stop();
+  }
+
+  // Part B: Full wired InstrumentCoordinator + BackboneInstrumentServer + FakeHV/LV/DAQ.
+  auto env = std::make_shared<FakeEnvState>();
+  auto* hv_raw = new FakeHvClient(env);
+  auto* lv_raw = new FakeLvClient();
+  auto* envi_raw = new FakeEnvInternalClient();
+
+  StationDomainClients doms{};
+  doms.hv.reset(hv_raw);
+  doms.lv.reset(lv_raw);
+  doms.env_internal.reset(envi_raw);
+
+  CampaignConfig cfg = MakeDefaultLab3SigmaConfig();
+  cfg.baseline_schedule.duration_seconds = 1U;
+  cfg.baseline_schedule.interval_seconds = 3600U;
+  cfg.rate_bands.canary_duration_seconds = 1U;
+
+  CoordinatorOptions opts{};
+  opts.instance_id = "inst-m0-01";
+  opts.campaign_id = "camp-m0-test";
+  opts.work_dir = base + "/work";
+  opts.poll_interval_ms = 50U;
+  opts.safety_poll_interval_ms = 50U;
+  opts.baseline_poll_step_ms = 50U;
+  opts.canary_poll_step_ms = 50U;
+  opts.topology.machine_id = "shentie-device-3";
+  opts.topology.safety.poll_interval_ms = 50U;
+  opts.topology.hv.presence = DomainPresence::kRequired;
+  opts.topology.lv.presence = DomainPresence::kRequired;
+  opts.topology.env_internal.presence = DomainPresence::kRequired;
+
+  asio::io_context io_ctx;
+  auto guard = asio::make_work_guard(io_ctx);
+  InstrumentCoordinator coord(
+      io_ctx, opts, cfg, std::make_unique<FakeDaqClient>(env),
+      std::make_unique<FakeDqmClient>(env), std::make_unique<FakeCalibRunner>(env),
+      nullptr, std::move(doms));
+
+  InstrumentServerConfig srv_cfg{};
+  srv_cfg.rpc_endpoint = "ipc://" + base + "/m0_rpc.ipc";
+  srv_cfg.state_endpoint = "ipc://" + base + "/m0_state.ipc";
+  srv_cfg.instance_id = opts.instance_id;
+
+  InstrumentServerCallbacks cb{};
+  cb.get_status = [&]() { return coord.SnapshotStatus(); };
+  cb.start_campaign = [&]() { return coord.RequestStartCampaign(); };
+  cb.stop_campaign = [&]() { return coord.RequestStopCampaign(); };
+  cb.set_mode = [&](const ModeChangeRequest& r) { return coord.RequestSetMode(r); };
+  cb.safety_ack = [&](const SafetyAckRequest& r) { return coord.RequestSafetyAck(r); };
+  cb.safety_preempt = [&](const std::string& verb,
+                          const std::string& issued_by,
+                          const std::string& reason) {
+    return coord.RequestSafetyPreempt(verb, issued_by, reason);
+  };
+  cb.safety_bypass = [&](const SafetyBypassRequest& r) { return coord.RequestSafetyBypass(r); };
+  cb.run_calibration = [&](const CalibrationRunParams& r) { return coord.RequestRunCalibration(r); };
+
+  auto srv = MakeBackboneInstrumentServer(srv_cfg, std::move(cb));
+  coord.AttachServer(srv.get());
+  std::string err;
+  EXPECT_TRUE(srv->Start(err));
+  std::thread io_thread([&io_ctx]() { io_ctx.run(); });
+
+  muon::bb::BackboneContext bb(1);
+  muon::bb::RpcClient rpc(bb, srv_cfg.rpc_endpoint);
+  muon::bb::RpcCallOptions ropts{};
+  ropts.timeout = std::chrono::milliseconds(1500);
+
+  // Idle check: holder empty, token empty, manual_override false.
+  {
+    muon::v1::GetStatusRequest qreq;
+    qreq.set_request_id("m0-idle-status");
+    const auto gs = rpc.call<muon::v1::GetStatusRequest, muon::v1::CoordinatorStatus>(
+        "station", "GetStatus", qreq, ropts);
+    EXPECT_TRUE(gs.status.ok);
+    EXPECT_TRUE(gs.reply.lifecycle_state() == "idle");
+    EXPECT_TRUE(gs.reply.lease().holder().empty());
+    EXPECT_TRUE(gs.reply.lease().token().empty());
+    EXPECT_TRUE(!gs.reply.lease().manual_override());
+  }
+
+  // Wait until poller marks required domains fresh, then start campaign.
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        const auto s = coord.SnapshotStatus();
+        return s.domains.hv_online && s.domains.lv_online && s.domains.env_internal_online &&
+               s.safety == SafetySupervisorState::kNormal;
+      },
+      3000));
+  {
+    muon::v1::CampaignControlRequest creq;
+    creq.set_issued_by("m0_test");
+    const auto cres = rpc.call<muon::v1::CampaignControlRequest, muon::v1::CommandResponse>(
+        "station", "StartCampaign", creq, ropts);
+    EXPECT_TRUE(cres.status.ok && cres.reply.accepted());
+    EXPECT_TRUE(cres.reply.action_summary().find("fake-lease-1") == std::string::npos);
+  }
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        const auto s = coord.SnapshotStatus();
+        return s.lifecycle == CampaignLifecycleState::kRunningPhysics && s.lease_held;
+      },
+      6000));
+
+  // Running check: lease_id MUST remain redacted across GetStatus and GetOverview!
+  {
+    muon::v1::GetStatusRequest qreq;
+    qreq.set_request_id("m0-run-status");
+    const auto gs = rpc.call<muon::v1::GetStatusRequest, muon::v1::CoordinatorStatus>(
+        "station", "GetStatus", qreq, ropts);
+    EXPECT_TRUE(gs.status.ok);
+    EXPECT_TRUE(gs.reply.lease().holder() == "inst-m0-01");
+    EXPECT_TRUE(gs.reply.lease().token().empty());
+    EXPECT_TRUE(!gs.reply.lease().manual_override());
+
+    const auto ov = rpc.call<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
+        "station", "GetOverview", qreq, ropts);
+    EXPECT_TRUE(ov.status.ok);
+    EXPECT_TRUE(ov.reply.coordinator().lease().holder() == "inst-m0-01");
+    EXPECT_TRUE(ov.reply.coordinator().lease().token().empty());
+  }
+
+  // SAFE_STANDBY -> Safety Interlocked + SafeFault + HV->SafeStandby + DAQ Stopped (LV untouched).
+  {
+    muon::v1::SafetyCommandRequest sreq;
+    sreq.set_verb(muon::v1::SAFETY_PREEMPTION_SAFE_STANDBY);
+    sreq.set_issued_by("m0_test");
+    sreq.set_reason("safe_standby_e2e");
+    const auto sres = rpc.call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
+        "station", "SafetyPreempt", sreq, ropts);
+    EXPECT_TRUE(sres.status.ok && sres.reply.accepted());
+    const auto st = coord.SnapshotStatus();
+    EXPECT_TRUE(st.safety == SafetySupervisorState::kInterlocked);
+    EXPECT_TRUE(st.lifecycle == CampaignLifecycleState::kSafeFault);
+    EXPECT_TRUE(st.safety_preemptions_executed >= 1U);
+    EXPECT_TRUE(!st.lease_held);
+  }
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        std::lock_guard<std::mutex> lkh(hv_raw->mu_);
+        std::lock_guard<std::mutex> lke(env->mu);
+        return hv_raw->safe_standby_calls >= 1 && env->daq_state != "running";
+      },
+      2000));
+  {
+    std::lock_guard<std::mutex> lkl(lv_raw->mu_);
+    EXPECT_TRUE(lv_raw->safe_standby_calls == 0);
+  }
+
+  // ABORT -> Safety SafeShutdown + HV->Abort + LV->SafeStandby.
+  {
+    muon::v1::SafetyCommandRequest areq;
+    areq.set_verb(muon::v1::SAFETY_PREEMPTION_ABORT);
+    areq.set_issued_by("m0_test");
+    areq.set_reason("abort_e2e");
+    const auto ares = rpc.call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
+        "station", "SafetyPreempt", areq, ropts);
+    EXPECT_TRUE(ares.status.ok && ares.reply.accepted());
+    EXPECT_TRUE(coord.SnapshotStatus().safety == SafetySupervisorState::kSafeShutdown);
+  }
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        std::lock_guard<std::mutex> lkh(hv_raw->mu_);
+        std::lock_guard<std::mutex> lkl(lv_raw->mu_);
+        return hv_raw->abort_calls >= 1 && lv_raw->safe_standby_calls >= 1;
+      },
+      2000));
+
+  // SafetyAck clears latch -> Normal / Idle.
+  {
+    muon::v1::SafetyAckRequest ack;
+    ack.set_issued_by("m0_test");
+    ack.set_reason("cleared");
+    const auto r = rpc.call<muon::v1::SafetyAckRequest, muon::v1::CommandResponse>(
+        "station", "SafetyAck", ack, ropts);
+    EXPECT_TRUE(r.status.ok && r.reply.accepted());
+    const auto st = coord.SnapshotStatus();
+    EXPECT_TRUE(st.safety == SafetySupervisorState::kNormal);
+    EXPECT_TRUE(st.lifecycle == CampaignLifecycleState::kIdle);
+  }
+
+  rpc.stop();
+  bb.shutdown();
+  coord.Shutdown();
+  srv->Stop();
+  guard.reset();
+  io_ctx.stop();
+  io_thread.join();
+  std::filesystem::remove_all(base);
+  std::cout << "  [PASS] M0 SafetyPreempt dispatch, NO_CALLBACK check & lease token redaction\n";
+}
+
 int main() {
   RunCampaignConfigSchemaParityAndValidationTest();
   RunMuon150TestConfigAndQcRecalibAuditTest();
   RunBackboneInstrumentServerTest();
+  RunM0SafetyPreemptAndLeaseRedactionTest();
   RunDeterministicScenarios();
   RunConditionsBridgeAppendOnlyAndMonotonicTest();
   RunThresholdEpochPersistenceAcrossRestartTest();

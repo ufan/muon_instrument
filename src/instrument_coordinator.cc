@@ -406,6 +406,52 @@ ControlActionResult InstrumentCoordinator::RequestSetMode(const ModeChangeReques
   return fut.get();
 }
 
+ControlActionResult InstrumentCoordinator::RequestSafetyPreempt(const std::string& verb,
+                                                                const std::string& issued_by,
+                                                                const std::string& reason) {
+  std::promise<ControlActionResult> prom;
+  auto fut = prom.get_future();
+  asio::post(strand_, [this, verb, issued_by, reason, &prom]() {
+    ControlActionResult res{};
+    bool hard_shutdown = false;
+    if (verb == "abort" || verb == "SAFETY_PREEMPTION_ABORT") {
+      hard_shutdown = true;
+    } else if (verb.empty() || verb == "safe_standby" || verb == "SAFETY_PREEMPTION_SAFE_STANDBY") {
+      hard_shutdown = false;
+    } else {
+      res.ok = false;
+      res.status_code = 400;
+      res.error_code = "INVALID_SAFETY_VERB";
+      res.detail = "Safety verb must be safe_standby or abort.";
+      res.snapshot = SnapshotStatus();
+      prom.set_value(std::move(res));
+      return;
+    }
+
+    CancelManualAutoRevert();
+    tick_timer_.cancel();
+    lease_timer_.cancel();
+    // Force explicit operator safety preemption to dispatch downward HV/LV/DAQ cutoffs
+    // even if a previous interlock with the same reason was already latched.
+    safety_reason_.clear();
+    const std::string actor = issued_by.empty() ? std::string{"operator"} : issued_by;
+    const std::string detail =
+        reason.empty() ? ("issued_by=" + actor) : ("issued_by=" + actor + "; " + reason);
+    TriggerSafetyPreemption(hard_shutdown ? "operator_abort" : "operator_safe_standby",
+                            hard_shutdown, detail);
+    ReleaseLeaseIfHeld();
+    RefreshSnapshot();
+
+    res.ok = true;
+    res.status_code = 200;
+    res.detail = hard_shutdown ? "Emergency abort preemption executed"
+                               : "Safe standby preemption executed";
+    res.snapshot = SnapshotStatus();
+    prom.set_value(std::move(res));
+  });
+  return fut.get();
+}
+
 ControlActionResult InstrumentCoordinator::RequestSafetyAck(const SafetyAckRequest& req) {
   std::promise<ControlActionResult> prom;
   auto fut = prom.get_future();
