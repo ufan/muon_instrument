@@ -549,6 +549,40 @@ void TestQueryRollupsAndTelemetryHistoryRpc() {
     EXPECT_TRUE(std::fabs(zresp.series(2).buckets(0).mean_val() - 16.5) < 1e-6);
   }
 
+  // 6. Cascading retention fallback (10s -> 1m -> 10m): simulate historical data whose 10s & 1m
+  //    buckets aged out so only 10m rollups remain, and verify 10s / 1m / 5m queries transparently
+  //    fall back to telem_rollup_10m instead of returning empty plots.
+  {
+    const std::int64_t kOldBucketS = static_cast<std::int64_t>(kBaseS - 14ULL * 86400ULL);
+    ::sqlite3* db = nullptr;
+    EXPECT_TRUE(::sqlite3_open(sqlite_file.c_str(), &db) == SQLITE_OK);
+    const std::string ins =
+        "INSERT INTO telem_rollup_10m("
+        "bucket_utc_s,measurement,domain,instance_id,field_key,min_val,max_val,sum_val,sample_count"
+        ") VALUES(" +
+        std::to_string(kOldBucketS) +
+        ",'muon_pipeline','pipeline','T1_standard_muon','track_rate_hz',11.0,15.0,26.0,2);";
+    char* errmsg = nullptr;
+    EXPECT_TRUE(::sqlite3_exec(db, ins.c_str(), nullptr, nullptr, &errmsg) == SQLITE_OK);
+    if (errmsg) ::sqlite3_free(errmsg);
+    ::sqlite3_close(db);
+
+    for (const char* res_str : {"10s", "1m", "5m"}) {
+      muon::v1::QueryRollupsRequest old_req;
+      old_req.add_metric_keys("pipeline.track_rate_hz");
+      old_req.set_since_utc_ms((kOldBucketS - 600LL) * 1000LL);
+      old_req.set_until_utc_ms((kOldBucketS + 600LL) * 1000LL);
+      old_req.set_resolution(res_str);
+
+      muon::v1::QueryRollupsResponse old_resp;
+      EXPECT_TRUE(tap.QueryRollups(old_req, old_resp, &err));
+      EXPECT_TRUE(old_resp.series_size() == 1);
+      EXPECT_TRUE(old_resp.series(0).resolution() == "10m");
+      EXPECT_TRUE(old_resp.series(0).buckets_size() == 1);
+      EXPECT_TRUE(std::fabs(old_resp.series(0).buckets(0).mean_val() - 13.0) < 1e-6);
+    }
+  }
+
   tap.Stop();
   std::filesystem::remove_all(base);
   std::cout << "  [PASS] Test 4: SQLite 10s/1m/5m/10m/1h QueryRollups + TelemetryHistoryService Backbone RPC\n";

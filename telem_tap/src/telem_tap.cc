@@ -1596,11 +1596,23 @@ bool TelemTap::QueryRollups(const muon::v1::QueryRollupsRequest& req,
             db, req, table, bucket_step_s, eff_res, max_buckets, resp, error_out)) {
       return false;
     }
-    // Seamless upgrade fallback: if a pre-upgrade SQLite DB lacks populated 10s buckets yet,
-    // fall back to 1m rollups instead of returning an empty history plot.
+    // Cascading retention fallback: when querying historical spans beyond a finer table's
+    // retention window (10s: 6h, 1m: 7d, 10m: 90d), transparently step down to the next
+    // available rollup tier instead of returning an empty plot.
     if (eff_res == "10s" && resp.series_size() == 0) {
+      if (!ExecuteQueryRollupsOnSqlite(
+              db, req, "telem_rollup_1m", 60LL, "1m", max_buckets, resp, error_out)) {
+        return false;
+      }
+      if (resp.series_size() == 0) {
+        return ExecuteQueryRollupsOnSqlite(
+            db, req, "telem_rollup_10m", 600LL, "10m", max_buckets, resp, error_out);
+      }
+      return true;
+    }
+    if ((eff_res == "1m" || eff_res == "5m") && resp.series_size() == 0) {
       return ExecuteQueryRollupsOnSqlite(
-          db, req, "telem_rollup_1m", 60LL, "1m", max_buckets, resp, error_out);
+          db, req, "telem_rollup_10m", 600LL, "10m", max_buckets, resp, error_out);
     }
     return true;
   };
