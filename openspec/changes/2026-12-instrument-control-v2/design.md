@@ -32,5 +32,7 @@
 
 ## Risks / Trade-offs
 
+- **Shared component framework (IC-10, `ADR-023` §5):** Recipe step types and policy plug-ins register through `core`'s `Muon::Component` (`ComponentRegistry<Interface>`, `MuonPluginInfo` handshake, `jsoncons` param schemas) shared with pipeline stages; `ValidateRecipe` returns the shared `Diagnostic` contract. Execution engines stay separate (HFSM2 + `IStep` here, oneTBB in the pipeline).
+
 - **GIL / Thread-Join Deadlock in Python SDK:** Mitigated by wrapping every blocking/locking `IClientSession` method and `~PyClientSession()` in `gil_scoped_release` and validating with 100-cycle rapid start/push/drain/GC and active-thread interpreter-exit tests.
 - **Cross-Compiling `nanobind` `abi3` under `ok3568-aarch64.cmake`:** Mitigated by vendoring `nanobind` + `ext/robin_map`, `include()`-ing its CMake module directly (bypassing `CMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY`), and passing `Development.SABIModule` + target `Python_SOABI`.
