@@ -133,6 +133,37 @@ void TestHistoricalEventTimePreservation() {
   EXPECT_TRUE(reg_lp.find(" " + std::to_string(kRegimeHistNs)) != std::string::npos);
   EXPECT_TRUE(reg_lp.find("state_ring_no=1368i") != std::string::npos);
 
+  // Case 3: pipeline/metrics persists instantaneous window_*_rate_hz and omits flat cumulative
+  // run-average rate fields (event_rate_hz, track_rate_hz, clean_track_rate_hz).
+  {
+    muon::v1::PipelineMetricsSnapshot pms;
+    pms.set_pipeline_name("T1_standard_muon");
+    pms.set_run_id("run-live-007");
+    pms.mutable_observed_at()->set_utc_ns(kHistoricalUtcNs);
+    pms.set_total_events(120000ULL);
+    pms.set_total_tracks(18000ULL);
+    pms.set_event_rate_hz(33.2);
+    pms.set_track_rate_hz(5.28);
+    pms.set_clean_track_rate_hz(5.27);
+    pms.set_window_event_rate_hz(36.8);
+    pms.set_window_track_rate_hz(6.15);
+    std::string raw;
+    EXPECT_TRUE(pms.SerializeToString(&raw));
+
+    std::vector<TelemetryPoint> pts;
+    EXPECT_TRUE(ProjectStateBusMessage(
+        "shentie-st3", "pipeline/metrics", raw, kScrapeWallUtcNs, pts, err));
+    EXPECT_TRUE(pts.size() == 1U);
+    const auto& f = pts[0].fields;
+    EXPECT_TRUE(f.count("window_event_rate_hz") == 1U);
+    EXPECT_TRUE(f.count("window_track_rate_hz") == 1U);
+    EXPECT_TRUE(std::fabs(std::get<double>(f.at("window_event_rate_hz")) - 36.8) < 1e-6);
+    EXPECT_TRUE(std::fabs(std::get<double>(f.at("window_track_rate_hz")) - 6.15) < 1e-6);
+    EXPECT_TRUE(f.count("event_rate_hz") == 0U);
+    EXPECT_TRUE(f.count("track_rate_hz") == 0U);
+    EXPECT_TRUE(f.count("clean_track_rate_hz") == 0U);
+  }
+
   std::cout << "  [PASS] Test 1: historical event_time_utc_ns preserved in Influx LP & JSONL\n";
 }
 

@@ -132,6 +132,7 @@ struct BackboneTelemetrySink::Impl {
     std::chrono::steady_clock::time_point tp;
     std::uint64_t events{0};
     std::uint64_t tracks{0};
+    std::uint64_t clean_tracks{0};
     std::uint64_t tracks_6p{0};
     std::uint64_t bursts{0};
     std::vector<std::uint64_t> layer_clusters{};
@@ -366,8 +367,9 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
     (*cg0)["bytes_dropped_overflow"] = static_cast<double>(ss.bytes_dropped_overflow);
   }
 
+  const std::uint64_t eff_clean_tracks = (clean_tracks > 0ULL) ? clean_tracks : total_tracks;
   double win_ev_hz = static_cast<double>(total_events) / elapsed_s;
-  double win_tr_hz = static_cast<double>(total_tracks) / elapsed_s;
+  double win_tr_hz = static_cast<double>(eff_clean_tracks) / elapsed_s;
   double win_burst_hz = static_cast<double>(total_coherent_bursts) / elapsed_s;
   double win_6p_frac =
       (total_tracks > 0ULL) ? static_cast<double>(six_p_tracks) / static_cast<double>(total_tracks)
@@ -379,9 +381,12 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
   {
     std::lock_guard<std::mutex> wlk(impl_->win_mu);
     impl_->window_samples.push_back(Impl::WindowSample{
-        now, total_events, total_tracks, six_p_tracks, total_coherent_bursts, l_clusters});
+        now, total_events, total_tracks, clean_tracks, six_p_tracks, total_coherent_bursts,
+        l_clusters});
+    // Use a responsive 15s sliding window so 10s/1m/10m telemetry rollups preserve crisp
+    // instantaneous rate fluctuations and authentic [min, max] bands.
     while (impl_->window_samples.size() > 2U &&
-           std::chrono::duration<double>(now - impl_->window_samples.front().tp).count() > 60.0) {
+           std::chrono::duration<double>(now - impl_->window_samples.front().tp).count() > 15.0) {
       impl_->window_samples.pop_front();
     }
     if (impl_->window_samples.size() >= 2U) {
@@ -389,17 +394,23 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
       const double dt_win = std::chrono::duration<double>(now - oldest.tp).count();
       if (dt_win >= 0.5) {
         const auto d_ev = (total_events >= oldest.events) ? (total_events - oldest.events) : 0ULL;
-        const auto d_tr = (total_tracks >= oldest.tracks) ? (total_tracks - oldest.tracks) : 0ULL;
+        const auto d_total_tr =
+            (total_tracks >= oldest.tracks) ? (total_tracks - oldest.tracks) : 0ULL;
+        const auto d_clean_tr =
+            (clean_tracks > 0ULL)
+                ? ((clean_tracks >= oldest.clean_tracks) ? (clean_tracks - oldest.clean_tracks)
+                                                         : 0ULL)
+                : d_total_tr;
         const auto d_6p =
             (six_p_tracks >= oldest.tracks_6p) ? (six_p_tracks - oldest.tracks_6p) : 0ULL;
         const auto d_bu =
             (total_coherent_bursts >= oldest.bursts) ? (total_coherent_bursts - oldest.bursts)
                                                      : 0ULL;
         win_ev_hz = static_cast<double>(d_ev) / dt_win;
-        win_tr_hz = static_cast<double>(d_tr) / dt_win;
+        win_tr_hz = static_cast<double>(d_clean_tr) / dt_win;
         win_burst_hz = static_cast<double>(d_bu) / dt_win;
-        if (d_tr >= 5ULL) {
-          win_6p_frac = static_cast<double>(d_6p) / static_cast<double>(d_tr);
+        if (d_total_tr >= 5ULL) {
+          win_6p_frac = static_cast<double>(d_6p) / static_cast<double>(d_total_tr);
         }
         for (std::size_t l = 0; l < l_clusters.size(); ++l) {
           const std::uint64_t old_lc =

@@ -305,9 +305,20 @@ bool ProjectStateBusMessage(const std::string& station_id,
     pt.fields["total_events"] = static_cast<std::int64_t>(snap.total_events());
     pt.fields["total_raw_digis"] = static_cast<std::int64_t>(snap.total_raw_digis());
     pt.fields["total_tracks"] = static_cast<std::int64_t>(snap.total_tracks());
-    pt.fields["event_rate_hz"] = snap.event_rate_hz();
-    pt.fields["track_rate_hz"] = snap.track_rate_hz();
-    pt.fields["clean_track_rate_hz"] = snap.clean_track_rate_hz();
+    // Persist sliding-window instantaneous rates rather than run-cumulative N_total / elapsed_s
+    // one-shot scalar averages (which asymptotically freeze flat and waste rollup writes on SBCs).
+    const double win_ev_hz =
+        (snap.window_event_rate_hz() > 0.0 || snap.total_events() > 0ULL)
+            ? snap.window_event_rate_hz()
+            : snap.event_rate_hz();
+    const double fallback_tr_hz =
+        (snap.clean_track_rate_hz() > 0.0) ? snap.clean_track_rate_hz() : snap.track_rate_hz();
+    const double win_tr_hz =
+        (snap.window_track_rate_hz() > 0.0 || snap.total_tracks() > 0ULL)
+            ? snap.window_track_rate_hz()
+            : fallback_tr_hz;
+    pt.fields["window_event_rate_hz"] = win_ev_hz;
+    pt.fields["window_track_rate_hz"] = win_tr_hz;
     pt.fields["active_recordings"] = static_cast<std::int64_t>(snap.active_recordings());
     if (!snap.run_id().empty()) pt.fields["run_id"] = snap.run_id();
     out_points.push_back(std::move(pt));
