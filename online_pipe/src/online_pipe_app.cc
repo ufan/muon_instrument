@@ -903,6 +903,12 @@ void PopulateStageCatalog(
     }
     entry->set_description(d.description);
     entry->set_default_params_toml("");
+    if (!d.param_schema.json_schema.empty() || !d.param_schema.defaults_json.empty()) {
+      auto* ps = entry->mutable_param_schema();
+      ps->set_schema_json(d.param_schema.json_schema);
+      ps->set_default_json(d.param_schema.defaults_json);
+      ps->set_default_toml(d.param_schema.ui_schema_json);
+    }
     for (const auto& p : d.ports) {
       PopulateStagePortProto(p, *entry->add_ports());
     }
@@ -1054,6 +1060,11 @@ bool ValidatePipelineTopologyToml(
     auto* d = out.add_diagnostics();
     d->set_severity("ERROR");
     d->set_message("topology_toml is empty");
+    auto* sd = out.add_structured_diagnostics();
+    sd->set_severity(muon::v1::DIAGNOSTIC_SEVERITY_ERROR);
+    sd->set_code("EMPTY_TOPOLOGY");
+    sd->set_field_path("topology_toml");
+    sd->set_message(d->message());
     return false;
   }
 
@@ -1064,6 +1075,11 @@ bool ValidatePipelineTopologyToml(
     auto* d = out.add_diagnostics();
     d->set_severity("ERROR");
     d->set_message(err);
+    auto* sd = out.add_structured_diagnostics();
+    sd->set_severity(muon::v1::DIAGNOSTIC_SEVERITY_ERROR);
+    sd->set_code("TOPOLOGY_PARSE_ERROR");
+    sd->set_field_path("topology_toml");
+    sd->set_message(err);
     return false;
   }
   out.set_pipeline_name(pcfg.name);
@@ -1073,7 +1089,45 @@ bool ValidatePipelineTopologyToml(
     auto* d = out.add_diagnostics();
     d->set_severity("ERROR");
     d->set_message("PipelineConfig has no [[stages]]");
+    auto* sd = out.add_structured_diagnostics();
+    sd->set_severity(muon::v1::DIAGNOSTIC_SEVERITY_ERROR);
+    sd->set_code("NO_STAGES");
+    sd->set_field_path("stages");
+    sd->set_message(d->message());
     return false;
+  }
+
+  // Validate individual stage parameter schemas via Muon::Component StageRegistry.
+  {
+    auto& reg = muon::pipeline::StageRegistry::Instance();
+    bool schema_err = false;
+    for (const auto& sc : pcfg.stages) {
+      std::vector<muon::component::Diagnostic> pdiags;
+      (void)reg.ValidateStageParams(sc.type, sc.params, sc.id, pdiags);
+      for (const auto& pd : pdiags) {
+        auto* sd = out.add_structured_diagnostics();
+        sd->set_severity(pd.severity == muon::component::DiagnosticSeverity::kError
+                             ? muon::v1::DIAGNOSTIC_SEVERITY_ERROR
+                             : (pd.severity == muon::component::DiagnosticSeverity::kWarning
+                                    ? muon::v1::DIAGNOSTIC_SEVERITY_WARNING
+                                    : muon::v1::DIAGNOSTIC_SEVERITY_INFO));
+        sd->set_code(pd.code);
+        sd->set_component_id(pd.subject_id.empty() ? sc.id : pd.subject_id);
+        sd->set_field_path(pd.field_path);
+        sd->set_message(pd.message);
+        if (pd.severity == muon::component::DiagnosticSeverity::kError) {
+          schema_err = true;
+          auto* d = out.add_diagnostics();
+          d->set_severity("ERROR");
+          d->set_stage_id(sc.id);
+          d->set_message(pd.message);
+        }
+      }
+    }
+    if (schema_err) {
+      out.set_valid(false);
+      return false;
+    }
   }
 
   muon::pipeline::CompileOptions opts;
@@ -1083,6 +1137,10 @@ bool ValidatePipelineTopologyToml(
     auto* d = out.add_diagnostics();
     d->set_severity("ERROR");
     d->set_message(err);
+    auto* sd = out.add_structured_diagnostics();
+    sd->set_severity(muon::v1::DIAGNOSTIC_SEVERITY_ERROR);
+    sd->set_code("PIPELINE_OPTIONS_ERROR");
+    sd->set_message(err);
     return false;
   }
 
@@ -1091,8 +1149,14 @@ bool ValidatePipelineTopologyToml(
     out.set_valid(false);
     auto* d = out.add_diagnostics();
     d->set_severity("ERROR");
-    d->set_stage_id(ExtractDiagnosticStageId(pcfg, err));
+    const std::string sid = ExtractDiagnosticStageId(pcfg, err);
+    d->set_stage_id(sid);
     d->set_message(err.empty() ? "PipelineCompiler::Compile failed" : err);
+    auto* sd = out.add_structured_diagnostics();
+    sd->set_severity(muon::v1::DIAGNOSTIC_SEVERITY_ERROR);
+    sd->set_code("PIPELINE_COMPILE_ERROR");
+    sd->set_component_id(sid);
+    sd->set_message(d->message());
     return false;
   }
 
@@ -1125,6 +1189,11 @@ bool ValidatePipelineTopologyToml(
               warn->set_stage_id(leaf_id);
               warn->set_message("Leaf stage '" + leaf_id +
                                 "' output is not consumed by any downstream stage or [[outputs]]");
+              auto* sd = out.add_structured_diagnostics();
+              sd->set_severity(muon::v1::DIAGNOSTIC_SEVERITY_WARNING);
+              sd->set_code("UNCONNECTED_LEAF_STAGE");
+              sd->set_component_id(leaf_id);
+              sd->set_message(warn->message());
             }
           }
           break;

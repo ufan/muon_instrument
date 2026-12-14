@@ -29,6 +29,9 @@
 #pragma GCC diagnostic pop
 #endif
 
+#include "muon/instrument_core/recipe_components.hh"
+#include "muon/instrument_core/types.hh"
+
 #if defined(MUON_CONFIG_SERVICE_HAS_CORE) && MUON_CONFIG_SERVICE_HAS_CORE
 #include "muon/calibration/calibration_stages.hh"
 #include "muon/conditions/channel_map.hh"
@@ -178,6 +181,14 @@ bool IsKnownBuiltinProfile(std::string_view kind, std::string_view profile_id) {
   }
   if (kind == "conditions") {
     return profile_id == "default_6plane_conditions";
+  }
+  if (kind == "deployment_profile") {
+    muon::instrument_core::DeploymentProfileDefinition dp;
+    return muon::instrument_core::FindBuiltinDeploymentProfile(profile_id, dp);
+  }
+  if (kind == "recipe") {
+    muon::instrument_core::RecipeDefinition rp;
+    return muon::instrument_core::FindBuiltinRecipe(profile_id, rp);
   }
   return false;
 }
@@ -340,6 +351,14 @@ const std::vector<muon::v1::ApprovedProfileEntry>& GetBuiltinApprovedProfiles() 
         "signal_polarity = \"negative\"\n"
         "seed_sn = 3.0\n"
         "neighbor_sn = 2.0\n"));
+    for (const auto& dp : muon::instrument_core::BuiltinDeploymentProfiles()) {
+      out.push_back(make_entry(dp.profile_id.c_str(), "deployment_profile", dp.label.c_str(),
+                               dp.description.c_str(), dp.content_toml.c_str()));
+    }
+    for (const auto& rp : muon::instrument_core::BuiltinRecipes()) {
+      out.push_back(make_entry(rp.recipe_id.c_str(), "recipe", rp.label.c_str(),
+                               rp.description.c_str(), rp.definition_toml.c_str()));
+    }
     return out;
   }();
   return kBuiltins;
@@ -548,6 +567,9 @@ bool IsTopologyChangeSafeUiMetadataOnly(const std::string& old_topo_toml,
   }
 }
 
+#include "muon/instrument_core/recipe_components.hh"
+#include "muon/instrument_core/types.hh"
+
 #if defined(MUON_CONFIG_SERVICE_HAS_CORE) && MUON_CONFIG_SERVICE_HAS_CORE
 void EnsureCoreStagesRegisteredOnce() {
   static std::once_flag s_once;
@@ -679,6 +701,8 @@ struct StationConfigService::Impl {
   std::string active_pipeline_profile{"T1_standard_muon"};
   std::string active_mva_working_point{"balanced"};
   std::string active_qc_profile{"field_target"};
+  std::string active_deployment_profile{"field_tbm"};
+  std::string active_recipe{"continuous_campaign"};
   std::uint64_t next_rev_seq{1};
 
   std::vector<muon::v1::ApprovedProfileEntry> approved_profiles;
@@ -730,6 +754,13 @@ struct StationConfigService::Impl {
           if (j.contains("active_qc_profile") && j["active_qc_profile"].is_string()) {
             active_qc_profile = j["active_qc_profile"].get<std::string>();
           }
+          if (j.contains("active_deployment_profile") &&
+              j["active_deployment_profile"].is_string()) {
+            active_deployment_profile = j["active_deployment_profile"].get<std::string>();
+          }
+          if (j.contains("active_recipe") && j["active_recipe"].is_string()) {
+            active_recipe = j["active_recipe"].get<std::string>();
+          }
         }
         if (arr != nullptr) {
           approved_profiles.clear();
@@ -760,6 +791,9 @@ struct StationConfigService::Impl {
         active_pipeline_profile = j.value("active_pipeline_profile", active_pipeline_profile);
         active_mva_working_point = j.value("active_mva_working_point", active_mva_working_point);
         active_qc_profile = j.value("active_qc_profile", active_qc_profile);
+        active_deployment_profile =
+            j.value("active_deployment_profile", active_deployment_profile);
+        active_recipe = j.value("active_recipe", active_recipe);
         next_rev_seq = j.value("next_rev_seq", next_rev_seq);
         if (j.contains("history") && j["history"].is_array()) {
           history.clear();
@@ -801,6 +835,8 @@ struct StationConfigService::Impl {
         {"active_pipeline_profile", active_pipeline_profile},
         {"active_mva_working_point", active_mva_working_point},
         {"active_qc_profile", active_qc_profile},
+        {"active_deployment_profile", active_deployment_profile},
+        {"active_recipe", active_recipe},
         {"profiles", std::move(arr)},
     };
     return AtomicWriteFile(approved_profiles_file, root.dump(2) + "\n", err_out);
@@ -824,6 +860,8 @@ struct StationConfigService::Impl {
         {"active_pipeline_profile", active_pipeline_profile},
         {"active_mva_working_point", active_mva_working_point},
         {"active_qc_profile", active_qc_profile},
+        {"active_deployment_profile", active_deployment_profile},
+        {"active_recipe", active_recipe},
         {"next_rev_seq", next_rev_seq},
         {"history", std::move(harr)},
     };
@@ -837,6 +875,8 @@ struct StationConfigService::Impl {
                                  const std::string& pipe_prof,
                                  const std::string& mva_wp,
                                  const std::string& qc_prof,
+                                 const std::string& dep_prof,
+                                 const std::string& recipe_id,
                                  std::string& err_out) {
     const fs::path rdir = revisions_dir / rev_id;
     std::error_code ec;
@@ -863,6 +903,8 @@ struct StationConfigService::Impl {
         {"active_pipeline_profile", pipe_prof},
         {"active_mva_working_point", mva_wp},
         {"active_qc_profile", qc_prof},
+        {"active_deployment_profile", dep_prof},
+        {"active_recipe", recipe_id},
     };
     return AtomicWriteFile(rdir / "meta.json", meta.dump(2) + "\n", err_out);
   }
@@ -935,6 +977,8 @@ struct StationConfigService::Impl {
     out.set_active_pipeline_profile(active_pipeline_profile);
     out.set_active_mva_working_point(active_mva_working_point);
     out.set_active_qc_profile(active_qc_profile);
+    out.set_active_deployment_profile(active_deployment_profile);
+    out.set_active_recipe(active_recipe);
 
     std::vector<muon::v1::ApprovedProfileEntry> effective_profiles = GetBuiltinApprovedProfiles();
     for (const auto& p : approved_profiles) {
@@ -982,6 +1026,11 @@ struct StationConfigService::Impl {
                                                                    : active_mva_working_point;
     const std::string eff_qc =
         req.has_active_qc_profile() ? req.active_qc_profile() : active_qc_profile;
+    const std::string eff_dep = req.has_active_deployment_profile()
+                                    ? req.active_deployment_profile()
+                                    : active_deployment_profile;
+    const std::string eff_rec =
+        req.has_active_recipe() ? req.active_recipe() : active_recipe;
 
     // Track changed scopes accurately.
     if ((req.has_station_topology_toml() || !req.site_params().empty()) && eff_topo != disk_topo) {
@@ -1004,6 +1053,12 @@ struct StationConfigService::Impl {
     }
     if (req.has_active_qc_profile() && eff_qc != active_qc_profile) {
       resp.add_changed_scopes("active_qc_profile");
+    }
+    if (req.has_active_deployment_profile() && eff_dep != active_deployment_profile) {
+      resp.add_changed_scopes("active_deployment_profile");
+    }
+    if (req.has_active_recipe() && eff_rec != active_recipe) {
+      resp.add_changed_scopes("active_recipe");
     }
 
     std::string topo_machine_id;
@@ -1322,6 +1377,14 @@ struct StationConfigService::Impl {
       AddDiag(resp, "ERROR", "approved_profiles", "active_qc_profile",
               "QC profile '" + eff_qc + "' is not in the approved catalog");
     }
+    if (!IsApprovedOrBuiltinProfileLocked("deployment_profile", eff_dep)) {
+      AddDiag(resp, "ERROR", "approved_profiles", "active_deployment_profile",
+              "Deployment profile '" + eff_dep + "' is not in the approved catalog");
+    }
+    if (!IsApprovedOrBuiltinProfileLocked("recipe", eff_rec)) {
+      AddDiag(resp, "ERROR", "approved_profiles", "active_recipe",
+              "Recipe '" + eff_rec + "' is not in the approved catalog");
+    }
 
     bool has_error = false;
     for (const auto& d : resp.diagnostics()) {
@@ -1348,6 +1411,12 @@ void StationConfigService::SetSafetyLockCallback(std::function<muon::v1::ConfigS
   impl_->opts.safety_lock_callback = std::move(cb);
 }
 
+void StationConfigService::SetProfileAppliedCallback(
+    std::function<void(const std::string&, const std::string&, const std::string&)> cb) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  impl_->opts.profile_applied_callback = std::move(cb);
+}
+
 void StationConfigService::GetStationConfig(const muon::v1::GetStationConfigRequest& req,
                                             muon::v1::StationConfigSnapshot& resp) const {
   std::lock_guard<std::mutex> lk(impl_->mu);
@@ -1363,164 +1432,195 @@ void StationConfigService::ValidateStationConfig(
 
 void StationConfigService::ApplyStationConfig(const muon::v1::ApplyStationConfigRequest& req,
                                               muon::v1::ApplyStationConfigResponse& resp) {
-  std::lock_guard<std::mutex> lk(impl_->mu);
-  resp.Clear();
+  std::function<void(const std::string&, const std::string&, const std::string&)> prof_cb;
+  std::string applied_dep;
+  std::string applied_rec;
+  const std::string applied_author = req.author().empty() ? "operator" : req.author();
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    resp.Clear();
 
-  std::string merged_topo;
-  impl_->ValidateLocked(req.staged(), *resp.mutable_validation(), &merged_topo);
-  if (!resp.validation().valid()) {
-    resp.set_ok(false);
-    std::string first_err = "Configuration validation failed";
-    for (const auto& d : resp.validation().diagnostics()) {
-      if (d.severity() == "ERROR") {
-        first_err = d.scope() + " (" + d.field_path() + "): " + d.message();
-        break;
-      }
-    }
-    resp.set_message(first_err);
-    impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
-    return;
-  }
-
-  const std::string disk_topo = ReadTextFileIfExists(impl_->topology_file);
-  const std::string disk_dev = ReadTextFileIfExists(impl_->device_map_file);
-  const std::string disk_gw = ReadTextFileIfExists(impl_->gateway_file);
-
-  const bool write_topo =
-      req.staged().has_station_topology_toml() || !req.staged().site_params().empty();
-  const std::string next_topo = write_topo ? merged_topo : disk_topo;
-  const std::string next_dev =
-      req.staged().has_device_map_toml() ? req.staged().device_map_toml() : disk_dev;
-  const std::string next_gw =
-      req.staged().has_gateway_toml() ? req.staged().gateway_toml() : disk_gw;
-  const std::string next_pipe = req.staged().has_active_pipeline_profile()
-                                    ? req.staged().active_pipeline_profile()
-                                    : impl_->active_pipeline_profile;
-  const std::string next_mva = req.staged().has_active_mva_working_point()
-                                   ? req.staged().active_mva_working_point()
-                                   : impl_->active_mva_working_point;
-  const std::string next_qc = req.staged().has_active_qc_profile()
-                                  ? req.staged().active_qc_profile()
-                                  : impl_->active_qc_profile;
-
-  // Enforce live safety lock (`daq_active || max_hv_abs_v > 50.0`).
-  const muon::v1::ConfigSafetyLock lock = impl_->EvaluateSafetyLock();
-  if (lock.locked()) {
-    const bool mutates_hw_or_runtime =
-        (next_dev != disk_dev) || !req.staged().site_params().empty() ||
-        !IsTopologyChangeSafeUiMetadataOnly(disk_topo, next_topo) ||
-        !IsGatewayChangeSafeUiMetadataOnly(disk_gw, next_gw) ||
-        (next_pipe != impl_->active_pipeline_profile) ||
-        (next_mva != impl_->active_mva_working_point) ||
-        (next_qc != impl_->active_qc_profile);
-    if (!req.force_safe_only() || mutates_hw_or_runtime) {
+    std::string merged_topo;
+    impl_->ValidateLocked(req.staged(), *resp.mutable_validation(), &merged_topo);
+    if (!resp.validation().valid()) {
       resp.set_ok(false);
-      resp.set_message(
-          lock.reason().empty()
-              ? "Rejected by live safety lock (DAQ active or |HV| > 50 V)"
-              : (lock.reason() +
-                 (mutates_hw_or_runtime && req.force_safe_only()
-                      ? " [hardware/bus/runtime mutation blocked even with force_safe_only]"
-                      : "")));
+      std::string first_err = "Configuration validation failed";
+      for (const auto& d : resp.validation().diagnostics()) {
+        if (d.severity() == "ERROR") {
+          first_err = d.scope() + " (" + d.field_path() + "): " + d.message();
+          break;
+        }
+      }
+      resp.set_message(first_err);
       impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
       return;
     }
-  }
 
-  std::string err;
-  // Snapshot initial baseline before first mutation so Rollback can always return to baseline!
-  if (impl_->history.empty() &&
-      (!disk_topo.empty() || !disk_dev.empty() || !disk_gw.empty())) {
-    const std::string base_rev = "rev-0000-initial";
-    if (!impl_->WriteRevisionBundleLocked(
-            base_rev, disk_topo, disk_dev, disk_gw, impl_->active_pipeline_profile,
-            impl_->active_mva_working_point, impl_->active_qc_profile, err)) {
+    const std::string disk_topo = ReadTextFileIfExists(impl_->topology_file);
+    const std::string disk_dev = ReadTextFileIfExists(impl_->device_map_file);
+    const std::string disk_gw = ReadTextFileIfExists(impl_->gateway_file);
+
+    const bool write_topo =
+        req.staged().has_station_topology_toml() || !req.staged().site_params().empty();
+    const std::string next_topo = write_topo ? merged_topo : disk_topo;
+    const std::string next_dev =
+        req.staged().has_device_map_toml() ? req.staged().device_map_toml() : disk_dev;
+    const std::string next_gw =
+        req.staged().has_gateway_toml() ? req.staged().gateway_toml() : disk_gw;
+    const std::string next_pipe = req.staged().has_active_pipeline_profile()
+                                      ? req.staged().active_pipeline_profile()
+                                      : impl_->active_pipeline_profile;
+    const std::string next_mva = req.staged().has_active_mva_working_point()
+                                     ? req.staged().active_mva_working_point()
+                                     : impl_->active_mva_working_point;
+    const std::string next_qc = req.staged().has_active_qc_profile()
+                                    ? req.staged().active_qc_profile()
+                                    : impl_->active_qc_profile;
+    const std::string next_dep = req.staged().has_active_deployment_profile()
+                                     ? req.staged().active_deployment_profile()
+                                     : impl_->active_deployment_profile;
+    const std::string next_rec = req.staged().has_active_recipe()
+                                     ? req.staged().active_recipe()
+                                     : impl_->active_recipe;
+
+    // Enforce live safety lock (`daq_active || max_hv_abs_v > 50.0` or non-Idle lifecycle).
+    const muon::v1::ConfigSafetyLock lock = impl_->EvaluateSafetyLock();
+    if (lock.locked()) {
+      const bool mutates_hw_or_runtime =
+          (next_dev != disk_dev) || !req.staged().site_params().empty() ||
+          !IsTopologyChangeSafeUiMetadataOnly(disk_topo, next_topo) ||
+          !IsGatewayChangeSafeUiMetadataOnly(disk_gw, next_gw) ||
+          (next_pipe != impl_->active_pipeline_profile) ||
+          (next_mva != impl_->active_mva_working_point) ||
+          (next_qc != impl_->active_qc_profile) ||
+          (next_dep != impl_->active_deployment_profile) ||
+          (next_rec != impl_->active_recipe);
+      if (!req.force_safe_only() || mutates_hw_or_runtime) {
+        resp.set_ok(false);
+        resp.set_message(
+            lock.reason().empty()
+                ? "Rejected by live safety lock (DAQ active, non-Idle lifecycle, or |HV| > 50 V)"
+                : (lock.reason() +
+                   (mutates_hw_or_runtime && req.force_safe_only()
+                        ? " [hardware/bus/runtime mutation blocked even with force_safe_only]"
+                        : "")));
+        impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+        return;
+      }
+    }
+
+    std::string err;
+    if (impl_->history.empty() &&
+        (!disk_topo.empty() || !disk_dev.empty() || !disk_gw.empty())) {
+      const std::string base_rev = "rev-0000-initial";
+      if (!impl_->WriteRevisionBundleLocked(
+              base_rev, disk_topo, disk_dev, disk_gw, impl_->active_pipeline_profile,
+              impl_->active_mva_working_point, impl_->active_qc_profile,
+              impl_->active_deployment_profile, impl_->active_recipe, err)) {
+        resp.set_ok(false);
+        resp.set_message(err);
+        impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+        return;
+      }
+      muon::v1::ConfigRevisionEntry base_entry;
+      base_entry.set_revision_id(base_rev);
+      base_entry.set_created_utc_ms(NowUtcMs());
+      base_entry.set_author("system");
+      base_entry.set_summary("Initial baseline snapshot prior to first ConfigService apply");
+      base_entry.add_scopes_changed("baseline");
+      impl_->history.push_back(std::move(base_entry));
+    }
+
+    const std::int64_t now_ms = NowUtcMs();
+    std::ostringstream rev_ss;
+    rev_ss << "rev-" << now_ms << "-" << std::setw(4) << std::setfill('0') << impl_->next_rev_seq++;
+    const std::string new_rev_id = rev_ss.str();
+
+    if (!impl_->WriteRevisionBundleLocked(new_rev_id, next_topo, next_dev, next_gw, next_pipe,
+                                          next_mva, next_qc, next_dep, next_rec, err)) {
       resp.set_ok(false);
       resp.set_message(err);
       impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
       return;
     }
-    muon::v1::ConfigRevisionEntry base_entry;
-    base_entry.set_revision_id(base_rev);
-    base_entry.set_created_utc_ms(NowUtcMs());
-    base_entry.set_author("system");
-    base_entry.set_summary("Initial baseline snapshot prior to first ConfigService apply");
-    base_entry.add_scopes_changed("baseline");
-    impl_->history.push_back(std::move(base_entry));
-  }
 
-  const std::int64_t now_ms = NowUtcMs();
-  std::ostringstream rev_ss;
-  rev_ss << "rev-" << now_ms << "-" << std::setw(4) << std::setfill('0') << impl_->next_rev_seq++;
-  const std::string new_rev_id = rev_ss.str();
+    if (write_topo && !next_topo.empty() &&
+        !AtomicWriteFile(impl_->topology_file, next_topo, err)) {
+      resp.set_ok(false);
+      resp.set_message(err);
+      impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+      return;
+    }
+    if (req.staged().has_device_map_toml() && !next_dev.empty() &&
+        !AtomicWriteFile(impl_->device_map_file, next_dev, err)) {
+      resp.set_ok(false);
+      resp.set_message(err);
+      impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+      return;
+    }
+    if (req.staged().has_gateway_toml() && !next_gw.empty() &&
+        !AtomicWriteFile(impl_->gateway_file, next_gw, err)) {
+      resp.set_ok(false);
+      resp.set_message(err);
+      impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+      return;
+    }
 
-  if (!impl_->WriteRevisionBundleLocked(new_rev_id, next_topo, next_dev, next_gw, next_pipe,
-                                        next_mva, next_qc, err)) {
-    resp.set_ok(false);
-    resp.set_message(err);
+    const bool dep_changed =
+        (next_dep != impl_->active_deployment_profile) || (next_rec != impl_->active_recipe);
+    impl_->active_pipeline_profile = next_pipe;
+    impl_->active_mva_working_point = next_mva;
+    impl_->active_qc_profile = next_qc;
+    impl_->active_deployment_profile = next_dep;
+    impl_->active_recipe = next_rec;
+    impl_->current_revision_id = new_rev_id;
+
+    muon::v1::ConfigRevisionEntry rev_entry;
+    rev_entry.set_revision_id(new_rev_id);
+    rev_entry.set_created_utc_ms(now_ms);
+    rev_entry.set_author(applied_author);
+    rev_entry.set_summary(req.comment().empty() ? "Applied station configuration" : req.comment());
+    for (const auto& sc : resp.validation().changed_scopes()) {
+      rev_entry.add_scopes_changed(sc);
+    }
+    if (rev_entry.scopes_changed_size() == 0) {
+      rev_entry.add_scopes_changed("no_op_checkpoint");
+    }
+    impl_->history.push_back(std::move(rev_entry));
+
+    (void)impl_->PersistApprovedProfilesLocked(err);
+    if (!impl_->PersistRevisionIndexLocked(err)) {
+      resp.set_ok(false);
+      resp.set_message(err);
+      impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+      return;
+    }
+
+    if (dep_changed && impl_->opts.profile_applied_callback) {
+      prof_cb = impl_->opts.profile_applied_callback;
+      applied_dep = impl_->active_deployment_profile;
+      applied_rec = impl_->active_recipe;
+    }
+    resp.set_ok(true);
+    resp.set_new_revision_id(new_rev_id);
+    resp.set_message("Configuration applied atomically (" + new_rev_id + ")");
     impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
-    return;
   }
-
-  if (write_topo && !next_topo.empty() &&
-      !AtomicWriteFile(impl_->topology_file, next_topo, err)) {
-    resp.set_ok(false);
-    resp.set_message(err);
-    impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
-    return;
+  if (prof_cb) {
+    prof_cb(applied_dep, applied_rec, applied_author);
   }
-  if (req.staged().has_device_map_toml() && !next_dev.empty() &&
-      !AtomicWriteFile(impl_->device_map_file, next_dev, err)) {
-    resp.set_ok(false);
-    resp.set_message(err);
-    impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
-    return;
-  }
-  if (req.staged().has_gateway_toml() && !next_gw.empty() &&
-      !AtomicWriteFile(impl_->gateway_file, next_gw, err)) {
-    resp.set_ok(false);
-    resp.set_message(err);
-    impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
-    return;
-  }
-
-  impl_->active_pipeline_profile = next_pipe;
-  impl_->active_mva_working_point = next_mva;
-  impl_->active_qc_profile = next_qc;
-  impl_->current_revision_id = new_rev_id;
-
-  muon::v1::ConfigRevisionEntry rev_entry;
-  rev_entry.set_revision_id(new_rev_id);
-  rev_entry.set_created_utc_ms(now_ms);
-  rev_entry.set_author(req.author().empty() ? "operator" : req.author());
-  rev_entry.set_summary(req.comment().empty() ? "Applied station configuration" : req.comment());
-  for (const auto& sc : resp.validation().changed_scopes()) {
-    rev_entry.add_scopes_changed(sc);
-  }
-  if (rev_entry.scopes_changed_size() == 0) {
-    rev_entry.add_scopes_changed("no_op_checkpoint");
-  }
-  impl_->history.push_back(std::move(rev_entry));
-
-  (void)impl_->PersistApprovedProfilesLocked(err);
-  if (!impl_->PersistRevisionIndexLocked(err)) {
-    resp.set_ok(false);
-    resp.set_message(err);
-    impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
-    return;
-  }
-
-  resp.set_ok(true);
-  resp.set_new_revision_id(new_rev_id);
-  resp.set_message("Configuration applied atomically (" + new_rev_id + ")");
-  impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
 }
 
 void StationConfigService::RollbackStationConfig(
     const muon::v1::RollbackStationConfigRequest& req,
     muon::v1::ApplyStationConfigResponse& resp) {
-  std::lock_guard<std::mutex> lk(impl_->mu);
-  resp.Clear();
+  std::function<void(const std::string&, const std::string&, const std::string&)> prof_cb;
+  std::string rest_dep_cb;
+  std::string rest_rec_cb;
+  const std::string rb_author = req.author().empty() ? "operator" : req.author();
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    resp.Clear();
 
   const muon::v1::ConfigSafetyLock lock = impl_->EvaluateSafetyLock();
   if (lock.locked()) {
@@ -1566,6 +1666,12 @@ void StationConfigService::RollbackStationConfig(
   const std::string rest_qc =
       meta.is_object() ? meta.value("active_qc_profile", impl_->active_qc_profile)
                        : impl_->active_qc_profile;
+  const std::string rest_dep =
+      meta.is_object() ? meta.value("active_deployment_profile", impl_->active_deployment_profile)
+                       : impl_->active_deployment_profile;
+  const std::string rest_rec =
+      meta.is_object() ? meta.value("active_recipe", impl_->active_recipe)
+                       : impl_->active_recipe;
 
   muon::v1::ValidateStationConfigRequest vreq;
   if (!rest_topo.empty()) vreq.set_station_topology_toml(rest_topo);
@@ -1574,6 +1680,8 @@ void StationConfigService::RollbackStationConfig(
   vreq.set_active_pipeline_profile(rest_pipe);
   vreq.set_active_mva_working_point(rest_mva);
   vreq.set_active_qc_profile(rest_qc);
+  vreq.set_active_deployment_profile(rest_dep);
+  vreq.set_active_recipe(rest_rec);
 
   impl_->ValidateLocked(vreq, *resp.mutable_validation(), nullptr);
   if (!resp.validation().valid()) {
@@ -1590,7 +1698,7 @@ void StationConfigService::RollbackStationConfig(
 
   std::string err;
   if (!impl_->WriteRevisionBundleLocked(new_rev_id, rest_topo, rest_dev, rest_gw, rest_pipe,
-                                        rest_mva, rest_qc, err)) {
+                                        rest_mva, rest_qc, rest_dep, rest_rec, err)) {
     resp.set_ok(false);
     resp.set_message(err);
     impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
@@ -1616,15 +1724,19 @@ void StationConfigService::RollbackStationConfig(
     return;
   }
 
+  const bool dep_changed =
+      (rest_dep != impl_->active_deployment_profile) || (rest_rec != impl_->active_recipe);
   impl_->active_pipeline_profile = rest_pipe;
   impl_->active_mva_working_point = rest_mva;
   impl_->active_qc_profile = rest_qc;
+  impl_->active_deployment_profile = rest_dep;
+  impl_->active_recipe = rest_rec;
   impl_->current_revision_id = new_rev_id;
 
   muon::v1::ConfigRevisionEntry rev_entry;
   rev_entry.set_revision_id(new_rev_id);
   rev_entry.set_created_utc_ms(now_ms);
-  rev_entry.set_author(req.author().empty() ? "operator" : req.author());
+  rev_entry.set_author(rb_author);
   rev_entry.set_summary("Rolled back to " + target_rev +
                         (req.reason().empty() ? "" : (": " + req.reason())));
   rev_entry.add_scopes_changed("rollback:" + target_rev);
@@ -1638,10 +1750,19 @@ void StationConfigService::RollbackStationConfig(
     return;
   }
 
+  if (dep_changed && impl_->opts.profile_applied_callback) {
+    prof_cb = impl_->opts.profile_applied_callback;
+    rest_dep_cb = rest_dep;
+    rest_rec_cb = rest_rec;
+  }
   resp.set_ok(true);
   resp.set_new_revision_id(new_rev_id);
   resp.set_message("Rolled back to " + target_rev + " as " + new_rev_id);
   impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+  }
+  if (prof_cb) {
+    prof_cb(rest_dep_cb, rest_rec_cb, rb_author);
+  }
 }
 
 void StationConfigService::PublishApprovedProfile(
@@ -1656,16 +1777,40 @@ void StationConfigService::PublishApprovedProfile(
     resp.set_message("profile.profile_id must be non-empty");
     return;
   }
-  static const std::set<std::string> kKinds = {"pipeline", "qc", "operating", "conditions"};
+  static const std::set<std::string> kKinds = {
+      "pipeline", "qc", "operating", "conditions", "deployment_profile", "recipe"};
   if (kKinds.count(in.kind()) == 0U) {
     resp.set_ok(false);
-    resp.set_message("profile.kind must be one of pipeline|qc|operating|conditions");
+    resp.set_message(
+        "profile.kind must be one of pipeline|qc|operating|conditions|deployment_profile|recipe");
     return;
   }
   if (in.content_toml().empty()) {
     resp.set_ok(false);
     resp.set_message("profile.content_toml must be non-empty");
     return;
+  }
+
+  if (in.kind() == "recipe") {
+    muon::v1::ValidateRecipeResponse vrep;
+    if (!muon::instrument_core::ValidateRecipeToml(
+            in.content_toml(), muon::v1::PRODUCT_PROFILE_UNSPECIFIED, nullptr, vrep)) {
+      resp.set_ok(false);
+      std::string msg = "Recipe validation failed";
+      if (vrep.diagnostics_size() > 0) msg += ": " + vrep.diagnostics(0).message();
+      resp.set_message(msg);
+      return;
+    }
+  } else if (in.kind() == "deployment_profile") {
+    muon::instrument_core::DeploymentProfileDefinition dp{};
+    std::vector<muon::component::Diagnostic> diags;
+    if (!muon::instrument_core::ValidateDeploymentProfileToml(in.content_toml(), dp, diags)) {
+      resp.set_ok(false);
+      std::string msg = "Deployment profile validation failed";
+      if (!diags.empty()) msg += ": " + diags.front().message;
+      resp.set_message(msg);
+      return;
+    }
   }
 
   // 1. Parse TOML syntax first.
@@ -1694,6 +1839,9 @@ void StationConfigService::PublishApprovedProfile(
         return;
       }
     } else {
+#include "muon/instrument_core/recipe_components.hh"
+#include "muon/instrument_core/types.hh"
+
 #if defined(MUON_CONFIG_SERVICE_HAS_CORE) && MUON_CONFIG_SERVICE_HAS_CORE
       if (!ValidatePipelineProfileViaCore(in.content_toml(), impl_->config_dir.string(),
                                           pipe_err)) {

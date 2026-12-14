@@ -1,0 +1,1077 @@
+#include "muon/backbone/backbone.hh"
+#include "muon/config_service/station_config_service.hh"
+#include "muon/domains/domain_server.hh"
+#include "muon/instrument/safety_supervisor_service.hh"
+#include "muon/instrument/station_host.hh"
+#include "muon/instrument/station_poller.hh"
+#include "muon/instrument_core/control_statechart.hh"
+#include "muon/instrument_core/guard_evaluator.hh"
+#include "muon/instrument_core/instrument_core.hh"
+#include "muon/instrument_core/instrument_journal.hh"
+#include "muon/instrument_core/recipe_components.hh"
+#include "muon/v1/instrument.pb.h"
+#include "muon/v1/instrument_control.pb.h"
+
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#define EXPECT_TRUE(cond)                                                          \
+  do {                                                                             \
+    if (!(cond)) {                                                                 \
+      std::cerr << "FAIL [" << __FILE__ << ":" << __LINE__ << "]: " #cond << "\n"; \
+      std::exit(1);                                                                \
+    }                                                                              \
+  } while (0)
+
+namespace {
+
+namespace fs = std::filesystem;
+using namespace muon::instrument_core;
+
+struct ScopedTempDir {
+  fs::path path;
+  explicit ScopedTempDir(std::string_view tag)
+      : path(fs::path("/tmp") /
+             (std::string(tag) + "_" + std::to_string(static_cast<long>(::getpid())))) {
+    std::error_code ec;
+    fs::remove_all(path, ec);
+    fs::create_directories(path, ec);
+  }
+  ~ScopedTempDir() {
+    std::error_code ec;
+    fs::remove_all(path, ec);
+  }
+};
+
+void WriteFileText(const fs::path& p, std::string_view text) {
+  std::error_code ec;
+  fs::create_directories(p.parent_path(), ec);
+  std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+  ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
+}
+
+template <typename Pred>
+bool WaitUntil(Pred&& pred, int timeout_ms) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (pred()) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  return pred();
+}
+
+class MockDaqPort final : public IDaqPort {
+ public:
+  std::mutex mu;
+  std::string state{"idle"};
+  bool lease_active{false};
+  std::string lease_holder{};
+  std::string lease_token{"mock-daq-lease-1"};
+  int start_calls{0};
+  int stop_calls{0};
+  int configure_calls{0};
+  std::vector<std::string> call_log;
+  std::atomic<int> transition_reads_remaining{0};
+  std::string target_after_transition{"configured"};
+
+  DaqPortStatus GetStatus() override {
+    std::lock_guard<std::mutex> lk(mu);
+    if (transition_reads_remaining.load(std::memory_order_acquire) > 0) {
+      if (transition_reads_remaining.fetch_sub(1, std::memory_order_acq_rel) <= 1) {
+        state = target_after_transition;
+      }
+    }
+    DaqPortStatus st{};
+    st.configured = true;
+    st.ok = true;
+    st.fresh = true;
+    st.state = state;
+    st.health = "ok";
+    st.valid_frames = 120;
+    st.current_run_id = (state == "running") ? "run-mock-01" : "";
+    return st;
+  }
+
+  DomainLeaseInfo AcquireLease(const std::string& holder,
+                               std::uint32_t ttl_seconds,
+                               const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu);
+    lease_active = true;
+    lease_holder = holder;
+    return {true, "daq", holder, lease_token, ttl_seconds, true, false, ""};
+  }
+
+  DomainLeaseInfo RenewLease(const std::string& token, std::uint32_t ttl_seconds) override {
+    std::lock_guard<std::mutex> lk(mu);
+    const bool match = lease_active && token == lease_token;
+    return {match, "daq", lease_holder, token, ttl_seconds, match, false, match ? "" : "bad token"};
+  }
+
+  DomainLeaseInfo ReleaseLease(const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu);
+    lease_active = false;
+    lease_holder.clear();
+    return {true, "daq", "", "", 0U, false, false, ""};
+  }
+
+  DaqPortCommandResult Connect(const std::string& lease_token_in) override {
+    std::lock_guard<std::mutex> lk(mu);
+    if (lease_active && lease_token_in != lease_token) {
+      return {false, true, 423, "LEASE_REQUIRED", "locked", state, state};
+    }
+    call_log.push_back("connect");
+    const std::string prev = state;
+    if (state == "idle") state = "connected";
+    return {true, false, 200, "", "", prev, state};
+  }
+
+  DaqPortCommandResult Configure(const DaqPortConfigureParams&,
+                                 const std::string& lease_token_in) override {
+    std::lock_guard<std::mutex> lk(mu);
+    if (lease_active && lease_token_in != lease_token) {
+      return {false, true, 423, "LEASE_REQUIRED", "locked", state, state};
+    }
+    ++configure_calls;
+    call_log.push_back("configure");
+    const std::string prev = state;
+    state = "configured";
+    return {true, false, 200, "", "", prev, state};
+  }
+
+  DaqPortCommandResult Start(const std::string& lease_token_in) override {
+    std::lock_guard<std::mutex> lk(mu);
+    if (lease_active && lease_token_in != lease_token) {
+      return {false, true, 423, "LEASE_REQUIRED", "locked", state, state};
+    }
+    ++start_calls;
+    call_log.push_back("start");
+    const std::string prev = state;
+    state = "running";
+    return {true, false, 200, "", "", prev, state};
+  }
+
+  DaqPortCommandResult Stop(const std::string& lease_token_in) override {
+    std::lock_guard<std::mutex> lk(mu);
+    if (lease_active && lease_token_in != lease_token) {
+      return {false, true, 423, "LEASE_REQUIRED", "locked", state, state};
+    }
+    ++stop_calls;
+    call_log.push_back("stop");
+    const std::string prev = state;
+    state = "configured";
+    return {true, false, 200, "", "", prev, state};
+  }
+
+  DaqPortCommandResult Abort(const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu);
+    call_log.push_back("abort");
+    const std::string prev = state;
+    state = "idle";
+    return {true, false, 200, "", "", prev, state};
+  }
+
+  DaqPortCommandResult Reset(const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu);
+    call_log.push_back("reset");
+    const std::string prev = state;
+    state = "idle";
+    return {true, false, 200, "", "", prev, state};
+  }
+};
+
+class MockDomainPort final : public IDomainPort {
+ public:
+  explicit MockDomainPort(std::string dom) : domain_(std::move(dom)) {}
+
+  std::string domain_id() const override { return domain_; }
+
+  DomainLeaseInfo ManageLease(muon::v1::LeaseAction action,
+                              const std::string& holder,
+                              std::uint32_t ttl_seconds,
+                              const std::string& token,
+                              const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu);
+    if (action == muon::v1::LEASE_ACTION_RELEASE) {
+      lease_active = false;
+      return {true, domain_, "", "", 0U, false, false, ""};
+    }
+    lease_active = true;
+    lease_holder = holder;
+    return {true, domain_, holder, token.empty() ? (domain_ + "-lease") : token, ttl_seconds, true,
+            false, ""};
+  }
+
+  DomainPortCommandResult ExecuteDomainCommand(const muon::v1::DomainCommandRequest& req,
+                                               const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu);
+    executed_cases.push_back(req.command_case());
+    if (req.command_case() == muon::v1::DomainCommandRequest::kHvClearTrip) {
+      hv_tripped = false;
+    }
+    return {true, false, 200, "", domain_ + " ok", "ok", "ok", "executed"};
+  }
+
+  DomainPortCommandResult SafetyPreempt(muon::v1::SafetyPreemptionVerb,
+                                        const std::string&,
+                                        const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu);
+    ++safety_preempts;
+    return {true, false, 200, "", "preempted", "on", "standby", "safety_preempt"};
+  }
+
+  DomainPortCommandResult SetBypass(const muon::v1::SetBypassRequest& req,
+                                    const std::string&) override {
+    std::lock_guard<std::mutex> lk(mu);
+    bypass_enabled = req.enable();
+    return {true, false, 200, "", "bypass updated", "normal", "bypassed", "set_bypass"};
+  }
+
+  std::mutex mu;
+  std::string domain_;
+  bool lease_active{false};
+  std::string lease_holder{};
+  bool hv_tripped{false};
+  int safety_preempts{0};
+  bool bypass_enabled{false};
+  std::vector<muon::v1::DomainCommandRequest::CommandCase> executed_cases;
+};
+
+// Test 1: 4-region ControlStatechart + multi-reason Paused + Operator/Maintenance TTL auto-revert.
+void TestControlStatechartRegionsAndTtl() {
+  ControlStatechart sc;
+  auto snap = sc.Snapshot();
+  EXPECT_TRUE(snap.authority == muon::v1::AUTHORITY_KIND_AUTONOMOUS);
+  EXPECT_TRUE(snap.lifecycle == muon::v1::LIFECYCLE_STATE_IDLE);
+  EXPECT_TRUE(snap.safety == muon::v1::SAFETY_STATE_NORMAL);
+
+  EXPECT_TRUE(sc.BeginPreparing("continuous_campaign", "start"));
+  EXPECT_TRUE(sc.EnterCalibrating("step_pedestal", "calib"));
+  EXPECT_TRUE(sc.EnterVerifying("step_canary", "canary"));
+  EXPECT_TRUE(sc.EnterAcquiring("step_acq", "physics"));
+  snap = sc.Snapshot();
+  EXPECT_TRUE(snap.lifecycle == muon::v1::LIFECYCLE_STATE_ACQUIRING);
+
+  // Multi-reason Paused: MICROPHONICS + MOTION requires BOTH cleared before returning to ACQUIRING!
+  EXPECT_TRUE(sc.AddPauseReason(muon::v1::PAUSE_REASON_MICROPHONICS, "tbm_excavating"));
+  EXPECT_TRUE(sc.AddPauseReason(muon::v1::PAUSE_REASON_MOTION, "ring_advance"));
+  snap = sc.Snapshot();
+  EXPECT_TRUE(snap.lifecycle == muon::v1::LIFECYCLE_STATE_PAUSED);
+  EXPECT_TRUE(snap.pause_reasons.size() == 2U);
+
+  EXPECT_TRUE(!sc.RemovePauseReason(muon::v1::PAUSE_REASON_MICROPHONICS, "quiet_again"));
+  snap = sc.Snapshot();
+  EXPECT_TRUE(snap.lifecycle == muon::v1::LIFECYCLE_STATE_PAUSED);
+  EXPECT_TRUE(snap.pause_reasons.size() == 1U);
+  EXPECT_TRUE(snap.pause_reasons.front() == muon::v1::PAUSE_REASON_MOTION);
+
+  EXPECT_TRUE(sc.RemovePauseReason(muon::v1::PAUSE_REASON_MOTION, "stationary"));
+  snap = sc.Snapshot();
+  EXPECT_TRUE(snap.lifecycle == muon::v1::LIFECYCLE_STATE_ACQUIRING);
+  EXPECT_TRUE(snap.pause_reasons.empty());
+
+  // Monotonic Operator TTL auto-revert (ttl=1s).
+  auto auth = sc.RequestAuthority(muon::v1::AUTHORITY_KIND_OPERATOR, "op1", "operator", 1U, {},
+                                  false, "bench check");
+  EXPECT_TRUE(auth.ok && !auth.authority_token.empty());
+  EXPECT_TRUE(sc.Snapshot().authority == muon::v1::AUTHORITY_KIND_OPERATOR);
+
+  // Conflict rejected without preempt_existing.
+  auto conflict = sc.RequestAuthority(muon::v1::AUTHORITY_KIND_MAINTENANCE, "eng1", "engineer",
+                                      10U, {}, false, "no preempt");
+  EXPECT_TRUE(!conflict.ok);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(1150));
+  muon::v1::TransitionRecord ttl_tr;
+  EXPECT_TRUE(sc.TickAuthorityTtl(&ttl_tr));
+  EXPECT_TRUE(sc.Snapshot().authority == muon::v1::AUTHORITY_KIND_AUTONOMOUS);
+
+  // Monotonic Maintenance TTL auto-revert (ttl=1s).
+  auto maint = sc.RequestAuthority(muon::v1::AUTHORITY_KIND_MAINTENANCE, "eng1", "engineer", 1U,
+                                   {"hv", "pose"}, false, "maint");
+  EXPECT_TRUE(maint.ok);
+  EXPECT_TRUE(sc.Snapshot().authority == muon::v1::AUTHORITY_KIND_MAINTENANCE);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1150));
+  EXPECT_TRUE(sc.TickAuthorityTtl(&ttl_tr));
+  EXPECT_TRUE(sc.Snapshot().authority == muon::v1::AUTHORITY_KIND_AUTONOMOUS);
+  std::cout << "  [PASS] Test 1: 4-region ControlStatechart + multi-reason Pause + TTL auto-revert\n";
+}
+
+// Test 2: GuardEvaluator covers all 20 RPCs (zero placeholders, DAQ transitional -> BUSY_RETRYABLE).
+void TestGuardEvaluatorCatalogAndTransitionalBusy() {
+  GuardEvaluator ge;
+  const auto entries = ge.ListCatalogEntries();
+  EXPECT_TRUE(entries.size() == 20U);
+  for (const auto& e : entries) {
+    EXPECT_TRUE(!e.rpc_method().empty());
+    EXPECT_TRUE(e.spec().summary().find("Lands in M3") == std::string::npos);
+  }
+
+  ControlStatechart sc;
+  const auto actions = ge.BuildAllowedActions(sc.Snapshot(), "idle");
+  EXPECT_TRUE(actions.size() == 20U);
+  for (const auto& a : actions) {
+    EXPECT_TRUE(a.reason().find("Lands in M3") == std::string::npos);
+  }
+
+  // Transitional DAQ states ("initializing", "configuring", "starting", "stopping") reject
+  // mutating lifecycle/domain RPCs with ERROR_CODE_BUSY_RETRYABLE.
+  EXPECT_TRUE(sc.BeginPreparing("cosmic_run", "prep"));
+  auto op = sc.RequestAuthority(muon::v1::AUTHORITY_KIND_OPERATOR, "op", "operator", 30U, {},
+                                false, "check");
+  EXPECT_TRUE(op.ok);
+
+  for (const char* daq_tr : {"initializing", "configuring", "starting", "stopping"}) {
+    GuardEvaluationContext ctx{};
+    ctx.fsm = sc.Snapshot();
+    ctx.daq_state = daq_tr;
+    ctx.authority_token = op.authority_token;
+    ctx.target_domain = "daq";
+    ctx.domain_equipped = true;
+
+    const auto dec = ge.Evaluate("DomainCommand", ctx);
+    EXPECT_TRUE(!dec.allowed);
+    EXPECT_TRUE(dec.error_code == muon::v1::ERROR_CODE_BUSY_RETRYABLE);
+
+    const auto pdec = ge.Evaluate("PauseRecipe", ctx);
+    EXPECT_TRUE(!pdec.allowed);
+    EXPECT_TRUE(pdec.error_code == muon::v1::ERROR_CODE_BUSY_RETRYABLE);
+  }
+  std::cout << "  [PASS] Test 2: GuardEvaluator 20 RPCs & DAQ transitional BUSY_RETRYABLE\n";
+}
+
+// Test 3: Safety preemption under Operator preserves Operator + latches Fault + two-step Recovery.
+void TestSafetyUnderOperatorAndTwoStepRecovery() {
+  ScopedTempDir tmp("muon_ic_m3_t3");
+  auto daq = std::make_shared<MockDaqPort>();
+  auto hv = std::make_shared<MockDomainPort>("hv");
+  InstrumentCoreOptions opts{};
+  opts.work_dir = (tmp.path / "work").string();
+  opts.active_deployment_profile = "field_tbm";
+  opts.default_recipe_id = "continuous_campaign";
+  opts.require_lease_for_domains = true;
+  InstrumentCorePorts ports{};
+  ports.daq = daq;
+  ports.hv = hv;
+
+  InstrumentCore core(opts, ports);
+  std::string err;
+  EXPECT_TRUE(core.Start(err));
+
+  muon::v1::RequestAuthorityRequest areq;
+  areq.set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
+  areq.set_principal("op-safety");
+  areq.set_ttl_seconds(60U);
+  areq.set_reason("manual checkout");
+  const auto ares = core.RequestAuthority(areq, "operator", true);
+  EXPECT_TRUE(ares.ok && !ares.authority_token.empty());
+
+  // Feed physical hazard while in Operator -> preserves Authority::OPERATOR while latching
+  // Safety::INTERLOCKED and Lifecycle::FAULT!
+  StationHealthObservation haz_obs{};
+  haz_obs.hazards.push_back(
+      {"env_internal_condensation_risk", "rh=94%", /*hard=*/false, /*bypassable=*/false});
+  core.OnStationObservation(haz_obs);
+
+  auto st = core.GetStatus();
+  EXPECT_TRUE(st.authority().kind() == muon::v1::AUTHORITY_KIND_OPERATOR);
+  EXPECT_TRUE(st.safety() == muon::v1::SAFETY_STATE_INTERLOCKED);
+  EXPECT_TRUE(st.lifecycle() == muon::v1::LIFECYCLE_STATE_FAULT);
+  EXPECT_TRUE(st.fault().requires_safety_ack());
+  EXPECT_TRUE(st.fault().requires_fault_reset());
+
+  // Energizing DomainCommand (HvSetChannel) MUST be rejected while INTERLOCKED,
+  // while recovery DomainCommand (HvClearTrip) MUST be allowed with Operator token.
+  {
+    muon::v1::DomainCommandRequest energize;
+    energize.set_instance_id("hv");
+    energize.set_authority_token(ares.authority_token);
+    auto* hc = energize.mutable_hv_set_channel();
+    hc->set_channel_id("mesh_top");
+    hc->set_enable(true);
+    hc->set_setpoint_v(850.0);
+    const auto rej = core.DomainCommand(energize, "op-safety");
+    EXPECT_TRUE(!rej.ok && rej.code == muon::v1::ERROR_CODE_SAFETY_INTERLOCKED);
+
+    muon::v1::DomainCommandRequest clr;
+    clr.set_instance_id("hv");
+    clr.set_authority_token(ares.authority_token);
+    clr.mutable_hv_clear_trip()->set_channel_id("all");
+    const auto ok_clr = core.DomainCommand(clr, "op-safety");
+    EXPECT_TRUE(ok_clr.ok);
+  }
+
+  // FaultReset MUST be rejected before SafetyAck!
+  {
+    muon::v1::FaultResetRequest fr;
+    fr.set_authority_token(ares.authority_token);
+    fr.set_reason("premature");
+    const auto r = core.FaultReset(fr, "op-safety");
+    EXPECT_TRUE(!r.ok && r.code == muon::v1::ERROR_CODE_SAFETY_INTERLOCKED);
+  }
+
+  // SafetyAck MUST be rejected while hazard is still active!
+  {
+    muon::v1::SafetyAckRequest sa;
+    sa.set_reason("still wet");
+    const auto r = core.SafetyAck(sa, "op-safety");
+    EXPECT_TRUE(!r.ok && r.code == muon::v1::ERROR_CODE_HAZARD_ACTIVE);
+  }
+
+  // Clear hazard -> Step 1: SafetyAck succeeds (Safety -> NORMAL, Lifecycle still FAULT) ->
+  // Step 2: FaultReset succeeds (Lifecycle -> IDLE, Authority preserved).
+  StationHealthObservation clean_obs{};
+  core.OnStationObservation(clean_obs);
+  {
+    muon::v1::SafetyAckRequest sa;
+    sa.set_reason("hazard cleared");
+    const auto r1 = core.SafetyAck(sa, "op-safety");
+    EXPECT_TRUE(r1.ok);
+    EXPECT_TRUE(r1.status.safety() == muon::v1::SAFETY_STATE_NORMAL);
+    EXPECT_TRUE(r1.status.lifecycle() == muon::v1::LIFECYCLE_STATE_FAULT);
+
+    muon::v1::FaultResetRequest fr;
+    fr.set_authority_token(ares.authority_token);
+    fr.set_reason("reset complete");
+    const auto r2 = core.FaultReset(fr, "op-safety");
+    EXPECT_TRUE(r2.ok);
+    EXPECT_TRUE(r2.status.safety() == muon::v1::SAFETY_STATE_NORMAL);
+    EXPECT_TRUE(r2.status.lifecycle() == muon::v1::LIFECYCLE_STATE_IDLE);
+    EXPECT_TRUE(r2.status.authority().kind() == muon::v1::AUTHORITY_KIND_OPERATOR);
+  }
+
+  core.Shutdown();
+  std::cout << "  [PASS] Test 3: Safety preemption under Operator + two-step SafetyAck->FaultReset\n";
+}
+
+// Test 4: 12 SafetySupervisor hazards + SetBypass accepts bypassable scopes & rejects non-bypassable.
+void TestHazardsAndBypassGuards() {
+  using namespace muon::instrument;
+
+  // Verify SafetySupervisorService assesses all distinct physical/staleness/tilt hazard classes.
+  StationSnapshot base{};
+  auto make_fresh_view = [](auto& view) {
+    view.configured = true;
+    view.fresh = true;
+    view.required = true;
+  };
+  make_fresh_view(base.lv);
+  make_fresh_view(base.hv);
+  make_fresh_view(base.gas);
+  make_fresh_view(base.env_internal);
+  make_fresh_view(base.env_external);
+  make_fresh_view(base.vibration_internal);
+  make_fresh_view(base.pose);
+  base.env_internal.value.temperature_c = 25.0;
+  base.env_internal.value.humidity_rh = 40.0;
+  base.env_internal.value.dewpoint_c = 10.0;
+
+  // 1..5: required domain staleness hazards
+  {
+    StationSnapshot s = base;
+    s.lv.fresh = false;
+    s.hv.fresh = false;
+    s.gas.fresh = false;
+    s.env_internal.fresh = false;
+    s.vibration_internal.fresh = false;
+    const auto a = SafetySupervisorService::AssessHazards(s);
+    EXPECT_TRUE(a.hazards.size() == 5U);
+  }
+  // 6..12: physical & interlock hazards
+  {
+    StationSnapshot s = base;
+    s.hv.value.local_env_interlocked = true;
+    s.hv.value.channels.push_back(HvChannelDto{"mesh_top", "mesh", "tripped", 0, 0, 0, true});
+    s.gas.value.box_pressure_kpa = 2.5;
+    s.env_internal.value.temperature_c = 66.0;
+    s.vibration_internal.value.shock_detected = true;
+    s.pose.value.tilt_shifted = true;
+    const auto a = SafetySupervisorService::AssessHazards(s);
+    EXPECT_TRUE(a.hazards.size() >= 5U);
+    EXPECT_TRUE(!a.degraded.empty());  // pose:tilt_shifted
+
+    StationSnapshot s_nan = base;
+    s_nan.gas.value.box_pressure_kpa = std::numeric_limits<double>::quiet_NaN();
+    s_nan.env_internal.value.humidity_rh = 92.0;  // NaN gas + condensation
+    const auto a_nan = SafetySupervisorService::AssessHazards(s_nan);
+    EXPECT_TRUE(a_nan.hazards.size() >= 2U);
+  }
+
+  ScopedTempDir tmp("muon_ic_m3_t4");
+  InstrumentCoreOptions opts{};
+  opts.work_dir = (tmp.path / "work").string();
+  opts.require_lease_for_domains = false;
+  InstrumentCore core(opts);
+  std::string err;
+  EXPECT_TRUE(core.Start(err));
+
+  muon::v1::RequestAuthorityRequest areq;
+  areq.set_kind(muon::v1::AUTHORITY_KIND_MAINTENANCE);
+  areq.set_principal("eng-bypass");
+  areq.set_ttl_seconds(60U);
+  const auto ares = core.RequestAuthority(areq, "engineer", true);
+  EXPECT_TRUE(ares.ok);
+
+  // Reject non-bypassable tokens.
+  for (const char* bad : {"hv_trip", "gas_overpressure", "all", "*"}) {
+    muon::v1::SetBypassRequest breq;
+    breq.set_lease_token(ares.authority_token);
+    breq.set_issued_by("eng-bypass");
+    breq.set_enable(true);
+    breq.set_ttl_seconds(60U);
+    breq.set_reason("attempt bad bypass");
+    breq.add_scopes(bad);
+    muon::v1::ErrorCode ec = muon::v1::ERROR_CODE_UNSPECIFIED;
+    int http = 0;
+    const auto bres = core.SetBypass(breq, "eng-bypass", &ec, &http);
+    EXPECT_TRUE(!bres.ok() && !bres.bypass().active());
+    EXPECT_TRUE(ec == muon::v1::ERROR_CODE_BYPASS_INVALID);
+    EXPECT_TRUE(http == 400);
+  }
+
+  // Accept valid scoped bypassable tokens ("vibration", "pose") and then clear it.
+  {
+    muon::v1::SetBypassRequest breq;
+    breq.set_lease_token(ares.authority_token);
+    breq.set_issued_by("eng-bypass");
+    breq.set_enable(true);
+    breq.set_ttl_seconds(120U);
+    breq.set_reason("alignment check");
+    breq.add_scopes("vibration");
+    breq.add_scopes("pose");
+    muon::v1::ErrorCode ec = muon::v1::ERROR_CODE_UNSPECIFIED;
+    int http = 0;
+    const auto bres = core.SetBypass(breq, "eng-bypass", &ec, &http);
+    EXPECT_TRUE(bres.ok() && bres.bypass().active());
+    EXPECT_TRUE(http == 200);
+    EXPECT_TRUE(core.GetStatus().maintenance_bypass().active());
+
+    // While vibration bypass is armed, a bypassable acute-shock hazard transitions
+    // Safety -> BYPASSED instead of INTERLOCKED!
+    StationHealthObservation shock_obs{};
+    shock_obs.hazards.push_back(
+        {"vibration_internal_acute_shock", "peak_g=2.5", /*hard=*/false, /*bypassable=*/true});
+    core.OnStationObservation(shock_obs);
+    EXPECT_TRUE(core.GetStatus().safety() == muon::v1::SAFETY_STATE_BYPASSED);
+
+    muon::v1::SetBypassRequest clr;
+    clr.set_lease_token(ares.authority_token);
+    clr.set_issued_by("eng-bypass");
+    clr.set_enable(false);
+    clr.set_reason("done");
+    const auto cres = core.SetBypass(clr, "eng-bypass", &ec, &http);
+    EXPECT_TRUE(cres.ok() && !cres.bypass().active());
+    EXPECT_TRUE(http == 200);
+  }
+
+  core.Shutdown();
+  std::cout << "  [PASS] Test 4: Safety hazards + SetBypass scoped allow / non-bypassable reject\n";
+}
+
+// Test 5: Shutdown() ownership guard: adopt_if_running preserves external run; core-owned stops DAQ.
+void TestShutdownOwnershipGuard() {
+  ScopedTempDir tmp("muon_ic_m3_t5");
+
+  // Case A: Pre-running DAQ adopted via adopt_if_running -> Shutdown() MUST NOT call Stop().
+  {
+    auto daq = std::make_shared<MockDaqPort>();
+    daq->state = "running";
+
+    InstrumentCoreOptions opts{};
+    opts.work_dir = (tmp.path / "adopt").string();
+    opts.active_deployment_profile = "field_tbm";
+    opts.startup_baseline_override = true;
+    opts.startup_baseline_value = false;
+    opts.adopt_if_running_override = true;
+    opts.adopt_if_running_value = true;
+    opts.require_lease_for_domains = false;
+    InstrumentCorePorts ports{};
+    ports.daq = daq;
+
+    InstrumentCore core(opts, ports);
+    std::string err;
+    EXPECT_TRUE(core.Start(err));
+
+    muon::v1::StartRecipeRequest sreq;
+    sreq.set_recipe_id("cosmic_run");
+    sreq.set_reason("adopt live");
+    const auto sres = core.StartRecipe(sreq, "op");
+    EXPECT_TRUE(sres.ok);
+
+    EXPECT_TRUE(WaitUntil([&]() { return core.GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_ACQUIRING; }, 3000));
+    EXPECT_TRUE(!core.core_owns_active_daq_run());
+
+    core.Shutdown();
+    EXPECT_TRUE(daq->stop_calls == 0);
+    EXPECT_TRUE(daq->state == "running");
+  }
+
+  // Case B: Idle DAQ started by Core -> Shutdown() MUST call Stop().
+  {
+    auto daq = std::make_shared<MockDaqPort>();
+    daq->state = "configured";
+
+    InstrumentCoreOptions opts{};
+    opts.work_dir = (tmp.path / "owned").string();
+    opts.active_deployment_profile = "daq_only";
+    opts.require_lease_for_domains = false;
+    InstrumentCorePorts ports{};
+    ports.daq = daq;
+
+    InstrumentCore core(opts, ports);
+    std::string err;
+    EXPECT_TRUE(core.Start(err));
+
+    muon::v1::StartRecipeRequest sreq;
+    sreq.set_recipe_id("cosmic_run");
+    sreq.set_reason("start fresh");
+    const auto sres = core.StartRecipe(sreq, "op");
+    EXPECT_TRUE(sres.ok);
+
+    EXPECT_TRUE(WaitUntil([&]() {
+      std::lock_guard<std::mutex> lk(daq->mu);
+      return daq->start_calls >= 1 && core.core_owns_active_daq_run();
+    }, 3000));
+
+    core.Shutdown();
+    EXPECT_TRUE(daq->stop_calls >= 1);
+    EXPECT_TRUE(daq->state == "configured");
+  }
+
+  std::cout << "  [PASS] Test 5: Shutdown() ownership guard (adopt_if_running vs core-owned)\n";
+}
+
+// Test 6: 9-state DAQ transitional settling ("starting" -> "configured" / "stopping" -> "configured").
+void TestDaqTransitionalSettling() {
+  ScopedTempDir tmp("muon_ic_m3_t6");
+  auto daq = std::make_shared<MockDaqPort>();
+  daq->state = "stopping";
+  daq->target_after_transition = "configured";
+  daq->transition_reads_remaining.store(3, std::memory_order_release);
+
+  InstrumentCoreOptions opts{};
+  opts.work_dir = (tmp.path / "work").string();
+  opts.active_deployment_profile = "daq_only";
+  opts.require_lease_for_domains = false;
+  InstrumentCorePorts ports{};
+  ports.daq = daq;
+
+  InstrumentCore core(opts, ports);
+  std::string err;
+  EXPECT_TRUE(core.Start(err));
+
+  std::string settled_state;
+  EXPECT_TRUE(core.WaitDaqSettled(3000U, &settled_state));
+  EXPECT_TRUE(settled_state == "configured");
+  EXPECT_TRUE(!IsDaqTransitionalState(settled_state));
+
+  // Verify GuardEvaluator blocks DomainCommand while "starting", then accepts once settled to "configured".
+  {
+    std::lock_guard<std::mutex> lk(daq->mu);
+    daq->state = "starting";
+    daq->target_after_transition = "running";
+    daq->transition_reads_remaining.store(0, std::memory_order_release);
+  }
+  muon::v1::RequestAuthorityRequest areq;
+  areq.set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
+  areq.set_principal("op-daq");
+  areq.set_ttl_seconds(30U);
+  const auto ares = core.RequestAuthority(areq, "operator", true);
+  EXPECT_TRUE(ares.ok);
+
+  muon::v1::DomainCommandRequest dcmd;
+  dcmd.set_instance_id("daq");
+  dcmd.set_authority_token(ares.authority_token);
+  dcmd.mutable_daq_start_run();
+  const auto busy = core.DomainCommand(dcmd, "op-daq");
+  EXPECT_TRUE(!busy.ok && busy.code == muon::v1::ERROR_CODE_BUSY_RETRYABLE);
+
+  {
+    std::lock_guard<std::mutex> lk(daq->mu);
+    daq->state = "configured";
+  }
+  const auto started = core.DomainCommand(dcmd, "op-daq");
+  EXPECT_TRUE(started.ok);
+
+  core.Shutdown();
+  std::cout << "  [PASS] Test 6: 9-state DAQ transitional settling & guard behavior\n";
+}
+
+// Test 7: ValidateRecipe positive and negative diagnostics against ComponentRegistry Draft 2020-12.
+void TestValidateRecipeDiagnostics() {
+  ScopedTempDir tmp("muon_ic_m3_t7");
+  InstrumentCoreOptions opts{};
+  opts.work_dir = (tmp.path / "work").string();
+  InstrumentCore core(opts);
+
+  // Positive case: valid TOML recipe with policy + step.
+  {
+    muon::v1::ValidateRecipeRequest req;
+    req.set_target_product(muon::v1::PRODUCT_PROFILE_LAB);
+    req.set_definition_toml(R"(
+[recipe]
+id = "custom_lab_check"
+label = "Custom Lab Check"
+products = ["lab", "field"]
+
+[policies.emi_runaway]
+enabled = true
+rate_high_hz = 1500.0
+
+[[steps]]
+id = "ramp_hv"
+type = "hv_ramp_to"
+[steps.params]
+voltage_v = 880.0
+settle_timeout_s = 30
+
+[[steps]]
+id = "acquire_10s"
+type = "daq_acquire"
+[steps.params]
+continuous = false
+duration_s = 10
+)");
+    const auto resp = core.ValidateRecipe(req);
+    EXPECT_TRUE(resp.valid());
+    EXPECT_TRUE(resp.parsed().recipe_id() == "custom_lab_check");
+    EXPECT_TRUE(resp.parsed().steps_size() == 2);
+  }
+
+  // Negative 1: unknown step type
+  {
+    muon::v1::ValidateRecipeRequest req;
+    req.set_definition_toml(R"(
+[recipe]
+id = "bad_step_recipe"
+
+[[steps]]
+id = "bad_step"
+type = "quantum_warp"
+)");
+    const auto resp = core.ValidateRecipe(req);
+    EXPECT_TRUE(!resp.valid());
+    EXPECT_TRUE(resp.diagnostics_size() >= 1);
+  }
+
+  // Negative 2: JSON Schema violation (voltage_v exceeds maximum=1200, missing required "rail" on lv_set)
+  {
+    muon::v1::ValidateRecipeRequest req;
+    req.set_definition_toml(R"(
+[recipe]
+id = "bad_schema_recipe"
+
+[[steps]]
+id = "overvolt"
+type = "hv_ramp_to"
+[steps.params]
+voltage_v = 9999.0
+
+[[steps]]
+id = "missing_rail"
+type = "lv_set"
+[steps.params]
+enable = true
+)");
+    const auto resp = core.ValidateRecipe(req);
+    EXPECT_TRUE(!resp.valid());
+    EXPECT_TRUE(resp.diagnostics_size() >= 2);
+  }
+
+  // Negative 3: unknown PolicyPlugin
+  {
+    muon::v1::ValidateRecipeRequest req;
+    req.set_definition_toml(R"(
+[recipe]
+id = "bad_policy_recipe"
+
+[policies.nonexistent_policy]
+enabled = true
+
+[[steps]]
+id = "wait_1"
+type = "delay_wait"
+[steps.params]
+duration_s = 1.0
+)");
+    const auto resp = core.ValidateRecipe(req);
+    EXPECT_TRUE(!resp.valid());
+    EXPECT_TRUE(resp.diagnostics_size() >= 1);
+  }
+
+  std::cout << "  [PASS] Test 7: ValidateRecipe positive & negative ComponentRegistry diagnostics\n";
+}
+
+// Test 8: SqliteInstrumentJournal WAL persistence across reopen, max_rows retention,
+// CheckpointTruncate, ISA-18.2 Alarm lifecycle, and SignOffQc.
+void TestSqliteInstrumentJournalWalAndAlarms() {
+  ScopedTempDir tmp("muon_ic_m3_t8");
+  const fs::path db_path = tmp.path / "journal.db";
+  std::string err;
+
+  // Phase A: bounded retention max_rows = 5, append 12 entries, raise an active alarm, signoff QC.
+  {
+    SqliteInstrumentJournal j;
+    JournalOpenOptions jopts{};
+    jopts.db_path = db_path.string();
+    jopts.max_rows = 5U;
+    EXPECT_TRUE(j.Open(jopts, err));
+
+    const auto alarm1 = j.RaiseAlarm("condensation_warn", muon::v1::HEALTH_DEGRADED,
+                                     "ENV_CONDENSATION", "env/internal", "RH approached 88%", true);
+    EXPECT_TRUE(alarm1.state() == muon::v1::ALARM_STATE_ACTIVE_UNACKED);
+
+    for (int i = 0; i < 12; ++i) {
+      muon::v1::JournalEntry e;
+      e.set_kind(muon::v1::JOURNAL_ENTRY_KIND_COMMAND);
+      e.set_principal("op");
+      e.set_verb("step");
+      e.set_target("daq");
+      e.set_accepted(true);
+      e.set_summary("entry " + std::to_string(i));
+      EXPECT_TRUE(j.Append(std::move(e)) > 0U);
+    }
+
+    // Acknowledge ISA-18.2 alarm -> ACTIVE_ACKED, then clear condition -> CLEARED.
+    muon::v1::AckAlarmRequest ack;
+    ack.set_alarm_id("condensation_warn");
+    ack.set_target_state(muon::v1::ALARM_STATE_ACTIVE_ACKED);
+    ack.set_reason("fan enabled");
+    const auto ack_res = j.AckAlarm(ack, "op1", muon::v1::ROLE_KIND_OPERATOR);
+    EXPECT_TRUE(ack_res.ok());
+    EXPECT_TRUE(ack_res.alarm().state() == muon::v1::ALARM_STATE_ACTIVE_ACKED);
+
+    const auto cleared = j.ClearAlarmCondition("condensation_warn", "dry again");
+    EXPECT_TRUE(cleared.state() == muon::v1::ALARM_STATE_CLEARED);
+
+    muon::v1::SignOffQcRequest qc;
+    qc.set_profile_id("qc_bench");
+    qc.set_run_id("run-qc-01");
+    qc.set_decision("pass");
+    qc.set_comment("plateau > 98% eff");
+    const auto qc_res = j.SignOffQc(qc, "eng1", muon::v1::ROLE_KIND_ENGINEER);
+    EXPECT_TRUE(qc_res.ok() && qc_res.journal_seq() > 0U);
+
+    muon::v1::QueryJournalRequest qreq;
+    qreq.set_limit(100U);
+    const auto qres = j.Query(qreq);
+    EXPECT_TRUE(static_cast<std::size_t>(qres.entries_size()) <= 5U);
+
+    EXPECT_TRUE(j.CheckpointTruncate(err));
+    j.Close();
+  }
+
+  // Phase B: reopen same DB file on disk -> persisted records survived close/checkpoint!
+  {
+    SqliteInstrumentJournal j2;
+    JournalOpenOptions jopts2{};
+    jopts2.db_path = db_path.string();
+    jopts2.max_rows = 50U;
+    EXPECT_TRUE(j2.Open(jopts2, err));
+    EXPECT_TRUE(j2.LatestSeq() >= 14U);
+
+    muon::v1::QueryJournalRequest qreq;
+    qreq.set_limit(50U);
+    const auto qres = j2.Query(qreq);
+    EXPECT_TRUE(qres.entries_size() >= 1 && qres.entries_size() <= 5);
+    EXPECT_TRUE(j2.ActiveAlarms().empty());  // Was cleared above.
+    j2.Close();
+  }
+
+  std::cout << "  [PASS] Test 8: SqliteInstrumentJournal WAL persistence, bounded rows, ISA-18.2 & QcSignOff\n";
+}
+
+// Test 9: StationConfigService T2 deployment_profile & recipe Validate/Apply/Rollback + safety lock.
+void TestConfigServiceT2ProfilesAndSafetyLock() {
+  using namespace muon::config_service;
+  ScopedTempDir tmp("muon_ic_m3_t9");
+  const fs::path cfg_dir = tmp.path / "station_cfg";
+
+  WriteFileText(cfg_dir / "station_topology.toml",
+                "schema_version = 1\n"
+                "machine_id = \"shentie-m3-test\"\n"
+                "[site]\n"
+                "site_origin_id = \"bench\"\n"
+                "origin_lat_deg = 22.5\n"
+                "origin_lon_deg = 114.0\n"
+                "ring_pitch_m = 1.5\n"
+                "[domains.daq]\n"
+                "presence = \"required\"\n"
+                "rpc_endpoint = \"inproc://daq\"\n"
+                "[domains.hv]\n"
+                "presence = \"optional\"\n"
+                "rpc_endpoint = \"inproc://hv\"\n");
+  WriteFileText(cfg_dir / "device_map.toml",
+                "schema_version = 1\n"
+                "machine_id = \"shentie-m3-test\"\n"
+                "[buses.bus0]\n"
+                "uri = \"rtu:///dev/ttyS5?baud=19200\"\n"
+                "shared = true\n"
+                "mux_listen_uri = \"tcp://127.0.0.1:15505\"\n"
+                "[[devices]]\n"
+                "component_id = \"hv_bias\"\n"
+                "domain_instance = \"hv\"\n"
+                "bus_id = \"bus0\"\n"
+                "unit_id = 8\n"
+                "driver_model = \"gen1_hv_4ch\"\n");
+  WriteFileText(cfg_dir / "gateway.toml",
+                "schema_version = 1\n"
+                "[http]\n"
+                "bind_host = \"127.0.0.1\"\n"
+                "bind_port = 8080\n"
+                "[ui]\n"
+                "default_app = \"operator\"\n");
+
+  std::atomic<bool> locked{false};
+  std::string cb_dep, cb_rec;
+  int cb_count = 0;
+
+  StationConfigServiceOptions copts{};
+  copts.config_dir = cfg_dir.string();
+  copts.default_station_id = "shentie-m3-test";
+  copts.safety_lock_callback = [&]() {
+    muon::v1::ConfigSafetyLock lock;
+    lock.set_locked(locked.load(std::memory_order_acquire));
+    lock.set_daq_active(lock.locked());
+    if (lock.locked()) lock.set_reason("DAQ active in test");
+    return lock;
+  };
+  copts.profile_applied_callback = [&](const std::string& dep, const std::string& rec,
+                                       const std::string&) {
+    cb_dep = dep;
+    cb_rec = rec;
+    ++cb_count;
+  };
+
+  StationConfigService svc(copts);
+  muon::v1::StationConfigSnapshot snap;
+  svc.GetStationConfig({}, snap);
+  EXPECT_TRUE(snap.active_deployment_profile() == "field_tbm");
+  EXPECT_TRUE(snap.active_recipe() == "continuous_campaign");
+  const std::string rev0 = snap.revision_id();
+
+  // Validate unknown deployment_profile -> ERROR
+  {
+    muon::v1::ValidateStationConfigRequest vreq;
+    vreq.set_active_deployment_profile("no_such_profile");
+    muon::v1::ValidateStationConfigResponse vresp;
+    svc.ValidateStationConfig(vreq, vresp);
+    EXPECT_TRUE(!vresp.valid());
+  }
+
+  // When safety lock is locked, ApplyStationConfig MUST reject switching active_deployment_profile!
+  locked.store(true, std::memory_order_release);
+  {
+    muon::v1::ApplyStationConfigRequest areq;
+    areq.mutable_staged()->set_active_deployment_profile("lab");
+    areq.mutable_staged()->set_active_recipe("cosmic_run");
+    areq.set_author("op");
+    muon::v1::ApplyStationConfigResponse aresp;
+    svc.ApplyStationConfig(areq, aresp);
+    EXPECT_TRUE(!aresp.ok());
+  }
+
+  // Unlock -> Apply succeeds, callback fires outside lock, and Rollback restores rev0!
+  locked.store(false, std::memory_order_release);
+  {
+    muon::v1::ApplyStationConfigRequest areq;
+    areq.mutable_staged()->set_active_deployment_profile("lab");
+    areq.mutable_staged()->set_active_recipe("cosmic_run");
+    areq.set_author("op");
+    muon::v1::ApplyStationConfigResponse aresp;
+    svc.ApplyStationConfig(areq, aresp);
+    EXPECT_TRUE(aresp.ok());
+    EXPECT_TRUE(aresp.snapshot().active_deployment_profile() == "lab");
+    EXPECT_TRUE(aresp.snapshot().active_recipe() == "cosmic_run");
+    EXPECT_TRUE(cb_dep == "lab" && cb_rec == "cosmic_run" && cb_count == 1);
+
+    muon::v1::RollbackStationConfigRequest rbreq;
+    rbreq.set_target_revision_id(rev0);
+    rbreq.set_author("op");
+    rbreq.set_reason("restore baseline profile");
+    muon::v1::ApplyStationConfigResponse rbresp;
+    svc.RollbackStationConfig(rbreq, rbresp);
+    EXPECT_TRUE(rbresp.ok());
+    EXPECT_TRUE(rbresp.snapshot().active_deployment_profile() == "field_tbm");
+    EXPECT_TRUE(rbresp.snapshot().active_recipe() == "continuous_campaign");
+  }
+
+  std::cout << "  [PASS] Test 9: StationConfigService T2 profiles/recipes + safety lock + rollback\n";
+}
+
+// Test 10: StationHost StationRole::kCoordinator startup + GetCapabilities over inproc://!
+void TestStationHostCoordinatorRole() {
+  using namespace muon::instrument;
+  ScopedTempDir tmp("muon_ic_m3_t10");
+
+  StationHostConfig hcfg{};
+  hcfg.mode = StationMode::kSim;
+  hcfg.role = StationRole::kCoordinator;
+  hcfg.deployment_profile = "field_open_sky";
+  hcfg.active_recipe = "cosmic_run";
+  hcfg.db_dir = (tmp.path / "db").string();
+  hcfg.work_dir = (tmp.path / "work").string();
+  hcfg.journal_db_path = (tmp.path / "journal.db").string();
+  hcfg.instance_id = "coord-only-inproc";
+  hcfg.campaign_id = "camp-coord";
+  hcfg.require_lease_for_domains = false;
+  hcfg.auto_start = false;
+
+  StationHost host(hcfg);
+  std::string err;
+  EXPECT_TRUE(host.Start(err));
+  EXPECT_TRUE(host.backbone_io_threads() == 0);
+  EXPECT_TRUE(host.domain_server("hv") == nullptr);   // Coordinator role runs no embedded domain bundle!
+  EXPECT_TRUE(host.domain_server("lv") == nullptr);
+
+  muon::bb::RpcClient rpc(*host.backbone_context(), host.rpc_endpoint());
+  muon::bb::RpcCallOptions ropts{};
+  ropts.timeout = std::chrono::milliseconds(1500);
+
+  muon::v1::GetStatusRequest qreq;
+  qreq.set_request_id("coord-caps");
+  const auto caps = rpc.call<muon::v1::GetStatusRequest, muon::v1::CapabilityDescriptor>(
+      "instrument", "GetCapabilities", qreq, ropts);
+  EXPECT_TRUE(caps.status.ok);
+  EXPECT_TRUE(caps.reply.product() == muon::v1::PRODUCT_PROFILE_FIELD);
+  EXPECT_TRUE(caps.reply.registered_components_size() >= 17);  // 7 policies + 10 recipe steps (+ Core stages)
+
+  const auto st = rpc.call<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
+      "instrument", "GetStatus", qreq, ropts);
+  EXPECT_TRUE(st.status.ok);
+  EXPECT_TRUE(st.reply.profile().profile_id() == "field_open_sky");
+  EXPECT_TRUE(st.reply.allowed_actions_size() == 20);
+
+  rpc.stop();
+  host.Stop();
+  std::cout << "  [PASS] Test 10: StationHost StationRole::kCoordinator + GetCapabilities over inproc://\n";
+}
+
+}  // namespace
+
+int main() {
+  std::cout << "Running instrument.instrument_core_m3_test...\n";
+  TestControlStatechartRegionsAndTtl();
+  TestGuardEvaluatorCatalogAndTransitionalBusy();
+  TestSafetyUnderOperatorAndTwoStepRecovery();
+  TestHazardsAndBypassGuards();
+  TestShutdownOwnershipGuard();
+  TestDaqTransitionalSettling();
+  TestValidateRecipeDiagnostics();
+  TestSqliteInstrumentJournalWalAndAlarms();
+  TestConfigServiceT2ProfilesAndSafetyLock();
+  TestStationHostCoordinatorRole();
+  std::cout << "instrument.instrument_core_m3_test PASS (10/10)\n";
+  return 0;
+}

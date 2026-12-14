@@ -582,6 +582,7 @@ void TestFrDom007BackboneServerAndModbusE2e() {
     rp_cfg.domain_instance = "pose";
     rp_cfg.rpc_endpoint = "ipc://" + tmp_dir + "/pose_rp_rpc.ipc";
     rp_cfg.state_endpoint = "ipc://" + tmp_dir + "/pose_rp_state.ipc";
+    rp_cfg.require_lease_for_commands = false;
     auto rp_srv = muon::domains::MakeBackboneDomainServer(rp_cfg, rp_bind);
     assert(rp_srv->Start(err));
     assert(rp_srv->TickOnce(0.1, err));
@@ -750,6 +751,7 @@ void TestFrDom007BackboneServerAndModbusE2e() {
       hv_env_cfg.domain_instance = "hv";
       hv_env_cfg.rpc_endpoint = "ipc://" + tmp_dir + "/hv_env_rpc.ipc";
       hv_env_cfg.state_endpoint = "ipc://" + tmp_dir + "/hv_env_state.ipc";
+      hv_env_cfg.require_lease_for_commands = false;
       auto hv_env_srv = muon::domains::MakeBackboneDomainServer(hv_env_cfg, hv_env_bind);
       assert(hv_env_srv->Start(err));
       assert(hv_env_srv->TickOnce(0.1, err));

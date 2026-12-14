@@ -128,8 +128,11 @@ void InstrumentCoordinator::StepBootstrap() {
   }
 
   if (!lease_held_) {
+    const std::string existing_tok =
+        !lease_id_.empty() ? lease_id_ : (core_ ? core_->CurrentDomainLeaseToken("daq") : std::string{});
     const auto lease = daq_client_->AcquireLease(
-        options_.instance_id, static_cast<double>(config_.control_lease.lease_ttl_seconds));
+        options_.instance_id, static_cast<double>(config_.control_lease.lease_ttl_seconds),
+        existing_tok);
     if (!lease.ok) {
       last_error_ = "Failed to acquire DAQ lease: " + lease.error;
       EmitEvent("muon.instrument.bootstrap_retry", "warning", last_error_);
@@ -141,13 +144,43 @@ void InstrumentCoordinator::StepBootstrap() {
     ScheduleLeaseRenew();
   }
 
+  const bool eff_startup_baseline =
+      options_.has_startup_baseline_override ? options_.startup_baseline_override
+                                             : config_.baseline_schedule.startup_baseline;
+
+  // Live bench / cosmic adoption: when adopt_if_running is set and startup baseline is disabled,
+  // adopt an already-running DAQ cosmic run without interrupting or claiming stop-ownership.
+  if (options_.adopt_if_running && !eff_startup_baseline) {
+    const auto cur_st = daq_client_->GetStatus();
+    if (cur_st.ok && cur_st.state == "running") {
+      core_owns_active_daq_run_ = false;
+      const auto run_man = daq_client_->GetCurrentRun();
+      if (run_man.ok && !run_man.run_id.empty()) {
+        current_run_id_ = run_man.run_id;
+        std::lock_guard<std::mutex> lk(bridge_mu_);
+        bridge_run_id_ = current_run_id_;
+      }
+      (void)fsm_.Handle(CampaignEvent::kCanaryPassed);
+      if (core_) {
+        muon::v1::StartRecipeRequest sreq;
+        sreq.set_recipe_id(options_.active_recipe.empty() ? "continuous_campaign"
+                                                          : options_.active_recipe);
+        sreq.set_reason("adopted_running_daq");
+        (void)core_->StartRecipe(sreq, options_.instance_id);
+      }
+      RefreshSnapshot();
+      ScheduleTick(std::chrono::milliseconds(options_.poll_interval_ms));
+      return;
+    }
+  }
+
   if (!EnsureDaqReadyForConfigure()) {
     EmitEvent("muon.instrument.bootstrap_retry", "warning", last_error_);
     ScheduleTick(std::chrono::milliseconds(options_.poll_interval_ms));
     return;
   }
 
-  if (config_.baseline_schedule.startup_baseline || lkg_threshold_file_.empty()) {
+  if (eff_startup_baseline || lkg_threshold_file_.empty()) {
     (void)fsm_.Handle(CampaignEvent::kBootstrapReady);
     calib_capture_running_ = false;
     ScheduleTick(std::chrono::milliseconds(10));
@@ -205,6 +238,7 @@ void InstrumentCoordinator::StepCalibrating() {
       ScheduleTick(std::chrono::milliseconds(50));
       return;
     }
+    core_owns_active_daq_run_ = true;
 
     calib_capture_running_ = true;
     calib_capture_started_ = now;
@@ -221,6 +255,7 @@ void InstrumentCoordinator::StepCalibrating() {
   }
 
   (void)daq_client_->Stop(lease_id_);
+  core_owns_active_daq_run_ = false;
   calib_capture_running_ = false;
 
   const auto run = daq_client_->GetCurrentRun();

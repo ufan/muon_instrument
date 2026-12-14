@@ -1,0 +1,183 @@
+#pragma once
+
+#include <chrono>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "muon/component/types.hh"
+#include "muon/v1/common.pb.h"
+#include "muon/v1/component.pb.h"
+#include "muon/v1/instrument_control.pb.h"
+
+namespace muon::instrument_core {
+
+/// Returns current UNIX wall-clock nanoseconds (UTC).
+[[nodiscard]] inline std::int64_t NowUtcNs() noexcept {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+/// Returns monotonic steady-clock nanoseconds.
+[[nodiscard]] inline std::uint64_t NowMonoNs() noexcept {
+  return static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+/// Populates a contracts Timestamp message.
+[[nodiscard]] inline muon::v1::Timestamp MakeTimestampProto(
+    std::int64_t utc_ns = 0,
+    std::uint64_t mono_ns = 0) {
+  muon::v1::Timestamp ts;
+  ts.set_utc_ns(static_cast<std::uint64_t>(utc_ns > 0 ? utc_ns : NowUtcNs()));
+  ts.set_mono_ns(mono_ns > 0U ? mono_ns : NowMonoNs());
+  return ts;
+}
+
+/// True iff the DAQ state string represents a transitional 9-state lifecycle phase
+/// ("initializing", "configuring", "starting", or "stopping").
+[[nodiscard]] inline bool IsDaqTransitionalState(std::string_view state) noexcept {
+  return state == "initializing" || state == "configuring" || state == "starting" ||
+         state == "stopping" || state == "DAQ_STATE_INITIALIZING" ||
+         state == "DAQ_STATE_CONFIGURING" || state == "DAQ_STATE_STARTING" ||
+         state == "DAQ_STATE_STOPPING";
+}
+
+/// Converts a Muon::Component Diagnostic to protobuf muon::v1::Diagnostic.
+[[nodiscard]] inline muon::v1::Diagnostic ToProtoDiagnostic(
+    const muon::component::Diagnostic& d) {
+  muon::v1::Diagnostic out;
+  switch (d.severity) {
+    case muon::component::DiagnosticSeverity::kInfo:
+      out.set_severity(muon::v1::DIAGNOSTIC_SEVERITY_INFO);
+      break;
+    case muon::component::DiagnosticSeverity::kWarning:
+      out.set_severity(muon::v1::DIAGNOSTIC_SEVERITY_WARNING);
+      break;
+    case muon::component::DiagnosticSeverity::kError:
+      out.set_severity(muon::v1::DIAGNOSTIC_SEVERITY_ERROR);
+      break;
+    default:
+      out.set_severity(muon::v1::DIAGNOSTIC_SEVERITY_UNSPECIFIED);
+      break;
+  }
+  out.set_code(d.code);
+  out.set_component_id(d.subject_id);
+  out.set_field_path(d.field_path);
+  out.set_message(d.message);
+  return out;
+}
+
+/// Converts a Muon::Component ParamSchemaSpec to protobuf muon::v1::ParamSchema.
+[[nodiscard]] inline muon::v1::ParamSchema ToProtoParamSchema(
+    const muon::component::ParamSchemaSpec& spec) {
+  muon::v1::ParamSchema out;
+  out.set_schema_json(spec.json_schema);
+  out.set_default_json(spec.defaults_json);
+  out.set_default_toml(spec.ui_schema_json);
+  return out;
+}
+
+/// Converts ComponentKind to protobuf ComponentKind.
+[[nodiscard]] inline muon::v1::ComponentKind ToProtoComponentKind(
+    muon::component::ComponentKind kind) noexcept {
+  switch (kind) {
+    case muon::component::ComponentKind::kPipelineStage:
+      return muon::v1::COMPONENT_KIND_PIPELINE_STAGE;
+    case muon::component::ComponentKind::kRecipeStep:
+      return muon::v1::COMPONENT_KIND_RECIPE_STEP;
+    case muon::component::ComponentKind::kPolicyPlugin:
+      return muon::v1::COMPONENT_KIND_POLICY_PLUGIN;
+    case muon::component::ComponentKind::kHalDriver:
+      return muon::v1::COMPONENT_KIND_HAL_DRIVER;
+    default:
+      return muon::v1::COMPONENT_KIND_UNSPECIFIED;
+  }
+}
+
+/// Converts ComponentMeta to protobuf ComponentDescriptor.
+[[nodiscard]] inline muon::v1::ComponentDescriptor ToProtoComponentDescriptor(
+    const muon::component::ComponentMeta& meta,
+    std::string_view category = {}) {
+  muon::v1::ComponentDescriptor out;
+  out.set_type_name(meta.type_id);
+  out.set_kind(ToProtoComponentKind(meta.kind));
+  out.set_category(std::string(category));
+  out.set_description(meta.description);
+  *out.mutable_param_schema() = ToProtoParamSchema(meta.param_schema);
+  auto* pi = out.mutable_plugin_info();
+  pi->set_abi_version(meta.abi_version);
+  pi->set_core_version(meta.version);
+  pi->set_kind(ToProtoComponentKind(meta.kind));
+  pi->set_plugin_id(meta.type_id);
+  pi->set_is_dynamic_plugin(!meta.plugin_origin.empty());
+  return out;
+}
+
+struct CoreIdentity {
+  std::string instance_id{"muon-instrument-01"};
+  std::string station_id{"default-station"};
+  std::string campaign_id{"camp-001"};
+  std::string role{"full"};
+  std::string git_sha{};
+};
+
+struct ActiveHazardInfo {
+  std::string key{};
+  std::string detail{};
+  bool hard_shutdown{false};
+  bool bypassable{false};
+};
+
+struct BypassInfo {
+  bool active{false};
+  std::string reason{};
+  std::string issued_by{};
+  double remaining_seconds{0.0};
+  std::vector<std::string> scopes{};
+};
+
+struct DomainLeaseInfo {
+  bool ok{false};
+  std::string domain{};
+  std::string holder{};
+  std::string token{};
+  std::uint32_t ttl_seconds{30};
+  bool active{false};
+  bool locked_by_other{false};
+  std::string error_code{};
+  std::string message{};
+};
+
+struct ShutdownOptions {
+  bool stop_daq_even_if_unowned{false};
+  std::uint32_t quiesce_timeout_ms{3000};
+};
+
+struct ControlActionOutcome {
+  bool ok{false};
+  int status_code{200};
+  std::string error_code{};
+  muon::v1::ErrorCode code{muon::v1::ERROR_CODE_UNSPECIFIED};
+  std::string message{};
+  std::string hint{};
+  std::string authority_token{};
+  muon::v1::InstrumentStatus status{};
+  bool has_transition{false};
+  muon::v1::TransitionRecord transition{};
+};
+
+/// Dual notification emitted by InstrumentCore (live journal entry + legacy CloudEvent string tuple).
+struct CoreEventNotification {
+  std::string legacy_event_type{};
+  std::string severity{"info"};
+  std::string message{};
+  std::string data_json{"{}"};
+  bool emit_legacy_cloud_event{true};
+};
+
+}  // namespace muon::instrument_core

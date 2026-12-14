@@ -25,6 +25,7 @@
 #include "muon/instrument/safety_supervisor_service.hh"
 #include "muon/instrument/station_poller.hh"
 #include "muon/instrument/station_topology.hh"
+#include "muon/instrument_core/instrument_core.hh"
 
 namespace muon::instrument {
 
@@ -42,6 +43,14 @@ struct CoordinatorOptions {
   std::uint32_t safety_poll_interval_ms{500};
   std::uint32_t baseline_poll_step_ms{250};
   std::uint32_t canary_poll_step_ms{250};
+  std::string deployment_profile{"field_tbm"};
+  std::string active_recipe{};
+  std::string journal_db_path{};
+  bool require_lease_for_domains{true};
+  bool adopt_if_running{false};
+  bool has_startup_baseline_override{false};
+  bool startup_baseline_override{true};
+  std::function<std::vector<muon::v1::ComponentDescriptor>()> external_components_provider{};
   std::function<bool()> replay_clock_frozen_fn{};
 };
 
@@ -76,6 +85,20 @@ class InstrumentCoordinator {
   ControlActionResult RequestSafetyAck(const SafetyAckRequest& req);
   ControlActionResult RequestSafetyBypass(const SafetyBypassRequest& req);
   ControlActionResult RequestRunCalibration(const CalibrationRunParams& req);
+
+  ControlActionResult RequestPauseFromV2(muon::v1::PauseReason reason_kind,
+                                           const std::string& reason);
+  ControlActionResult RequestResumeFromV2(const std::string& reason);
+  ControlActionResult RequestFaultResetFromV2(const std::string& reason);
+  void SyncManualModeFromCore(bool manual,
+                              std::uint32_t ttl_seconds,
+                              const std::string& reason);
+
+  [[nodiscard]] muon::instrument_core::InstrumentCore& core() noexcept { return *core_; }
+  [[nodiscard]] const muon::instrument_core::InstrumentCore& core() const noexcept { return *core_; }
+  [[nodiscard]] bool core_owns_active_daq_run() const noexcept {
+    return core_owns_active_daq_run_;
+  }
 
   // Cleanly stops timers, halts active DAQ run if owned, and releases DAQ lease.
   void Shutdown();
@@ -163,6 +186,7 @@ class InstrumentCoordinator {
 
   // Strand-owned orchestration state (never touched outside strand_ except copied into snapshot_).
   bool shutting_down_{false};
+  bool core_owns_active_daq_run_{false};
   bool lease_held_{false};
   std::string lease_id_{};
   std::string current_run_id_{};
@@ -260,6 +284,9 @@ class InstrumentCoordinator {
   InstrumentStatusSnapshot snapshot_{};
   std::chrono::steady_clock::time_point snapshot_manual_revert_deadline_{};
   std::chrono::steady_clock::time_point snapshot_bypass_deadline_{};
+
+  // Declared last so borrowed clients/domains outlive core_ during destruction.
+  std::unique_ptr<muon::instrument_core::InstrumentCore> core_;
 };
 
 }  // namespace muon::instrument

@@ -1,0 +1,186 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+#include "muon/instrument_core/types.hh"
+#include "muon/v1/instrument_control.pb.h"
+
+namespace muon::instrument_core {
+
+struct DaqPortStatus {
+  bool configured{false};
+  bool ok{false};
+  bool fresh{false};
+  std::string error{};
+  std::string state{};  // idle | initializing | configured | configuring | starting | running | stopping | error
+  std::string health{"unknown"};
+  std::string link_state{};
+  std::string storage_state{};
+  std::uint64_t valid_frames{0};
+  std::uint64_t dropped_frames{0};
+  std::uint64_t crc_errors{0};
+  std::string current_run_id{};
+  std::string current_run_dir{};
+  std::string current_run_type{};
+  std::string current_target_id{};
+};
+
+struct DaqPortCommandResult {
+  bool ok{false};
+  bool lease_locked{false};
+  int status_code{200};
+  std::string error_code{};
+  std::string message{};
+  std::string previous_state{};
+  std::string state{};
+};
+
+struct DaqPortConfigureParams {
+  std::string work_mode{"cosmic"};
+  std::uint32_t fired_strips{2};
+  std::uint32_t trigger_layers{2};
+  std::string threshold_file{};
+  std::string campaign_id{};
+  std::string target_id{};
+  std::string run_type{"cosmic"};
+  std::string trigger_threshold_config_sha256{};
+  std::uint64_t threshold_epoch_id{0};
+};
+
+class IDaqPort {
+ public:
+  virtual ~IDaqPort() = default;
+
+  virtual DaqPortStatus GetStatus() = 0;
+  virtual DomainLeaseInfo AcquireLease(const std::string& holder,
+                                       std::uint32_t ttl_seconds,
+                                       const std::string& existing_token) = 0;
+  virtual DomainLeaseInfo RenewLease(const std::string& token, std::uint32_t ttl_seconds) = 0;
+  virtual DomainLeaseInfo ReleaseLease(const std::string& token) = 0;
+
+  virtual DaqPortCommandResult Connect(const std::string& lease_token) = 0;
+  virtual DaqPortCommandResult Configure(const DaqPortConfigureParams& params,
+                                         const std::string& lease_token) = 0;
+  virtual DaqPortCommandResult Start(const std::string& lease_token) = 0;
+  virtual DaqPortCommandResult Stop(const std::string& lease_token) = 0;
+  virtual DaqPortCommandResult Abort(const std::string& lease_token) = 0;
+  virtual DaqPortCommandResult Reset(const std::string& lease_token) = 0;
+};
+
+struct DomainPortCommandResult {
+  bool ok{false};
+  bool locked_by_other{false};
+  int status_code{200};
+  std::string error_code{};
+  std::string message{};
+  std::string previous_state{};
+  std::string state{};
+  std::string action_summary{};
+};
+
+/// Uniform proxy port for station domains (hv, lv, gas, env/*, vibration/*, pose, daq, regime).
+class IDomainPort {
+ public:
+  virtual ~IDomainPort() = default;
+
+  [[nodiscard]] virtual std::string domain_id() const = 0;
+
+  virtual DomainLeaseInfo ManageLease(muon::v1::LeaseAction action,
+                                      const std::string& holder,
+                                      std::uint32_t ttl_seconds,
+                                      const std::string& token,
+                                      const std::string& reason = {}) = 0;
+
+  virtual DomainPortCommandResult ExecuteDomainCommand(const muon::v1::DomainCommandRequest& req,
+                                                       const std::string& lease_token) = 0;
+
+  virtual DomainPortCommandResult SafetyPreempt(muon::v1::SafetyPreemptionVerb verb,
+                                                const std::string& issued_by,
+                                                const std::string& reason) = 0;
+
+  virtual DomainPortCommandResult SetBypass(const muon::v1::SetBypassRequest& req,
+                                            const std::string& lease_token) = 0;
+};
+
+struct StationHealthObservation {
+  std::int64_t observed_utc_ns{0};
+  std::uint64_t cycle{0};
+  bool dispatch_domain_safety{true};
+
+  std::vector<ActiveHazardInfo> hazards{};
+  std::vector<std::string> degraded_domains{};
+  std::vector<std::string> fault_domains{};
+
+  std::string context_noise_level{"quiet"};
+  std::string context_motion_state{"stationary"};
+  std::string context_regime_label{"quiet"};
+  std::string context_origin_tier{"muon_intrinsic"};
+  bool regime_authoritative{false};
+  bool context_disagreement{false};
+
+  double trigger_rate_1s_hz{0.0};
+  double trigger_rate_10s_hz{0.0};
+  bool hv_ramping{false};
+  bool hv_tripped{false};
+  bool hv_energized{false};
+  double max_hv_abs_v{0.0};
+  bool gas_flowing{false};
+  bool lv_enabled{false};
+  bool alignment_recalib_needed{false};
+  std::string alignment_recalib_reason{};
+
+  std::vector<muon::v1::DomainSnapshot> domain_snapshots{};
+  std::vector<muon::v1::DomainSummary> domain_summaries{};
+};
+
+struct CalibBaselineRequest {
+  std::string input_path{};
+  std::string out_csv{};
+  std::string out_meta{};
+  std::string regime_label{"quiet"};
+  std::string campaign_id{};
+  std::string snapshot_id{};
+  std::int64_t valid_from_utc_ns{0};
+};
+
+struct CalibBaselineResult {
+  bool ok{false};
+  std::string error{};
+  std::string out_csv{};
+  std::string out_meta{};
+  std::string sha256{};
+  std::uint64_t frames_processed{0};
+  std::uint32_t channels_fitted{0};
+};
+
+struct CalibThresholdRequest {
+  std::string pedestal_csv{};
+  std::string pedestal_meta{};
+  std::string out_csv{};
+  std::string out_meta{};
+  std::string daq_th_csv{};
+  std::string snapshot_id{};
+};
+
+struct CalibThresholdResult {
+  bool ok{false};
+  std::string error{};
+  std::string out_csv{};
+  std::string out_meta{};
+  std::string daq_th_csv{};
+  std::string sha256{};
+  std::uint32_t masked_total{0};
+  bool plane_budget_ok{true};
+};
+
+class ICalibrationPort {
+ public:
+  virtual ~ICalibrationPort() = default;
+  virtual CalibBaselineResult ExtractBaseline(const CalibBaselineRequest& req) = 0;
+  virtual CalibThresholdResult BuildThresholds(const CalibThresholdRequest& req) = 0;
+};
+
+}  // namespace muon::instrument_core

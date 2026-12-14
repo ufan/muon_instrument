@@ -23,10 +23,13 @@ void OnSignal(int /*sig*/) { g_stop_requested.store(true, std::memory_order_rele
 int main(int argc, char** argv) {
   muon::instrument::StationHostConfig cfg{};
   std::string mode_str = "sim";
+  std::string role_str = "full";
   std::string replay_clock_str = "recorded";
   std::string log_file;
   std::string log_level = "INFO";
   bool quiet = false;
+  bool no_require_lease = false;
+  bool no_startup_baseline = false;
 
   CLI::App app{"muon_stationd - Consolidated v3 Muon Station Host (Domains + Regime + Coordinator)"};
   muon::instrument::ConfigureCliConfigFile(
@@ -34,6 +37,13 @@ int main(int argc, char** argv) {
       "Read CLI options from INI/TOML config file", argc, argv);
   app.add_option("--mode", mode_str, "Plant mode: sim | gen1 | replay")
       ->envname("MUON_STATION_MODE");
+  app.add_option("--role", role_str, "Host role: full | coordinator")
+      ->envname("MUON_STATION_ROLE");
+  app.add_option("--deployment-profile", cfg.deployment_profile,
+                 "Deployment profile: field_tbm | field_open_sky | lab | qc_bench | daq_only")
+      ->envname("MUON_DEPLOYMENT_PROFILE");
+  app.add_option("--recipe", cfg.active_recipe, "Default recipe ID")
+      ->envname("MUON_ACTIVE_RECIPE");
   app.add_option("--device-map", cfg.device_map_path, "Station Modbus device_map.toml")
       ->envname("MUON_DEVICE_MAP");
   app.add_option("--topology", cfg.topology_path, "StationTopology TOML file")
@@ -71,6 +81,24 @@ int main(int argc, char** argv) {
   app.add_option("--pipe-state", cfg.pipe_state_endpoint,
                  "Optional external muon_online_pipe StateBus endpoint")
       ->envname("MUON_PIPE_STATE");
+  app.add_option("--dqm-rpc", cfg.pipe_rpc_endpoint,
+                 "Alias for --pipe-rpc (external muon_online_pipe/DQM RPC endpoint)")
+      ->envname("MUON_DQM_RPC");
+  app.add_option("--dqm-state", cfg.pipe_state_endpoint,
+                 "Alias for --pipe-state (external muon_online_pipe/DQM StateBus endpoint)")
+      ->envname("MUON_DQM_STATE");
+  app.add_option("--regime-rpc", cfg.regime_rpc_endpoint,
+                 "Optional external muon_regimed RPC endpoint (used with --role coordinator)")
+      ->envname("MUON_REGIME_RPC");
+  app.add_option("--regime-state", cfg.regime_state_endpoint,
+                 "Optional external muon_regimed StateBus endpoint (used with --role coordinator)")
+      ->envname("MUON_REGIME_STATE");
+  app.add_option("--conditions-db", cfg.conditions_db_dir,
+                 "Conditions SQLite WAL directory (default <db-dir>/conditions)")
+      ->envname("MUON_CONDITIONS_DB");
+  app.add_option("--journal-db", cfg.journal_db_path,
+                 "Instrument Journal SQLite WAL path (default <db-dir>/instrument_journal.db)")
+      ->envname("MUON_JOURNAL_DB");
   app.add_option("--history-rpc", cfg.history_rpc_endpoint,
                  "Optional Backbone RPC bind URI (or 'shared') for muon.v1.TelemetryHistoryService")
       ->envname("MUON_HISTORY_RPC");
@@ -106,6 +134,15 @@ int main(int argc, char** argv) {
   app.add_flag("--require-lease", cfg.require_lease_for_domains,
                "Require ControlLease for direct domain RPC mutations")
       ->envname("MUON_REQUIRE_LEASE");
+  app.add_flag("--no-require-lease", no_require_lease,
+               "Disable ControlLease requirement on consolidated domain servers")
+      ->envname("MUON_NO_REQUIRE_LEASE");
+  app.add_flag("--adopt-running", cfg.adopt_if_running,
+               "Adopt pre-existing running DAQ cosmic acquisition on startup without interrupting it")
+      ->envname("MUON_ADOPT_RUNNING");
+  app.add_flag("--no-startup-baseline", no_startup_baseline,
+               "Skip initial 0x0F pedestal baseline on campaign startup")
+      ->envname("MUON_NO_STARTUP_BASELINE");
   app.add_flag("--auto-start", cfg.auto_start, "Start autonomous campaign on boot")
       ->envname("MUON_AUTO_START");
   app.add_option("--log-file", log_file, "Optional rotating log file path")
@@ -122,6 +159,21 @@ int main(int argc, char** argv) {
   else {
     std::cerr << "Invalid --mode (expected sim|gen1|replay): " << mode_str << "\n";
     return 2;
+  }
+
+  if (role_str == "full") cfg.role = muon::instrument::StationRole::kFull;
+  else if (role_str == "coordinator") cfg.role = muon::instrument::StationRole::kCoordinator;
+  else {
+    std::cerr << "Invalid --role (expected full|coordinator): " << role_str << "\n";
+    return 2;
+  }
+
+  if (no_require_lease || cfg.deployment_profile == "daq_only") {
+    cfg.require_lease_for_domains = false;
+  }
+  if (no_startup_baseline) {
+    cfg.has_startup_baseline_override = true;
+    cfg.startup_baseline_override = false;
   }
 
   if (replay_clock_str == "recorded") {

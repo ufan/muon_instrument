@@ -72,6 +72,363 @@ std::string JoinStrings(const std::vector<std::string>& v, const char* sep) {
   return out;
 }
 
+muon::instrument_core::DomainLeaseInfo ToCoreLease(std::string dom, const DaqLeaseDto& d) {
+  muon::instrument_core::DomainLeaseInfo out{};
+  out.ok = d.ok;
+  out.domain = std::move(dom);
+  out.holder = d.owner;
+  out.token = d.lease_id;
+  out.active = d.active;
+  out.locked_by_other = d.locked_by_other;
+  out.ttl_seconds = d.remaining_seconds > 0.0
+                        ? static_cast<std::uint32_t>(d.remaining_seconds)
+                        : 30U;
+  out.message = d.error;
+  return out;
+}
+
+muon::instrument_core::DomainPortCommandResult ToCoreDomResult(const DomainCommandOutcomeDto& d) {
+  muon::instrument_core::DomainPortCommandResult r{};
+  r.ok = d.ok;
+  r.locked_by_other = d.lease_locked;
+  r.status_code = d.status_code;
+  r.error_code = d.error_code;
+  r.message = d.message;
+  r.previous_state = d.previous_state;
+  r.state = d.state;
+  r.action_summary = d.action_summary;
+  return r;
+}
+
+muon::instrument_core::DomainPortCommandResult ToCoreSafetyResult(const DomainSafetyActionDto& s) {
+  muon::instrument_core::DomainPortCommandResult r{};
+  r.ok = s.ok;
+  r.status_code = s.status_code != 0 ? s.status_code : (s.ok ? 200 : 409);
+  r.locked_by_other = (r.status_code == 423);
+  r.message = s.error;
+  return r;
+}
+
+class DaqPortAdapter final : public muon::instrument_core::IDaqPort {
+ public:
+  explicit DaqPortAdapter(IDaqServiceClient* client) : client_(client) {}
+
+  muon::instrument_core::DaqPortStatus GetStatus() override {
+    muon::instrument_core::DaqPortStatus out{};
+    if (!client_) return out;
+    const auto st = client_->GetStatus();
+    out.configured = true;
+    out.ok = st.ok;
+    out.fresh = st.ok;
+    out.error = st.error;
+    out.state = st.state;
+    out.health = st.health;
+    out.link_state = st.link_state;
+    out.storage_state = st.storage_state;
+    out.valid_frames = st.valid_frames;
+    out.dropped_frames = st.dropped_frames;
+    out.crc_errors = st.crc_errors;
+    return out;
+  }
+
+  muon::instrument_core::DomainLeaseInfo AcquireLease(const std::string& holder,
+                                                     std::uint32_t ttl_seconds,
+                                                     const std::string& existing_token) override {
+    if (!client_) return {};
+    return ToCoreLease("daq", client_->AcquireLease(holder, static_cast<double>(ttl_seconds),
+                                                    existing_token));
+  }
+
+  muon::instrument_core::DomainLeaseInfo RenewLease(const std::string& token,
+                                                   std::uint32_t ttl_seconds) override {
+    if (!client_) return {};
+    return ToCoreLease("daq", client_->RenewLease(token, static_cast<double>(ttl_seconds)));
+  }
+
+  muon::instrument_core::DomainLeaseInfo ReleaseLease(const std::string& token) override {
+    if (!client_) return {};
+    return ToCoreLease("daq", client_->ReleaseLease(token));
+  }
+
+  muon::instrument_core::DaqPortCommandResult Connect(const std::string& lease_token) override {
+    if (!client_) return {};
+    const auto r = client_->Connect(lease_token);
+    return {r.ok, r.lease_locked, r.status_code, r.error, r.error, r.previous_state, r.state};
+  }
+
+  muon::instrument_core::DaqPortCommandResult Configure(
+      const muon::instrument_core::DaqPortConfigureParams& params,
+      const std::string& lease_token) override {
+    if (!client_) return {};
+    DaqConfigureParams p{};
+    p.work_mode = params.work_mode;
+    p.fired_strips = params.fired_strips;
+    p.trigger_layers = params.trigger_layers;
+    p.threshold_file = params.threshold_file;
+    p.campaign_id = params.campaign_id;
+    p.run_type = params.run_type;
+    p.trigger_threshold_config_sha256 = params.trigger_threshold_config_sha256;
+    p.threshold_epoch_id = params.threshold_epoch_id;
+    const auto r = client_->Configure(p, lease_token);
+    return {r.ok, r.lease_locked, r.status_code, r.error, r.error, r.previous_state, r.state};
+  }
+
+  muon::instrument_core::DaqPortCommandResult Start(const std::string& lease_token) override {
+    if (!client_) return {};
+    const auto r = client_->Start(lease_token);
+    return {r.ok, r.lease_locked, r.status_code, r.error, r.error, r.previous_state, r.state};
+  }
+
+  muon::instrument_core::DaqPortCommandResult Stop(const std::string& lease_token) override {
+    if (!client_) return {};
+    const auto r = client_->Stop(lease_token);
+    return {r.ok, r.lease_locked, r.status_code, r.error, r.error, r.previous_state, r.state};
+  }
+
+  muon::instrument_core::DaqPortCommandResult Abort(const std::string& lease_token) override {
+    if (!client_) return {};
+    const auto r = client_->Abort(lease_token);
+    return {r.ok, r.lease_locked, r.status_code, r.error, r.error, r.previous_state, r.state};
+  }
+
+  muon::instrument_core::DaqPortCommandResult Reset(const std::string& lease_token) override {
+    if (!client_) return {};
+    const auto r = client_->Reset(lease_token);
+    return {r.ok, r.lease_locked, r.status_code, r.error, r.error, r.previous_state, r.state};
+  }
+
+ private:
+  IDaqServiceClient* client_;
+};
+
+class GenericDomainPortAdapter final : public muon::instrument_core::IDomainPort {
+ public:
+  GenericDomainPortAdapter(std::string domain,
+                           IHvDomainClient* hv,
+                           ILvDomainClient* lv,
+                           IGasDomainClient* gas,
+                           IEnvDomainClient* env,
+                           IVibrationDomainClient* vib,
+                           IPoseDomainClient* pose,
+                           IContextServiceClient* ctx)
+      : dom_(std::move(domain)),
+        hv_(hv),
+        lv_(lv),
+        gas_(gas),
+        env_(env),
+        vib_(vib),
+        pose_(pose),
+        ctx_(ctx) {}
+
+  std::string domain_id() const override { return dom_; }
+
+  muon::instrument_core::DomainLeaseInfo ManageLease(muon::v1::LeaseAction action,
+                                                    const std::string& holder,
+                                                    std::uint32_t ttl_seconds,
+                                                    const std::string& token,
+                                                    const std::string&) override {
+    const int act = static_cast<int>(action);
+    const double ttl = static_cast<double>(ttl_seconds);
+    if (hv_) return ToCoreLease(dom_, hv_->ManageLease(act, holder, ttl, token));
+    if (lv_) return ToCoreLease(dom_, lv_->ManageLease(act, holder, ttl, token));
+    if (gas_) return ToCoreLease(dom_, gas_->ManageLease(act, holder, ttl, token));
+    if (env_) return ToCoreLease(dom_, env_->ManageLease(act, holder, ttl, token));
+    if (vib_) return ToCoreLease(dom_, vib_->ManageLease(act, holder, ttl, token));
+    if (pose_) return ToCoreLease(dom_, pose_->ManageLease(act, holder, ttl, token));
+    if (ctx_) return ToCoreLease(dom_, ctx_->ManageLease(act, holder, ttl, token));
+    return {};
+  }
+
+  muon::instrument_core::DomainPortCommandResult ExecuteDomainCommand(
+      const muon::v1::DomainCommandRequest& req,
+      const std::string& lease_token) override {
+    const std::string actor = "muon_instrument_core";
+    if (hv_) {
+      if (req.has_hv_set_channel()) {
+        const auto& c = req.hv_set_channel();
+        return ToCoreDomResult(hv_->SetChannel(
+            c.channel_id(), c.has_enable(), c.enable(), c.has_setpoint_v(), c.setpoint_v(),
+            lease_token, c.issued_by().empty() ? actor : c.issued_by()));
+      }
+      if (req.has_hv_ramp_all_off()) {
+        const auto& c = req.hv_ramp_all_off();
+        return ToCoreDomResult(hv_->RampAllOff(c.reason(), lease_token,
+                                              c.issued_by().empty() ? actor : c.issued_by()));
+      }
+      if (req.has_hv_clear_trip()) {
+        const auto& c = req.hv_clear_trip();
+        return ToCoreDomResult(hv_->ClearTrip(c.channel_id(), c.reason(), lease_token,
+                                             c.issued_by().empty() ? actor : c.issued_by()));
+      }
+      if (req.has_generic()) {
+        return ToCoreDomResult(hv_->GenericCommand(req.generic().command(),
+                                                   req.generic().json_params(), lease_token, actor));
+      }
+    } else if (lv_) {
+      if (req.has_lv_set_rail()) {
+        const auto& c = req.lv_set_rail();
+        return ToCoreDomResult(lv_->SetRail(c.rail_id(), c.enable(), lease_token,
+                                           c.issued_by().empty() ? actor : c.issued_by()));
+      }
+      if (req.has_lv_all_off()) {
+        const auto& c = req.lv_all_off();
+        return ToCoreDomResult(lv_->AllOff(c.reason(), lease_token,
+                                          c.issued_by().empty() ? actor : c.issued_by()));
+      }
+      if (req.has_generic()) {
+        return ToCoreDomResult(lv_->GenericCommand(req.generic().command(),
+                                                   req.generic().json_params(), lease_token, actor));
+      }
+    } else if (gas_) {
+      if (req.has_gas_set_flow()) {
+        const auto& c = req.gas_set_flow();
+        return ToCoreDomResult(gas_->SetFlow(c.flow_set_sccm(), c.has_purge() && c.purge(),
+                                            lease_token,
+                                            c.issued_by().empty() ? actor : c.issued_by()));
+      }
+      if (req.has_gas_stop_flow()) {
+        const auto& c = req.gas_stop_flow();
+        return ToCoreDomResult(gas_->StopFlow(c.reason(), lease_token,
+                                             c.issued_by().empty() ? actor : c.issued_by()));
+      }
+      if (req.has_gas_command()) {
+        const auto& c = req.gas_command();
+        std::string mode;
+        if (c.has_mode()) {
+          switch (c.mode()) {
+            case muon::v1::GAS_MODE_CLOSED: mode = "closed"; break;
+            case muon::v1::GAS_MODE_CONTINUOUS: mode = "continuous"; break;
+            case muon::v1::GAS_MODE_PURGE: mode = "purge"; break;
+            case muon::v1::GAS_MODE_AUTO_CYCLE: mode = "auto_cycle"; break;
+            default: break;
+          }
+        }
+        return ToCoreDomResult(gas_->GasCommand(
+            mode, c.has_flow_set_sccm(), c.flow_set_sccm(), c.has_cycle_on_minutes(),
+            c.cycle_on_minutes(), c.has_cycle_off_minutes(), c.cycle_off_minutes(),
+            c.has_purge() && c.purge(), lease_token,
+            c.issued_by().empty() ? actor : c.issued_by()));
+      }
+      if (req.has_generic()) {
+        return ToCoreDomResult(gas_->GenericCommand(req.generic().command(),
+                                                    req.generic().json_params(), lease_token, actor));
+      }
+    } else if (pose_) {
+      if (req.has_pose_tare()) {
+        const auto& c = req.pose_tare();
+        const bool has_refs = c.has_ref_roll_deg() || c.has_ref_pitch_deg() || c.has_ref_yaw_deg();
+        return ToCoreDomResult(pose_->Tare(
+            has_refs, c.ref_roll_deg(), c.ref_pitch_deg(), c.ref_yaw_deg(),
+            c.has_clear_tare() && c.clear_tare(), lease_token,
+            c.issued_by().empty() ? actor : c.issued_by()));
+      }
+      if (req.has_generic()) {
+        return ToCoreDomResult(pose_->GenericCommand(req.generic().command(),
+                                                     req.generic().json_params(), lease_token, actor));
+      }
+    } else if (vib_) {
+      if (req.has_vibration_ack_shock()) {
+        const auto& c = req.vibration_ack_shock();
+        return ToCoreDomResult(vib_->AckShockWithLease(
+            c.reason(), lease_token, c.issued_by().empty() ? actor : c.issued_by()));
+      }
+      if (req.has_generic()) {
+        return ToCoreDomResult(vib_->GenericCommand(req.generic().command(),
+                                                    req.generic().json_params(), lease_token, actor));
+      }
+    } else if (env_ && req.has_generic()) {
+      return ToCoreDomResult(env_->GenericCommand(req.generic().command(),
+                                                  req.generic().json_params(), lease_token, actor));
+    }
+    return {false, false, 400, "UNSUPPORTED_DOMAIN_COMMAND",
+            "Domain command does not match domain '" + dom_ + "'", "", "", ""};
+  }
+
+  muon::instrument_core::DomainPortCommandResult SafetyPreempt(
+      muon::v1::SafetyPreemptionVerb verb,
+      const std::string&,
+      const std::string& reason) override {
+    const bool abort = (verb == muon::v1::SAFETY_PREEMPTION_ABORT);
+    if (hv_) return ToCoreSafetyResult(abort ? hv_->Abort(reason) : hv_->SafeStandby(reason));
+    if (lv_) return ToCoreSafetyResult(abort ? lv_->Abort(reason) : lv_->SafeStandby(reason));
+    if (gas_) return ToCoreSafetyResult(abort ? gas_->Abort(reason) : gas_->SafeStandby(reason));
+    return {true, false, 200, "", "", "", "", ""};
+  }
+
+  muon::instrument_core::DomainPortCommandResult SetBypass(const muon::v1::SetBypassRequest& req,
+                                                           const std::string&) override {
+    const std::uint32_t ttl = req.enable() ? req.ttl_seconds() : 0U;
+    if (hv_) return ToCoreSafetyResult(hv_->SetMaintenanceBypass(ttl, req.reason()));
+    if (lv_) return ToCoreSafetyResult(lv_->SetMaintenanceBypass(ttl, req.reason()));
+    if (gas_) return ToCoreSafetyResult(gas_->SetMaintenanceBypass(ttl, req.reason()));
+    if (pose_) return ToCoreSafetyResult(pose_->SetMaintenanceBypass(ttl, req.reason()));
+    return {true, false, 200, "", "", "", "", ""};
+  }
+
+ private:
+  std::string dom_;
+  IHvDomainClient* hv_{nullptr};
+  ILvDomainClient* lv_{nullptr};
+  IGasDomainClient* gas_{nullptr};
+  IEnvDomainClient* env_{nullptr};
+  IVibrationDomainClient* vib_{nullptr};
+  IPoseDomainClient* pose_{nullptr};
+  IContextServiceClient* ctx_{nullptr};
+};
+
+class CalibPortAdapter final : public muon::instrument_core::ICalibrationPort {
+ public:
+  explicit CalibPortAdapter(ICalibrationRunner* r) : runner_(r) {}
+
+  muon::instrument_core::CalibBaselineResult ExtractBaseline(
+      const muon::instrument_core::CalibBaselineRequest& req) override {
+    muon::instrument_core::CalibBaselineResult out{};
+    if (!runner_) return out;
+    BaselineExtractRequest r{};
+    r.input_path = req.input_path;
+    r.out_csv = req.out_csv;
+    r.out_meta = req.out_meta;
+    r.campaign_id = req.campaign_id;
+    r.snapshot_id = req.snapshot_id;
+    r.valid_from_utc_ns = req.valid_from_utc_ns;
+    const auto res = runner_->ExtractBaseline(r);
+    out.ok = res.ok;
+    out.error = res.error;
+    out.out_csv = res.out_csv;
+    out.out_meta = res.out_meta;
+    out.sha256 = res.sha256;
+    out.frames_processed = res.frames_processed;
+    out.channels_fitted = res.channels_fitted;
+    return out;
+  }
+
+  muon::instrument_core::CalibThresholdResult BuildThresholds(
+      const muon::instrument_core::CalibThresholdRequest& req) override {
+    muon::instrument_core::CalibThresholdResult out{};
+    if (!runner_) return out;
+    BuildThresholdsRequest r{};
+    r.pedestal_csv = req.pedestal_csv;
+    r.pedestal_meta = req.pedestal_meta;
+    r.out_csv = req.out_csv;
+    r.out_meta = req.out_meta;
+    r.daq_th_csv = req.daq_th_csv;
+    r.snapshot_id = req.snapshot_id;
+    const auto res = runner_->BuildThresholds(r);
+    out.ok = res.ok;
+    out.error = res.error;
+    out.out_csv = res.out_csv;
+    out.out_meta = res.out_meta;
+    out.daq_th_csv = res.daq_th_csv;
+    out.sha256 = res.sha256;
+    out.masked_total = res.masked_total;
+    out.plane_budget_ok = res.plane_budget_ok;
+    return out;
+  }
+
+ private:
+  ICalibrationRunner* runner_;
+};
+
 }  // namespace
 
 InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
@@ -144,11 +501,81 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
   if (poller_->has_any_source()) {
     poller_->Start([this](const StationSnapshot& snap) { BridgeCycle(snap); });
   }
+
+  muon::instrument_core::InstrumentCoreOptions copts{};
+  copts.identity.instance_id = options_.instance_id;
+  copts.identity.station_id = options_.topology.machine_id;
+  copts.identity.campaign_id = options_.campaign_id;
+  copts.work_dir = options_.work_dir;
+  copts.journal_db_path = options_.journal_db_path;
+  copts.active_deployment_profile =
+      options_.deployment_profile.empty() ? std::string{"field_tbm"} : options_.deployment_profile;
+  copts.default_recipe_id = options_.active_recipe;
+  copts.require_lease_for_domains = options_.require_lease_for_domains;
+  copts.startup_baseline_override = options_.has_startup_baseline_override;
+  copts.startup_baseline_value = options_.startup_baseline_override;
+  copts.adopt_if_running_override = options_.adopt_if_running;
+  copts.adopt_if_running_value = options_.adopt_if_running;
+  copts.domain_lease_ttl_seconds = config_.control_lease.lease_ttl_seconds;
+  copts.poll_interval_ms = options_.poll_interval_ms;
+
+  muon::instrument_core::InstrumentCorePorts cports{};
+  if (daq_client_) cports.daq = std::make_shared<DaqPortAdapter>(daq_client_.get());
+  if (domains_.hv) {
+    cports.hv = std::make_shared<GenericDomainPortAdapter>(
+        "hv", domains_.hv.get(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+  }
+  if (domains_.lv) {
+    cports.lv = std::make_shared<GenericDomainPortAdapter>(
+        "lv", nullptr, domains_.lv.get(), nullptr, nullptr, nullptr, nullptr, nullptr);
+  }
+  if (domains_.gas) {
+    cports.gas = std::make_shared<GenericDomainPortAdapter>(
+        "gas", nullptr, nullptr, domains_.gas.get(), nullptr, nullptr, nullptr, nullptr);
+  }
+  if (domains_.env_internal) {
+    cports.env_internal = std::make_shared<GenericDomainPortAdapter>(
+        "env/internal", nullptr, nullptr, nullptr, domains_.env_internal.get(), nullptr, nullptr,
+        nullptr);
+  }
+  if (domains_.env_external) {
+    cports.env_external = std::make_shared<GenericDomainPortAdapter>(
+        "env/external", nullptr, nullptr, nullptr, domains_.env_external.get(), nullptr, nullptr,
+        nullptr);
+  }
+  if (domains_.vibration_internal) {
+    cports.vibration_internal = std::make_shared<GenericDomainPortAdapter>(
+        "vibration/internal", nullptr, nullptr, nullptr, nullptr, domains_.vibration_internal.get(),
+        nullptr, nullptr);
+  }
+  if (domains_.vibration_external) {
+    cports.vibration_external = std::make_shared<GenericDomainPortAdapter>(
+        "vibration/external", nullptr, nullptr, nullptr, nullptr, domains_.vibration_external.get(),
+        nullptr, nullptr);
+  }
+  if (domains_.pose) {
+    cports.pose = std::make_shared<GenericDomainPortAdapter>(
+        "pose", nullptr, nullptr, nullptr, nullptr, nullptr, domains_.pose.get(), nullptr);
+  }
+  if (domains_.context) {
+    cports.regime = std::make_shared<GenericDomainPortAdapter>(
+        "regime", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, domains_.context.get());
+  }
+  if (calib_runner_) cports.calib = std::make_shared<CalibPortAdapter>(calib_runner_.get());
+  cports.external_components_provider = options_.external_components_provider;
+
+  core_ = std::make_unique<muon::instrument_core::InstrumentCore>(std::move(copts),
+                                                                    std::move(cports));
+  std::string jerr;
+  (void)core_->Start(jerr);
 }
 
 InstrumentCoordinator::~InstrumentCoordinator() {
   if (poller_) {
     poller_->Stop();
+  }
+  if (core_) {
+    core_->Shutdown();
   }
   JoinCalibWorker();
   try {
@@ -335,11 +762,9 @@ ControlActionResult InstrumentCoordinator::RequestSetMode(const ModeChangeReques
 
     if (req.mode == "manual") {
       tick_timer_.cancel();
-      lease_timer_.cancel();
       const auto rec = fsm_.Handle(CampaignEvent::kEnterManualHold);
       HandleTeardownFromTransition(rec);
-      StopDaqIfRunning();
-      ReleaseLeaseIfHeld();
+      // v2 Operator authority retains held DAQ/domain leases rather than releasing them (ADR-025).
 
       std::uint32_t revert_s = 0;
       if (req.has_auto_revert_override) {
@@ -352,10 +777,19 @@ ControlActionResult InstrumentCoordinator::RequestSetMode(const ModeChangeReques
       } else {
         CancelManualAutoRevert();
       }
+      if (core_) {
+        muon::v1::RequestAuthorityRequest areq;
+        areq.set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
+        areq.set_principal("operator");
+        areq.set_ttl_seconds(revert_s);
+        areq.set_preempt_existing(true);
+        areq.set_reason(req.reason);
+        (void)core_->RequestAuthority(areq, "operator", true);
+      }
       RefreshSnapshot();
       EmitEvent("muon.instrument.mode_changed",
                 "info",
-                "Switched to manual mode; DAQ lease released (SafetySupervisor remains active)",
+                "Switched to operator authority; DAQ/domain leases retained (SafetySupervisor remains active)",
                 Json{{"mode", "manual"},
                      {"reason", req.reason},
                      {"auto_revert_seconds", revert_s}}
@@ -391,6 +825,11 @@ ControlActionResult InstrumentCoordinator::RequestSetMode(const ModeChangeReques
         return;
       }
       last_error_.clear();
+      if (core_) {
+        muon::v1::ReleaseAuthorityRequest rel;
+        rel.set_reason(req.reason);
+        (void)core_->ReleaseAuthority(rel, "operator");
+      }
       RefreshSnapshot();
       EmitEvent("muon.instrument.mode_changed",
                 "info",
@@ -480,6 +919,15 @@ ControlActionResult InstrumentCoordinator::RequestSafetyAck(const SafetyAckReque
     const auto rec = fsm_.Handle(CampaignEvent::kSafetyAckReset);
     safety_reason_.clear();
     last_error_.clear();
+    if (core_) {
+      // 1-release v1 compat shim chains two-step SafetyAck -> FaultReset inside core.
+      muon::v1::SafetyAckRequest sa;
+      sa.set_reason(req.reason);
+      (void)core_->SafetyAck(sa, "operator");
+      muon::v1::FaultResetRequest fr;
+      fr.set_reason(req.reason);
+      (void)core_->FaultReset(fr, "operator");
+    }
     RefreshSnapshot();
     EmitEvent("muon.instrument.safety_acknowledged",
               "info",
@@ -679,6 +1127,107 @@ ControlActionResult InstrumentCoordinator::RequestRunCalibration(const Calibrati
   return fut.get();
 }
 
+ControlActionResult InstrumentCoordinator::RequestPauseFromV2(
+    muon::v1::PauseReason reason_kind,
+    const std::string& reason) {
+  std::promise<ControlActionResult> prom;
+  auto fut = prom.get_future();
+  asio::post(strand_, [this, reason_kind, reason, &prom]() {
+    ControlActionResult res{};
+    if (fsm_.lifecycle() != CampaignLifecycleState::kRunningPhysics &&
+        fsm_.lifecycle() != CampaignLifecycleState::kManualHold) {
+      res.ok = true;
+      res.status_code = 200;
+      res.snapshot = SnapshotStatus();
+      prom.set_value(std::move(res));
+      return;
+    }
+    if (reason_kind == muon::v1::PAUSE_REASON_MOTION) {
+      (void)fsm_.Handle(CampaignEvent::kEnterMovingBackoff);
+    } else if (reason_kind == muon::v1::PAUSE_REASON_EMI_RUNAWAY) {
+      (void)fsm_.Handle(CampaignEvent::kEmiRunawayDetected);
+    } else {
+      (void)fsm_.Handle(CampaignEvent::kEnterExcavatingBackoff);
+    }
+    if (core_owns_active_daq_run_) {
+      StopDaqIfRunning();
+    }
+    RefreshSnapshot();
+    res.ok = true;
+    res.status_code = 200;
+    res.detail = reason;
+    res.snapshot = SnapshotStatus();
+    prom.set_value(std::move(res));
+  });
+  return fut.get();
+}
+
+ControlActionResult InstrumentCoordinator::RequestResumeFromV2(const std::string& reason) {
+  std::promise<ControlActionResult> prom;
+  auto fut = prom.get_future();
+  asio::post(strand_, [this, reason, &prom]() {
+    ControlActionResult res{};
+    if (fsm_.lifecycle() == CampaignLifecycleState::kPausedMoving) {
+      (void)fsm_.Handle(CampaignEvent::kExitMovingBackoff);
+    } else if (fsm_.lifecycle() == CampaignLifecycleState::kPausedExcavating) {
+      (void)fsm_.Handle(CampaignEvent::kExitExcavatingBackoff);
+    }
+    RefreshSnapshot();
+    ScheduleTick(std::chrono::milliseconds(10));
+    res.ok = true;
+    res.status_code = 200;
+    res.detail = reason;
+    res.snapshot = SnapshotStatus();
+    prom.set_value(std::move(res));
+  });
+  return fut.get();
+}
+
+ControlActionResult InstrumentCoordinator::RequestFaultResetFromV2(const std::string& reason) {
+  std::promise<ControlActionResult> prom;
+  auto fut = prom.get_future();
+  asio::post(strand_, [this, reason, &prom]() {
+    ControlActionResult res{};
+    if (fsm_.lifecycle() == CampaignLifecycleState::kSafeFault) {
+      (void)fsm_.Handle(CampaignEvent::kSafetyAckReset);
+      safety_reason_.clear();
+      last_error_.clear();
+    }
+    RefreshSnapshot();
+    res.ok = true;
+    res.status_code = 200;
+    res.detail = reason;
+    res.snapshot = SnapshotStatus();
+    prom.set_value(std::move(res));
+  });
+  return fut.get();
+}
+
+void InstrumentCoordinator::SyncManualModeFromCore(bool manual,
+                                                   std::uint32_t ttl_seconds,
+                                                   const std::string&) {
+  std::promise<void> prom;
+  auto fut = prom.get_future();
+  asio::post(strand_, [this, manual, ttl_seconds, &prom]() {
+    if (manual) {
+      tick_timer_.cancel();
+      (void)fsm_.Handle(CampaignEvent::kEnterManualHold);
+      if (ttl_seconds > 0U) {
+        ArmManualAutoRevert(ttl_seconds);
+      } else {
+        CancelManualAutoRevert();
+      }
+    } else {
+      CancelManualAutoRevert();
+      (void)fsm_.Handle(CampaignEvent::kResumeAutonomous);
+      ScheduleTick(std::chrono::milliseconds(10));
+    }
+    RefreshSnapshot();
+    prom.set_value();
+  });
+  fut.get();
+}
+
 void InstrumentCoordinator::Shutdown() {
   // Join poll/aggregator threads first (outside the strand) so no new snapshots are posted.
   if (poller_) {
@@ -695,9 +1244,11 @@ void InstrumentCoordinator::Shutdown() {
     CancelMaintenanceBypass();
     tick_timer_.cancel();
     lease_timer_.cancel();
-    const auto rec = fsm_.Handle(CampaignEvent::kStopCampaign);
-    HandleTeardownFromTransition(rec);
-    StopDaqIfRunning();
+    if (core_owns_active_daq_run_) {
+      const auto rec = fsm_.Handle(CampaignEvent::kStopCampaign);
+      HandleTeardownFromTransition(rec);
+      StopDaqIfRunning();
+    }
     ReleaseLeaseIfHeld();
     conditions_bridge_.Close();
     RefreshSnapshot();
@@ -706,6 +1257,9 @@ void InstrumentCoordinator::Shutdown() {
   fut.get();
   // Join any in-flight off-strand calibration worker outside the strand (no deadlock).
   JoinCalibWorker();
+  if (core_) {
+    core_->Shutdown();
+  }
 }
 
 void InstrumentCoordinator::ScheduleTick(std::chrono::milliseconds delay) {
@@ -915,6 +1469,30 @@ void InstrumentCoordinator::OnStationSnapshot(const StationSnapshot& snap) {
   const auto a = AssessHazards(snap);
   degraded_detail_ = JoinStrings(a.degraded, ", ");
   const auto eff = SelectEffectiveHazard(a);
+  if (core_) {
+    muon::instrument_core::StationHealthObservation obs{};
+    obs.observed_utc_ns = snap.taken_utc_ns;
+    obs.cycle = snap.cycle;
+    obs.dispatch_domain_safety = false;
+    for (const auto& h : a.hazards) {
+      obs.hazards.push_back(muon::instrument_core::ActiveHazardInfo{
+          h.key, h.detail, h.hard_shutdown, h.bypassable});
+    }
+    obs.degraded_domains = a.degraded;
+    obs.context_noise_level = std::string(CampaignStateMachine::ToString(fsm_.noise_level()));
+    obs.context_motion_state = std::string(CampaignStateMachine::ToString(fsm_.motion_state()));
+    obs.context_regime_label = regime_label_;
+    obs.context_origin_tier = context_origin_tier_;
+    obs.regime_authoritative = world_domains_.regimed_online;
+    obs.context_disagreement = context_disagreement_;
+    obs.trigger_rate_1s_hz = latest_rate_1s_hz_;
+    obs.trigger_rate_10s_hz = latest_rate_10s_hz_;
+    obs.hv_ramping = world_domains_.hv_ramping;
+    obs.hv_tripped = world_domains_.hv_tripped;
+    obs.alignment_recalib_needed = alignment_recalib_needed_;
+    obs.alignment_recalib_reason = alignment_recalib_reason_;
+    core_->OnStationObservation(obs);
+  }
   if (eff.has_value()) {
     TriggerSafetyPreemption(eff->key, eff->hard_shutdown, eff->detail);
   } else if (!fsm_.is_safety_tripped()) {
@@ -971,6 +1549,18 @@ void InstrumentCoordinator::TriggerSafetyPreemption(const std::string& reason,
   if (!already_tripped) {
     if (rec.active_exits_triggered == 0U) {
       StopDaqIfRunning();
+    }
+    if (core_) {
+      muon::v1::SafetyCommandRequest scmd;
+      scmd.set_verb(hard_shutdown ? muon::v1::SAFETY_PREEMPTION_ABORT
+                                  : muon::v1::SAFETY_PREEMPTION_SAFE_STANDBY);
+      scmd.set_issued_by("safety_supervisor");
+      scmd.set_reason(detail.empty() ? reason : detail);
+      // Update core statechart + journal without duplicate domain RPCs.
+      muon::instrument_core::StationHealthObservation obs{};
+      obs.dispatch_domain_safety = false;
+      obs.hazards.push_back(muon::instrument_core::ActiveHazardInfo{reason, detail, hard_shutdown, false});
+      core_->OnStationObservation(obs);
     }
     EmitEvent("muon.instrument.safety_preempted",
               "critical",
@@ -1038,6 +1628,11 @@ void InstrumentCoordinator::ArmManualAutoRevert(std::uint32_t seconds) {
     if (fsm_.lifecycle() == CampaignLifecycleState::kManualHold && !fsm_.is_safety_tripped()) {
       const auto rec = fsm_.Handle(CampaignEvent::kResumeAutonomous);
       if (rec.accepted) {
+        if (core_) {
+          muon::v1::ReleaseAuthorityRequest rel;
+          rel.set_reason("manual_auto_revert");
+          (void)core_->ReleaseAuthority(rel, "auto_revert");
+        }
         RefreshSnapshot();
         EmitEvent("muon.instrument.manual_auto_reverted",
                   "warning",
@@ -1209,6 +1804,53 @@ void InstrumentCoordinator::RefreshSnapshot() {
   {
     std::lock_guard<std::mutex> lk(snapshot_mu_);
     RefreshSnapshotLocked();
+  }
+  if (core_) {
+    muon::v1::LifecycleState v2_lc = muon::v1::LIFECYCLE_STATE_IDLE;
+    std::vector<muon::v1::PauseReason> preasons;
+    switch (fsm_.lifecycle()) {
+      case CampaignLifecycleState::kIdle:
+        v2_lc = muon::v1::LIFECYCLE_STATE_IDLE;
+        break;
+      case CampaignLifecycleState::kBootstrap:
+        v2_lc = muon::v1::LIFECYCLE_STATE_PREPARING;
+        break;
+      case CampaignLifecycleState::kCalibrating:
+        v2_lc = muon::v1::LIFECYCLE_STATE_CALIBRATING;
+        break;
+      case CampaignLifecycleState::kCanaryVerify:
+        v2_lc = muon::v1::LIFECYCLE_STATE_VERIFYING;
+        break;
+      case CampaignLifecycleState::kRollbackPending:
+        v2_lc = muon::v1::LIFECYCLE_STATE_ROLLING_BACK;
+        break;
+      case CampaignLifecycleState::kRunningPhysics:
+        v2_lc = muon::v1::LIFECYCLE_STATE_ACQUIRING;
+        break;
+      case CampaignLifecycleState::kPausedExcavating:
+        v2_lc = muon::v1::LIFECYCLE_STATE_PAUSED;
+        preasons.push_back(muon::v1::PAUSE_REASON_MICROPHONICS);
+        break;
+      case CampaignLifecycleState::kPausedMoving:
+        v2_lc = muon::v1::LIFECYCLE_STATE_PAUSED;
+        preasons.push_back(muon::v1::PAUSE_REASON_MOTION);
+        break;
+      case CampaignLifecycleState::kEmiBackoff:
+        v2_lc = muon::v1::LIFECYCLE_STATE_PAUSED;
+        preasons.push_back(muon::v1::PAUSE_REASON_EMI_RUNAWAY);
+        break;
+      case CampaignLifecycleState::kManualHold:
+        // Under v2, Authority::OPERATOR is independent of Lifecycle; do not force Paused.
+        return;
+      case CampaignLifecycleState::kSafeFault:
+        v2_lc = muon::v1::LIFECYCLE_STATE_FAULT;
+        break;
+    }
+    core_->SyncObservedLifecycle(
+        v2_lc,
+        options_.active_recipe.empty() ? std::string{"continuous_campaign"} : options_.active_recipe,
+        std::string(CampaignStateMachine::ToString(fsm_.lifecycle())),
+        "coordinator_phase", current_run_id_, preasons, last_error_);
   }
   if (server_ != nullptr) {
     server_->PublishCurrentState();

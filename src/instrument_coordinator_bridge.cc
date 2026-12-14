@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <string>
+#include <thread>
 
 #include <asio/post.hpp>
 
@@ -191,14 +192,16 @@ void InstrumentCoordinator::PersistThresholdEpochState() {
 }
 
 void InstrumentCoordinator::HandleTeardownFromTransition(const StateTransitionRecord& rec) {
-  if (rec.active_exits_triggered > 0U) {
+  const auto lc = fsm_.lifecycle();
+  const bool manual_hold = (lc == CampaignLifecycleState::kManualHold);
+  if (rec.active_exits_triggered > 0U && !manual_hold) {
     ++calib_job_gen_;
     calib_job_inflight_ = false;
     calib_capture_running_ = false;
     canary_running_ = false;
     StopDaqIfRunning();
   }
-  if (rec.autonomous_exits_triggered > 0U) {
+  if (rec.autonomous_exits_triggered > 0U && !manual_hold) {
     lease_timer_.cancel();
     ReleaseLeaseIfHeld();
   }
@@ -206,15 +209,28 @@ void InstrumentCoordinator::HandleTeardownFromTransition(const StateTransitionRe
 
 void InstrumentCoordinator::StopDaqIfRunning() {
   if (!daq_client_) {
+    core_owns_active_daq_run_ = false;
     return;
   }
-  const auto st = daq_client_->GetStatus();
+  auto st = daq_client_->GetStatus();
   if (!st.ok) {
     return;
   }
+  const auto wait_settle = [&](std::uint32_t ms) {
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (st.ok && muon::instrument_core::IsDaqTransitionalState(st.state) &&
+           std::chrono::steady_clock::now() < dl && !shutting_down_) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+      st = daq_client_->GetStatus();
+    }
+  };
+  wait_settle(3000U);
   if (st.state == "running" || st.state == "starting") {
     (void)daq_client_->Stop(lease_id_);
+    st = daq_client_->GetStatus();
+    wait_settle(3000U);
   }
+  core_owns_active_daq_run_ = false;
 }
 
 void InstrumentCoordinator::ReleaseLeaseIfHeld() {
@@ -237,10 +253,27 @@ bool InstrumentCoordinator::EnsureDaqReadyForConfigure() {
     last_error_ = "DAQ unreachable: " + st.error;
     return false;
   }
+  const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+  while (st.ok && muon::instrument_core::IsDaqTransitionalState(st.state) &&
+         std::chrono::steady_clock::now() < dl && !shutting_down_) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    st = daq_client_->GetStatus();
+  }
+  if (muon::instrument_core::IsDaqTransitionalState(st.state)) {
+    last_error_ = "DAQ transitional state '" + st.state + "' did not settle in time";
+    return false;
+  }
   if (st.state == "running" || st.state == "starting") {
     (void)daq_client_->Stop(lease_id_);
     st = daq_client_->GetStatus();
+    const auto stop_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+    while (st.ok && muon::instrument_core::IsDaqTransitionalState(st.state) &&
+           std::chrono::steady_clock::now() < stop_dl && !shutting_down_) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+      st = daq_client_->GetStatus();
+    }
   }
+  core_owns_active_daq_run_ = false;
   if (st.state == "fault") {
     (void)daq_client_->Reset(lease_id_);
     st = daq_client_->GetStatus();
@@ -283,6 +316,11 @@ bool InstrumentCoordinator::StartPhysicsWithThreshold(const std::string& thresho
   if (!start_res.ok) {
     error_out = "DAQ start(" + run_type + ") failed: " + start_res.error;
     return false;
+  }
+  core_owns_active_daq_run_ = true;
+  if (core_) {
+    std::lock_guard<std::mutex> lk(bridge_mu_);
+    // Core tracks run acquisition lifecycle in lockstep.
   }
   const auto run_man = daq_client_->GetCurrentRun();
   if (run_man.ok && !run_man.run_id.empty()) {

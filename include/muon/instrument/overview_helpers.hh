@@ -386,26 +386,70 @@ inline muon::v1::ListActionsResponse BuildActionCatalogFromDescriptor(
     allowed->set_safety_exempt(spec.safety_exempt());
     allowed->set_required_role(spec.required_role());
 
+    const muon::v1::AuthorityKind cur_auth =
+        (status != nullptr && status->has_authority() &&
+         status->authority().kind() != muon::v1::AUTHORITY_KIND_UNSPECIFIED)
+            ? status->authority().kind()
+            : muon::v1::AUTHORITY_KIND_AUTONOMOUS;
+    const muon::v1::LifecycleState cur_lc =
+        (status != nullptr) ? status->lifecycle() : muon::v1::LIFECYCLE_STATE_IDLE;
     const std::string_view mname = md->name();
-    const bool m3_pending =
-        (mname == "PauseRecipe" || mname == "ResumeRecipe" || mname == "ValidateRecipe" ||
-         mname == "FaultReset" || mname == "DomainCommand" || mname == "AckAlarm" ||
-         mname == "SignOffQc");
-    if (m3_pending) {
+
+    bool auth_ok = (spec.allowed_authorities_size() == 0);
+    for (int j = 0; j < spec.allowed_authorities_size(); ++j) {
+      if (spec.allowed_authorities(j) == cur_auth) {
+        auth_ok = true;
+        break;
+      }
+    }
+
+    if (spec.safety_exempt()) {
+      allowed->set_enabled(true);
+      allowed->set_reason_code(muon::v1::ERROR_CODE_UNSPECIFIED);
+      allowed->set_reason(spec.summary());
+    } else if (!auth_ok) {
       allowed->set_enabled(false);
-      allowed->set_reason_code(muon::v1::ERROR_CODE_NOT_IMPLEMENTED);
-      allowed->set_reason("Lands in M3 InstrumentCore");
-    } else if (!spec.safety_exempt() && mname == "StartRecipe" && m2_safety_trip) {
+      allowed->set_reason_code(muon::v1::ERROR_CODE_AUTHORITY_REQUIRED);
+      allowed->set_reason("Requires matching control authority");
+    } else if (mname == "StartRecipe" && m2_safety_trip) {
       allowed->set_enabled(false);
       allowed->set_reason_code(muon::v1::ERROR_CODE_SAFETY_INTERLOCKED);
       allowed->set_reason("Safety supervisor interlocked");
-    } else if (!spec.safety_exempt() && mname == "StartRecipe" && m2_fault) {
+    } else if (mname == "StartRecipe" && (m2_fault || cur_lc != muon::v1::LIFECYCLE_STATE_IDLE)) {
       allowed->set_enabled(false);
-      allowed->set_reason_code(muon::v1::ERROR_CODE_FAULT_LATCHED);
-      allowed->set_reason("Lifecycle fault latched");
+      allowed->set_reason_code(m2_fault ? muon::v1::ERROR_CODE_FAULT_LATCHED
+                                        : muon::v1::ERROR_CODE_RECIPE_ACTIVE);
+      allowed->set_reason(m2_fault ? "Lifecycle fault latched" : "Recipe already active");
+    } else if (mname == "StopRecipe" && cur_lc == muon::v1::LIFECYCLE_STATE_IDLE) {
+      allowed->set_enabled(false);
+      allowed->set_reason_code(muon::v1::ERROR_CODE_WRONG_LIFECYCLE_STATE);
+      allowed->set_reason("No active recipe to stop");
+    } else if (mname == "PauseRecipe" &&
+               cur_lc != muon::v1::LIFECYCLE_STATE_ACQUIRING &&
+               cur_lc != muon::v1::LIFECYCLE_STATE_CALIBRATING &&
+               cur_lc != muon::v1::LIFECYCLE_STATE_VERIFYING &&
+               cur_lc != muon::v1::LIFECYCLE_STATE_PREPARING) {
+      allowed->set_enabled(false);
+      allowed->set_reason_code(muon::v1::ERROR_CODE_WRONG_LIFECYCLE_STATE);
+      allowed->set_reason("Lifecycle is not acquiring/active");
+    } else if (mname == "ResumeRecipe" && cur_lc != muon::v1::LIFECYCLE_STATE_PAUSED) {
+      allowed->set_enabled(false);
+      allowed->set_reason_code(muon::v1::ERROR_CODE_WRONG_LIFECYCLE_STATE);
+      allowed->set_reason("Lifecycle is not paused");
+    } else if (mname == "SafetyAck" && !m2_safety_trip) {
+      allowed->set_enabled(false);
+      allowed->set_reason_code(muon::v1::ERROR_CODE_WRONG_LIFECYCLE_STATE);
+      allowed->set_reason("SafetySupervisor is not interlocked");
+    } else if (mname == "FaultReset" && (!m2_fault || m2_safety_trip)) {
+      allowed->set_enabled(false);
+      allowed->set_reason_code(m2_safety_trip ? muon::v1::ERROR_CODE_SAFETY_INTERLOCKED
+                                              : muon::v1::ERROR_CODE_WRONG_LIFECYCLE_STATE);
+      allowed->set_reason(m2_safety_trip ? "Acknowledge safety before FaultReset"
+                                         : "Lifecycle is not in Fault");
     } else {
       allowed->set_enabled(true);
       allowed->set_reason_code(muon::v1::ERROR_CODE_UNSPECIFIED);
+      allowed->set_reason(spec.summary());
     }
   }
   return rep;

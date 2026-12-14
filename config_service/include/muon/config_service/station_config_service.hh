@@ -33,6 +33,13 @@ struct StationConfigServiceOptions {
   /// `PublishApprovedProfile`). When unset and built with `MuonCore`, uses `PipelineCompiler`.
   std::function<bool(std::string_view content_toml, std::string& error_out)>
       pipeline_validator_callback{};
+
+  /// Invoked after atomic Apply/Rollback changes T2 deployment_profile or active_recipe
+  /// (when safety lock is idle).
+  std::function<void(const std::string& deployment_profile,
+                     const std::string& active_recipe,
+                     const std::string& author)>
+      profile_applied_callback{};
 };
 
 /// Thread-safe, atomic, revisioned implementation of `muon.v1.ConfigService` (`ADR-022` §4).
@@ -47,6 +54,8 @@ class StationConfigService {
   [[nodiscard]] const std::string& config_dir() const noexcept;
 
   void SetSafetyLockCallback(std::function<muon::v1::ConfigSafetyLock()> cb);
+  void SetProfileAppliedCallback(
+      std::function<void(const std::string&, const std::string&, const std::string&)> cb);
 
   void GetStationConfig(const muon::v1::GetStationConfigRequest& req,
                         muon::v1::StationConfigSnapshot& resp) const;

@@ -5,9 +5,9 @@ Iteration: `platform/iterations/2026-12-instrument-control-iteration-1/` (`M1` b
 ## 1. Pre-M3 Golden Trace & M3 `Muon::InstrumentCore` Extraction
 
 - [x] 1.1 Capture and verify pre-M3 deterministic coordinator HIL trace (`instrument/tests/fixtures/coordinator_v1_golden_trace.json`, `RunCoordinatorV1GoldenTraceParityTest`, `FR-001`, `FR-002`, `FR-004`).
-- [ ] 1.2 Extract `Muon::InstrumentCore` (`instrument/instrument_core/`, zero HTTP/`libusb`) with 4-region `HFSM2` (`Authority | Lifecycle | Safety | Context`), latched `Fault(cause)`, Action Catalog guard layer, and ownership-guarded `Shutdown()` (`FR-001`, `FR-004`, `ADR-023`).
-- [ ] 1.3 Port policy plug-ins (`microphonics_backoff`, `motion_pause`, `emi_runaway`, `baseline_cadence`, `drift_recal`, `hot_strip_overlay`, `alignment_staging`) and implement `P1` `HFSM2 + IStep` recipe engine + `continuous_campaign` recipe passing `RunCoordinatorV1GoldenTraceParityTest` (`FR-002`, `FR-003`).
-- [ ] 1.4 Implement async non-blocking executor, SQLite WAL Instrument Journal (`QueryJournal`, `AckAlarm` ISA-18.2), T2 `deployment_profile`/`recipe` support in `ConfigService`, `muon_stationd --role=coordinator` consolidation (retiring `muon_instrumentd`), and full 9-state DAQ `Starting`/`Stopping` coordination (`FR-001`, `FR-005`, `FR-008`).
+- [x] 1.2 Extract `Muon::InstrumentCore` (`instrument/instrument_core/`, zero HTTP/`libusb`) with 4-region `HFSM2` (`Authority | Lifecycle | Safety | Context`), latched `Fault(cause)`, Action Catalog guard layer, and ownership-guarded `Shutdown()` (`FR-001`, `FR-004`, `ADR-023`).
+- [x] 1.3 Port policy plug-ins (`microphonics_backoff`, `motion_pause`, `emi_runaway`, `baseline_cadence`, `drift_recal`, `hot_strip_overlay`, `alignment_staging`) and implement `P1` `HFSM2 + IStep` recipe engine + `continuous_campaign` recipe passing `RunCoordinatorV1GoldenTraceParityTest` (`FR-002`, `FR-003`).
+- [x] 1.4 Implement async non-blocking executor, SQLite WAL Instrument Journal (`QueryJournal`, `AckAlarm` ISA-18.2), T2 `deployment_profile`/`recipe` support in `ConfigService`, `muon_stationd --role=coordinator` consolidation (retiring `muon_instrumentd`), and full 9-state DAQ `Starting`/`Stopping` coordination (`FR-001`, `FR-005`, `FR-008`).
 
 ## 2. M4 Authority, Principal Propagation & 5-Tier `muonctl`
 

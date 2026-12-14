@@ -122,7 +122,7 @@ void TestValidateApplySafetyLockRollbackAndPublish() {
     EXPECT_TRUE(!snap.safety_lock().locked());
     EXPECT_TRUE(snap.site_params().at("site_origin_id") == "tunnel-a");
 
-    EXPECT_TRUE(snap.approved_profiles_size() == 11);
+    EXPECT_TRUE(snap.approved_profiles_size() == 21);
     std::set<std::pair<std::string, std::string>> seen_builtins;
     for (const auto& ap : snap.approved_profiles()) {
       seen_builtins.emplace(ap.kind(), ap.profile_id());
@@ -140,6 +140,10 @@ void TestValidateApplySafetyLockRollbackAndPublish() {
     EXPECT_TRUE(seen_builtins.count({"qc", "canary_fast"}) == 1U);
     EXPECT_TRUE(seen_builtins.count({"qc", "underground_science_6p"}) == 1U);
     EXPECT_TRUE(seen_builtins.count({"conditions", "default_6plane_conditions"}) == 1U);
+    EXPECT_TRUE(seen_builtins.count({"deployment_profile", "field_tbm"}) == 1U);
+    EXPECT_TRUE(seen_builtins.count({"deployment_profile", "daq_only"}) == 1U);
+    EXPECT_TRUE(seen_builtins.count({"recipe", "continuous_campaign"}) == 1U);
+    EXPECT_TRUE(seen_builtins.count({"recipe", "cosmic_run"}) == 1U);
 
     // Selecting any seeded built-in profile must pass ValidateStationConfig on a fresh station!
     for (const char* pid : {"T1_standard_muon", "T2_noisy_pedestal_cm",
@@ -229,7 +233,7 @@ void TestValidateApplySafetyLockRollbackAndPublish() {
     muon::v1::GetStationConfigRequest sreq;
     muon::v1::StationConfigSnapshot snap_after_pub;
     svc.GetStationConfig(sreq, snap_after_pub);
-    EXPECT_TRUE(snap_after_pub.approved_profiles_size() == 12);
+    EXPECT_TRUE(snap_after_pub.approved_profiles_size() == 22);
     int open_sky_count = 0;
     for (const auto& ap : snap_after_pub.approved_profiles()) {
       if (ap.kind() == "qc" && ap.profile_id() == "open_sky_bench") {

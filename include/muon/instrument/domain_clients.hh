@@ -158,6 +158,12 @@ class IContextServiceClient {
   virtual ~IContextServiceClient() = default;
   virtual ContextStateDto GetContextState() = 0;
   virtual ContextBackfillBatchDto PollBackfill(std::uint64_t since_cursor) = 0;
+  virtual DaqLeaseDto ManageLease(int /*action*/,
+                                  const std::string& /*owner*/,
+                                  double /*ttl_seconds*/,
+                                  const std::string& /*token*/) {
+    return {};
+  }
 };
 
 // ---------------- Optional Station Domain Clients (ADR-018 §3.1) ----------------
@@ -166,6 +172,17 @@ struct DomainSafetyActionDto {
   bool ok{false};
   int status_code{0};
   std::string error{};
+};
+
+struct DomainCommandOutcomeDto {
+  bool ok{false};
+  bool lease_locked{false};
+  int status_code{200};
+  std::string error_code{};
+  std::string message{};
+  std::string previous_state{};
+  std::string state{};
+  std::string action_summary{};
 };
 
 struct LvRailDto {
@@ -192,6 +209,29 @@ class ILvDomainClient {
   virtual DomainSafetyActionDto Abort(const std::string& reason) = 0;
   virtual DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
                                                      const std::string& reason) = 0;
+  virtual DaqLeaseDto ManageLease(int /*action*/,
+                                  const std::string& /*owner*/,
+                                  double /*ttl_seconds*/,
+                                  const std::string& /*token*/) {
+    return {};
+  }
+  virtual DomainCommandOutcomeDto SetRail(const std::string& /*rail_id*/,
+                                          bool /*enable*/,
+                                          const std::string& /*lease_token*/,
+                                          const std::string& /*issued_by*/) {
+    return {false, false, 501, "NOT_IMPLEMENTED", "SetRail not implemented", "", "", ""};
+  }
+  virtual DomainCommandOutcomeDto AllOff(const std::string& /*reason*/,
+                                         const std::string& /*lease_token*/,
+                                         const std::string& /*issued_by*/) {
+    return {false, false, 501, "NOT_IMPLEMENTED", "AllOff not implemented", "", "", ""};
+  }
+  virtual DomainCommandOutcomeDto GenericCommand(const std::string& /*command*/,
+                                                 const std::string& /*json_params*/,
+                                                 const std::string& /*lease_token*/,
+                                                 const std::string& /*issued_by*/) {
+    return {false, false, 501, "NOT_IMPLEMENTED", "GenericCommand not implemented", "", "", ""};
+  }
 };
 
 struct HvChannelDto {
@@ -222,6 +262,38 @@ class IHvDomainClient {
   virtual DomainSafetyActionDto Abort(const std::string& reason) = 0;
   virtual DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
                                                      const std::string& reason) = 0;
+  virtual DaqLeaseDto ManageLease(int /*action*/,
+                                  const std::string& /*owner*/,
+                                  double /*ttl_seconds*/,
+                                  const std::string& /*token*/) {
+    return {};
+  }
+  virtual DomainCommandOutcomeDto SetChannel(const std::string& /*channel_id*/,
+                                             bool /*has_enable*/,
+                                             bool /*enable*/,
+                                             bool /*has_setpoint_v*/,
+                                             double /*setpoint_v*/,
+                                             const std::string& /*lease_token*/,
+                                             const std::string& /*issued_by*/) {
+    return {false, false, 501, "NOT_IMPLEMENTED", "SetChannel not implemented", "", "", ""};
+  }
+  virtual DomainCommandOutcomeDto RampAllOff(const std::string& /*reason*/,
+                                             const std::string& /*lease_token*/,
+                                             const std::string& /*issued_by*/) {
+    return {false, false, 501, "NOT_IMPLEMENTED", "RampAllOff not implemented", "", "", ""};
+  }
+  virtual DomainCommandOutcomeDto ClearTrip(const std::string& /*channel_id*/,
+                                            const std::string& /*reason*/,
+                                            const std::string& /*lease_token*/,
+                                            const std::string& /*issued_by*/) {
+    return {false, false, 501, "NOT_IMPLEMENTED", "ClearTrip not implemented", "", "", ""};
+  }
+  virtual DomainCommandOutcomeDto GenericCommand(const std::string& /*command*/,
+                                                 const std::string& /*json_params*/,
+                                                 const std::string& /*lease_token*/,
+                                                 const std::string& /*issued_by*/) {
+    return {false, false, 501, "NOT_IMPLEMENTED", "GenericCommand not implemented", "", "", ""};
+  }
 };
 
 struct GasStatusDto {
@@ -247,6 +319,41 @@ class IGasDomainClient {
   virtual DomainSafetyActionDto Abort(const std::string& reason) = 0;
   virtual DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
                                                      const std::string& reason) = 0;
+  virtual DaqLeaseDto ManageLease(int /*action*/,
+                                  const std::string& /*owner*/,
+                                  double /*ttl_seconds*/,
+                                  const std::string& /*token*/) {
+    return {};
+  }
+  virtual DomainCommandOutcomeDto SetFlow(double /*flow_sccm*/,
+                                          bool /*purge*/,
+                                          const std::string& /*lease_token*/,
+                                          const std::string& /*issued_by*/) {
+    return {false, false, 501, "NOT_IMPLEMENTED", "SetFlow not implemented", "", "", ""};
+  }
+  virtual DomainCommandOutcomeDto StopFlow(const std::string& /*reason*/,
+                                           const std::string& /*lease_token*/,
+                                           const std::string& /*issued_by*/) {
+    return {false, false, 501, "NOT_IMPLEMENTED", "StopFlow not implemented", "", "", ""};
+  }
+  virtual DomainCommandOutcomeDto GasCommand(const std::string& /*mode*/,
+                                             bool /*has_flow*/,
+                                             double /*flow_sccm*/,
+                                             bool /*has_cycle_on*/,
+                                             double /*cycle_on_minutes*/,
+                                             bool /*has_cycle_off*/,
+                                             double /*cycle_off_minutes*/,
+                                             bool /*purge*/,
+                                             const std::string& /*lease_token*/,
+                                             const std::string& /*issued_by*/) {
+    return {false, false, 501, "NOT_IMPLEMENTED", "GasCommand not implemented", "", "", ""};
+  }
+  virtual DomainCommandOutcomeDto GenericCommand(const std::string& /*command*/,
+                                                 const std::string& /*json_params*/,
+                                                 const std::string& /*lease_token*/,
+                                                 const std::string& /*issued_by*/) {
+    return {false, false, 501, "NOT_IMPLEMENTED", "GenericCommand not implemented", "", "", ""};
+  }
 };
 
 struct EnvStatusDto {
@@ -266,6 +373,18 @@ class IEnvDomainClient {
  public:
   virtual ~IEnvDomainClient() = default;
   virtual EnvStatusDto GetStatus() = 0;
+  virtual DaqLeaseDto ManageLease(int /*action*/,
+                                  const std::string& /*owner*/,
+                                  double /*ttl_seconds*/,
+                                  const std::string& /*token*/) {
+    return {};
+  }
+  virtual DomainCommandOutcomeDto GenericCommand(const std::string& /*command*/,
+                                                 const std::string& /*json_params*/,
+                                                 const std::string& /*lease_token*/,
+                                                 const std::string& /*issued_by*/) {
+    return {false, false, 501, "NOT_IMPLEMENTED", "GenericCommand not implemented", "", "", ""};
+  }
 };
 
 struct VibrationStatusDto {
@@ -285,6 +404,25 @@ class IVibrationDomainClient {
   virtual ~IVibrationDomainClient() = default;
   virtual VibrationStatusDto GetStatus() = 0;
   virtual DomainSafetyActionDto AckShock(const std::string& reason) = 0;
+  virtual DaqLeaseDto ManageLease(int /*action*/,
+                                  const std::string& /*owner*/,
+                                  double /*ttl_seconds*/,
+                                  const std::string& /*token*/) {
+    return {};
+  }
+  virtual DomainCommandOutcomeDto AckShockWithLease(const std::string& reason,
+                                                    const std::string& /*lease_token*/,
+                                                    const std::string& /*issued_by*/) {
+    const auto r = AckShock(reason);
+    return {r.ok, r.status_code == 423, r.status_code, r.ok ? "" : "ACK_SHOCK_FAILED", r.error, "",
+            "", ""};
+  }
+  virtual DomainCommandOutcomeDto GenericCommand(const std::string& /*command*/,
+                                                 const std::string& /*json_params*/,
+                                                 const std::string& /*lease_token*/,
+                                                 const std::string& /*issued_by*/) {
+    return {false, false, 501, "NOT_IMPLEMENTED", "GenericCommand not implemented", "", "", ""};
+  }
 };
 
 struct PoseStatusDto {
@@ -305,6 +443,27 @@ class IPoseDomainClient {
   virtual PoseStatusDto GetStatus() = 0;
   virtual DomainSafetyActionDto SetMaintenanceBypass(std::uint32_t ttl_seconds,
                                                      const std::string& reason) = 0;
+  virtual DaqLeaseDto ManageLease(int /*action*/,
+                                  const std::string& /*owner*/,
+                                  double /*ttl_seconds*/,
+                                  const std::string& /*token*/) {
+    return {};
+  }
+  virtual DomainCommandOutcomeDto Tare(bool /*has_refs*/,
+                                       double /*ref_roll_deg*/,
+                                       double /*ref_pitch_deg*/,
+                                       double /*ref_yaw_deg*/,
+                                       bool /*clear_tare*/,
+                                       const std::string& /*lease_token*/,
+                                       const std::string& /*issued_by*/) {
+    return {false, false, 501, "NOT_IMPLEMENTED", "Tare not implemented", "", "", ""};
+  }
+  virtual DomainCommandOutcomeDto GenericCommand(const std::string& /*command*/,
+                                                 const std::string& /*json_params*/,
+                                                 const std::string& /*lease_token*/,
+                                                 const std::string& /*issued_by*/) {
+    return {false, false, 501, "NOT_IMPLEMENTED", "GenericCommand not implemented", "", "", ""};
+  }
 };
 
 struct StationDomainClients {

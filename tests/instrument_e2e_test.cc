@@ -394,7 +394,7 @@ void RunDeterministicScenarios() {
     env->dqm_rate_1s_hz = 65.0;  // Restore healthy rate.
   }
 
-  // Scenario 4: Explicit autonomous -> manual lease release + monotonic steady_timer auto-revert!
+  // Scenario 4: Explicit autonomous -> Operator authority retains held leases + monotonic auto-revert!
   ModeChangeRequest mreq{};
   mreq.mode = "manual";
   mreq.reason = "operator_desktop_check";
@@ -403,11 +403,10 @@ void RunDeterministicScenarios() {
   auto mres = coord.RequestSetMode(mreq);
   EXPECT_TRUE(mres.ok);
   EXPECT_TRUE(mres.snapshot.lifecycle == CampaignLifecycleState::kManualHold);
-  EXPECT_TRUE(!mres.snapshot.lease_held);
+  EXPECT_TRUE(mres.snapshot.lease_held);
   {
     std::lock_guard<std::mutex> lk(env->mu);
-    EXPECT_TRUE(!env->lease_active);
-    EXPECT_TRUE(env->daq_state != "running");
+    EXPECT_TRUE(env->lease_active);
   }
 
   // Wait for 1s monotonic auto-revert back to autonomous!
@@ -1220,7 +1219,8 @@ void RunLiveWorkspaceProcessE2E() {
   const auto locked_probe = daq_client_probe->Stop("");
   EXPECT_TRUE(locked_probe.lease_locked);
 
-  // Switch to manual mode via Backbone station/AcquireLease (with 1s TTL auto-revert) -> releases lease!
+  // Switch to Operator authority via station/AcquireLease (with 1s TTL auto-revert):
+  // under v2 ADR-025, Operator authority retains coordinator-held DAQ/domain leases!
   {
     muon::bb::RpcClient inst_rpc(bb_ctx, inst_rpc_ep);
     muon::v1::AcquireLeaseRequest mcmd;
@@ -1232,15 +1232,16 @@ void RunLiveWorkspaceProcessE2E() {
     const auto mres = inst_rpc.call<muon::v1::AcquireLeaseRequest, muon::v1::CommandResponse>(
         "station", "AcquireLease", mcmd, ropts);
     EXPECT_TRUE(mres.status.ok && mres.reply.accepted());
-    EXPECT_TRUE(!coord.SnapshotStatus().lease_held);
+    EXPECT_TRUE(coord.SnapshotStatus().lease_held);
   }
 
-  // Now an external operator (no lease token) can inspect/control muon_daqd!
+  // Direct un-leased mutation against muon_daqd remains rejected (423 Locked) during Operator mode.
+  const auto ext_locked_op = daq_client_probe->Stop("");
+  EXPECT_TRUE(ext_locked_op.lease_locked);
   const auto ext_daq = daq_client_probe->GetStatus();
   EXPECT_TRUE(ext_daq.ok);
-  EXPECT_TRUE(ext_daq.state != "running");
 
-  // Wait for 1s auto-revert to reclaim lease and re-enter autonomous!
+  // Wait for 1s auto-revert to return from Operator back to autonomous while retaining lease!
   EXPECT_TRUE(WaitUntil(
       [&]() {
         const auto s = coord.SnapshotStatus();

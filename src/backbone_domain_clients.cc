@@ -234,6 +234,83 @@ DomainSafetyActionDto CallDomainSetBypass(RpcFn&& fn) {
   return out;
 }
 
+template <typename CallFn>
+DaqLeaseDto CallDomainManageLease(CallFn&& call_fn,
+                                  int action,
+                                  const std::string& owner,
+                                  double ttl_seconds,
+                                  const std::string& token) {
+  DaqLeaseDto out{};
+  muon::v1::ManageLeaseRequest req;
+  req.set_action(static_cast<muon::v1::LeaseAction>(action));
+  req.set_holder(owner.empty() ? "muon_instrument_core" : owner);
+  req.set_token(token);
+  if (ttl_seconds > 0.0) {
+    req.set_ttl_seconds(static_cast<std::uint32_t>(std::max(1.0, ttl_seconds)));
+  }
+  const auto res = call_fn("ManageLease", req);
+  if (!res.status.ok) {
+    out.locked_by_other = (res.status.status == 423);
+    out.error = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
+    return out;
+  }
+  out.ok = res.reply.ok();
+  out.error = !res.reply.message().empty() ? res.reply.message() : res.reply.error_code();
+  if (res.reply.has_lease()) {
+    const auto& l = res.reply.lease();
+    out.owner = l.holder();
+    out.lease_id = l.token();
+    out.active = !out.lease_id.empty() || !out.owner.empty();
+    if (l.expires_mono_ns() > l.acquired_mono_ns()) {
+      out.remaining_seconds =
+          static_cast<double>(l.expires_mono_ns() - l.acquired_mono_ns()) / 1e9;
+    }
+  }
+  return out;
+}
+
+template <typename RpcFn>
+DomainCommandOutcomeDto CallDomainCommandRpc(RpcFn&& fn) {
+  DomainCommandOutcomeDto out{};
+  const auto res = fn();
+  if (!res.status.ok) {
+    out.ok = false;
+    out.status_code = res.status.status != 0 ? res.status.status : 503;
+    out.lease_locked = (out.status_code == 423);
+    out.error_code = res.status.error_code;
+    out.message = !res.status.detail.empty() ? res.status.detail : res.status.error_code;
+    return out;
+  }
+  out.status_code = 200;
+  out.ok = res.reply.accepted();
+  out.error_code = res.reply.error_code();
+  out.message = res.reply.message();
+  out.previous_state = res.reply.previous_state();
+  out.state = res.reply.state();
+  out.action_summary = res.reply.action_summary();
+  if (!out.ok && out.error_code == "LEASE_LOCKED") {
+    out.lease_locked = true;
+    out.status_code = 423;
+  }
+  return out;
+}
+
+template <typename CallFn>
+DomainCommandOutcomeDto CallDomainGenericRpc(CallFn&& call_fn,
+                                             const std::string& command,
+                                             const std::string& json_params,
+                                             const std::string& lease_token,
+                                             const std::string& issued_by) {
+  return CallDomainCommandRpc([&]() {
+    muon::v1::CommandRequest r;
+    r.set_command(command);
+    r.set_json_params(json_params);
+    r.set_lease_token(lease_token);
+    r.set_issued_by(issued_by.empty() ? "muon_instrument_core" : issued_by);
+    return call_fn("Command", r);
+  });
+}
+
 class BackboneDaqServiceClient final : public IDaqServiceClient, public RpcEndpointClientBase {
  public:
   BackboneDaqServiceClient(muon::bb::BackboneContext& ctx,
@@ -607,6 +684,17 @@ class BackboneContextServiceClient final : public IContextServiceClient,
     out.next_cursor = max_cursor;
     return out;
   }
+
+  DaqLeaseDto ManageLease(int action,
+                          const std::string& owner,
+                          double ttl_seconds,
+                          const std::string& token) override {
+    return CallDomainManageLease(
+        [this](const char* m, const muon::v1::ManageLeaseRequest& r) {
+          return Call<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>("regime", m, r);
+        },
+        action, owner, ttl_seconds, token);
+  }
 };
 
 class BackboneLvDomainClient final : public ILvDomainClient, public RpcEndpointClientBase {
@@ -673,6 +761,54 @@ class BackboneLvDomainClient final : public ILvDomainClient, public RpcEndpointC
       r.set_issued_by("muon_instrumentd");
       return Call<muon::v1::SetBypassRequest, muon::v1::SetBypassResponse>(service_, "SetBypass", r);
     });
+  }
+
+  DaqLeaseDto ManageLease(int action,
+                          const std::string& owner,
+                          double ttl_seconds,
+                          const std::string& token) override {
+    return CallDomainManageLease(
+        [this](const char* m, const muon::v1::ManageLeaseRequest& r) {
+          return Call<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>(service_, m, r);
+        },
+        action, owner, ttl_seconds, token);
+  }
+
+  DomainCommandOutcomeDto SetRail(const std::string& rail_id,
+                                  bool enable,
+                                  const std::string& lease_token,
+                                  const std::string& issued_by) override {
+    return CallDomainCommandRpc([&]() {
+      muon::v1::LvSetRailRequest r;
+      r.set_rail_id(rail_id);
+      r.set_enable(enable);
+      r.set_lease_token(lease_token);
+      r.set_issued_by(issued_by.empty() ? "muon_instrument_core" : issued_by);
+      return Call<muon::v1::LvSetRailRequest, muon::v1::CommandResponse>(service_, "SetRail", r);
+    });
+  }
+
+  DomainCommandOutcomeDto AllOff(const std::string& reason,
+                                 const std::string& lease_token,
+                                 const std::string& issued_by) override {
+    return CallDomainCommandRpc([&]() {
+      muon::v1::LvAllOffRequest r;
+      r.set_reason(reason);
+      r.set_lease_token(lease_token);
+      r.set_issued_by(issued_by.empty() ? "muon_instrument_core" : issued_by);
+      return Call<muon::v1::LvAllOffRequest, muon::v1::CommandResponse>(service_, "AllOff", r);
+    });
+  }
+
+  DomainCommandOutcomeDto GenericCommand(const std::string& command,
+                                         const std::string& json_params,
+                                         const std::string& lease_token,
+                                         const std::string& issued_by) override {
+    return CallDomainGenericRpc(
+        [this](const char* m, const muon::v1::CommandRequest& r) {
+          return Call<muon::v1::CommandRequest, muon::v1::CommandResponse>(service_, m, r);
+        },
+        command, json_params, lease_token, issued_by);
   }
 
  private:
@@ -753,6 +889,75 @@ class BackboneHvDomainClient final : public IHvDomainClient, public RpcEndpointC
     });
   }
 
+  DaqLeaseDto ManageLease(int action,
+                          const std::string& owner,
+                          double ttl_seconds,
+                          const std::string& token) override {
+    return CallDomainManageLease(
+        [this](const char* m, const muon::v1::ManageLeaseRequest& r) {
+          return Call<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>(service_, m, r);
+        },
+        action, owner, ttl_seconds, token);
+  }
+
+  DomainCommandOutcomeDto SetChannel(const std::string& channel_id,
+                                     bool has_enable,
+                                     bool enable,
+                                     bool has_setpoint_v,
+                                     double setpoint_v,
+                                     const std::string& lease_token,
+                                     const std::string& issued_by) override {
+    return CallDomainCommandRpc([&]() {
+      muon::v1::HvSetChannelRequest r;
+      r.set_channel_id(channel_id);
+      if (has_enable) r.set_enable(enable);
+      if (has_setpoint_v) r.set_setpoint_v(setpoint_v);
+      r.set_lease_token(lease_token);
+      r.set_issued_by(issued_by.empty() ? "muon_instrument_core" : issued_by);
+      return Call<muon::v1::HvSetChannelRequest, muon::v1::CommandResponse>(service_, "SetChannel",
+                                                                            r);
+    });
+  }
+
+  DomainCommandOutcomeDto RampAllOff(const std::string& reason,
+                                     const std::string& lease_token,
+                                     const std::string& issued_by) override {
+    return CallDomainCommandRpc([&]() {
+      muon::v1::HvRampAllOffRequest r;
+      r.set_reason(reason);
+      r.set_lease_token(lease_token);
+      r.set_issued_by(issued_by.empty() ? "muon_instrument_core" : issued_by);
+      return Call<muon::v1::HvRampAllOffRequest, muon::v1::CommandResponse>(service_, "RampAllOff",
+                                                                            r);
+    });
+  }
+
+  DomainCommandOutcomeDto ClearTrip(const std::string& channel_id,
+                                    const std::string& reason,
+                                    const std::string& lease_token,
+                                    const std::string& issued_by) override {
+    return CallDomainCommandRpc([&]() {
+      muon::v1::HvClearTripRequest r;
+      r.set_channel_id(channel_id);
+      r.set_reason(reason);
+      r.set_lease_token(lease_token);
+      r.set_issued_by(issued_by.empty() ? "muon_instrument_core" : issued_by);
+      return Call<muon::v1::HvClearTripRequest, muon::v1::CommandResponse>(service_, "ClearTrip",
+                                                                           r);
+    });
+  }
+
+  DomainCommandOutcomeDto GenericCommand(const std::string& command,
+                                         const std::string& json_params,
+                                         const std::string& lease_token,
+                                         const std::string& issued_by) override {
+    return CallDomainGenericRpc(
+        [this](const char* m, const muon::v1::CommandRequest& r) {
+          return Call<muon::v1::CommandRequest, muon::v1::CommandResponse>(service_, m, r);
+        },
+        command, json_params, lease_token, issued_by);
+  }
+
  private:
   std::string service_;
 };
@@ -823,6 +1028,80 @@ class BackboneGasDomainClient final : public IGasDomainClient, public RpcEndpoin
     });
   }
 
+  DaqLeaseDto ManageLease(int action,
+                          const std::string& owner,
+                          double ttl_seconds,
+                          const std::string& token) override {
+    return CallDomainManageLease(
+        [this](const char* m, const muon::v1::ManageLeaseRequest& r) {
+          return Call<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>(service_, m, r);
+        },
+        action, owner, ttl_seconds, token);
+  }
+
+  DomainCommandOutcomeDto SetFlow(double flow_sccm,
+                                  bool purge,
+                                  const std::string& lease_token,
+                                  const std::string& issued_by) override {
+    return CallDomainCommandRpc([&]() {
+      muon::v1::GasSetFlowRequest r;
+      r.set_flow_set_sccm(flow_sccm);
+      r.set_purge(purge);
+      r.set_lease_token(lease_token);
+      r.set_issued_by(issued_by.empty() ? "muon_instrument_core" : issued_by);
+      return Call<muon::v1::GasSetFlowRequest, muon::v1::CommandResponse>(service_, "SetFlow", r);
+    });
+  }
+
+  DomainCommandOutcomeDto StopFlow(const std::string& reason,
+                                   const std::string& lease_token,
+                                   const std::string& issued_by) override {
+    return CallDomainCommandRpc([&]() {
+      muon::v1::GasStopFlowRequest r;
+      r.set_reason(reason);
+      r.set_lease_token(lease_token);
+      r.set_issued_by(issued_by.empty() ? "muon_instrument_core" : issued_by);
+      return Call<muon::v1::GasStopFlowRequest, muon::v1::CommandResponse>(service_, "StopFlow", r);
+    });
+  }
+
+  DomainCommandOutcomeDto GasCommand(const std::string& mode,
+                                     bool has_flow,
+                                     double flow_sccm,
+                                     bool has_cycle_on,
+                                     double cycle_on_minutes,
+                                     bool has_cycle_off,
+                                     double cycle_off_minutes,
+                                     bool purge,
+                                     const std::string& lease_token,
+                                     const std::string& issued_by) override {
+    return CallDomainCommandRpc([&]() {
+      muon::v1::GasCommandRequest r;
+      if (mode == "closed" || mode == "GAS_MODE_CLOSED") r.set_mode(muon::v1::GAS_MODE_CLOSED);
+      else if (mode == "continuous" || mode == "GAS_MODE_CONTINUOUS") r.set_mode(muon::v1::GAS_MODE_CONTINUOUS);
+      else if (mode == "purge" || mode == "GAS_MODE_PURGE") r.set_mode(muon::v1::GAS_MODE_PURGE);
+      else if (mode == "auto_cycle" || mode == "GAS_MODE_AUTO_CYCLE") r.set_mode(muon::v1::GAS_MODE_AUTO_CYCLE);
+      if (has_flow) r.set_flow_set_sccm(flow_sccm);
+      if (has_cycle_on) r.set_cycle_on_minutes(cycle_on_minutes);
+      if (has_cycle_off) r.set_cycle_off_minutes(cycle_off_minutes);
+      r.set_purge(purge);
+      r.set_lease_token(lease_token);
+      r.set_issued_by(issued_by.empty() ? "muon_instrument_core" : issued_by);
+      return Call<muon::v1::GasCommandRequest, muon::v1::CommandResponse>(service_, "Command", r);
+    });
+  }
+
+  DomainCommandOutcomeDto GenericCommand(const std::string& command,
+                                         const std::string& json_params,
+                                         const std::string& lease_token,
+                                         const std::string& issued_by) override {
+    return CallDomainGenericRpc(
+        [this](const char* m, const muon::v1::CommandRequest& r) {
+          return Call<muon::v1::CommandRequest, muon::v1::CommandResponse>(service_, m, r);
+        },
+        command, json_params, lease_token, issued_by);
+  }
+
  private:
   std::string service_;
 };
@@ -859,6 +1138,28 @@ class BackboneEnvDomainClient final : public IEnvDomainClient, public RpcEndpoin
       out.pressure_kpa = s.pressure_kpa();
     }
     return out;
+  }
+
+  DaqLeaseDto ManageLease(int action,
+                          const std::string& owner,
+                          double ttl_seconds,
+                          const std::string& token) override {
+    return CallDomainManageLease(
+        [this](const char* m, const muon::v1::ManageLeaseRequest& r) {
+          return Call<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>(service_, m, r);
+        },
+        action, owner, ttl_seconds, token);
+  }
+
+  DomainCommandOutcomeDto GenericCommand(const std::string& command,
+                                         const std::string& json_params,
+                                         const std::string& lease_token,
+                                         const std::string& issued_by) override {
+    return CallDomainGenericRpc(
+        [this](const char* m, const muon::v1::CommandRequest& r) {
+          return Call<muon::v1::CommandRequest, muon::v1::CommandResponse>(service_, m, r);
+        },
+        command, json_params, lease_token, issued_by);
   }
 
  private:
@@ -908,6 +1209,41 @@ class BackboneVibrationDomainClient final : public IVibrationDomainClient,
     });
   }
 
+  DaqLeaseDto ManageLease(int action,
+                          const std::string& owner,
+                          double ttl_seconds,
+                          const std::string& token) override {
+    return CallDomainManageLease(
+        [this](const char* m, const muon::v1::ManageLeaseRequest& r) {
+          return Call<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>(service_, m, r);
+        },
+        action, owner, ttl_seconds, token);
+  }
+
+  DomainCommandOutcomeDto AckShockWithLease(const std::string& reason,
+                                            const std::string& lease_token,
+                                            const std::string& issued_by) override {
+    return CallDomainCommandRpc([&]() {
+      muon::v1::VibrationAckShockRequest r;
+      r.set_reason(reason);
+      r.set_lease_token(lease_token);
+      r.set_issued_by(issued_by.empty() ? "muon_instrument_core" : issued_by);
+      return Call<muon::v1::VibrationAckShockRequest, muon::v1::CommandResponse>(
+          service_, "AckShock", r);
+    });
+  }
+
+  DomainCommandOutcomeDto GenericCommand(const std::string& command,
+                                         const std::string& json_params,
+                                         const std::string& lease_token,
+                                         const std::string& issued_by) override {
+    return CallDomainGenericRpc(
+        [this](const char* m, const muon::v1::CommandRequest& r) {
+          return Call<muon::v1::CommandRequest, muon::v1::CommandResponse>(service_, m, r);
+        },
+        command, json_params, lease_token, issued_by);
+  }
+
  private:
   std::string service_;
 };
@@ -954,6 +1290,49 @@ class BackbonePoseDomainClient final : public IPoseDomainClient, public RpcEndpo
       r.set_issued_by("muon_instrumentd");
       return Call<muon::v1::SetBypassRequest, muon::v1::SetBypassResponse>(service_, "SetBypass", r);
     });
+  }
+
+  DaqLeaseDto ManageLease(int action,
+                          const std::string& owner,
+                          double ttl_seconds,
+                          const std::string& token) override {
+    return CallDomainManageLease(
+        [this](const char* m, const muon::v1::ManageLeaseRequest& r) {
+          return Call<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>(service_, m, r);
+        },
+        action, owner, ttl_seconds, token);
+  }
+
+  DomainCommandOutcomeDto Tare(bool has_refs,
+                               double ref_roll_deg,
+                               double ref_pitch_deg,
+                               double ref_yaw_deg,
+                               bool clear_tare,
+                               const std::string& lease_token,
+                               const std::string& issued_by) override {
+    return CallDomainCommandRpc([&]() {
+      muon::v1::PoseTareRequest r;
+      if (has_refs) {
+        r.set_ref_roll_deg(ref_roll_deg);
+        r.set_ref_pitch_deg(ref_pitch_deg);
+        r.set_ref_yaw_deg(ref_yaw_deg);
+      }
+      r.set_clear_tare(clear_tare);
+      r.set_lease_token(lease_token);
+      r.set_issued_by(issued_by.empty() ? "muon_instrument_core" : issued_by);
+      return Call<muon::v1::PoseTareRequest, muon::v1::CommandResponse>(service_, "Tare", r);
+    });
+  }
+
+  DomainCommandOutcomeDto GenericCommand(const std::string& command,
+                                         const std::string& json_params,
+                                         const std::string& lease_token,
+                                         const std::string& issued_by) override {
+    return CallDomainGenericRpc(
+        [this](const char* m, const muon::v1::CommandRequest& r) {
+          return Call<muon::v1::CommandRequest, muon::v1::CommandResponse>(service_, m, r);
+        },
+        command, json_params, lease_token, issued_by);
   }
 
  private:

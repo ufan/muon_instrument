@@ -39,7 +39,7 @@ struct DomainServerConfig {
   muon::bb::ServiceEndpoint* shared_rpc_endpoint{nullptr};
   muon::bb::StatePublisher* shared_state_pub{nullptr};
 
-  bool require_lease_for_commands{false};
+  bool require_lease_for_commands{true};
   bool enable_background_loop{false};
   int background_tick_ms{200};
 
@@ -114,7 +114,7 @@ class StationDomainBundle {
   StationDomainBundle& operator=(const StationDomainBundle&) = delete;
 
   bool StartAll(const std::string& target_id = "shentie-device-3",
-                bool require_lease_for_commands = false,
+                bool require_lease_for_commands = true,
                 const hal::DeviceMap* device_map = nullptr,
                 std::shared_ptr<hal::SimModbusBus> sim_bus = nullptr,
                 std::shared_ptr<hal::TraceReplayCursor> trace_cursor = nullptr,

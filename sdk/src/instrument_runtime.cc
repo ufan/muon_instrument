@@ -861,6 +861,8 @@ bool InstrumentRuntime::Start(std::string& error_out) {
       dcfg.rpc_endpoint = impl_->rpc_ep;
       dcfg.state_endpoint = impl_->state_ep;
       dcfg.enable_background_loop = false;
+      // M4 migrates InstrumentRuntime onto InstrumentCore-held leases.
+      dcfg.require_lease_for_commands = false;
 
       muon::domains::DomainAdaptersBinding adapters{};
       if (!impl_->cfg.hv_bus_uri.empty()) {

@@ -28,8 +28,20 @@ enum class StationMode {
   kReplay,
 };
 
+enum class StationRole {
+  kFull = 0,
+  kCoordinator = 1,
+};
+
 struct StationHostConfig {
   StationMode mode{StationMode::kSim};
+  StationRole role{StationRole::kFull};
+  std::string deployment_profile{};
+  std::string active_recipe{};
+  std::string journal_db_path{};
+  std::string conditions_db_dir{};
+  std::string regime_rpc_endpoint{};
+  std::string regime_state_endpoint{};
   std::string device_map_path{};
   std::string topology_path{};
   std::string campaign_config_path{};
@@ -70,7 +82,10 @@ struct StationHostConfig {
   std::string instance_id{"muon-station-01"};
 
   bool read_only{false};
-  bool require_lease_for_domains{false};
+  bool require_lease_for_domains{true};
+  bool has_startup_baseline_override{false};
+  bool startup_baseline_override{true};
+  bool adopt_if_running{false};
   std::uint32_t domain_tick_ms{200};
   bool auto_start{false};
 

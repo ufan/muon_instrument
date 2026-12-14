@@ -51,12 +51,21 @@ file(WRITE "${area}/consumer/main.cc" [=[
 #include "muon/online_pipe/tap_bridge.hh"
 #include "muon/online_pipe/telemetry_sink.hh"
 #include "muon/online_pipe/track_sink.hh"
+#include "muon/instrument_core/control_statechart.hh"
+#include "muon/instrument_core/guard_evaluator.hh"
+#include "muon/instrument_core/instrument_core.hh"
+#include "muon/instrument_core/instrument_journal.hh"
+#include "muon/instrument_core/ports.hh"
+#include "muon/instrument_core/recipe_components.hh"
+#include "muon/instrument_core/types.hh"
 #include "muon/telem_tap/telem_tap.hh"
 #include "muon/workbench_replay/workbench_replay_service.hh"
 
 #if defined(ZMQ_VERSION) || defined(ASIO_VERSION) || defined(LIBUSB_API_VERSION) || \
-    defined(HV_VERSION_H_) || defined(NLOHMANN_JSON_VERSION_MAJOR)
-#error "Public MuonInstrument headers leaked internal ZMQ/Asio/libusb/libhv/nlohmann_json headers!"
+    defined(HV_VERSION_H_) || defined(NLOHMANN_JSON_VERSION_MAJOR) || \
+    defined(HFSM2_ENABLE_ALL) || defined(HFSM2_VERSION_MAJOR) || \
+    defined(SQLITECPP_VERSION) || defined(JSONCONS_JSON_HPP) || defined(TOML_HPP)
+#error "Public MuonInstrument headers leaked internal ZMQ/Asio/libusb/libhv/nlohmann_json/HFSM2/SQLiteCpp/jsoncons/toml++ headers!"
 #endif
 
 #include <iostream>
@@ -76,6 +85,7 @@ int main() {
   muon::domains::DomainServerConfig dcfg{};
   dcfg.domain_instance = "hv";
   dcfg.target_id = "desktop-bench";
+  dcfg.require_lease_for_commands = false;
   dcfg.shared_context = &shared_ctx;
   dcfg.rpc_endpoint = "inproc://muon/consumer/hv/rpc";
   dcfg.state_endpoint = "inproc://muon/consumer/hv/state";
@@ -191,6 +201,39 @@ int main() {
   sdk_sess->Unsubscribe(sub_id);
   sdk_sess->Stop();
   sdk_rt.Stop();
+
+  // 5. Verify exported Muon::InstrumentCore public pImpl API without third-party leaks.
+  {
+    muon::instrument_core::ControlStatechart sc;
+    const auto sc_snap = sc.Snapshot();
+    if (sc_snap.authority != muon::v1::AUTHORITY_KIND_AUTONOMOUS ||
+        sc_snap.lifecycle != muon::v1::LIFECYCLE_STATE_IDLE) {
+      std::cerr << "ControlStatechart initial snapshot mismatch\n";
+      return 13;
+    }
+    muon::instrument_core::InstrumentCoreOptions ic_opts{};
+    ic_opts.identity.instance_id = "relocated-ic-consumer";
+    ic_opts.identity.station_id = "desktop-bench";
+    ic_opts.identity.campaign_id = "relocated-pkg";
+    ic_opts.work_dir = "/tmp/muon_pkg_consumer_ic";
+    ic_opts.active_deployment_profile = "daq_only";
+    ic_opts.require_lease_for_domains = false;
+    muon::instrument_core::InstrumentCore ic(ic_opts);
+    if (!ic.Start(err)) {
+      std::cerr << "InstrumentCore Start failed: " << err << "\n";
+      return 14;
+    }
+    const auto st = ic.GetStatus();
+    const auto caps = ic.GetCapabilities();
+    const auto recipes = ic.ListRecipes(muon::v1::ListRecipesRequest{});
+    ic.Shutdown();
+    if (st.identity().instance_id() != "relocated-ic-consumer" ||
+        st.allowed_actions_size() != 20 || caps.registered_components_size() < 17 ||
+        recipes.recipes_size() < 5) {
+      std::cerr << "InstrumentCore query API check failed\n";
+      return 15;
+    }
+  }
   return 0;
 }
 ]=])
@@ -248,7 +291,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(MuonInstrument CONFIG REQUIRED)
 find_package(MuonInstrument CONFIG REQUIRED COMPONENTS
-  InstrumentSdk ConfigService WorkbenchReplay OnlinePipe Domains Hal TelemTap)
+  InstrumentSdk InstrumentCore ConfigService WorkbenchReplay OnlinePipe Domains Hal TelemTap)
 
 foreach(_tgt IN ITEMS
   Threads::Threads
@@ -257,6 +300,7 @@ foreach(_tgt IN ITEMS
   Muon::Hal
   Muon::Domains
   Muon::TelemTap
+  Muon::InstrumentCore
   Muon::ConfigService
   Muon::OnlinePipe
   Muon::InstrumentSdk
@@ -272,6 +316,7 @@ target_compile_definitions(instrument_consumer PRIVATE
 )
 target_link_libraries(instrument_consumer PRIVATE
   Muon::InstrumentSdk
+  Muon::InstrumentCore
   Muon::ConfigService
   Muon::WorkbenchReplay
   Muon::OnlinePipe

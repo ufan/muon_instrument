@@ -176,10 +176,15 @@ if(NOT TARGET Muon::Backbone)
   endif()
 endif()
 
-if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND NOT TARGET Muon::Core)
+if(NOT TARGET Muon::Component OR (MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND NOT TARGET Muon::Core))
   set(_core_stage_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/core_stage")
   set(_core_build_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/core_build")
   get_filename_component(_stage_core_real "${_core_stage_dir}" REALPATH)
+  if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE)
+    set(_core_req_comps Component Edm Conditions Pipeline Preprocess Recon Calibration Monitoring Qc Io Core)
+  else()
+    set(_core_req_comps Component)
+  endif()
 
   set(_stage_core_from_sibling FALSE)
   if(DEFINED MuonCore_DIR AND MuonCore_DIR)
@@ -191,8 +196,7 @@ if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND NOT TARGET Muon::Core)
   endif()
 
   if(NOT _stage_core_from_sibling)
-    find_package(MuonCore CONFIG QUIET COMPONENTS
-      Edm Conditions Pipeline Preprocess Recon Calibration Monitoring Qc Io Core)
+    find_package(MuonCore CONFIG QUIET COMPONENTS ${_core_req_comps})
     if(NOT MuonCore_FOUND)
       set(_stage_core_from_sibling TRUE)
     endif()
@@ -201,6 +205,7 @@ if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND NOT TARGET Muon::Core)
   if(_stage_core_from_sibling AND NOT CMAKE_CROSSCOMPILING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../core/CMakeLists.txt")
     if(NOT EXISTS "${_core_build_dir}/CMakeCache.txt" OR
        NOT EXISTS "${_core_stage_dir}/lib/cmake/MuonCore/MuonCoreConfig.cmake" OR
+       NOT EXISTS "${_core_stage_dir}/lib/libmuon_core_component.so" OR
        NOT EXISTS "${_core_stage_dir}/lib/libmuon_core_qc.so")
       message(STATUS "muon_instrument: configuring sibling ../core into ${_core_stage_dir}")
       execute_process(
@@ -242,9 +247,8 @@ if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND NOT TARGET Muon::Core)
     endif()
   endif()
 
-  if(NOT TARGET Muon::Core)
-    find_package(MuonCore CONFIG REQUIRED COMPONENTS
-      Edm Conditions Pipeline Preprocess Recon Calibration Monitoring Qc Io Core)
+  if(NOT TARGET Muon::Component OR (MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND NOT TARGET Muon::Core))
+    find_package(MuonCore CONFIG REQUIRED COMPONENTS ${_core_req_comps})
   endif()
 endif()
 
@@ -252,6 +256,8 @@ endif()
 muon_provide_threads()
 muon_provide_asio()
 muon_provide_hfsm2()
+muon_provide_jsoncons()
+muon_provide_sqlitecpp()
 muon_provide_tomlplusplus()
 muon_provide_nlohmann_json()
 muon_provide_cli11()
@@ -457,6 +463,73 @@ target_link_libraries(muon_telem_tap PRIVATE
 )
 muon_apply_compile_options(muon_telem_tap PEDANTIC)
 
+# ---------------- 4a. muon_instrument_core (Muon::InstrumentCore shared pImpl control library) ----------------
+add_library(muon_instrument_core SHARED
+  instrument_core/src/control_statechart.cc
+  instrument_core/src/guard_evaluator.cc
+  instrument_core/src/instrument_journal.cc
+  instrument_core/src/recipe_components.cc
+  instrument_core/src/instrument_core.cc
+  src/campaign_config.cc
+  src/station_topology.cc
+  src/station_poller.cc
+  src/safety_supervisor_service.cc
+  src/campaign_state_machine.cc
+  src/feedback_controller.cc
+  src/extrinsics_synthesizer.cc
+  src/conditions_bridge.cc
+  src/instrument_coordinator.cc
+  src/instrument_coordinator_bridge.cc
+  src/instrument_coordinator_calibration.cc
+)
+add_library(Muon::InstrumentCore ALIAS muon_instrument_core)
+set_target_properties(muon_instrument_core PROPERTIES
+  OUTPUT_NAME muon_instrument_core
+  EXPORT_NAME InstrumentCore
+  VERSION "${PROJECT_VERSION}"
+  SOVERSION 0
+)
+target_include_directories(muon_instrument_core
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/instrument_core/include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+)
+target_link_libraries(muon_instrument_core
+  PUBLIC
+    Muon::Component
+    Muon::ContractsInstrument
+    Muon::ContractsCommon
+    Threads::Threads
+  PRIVATE
+    $<BUILD_INTERFACE:Muon::SQLiteCpp>
+    $<BUILD_INTERFACE:Muon::Jsoncons>
+    $<BUILD_INTERFACE:Muon::Hfsm2>
+    $<BUILD_INTERFACE:Muon::Asio>
+    $<BUILD_INTERFACE:Muon::TomlPlusPlus>
+    $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>
+    SQLite3::SQLite3
+    Muon::ContractsTelemetry
+    Muon::ContractsDaq
+    Muon::ContractsLv
+    Muon::ContractsHv
+    Muon::ContractsGas
+    Muon::ContractsEnv
+    Muon::ContractsVibration
+    Muon::ContractsPose
+    Muon::ContractsRegime
+)
+if(UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(muon_instrument_core PRIVATE
+    -Wl,--exclude-libs,libmuon_dep_asio.a
+    -Wl,--exclude-libs,libSQLiteCpp.a
+  )
+endif()
+target_compile_definitions(muon_instrument_core PUBLIC
+  MUON_INSTRUMENT_GIT_SHA="${MUON_INSTRUMENT_GIT_SHA}"
+)
+muon_apply_compile_options(muon_instrument_core PEDANTIC)
+
 # ---------------- 4b. muon_config_service (muon.v1.ConfigService) ----------------
 add_library(muon_config_service_lib SHARED
   config_service/src/station_config_service.cc
@@ -480,6 +553,7 @@ target_link_libraries(muon_config_service_lib
     Muon::ContractsCommon
     Threads::Threads
   PRIVATE
+    muon_instrument_core
     $<BUILD_INTERFACE:Muon::TomlPlusPlus>
     $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>
 )
@@ -489,39 +563,7 @@ if(TARGET Muon::Core)
 endif()
 muon_apply_compile_options(muon_config_service_lib PEDANTIC)
 
-# ---------------- 5. muon_instrument_core + adapters + daemons + muonctl ----------------
-add_library(muon_instrument_core STATIC
-  src/campaign_config.cc
-  src/station_topology.cc
-  src/station_poller.cc
-  src/safety_supervisor_service.cc
-  src/campaign_state_machine.cc
-  src/feedback_controller.cc
-  src/extrinsics_synthesizer.cc
-  src/conditions_bridge.cc
-  src/instrument_coordinator.cc
-  src/instrument_coordinator_bridge.cc
-  src/instrument_coordinator_calibration.cc
-)
-target_include_directories(muon_instrument_core
-  PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-)
-target_link_libraries(muon_instrument_core
-  PUBLIC
-    Muon::Asio
-    SQLite3::SQLite3
-    Threads::Threads
-  PRIVATE
-    Muon::Hfsm2
-    Muon::TomlPlusPlus
-    nlohmann_json::nlohmann_json
-)
-target_compile_definitions(muon_instrument_core PUBLIC
-  MUON_INSTRUMENT_GIT_SHA="${MUON_INSTRUMENT_GIT_SHA}"
-)
-muon_apply_compile_options(muon_instrument_core PEDANTIC)
-
+# ---------------- 5. adapters + station_host + muon_stationd + muonctl ----------------
 add_library(muon_instrument_adapters STATIC
   src/backbone_domain_clients.cc
   src/backbone_instrument_server.cc
@@ -547,6 +589,7 @@ target_link_libraries(muon_instrument_adapters
     Muon::ContractsCommon
     Threads::Threads
   PRIVATE
+    $<BUILD_INTERFACE:Muon::Asio>
     nlohmann_json::nlohmann_json
 )
 if(TARGET Muon::Io)
@@ -571,25 +614,22 @@ target_link_libraries(muon_station_host
     muon_config_service_lib
     Threads::Threads
   PRIVATE
+    $<BUILD_INTERFACE:Muon::Asio>
     nlohmann_json::nlohmann_json
 )
+if(TARGET Muon::Core)
+  target_link_libraries(muon_station_host PRIVATE Muon::Core)
+  target_compile_definitions(muon_station_host PRIVATE MUON_STATION_HOST_HAS_CORE=1)
+endif()
 muon_apply_compile_options(muon_station_host PEDANTIC)
-
-add_executable(muon_instrumentd
-  apps/muon_instrumentd_main.cc
-)
-target_link_libraries(muon_instrumentd PRIVATE
-  muon_instrument_adapters
-  Muon::Quill
-  CLI11::CLI11
-)
-muon_apply_compile_options(muon_instrumentd PEDANTIC)
 
 add_executable(muon_stationd
   apps/muon_stationd_main.cc
 )
 target_link_libraries(muon_stationd PRIVATE
   muon_station_host
+  $<BUILD_INTERFACE:Muon::Asio>
+  SQLite3::SQLite3
   Muon::Quill
   CLI11::CLI11
 )
@@ -645,6 +685,7 @@ target_link_libraries(muonctl_lib
     nlohmann_json::nlohmann_json
     Threads::Threads
   PRIVATE
+    $<BUILD_INTERFACE:Muon::Asio>
     Muon::TomlPlusPlus
 )
 if(DEFINED MUON_CONTRACTS_DESCRIPTOR_DIR)
@@ -770,6 +811,7 @@ install(DIRECTORY
   domains/include/
   telem_tap/include/
   config_service/include/
+  instrument_core/include/
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
 )
 if(TARGET muon_instrument_sdk)
@@ -784,7 +826,6 @@ install(TARGETS
   muon_domaind
   muon_regimed
   muon_telem_tap
-  muon_instrumentd
   muon_stationd
   muon_plant_replayd
   muonctl
@@ -807,6 +848,7 @@ set(_muon_instrument_export_targets
   muon_hal
   muon_domains
   muon_telem_tap_lib
+  muon_instrument_core
   muon_config_service_lib
 )
 if(TARGET muon_instrument_sdk)
@@ -836,9 +878,29 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
   add_executable(instrument_hfsm2_statechart_test
     tests/hfsm2_statechart_test.cc
   )
-  target_link_libraries(instrument_hfsm2_statechart_test PRIVATE muon_instrument_core)
+  target_link_libraries(instrument_hfsm2_statechart_test PRIVATE
+    muon_instrument_core
+    $<BUILD_INTERFACE:Muon::Asio>
+    SQLite3::SQLite3
+  )
   muon_apply_compile_options(instrument_hfsm2_statechart_test PEDANTIC)
   add_test(NAME instrument.hfsm2_statechart_test COMMAND instrument_hfsm2_statechart_test)
+
+  add_executable(instrument_core_m3_test
+    tests/instrument_core_m3_test.cc
+  )
+  target_link_libraries(instrument_core_m3_test PRIVATE
+    muon_station_host
+    muon_config_service_lib
+    $<BUILD_INTERFACE:Muon::Asio>
+    nlohmann_json::nlohmann_json
+    Threads::Threads
+  )
+  muon_apply_compile_options(instrument_core_m3_test PEDANTIC)
+  target_compile_definitions(instrument_core_m3_test PRIVATE
+    MUON_INSTRUMENT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+  )
+  add_test(NAME instrument.instrument_core_m3_test COMMAND instrument_core_m3_test)
 
   # Optional hints for sibling v3 binaries (muon_daqd & muon_calib) for full live E2E.
   set(_muon_bin_hints "")
@@ -863,7 +925,11 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
   add_executable(instrument_e2e_test
     tests/instrument_e2e_test.cc
   )
-  target_link_libraries(instrument_e2e_test PRIVATE muon_instrument_adapters)
+  target_link_libraries(instrument_e2e_test PRIVATE
+    muon_instrument_adapters
+    $<BUILD_INTERFACE:Muon::Asio>
+    SQLite3::SQLite3
+  )
   muon_apply_compile_options(instrument_e2e_test PEDANTIC)
   target_compile_definitions(instrument_e2e_test PRIVATE
     MUON_INSTRUMENT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
@@ -877,7 +943,11 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
   add_executable(instrument_stationd_inproc_test
     tests/stationd_inproc_test.cc
   )
-  target_link_libraries(instrument_stationd_inproc_test PRIVATE muon_station_host)
+  target_link_libraries(instrument_stationd_inproc_test PRIVATE
+    muon_station_host
+    $<BUILD_INTERFACE:Muon::Asio>
+    SQLite3::SQLite3
+  )
   muon_apply_compile_options(instrument_stationd_inproc_test PEDANTIC)
   target_compile_definitions(instrument_stationd_inproc_test PRIVATE
     MUON_INSTRUMENT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
@@ -888,7 +958,11 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
   add_executable(scenario_replay_e2e_test
     tests/scenario_replay_e2e_test.cc
   )
-  target_link_libraries(scenario_replay_e2e_test PRIVATE muon_station_host)
+  target_link_libraries(scenario_replay_e2e_test PRIVATE
+    muon_station_host
+    $<BUILD_INTERFACE:Muon::Asio>
+    SQLite3::SQLite3
+  )
   muon_apply_compile_options(scenario_replay_e2e_test PEDANTIC)
   target_compile_definitions(scenario_replay_e2e_test PRIVATE
     MUON_INSTRUMENT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
@@ -981,6 +1055,8 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
   target_link_libraries(instrument_config_service_test PRIVATE
     muon_station_host
     muon_config_service_lib
+    $<BUILD_INTERFACE:Muon::Asio>
+    SQLite3::SQLite3
   )
   target_compile_definitions(instrument_config_service_test PRIVATE
     MUON_INSTRUMENT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"

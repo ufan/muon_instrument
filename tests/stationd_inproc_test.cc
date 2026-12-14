@@ -8,6 +8,7 @@
 #include "muon/v1/gas.pb.h"
 #include "muon/v1/hv.pb.h"
 #include "muon/v1/instrument.pb.h"
+#include "muon/v1/instrument_control.pb.h"
 #include "muon/v1/lv.pb.h"
 #include "muon/v1/pose.pb.h"
 #include "muon/v1/regime.pb.h"
@@ -345,13 +346,57 @@ void TestZeroIoThreadInprocStationd() {
     EXPECT_TRUE(acts.status.ok);
     EXPECT_TRUE(acts.reply.actions_size() == 20);
 
+    muon::v1::ListRecipesRequest lreq;
+    const auto recs = rpc.call<muon::v1::ListRecipesRequest, muon::v1::ListRecipesResponse>(
+        "instrument", "ListRecipes", lreq, ropts);
+    EXPECT_TRUE(recs.status.ok);
+    EXPECT_TRUE(recs.reply.recipes_size() >= 5);
+
+    muon::v1::ValidateRecipeRequest vreq;
+    vreq.set_definition_toml(recs.reply.recipes(0).definition_toml());
+    const auto vres = rpc.call<muon::v1::ValidateRecipeRequest, muon::v1::ValidateRecipeResponse>(
+        "instrument", "ValidateRecipe", vreq, ropts);
+    EXPECT_TRUE(vres.status.ok && vres.reply.valid());
+
+    muon::v1::RequestAuthorityRequest areq_op;
+    areq_op.set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
+    areq_op.set_principal("stationd_inproc_test");
+    areq_op.set_ttl_seconds(30U);
+    areq_op.set_reason("m3_inproc_check");
+    const auto ares_op =
+        rpc.call<muon::v1::RequestAuthorityRequest, muon::v1::RequestAuthorityResponse>(
+            "instrument", "RequestAuthority", areq_op, ropts);
+    EXPECT_TRUE(ares_op.status.ok && ares_op.reply.granted());
+    const std::string auth_tok = ares_op.reply.authority_token();
+
     muon::v1::PauseRecipeRequest preq;
-    preq.set_reason("m2_check");
+    preq.set_authority_token(auth_tok);
+    preq.set_reason_kind(muon::v1::PAUSE_REASON_OPERATOR);
+    preq.set_reason("m3_pause_check");
     const auto p_res = rpc.call<muon::v1::PauseRecipeRequest, muon::v1::CommandResponse>(
         "instrument", "PauseRecipe", preq, ropts);
-    EXPECT_TRUE(!p_res.status.ok);
-    EXPECT_TRUE(p_res.status.status == 501);
-    EXPECT_TRUE(p_res.status.code == muon::v1::ERROR_CODE_NOT_IMPLEMENTED);
+    EXPECT_TRUE(p_res.status.ok && p_res.reply.accepted());
+
+    muon::v1::ResumeRecipeRequest rreq;
+    rreq.set_authority_token(auth_tok);
+    rreq.set_reason("m3_resume_check");
+    const auto r_res = rpc.call<muon::v1::ResumeRecipeRequest, muon::v1::CommandResponse>(
+        "instrument", "ResumeRecipe", rreq, ropts);
+    EXPECT_TRUE(r_res.status.ok && r_res.reply.accepted());
+
+    muon::v1::ReleaseAuthorityRequest rel_op;
+    rel_op.set_authority_token(auth_tok);
+    rel_op.set_reason("m3_inproc_done");
+    const auto rel_res =
+        rpc.call<muon::v1::ReleaseAuthorityRequest, muon::v1::ReleaseAuthorityResponse>(
+            "instrument", "ReleaseAuthority", rel_op, ropts);
+    EXPECT_TRUE(rel_res.status.ok && rel_res.reply.released());
+
+    muon::v1::QueryJournalRequest jreq;
+    jreq.set_limit(10U);
+    const auto jres = rpc.call<muon::v1::QueryJournalRequest, muon::v1::QueryJournalResponse>(
+        "instrument", "QueryJournal", jreq, ropts);
+    EXPECT_TRUE(jres.status.ok && jres.reply.entries_size() >= 1);
   }
 
   // Trigger condensation risk on SimModbusBus uid=5 (env/internal -> 26 C, 95% RH) ->
@@ -365,18 +410,52 @@ void TestZeroIoThreadInprocStationd() {
       },
       4000));
 
-  // Clear condensation hazard -> clear latched HV local env interlock -> SafetyAck over inproc://!
+  // Verify direct un-leased hv/ClearTrip is rejected (423 lease_locked), then acquire Operator
+  // authority and clear latched HV local env interlock through core DomainCommand proxy -> SafetyAck!
   SeedFloat100Env(*sim_box, 5U, 25.0, 40.0);
-  EXPECT_TRUE(WaitUntil(
-      [&]() {
-        muon::v1::HvClearTripRequest clr;
-        clr.set_channel_id("all");
-        clr.set_reason("env_hazard_cleared");
-        const auto cr = rpc.call<muon::v1::HvClearTripRequest, muon::v1::CommandResponse>(
-            "hv", "ClearTrip", clr, ropts);
-        return cr.status.ok && cr.reply.accepted();
-      },
-      4000));
+  {
+    muon::v1::HvClearTripRequest unleased_clr;
+    unleased_clr.set_channel_id("all");
+    unleased_clr.set_reason("unleased_probe");
+    const auto ul = rpc.call<muon::v1::HvClearTripRequest, muon::v1::CommandResponse>(
+        "hv", "ClearTrip", unleased_clr, ropts);
+    EXPECT_TRUE(!ul.status.ok || !ul.reply.accepted());
+    EXPECT_TRUE(ul.status.status == 423 || ul.reply.error_code() == "LEASE_REQUIRED");
+  }
+  {
+    muon::v1::RequestAuthorityRequest areq_clr;
+    areq_clr.set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
+    areq_clr.set_principal("stationd_inproc_recovery");
+    areq_clr.set_ttl_seconds(30U);
+    areq_clr.set_preempt_existing(true);
+    areq_clr.set_reason("clear_hv_trip");
+    const auto ares_clr =
+        rpc.call<muon::v1::RequestAuthorityRequest, muon::v1::RequestAuthorityResponse>(
+            "instrument", "RequestAuthority", areq_clr, ropts);
+    EXPECT_TRUE(ares_clr.status.ok && ares_clr.reply.granted());
+    const std::string clr_tok = ares_clr.reply.authority_token();
+
+    EXPECT_TRUE(WaitUntil(
+        [&]() {
+          muon::v1::DomainCommandRequest dcmd;
+          dcmd.set_instance_id("hv");
+          dcmd.set_authority_token(clr_tok);
+          dcmd.set_reason("env_hazard_cleared");
+          auto* clr = dcmd.mutable_hv_clear_trip();
+          clr->set_channel_id("all");
+          clr->set_reason("env_hazard_cleared");
+          const auto cr = rpc.call<muon::v1::DomainCommandRequest, muon::v1::CommandResponse>(
+              "instrument", "DomainCommand", dcmd, ropts);
+          return cr.status.ok && cr.reply.accepted();
+        },
+        4000));
+
+    muon::v1::ReleaseAuthorityRequest rel_clr;
+    rel_clr.set_authority_token(clr_tok);
+    rel_clr.set_reason("clear_done");
+    (void)rpc.call<muon::v1::ReleaseAuthorityRequest, muon::v1::ReleaseAuthorityResponse>(
+        "instrument", "ReleaseAuthority", rel_clr, ropts);
+  }
   std::string last_ack_err;
   const bool ack_ok = WaitUntil(
       [&]() {

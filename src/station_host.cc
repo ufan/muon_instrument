@@ -19,6 +19,10 @@
 
 #include "muon/regime/tbm_replay.hh"
 #include "muon/instrument/overview_helpers.hh"
+#include "muon/instrument_core/types.hh"
+#if defined(MUON_STATION_HOST_HAS_CORE) && MUON_STATION_HOST_HAS_CORE
+#include "muon/pipeline/stage_registry.hh"
+#endif
 #include "muon/v1/common.pb.h"
 #include "muon/v1/daq.pb.h"
 #include "muon/v1/env.pb.h"
@@ -71,6 +75,10 @@ struct StationHost::Impl {
   std::unique_ptr<muon::bb::BackboneContext> bb_ctx;
   std::unique_ptr<muon::bb::NodeHost> node_host;
   muon::bb::ServiceEndpoint* rpc_endpoint_ptr{nullptr};
+  std::string internal_domains_rpc_ep{};
+  muon::bb::ServiceEndpoint* domains_rpc_endpoint_ptr{nullptr};
+  std::mutex domain_proxy_mu;
+  std::unique_ptr<muon::bb::RpcClient> domain_proxy_client;
   std::unique_ptr<muon::bb::StatePublisher> state_pub;
 
   hal::DeviceMap device_map;
@@ -784,7 +792,26 @@ bool StationHost::Start(std::string& error_out) {
     coord_opts.channel_map_path = c.channel_map_path;
     coord_opts.contracts_dir = c.contracts_dir;
     coord_opts.work_dir = c.work_dir.empty() ? (c.db_dir + "/work") : c.work_dir;
-    coord_opts.conditions_db_dir = c.db_dir + "/conditions";
+    coord_opts.conditions_db_dir =
+        !c.conditions_db_dir.empty() ? c.conditions_db_dir : (c.db_dir + "/conditions");
+    coord_opts.journal_db_path =
+        !c.journal_db_path.empty() ? c.journal_db_path : (c.db_dir + "/instrument_journal.db");
+    coord_opts.deployment_profile = c.deployment_profile;
+    coord_opts.active_recipe = c.active_recipe;
+    coord_opts.require_lease_for_domains = c.require_lease_for_domains;
+    coord_opts.adopt_if_running = c.adopt_if_running;
+    coord_opts.has_startup_baseline_override = c.has_startup_baseline_override;
+    coord_opts.startup_baseline_override = c.startup_baseline_override;
+#if defined(MUON_STATION_HOST_HAS_CORE) && MUON_STATION_HOST_HAS_CORE
+    coord_opts.external_components_provider = []() {
+      std::vector<muon::v1::ComponentDescriptor> out;
+      const auto& creg = muon::pipeline::StageRegistry::Instance().component_registry();
+      for (const auto& m : creg.ListMetadata()) {
+        out.push_back(muon::instrument_core::ToProtoComponentDescriptor(m, "pipeline_stage"));
+      }
+      return out;
+    };
+#endif
 
     if (!c.topology_path.empty()) {
       if (!LoadStationTopologyFromTomlFile(c.topology_path, coord_opts.topology, error_out)) {
@@ -802,7 +829,8 @@ bool StationHost::Start(std::string& error_out) {
       coord_opts.topology.vibration_internal.presence = DomainPresence::kOptional;
       coord_opts.topology.vibration_external.presence = DomainPresence::kOptional;
       coord_opts.topology.pose.presence = DomainPresence::kOptional;
-      coord_opts.topology.regimed.presence = DomainPresence::kOptional;
+      coord_opts.topology.regimed.presence =
+          (c.role == StationRole::kFull) ? DomainPresence::kOptional : DomainPresence::kDisabled;
     }
 
     if (c.mode == StationMode::kReplay) {
@@ -841,6 +869,19 @@ bool StationHost::Start(std::string& error_out) {
       coord_opts.topology.dqm.presence = DomainPresence::kDisabled;
     }
 
+    if (!c.regime_rpc_endpoint.empty()) {
+      if (c.regime_rpc_endpoint == "none") {
+        coord_opts.topology.regimed.presence = DomainPresence::kDisabled;
+      } else {
+        coord_opts.topology.regimed.presence = DomainPresence::kOptional;
+        coord_opts.topology.regimed.rpc_endpoint = c.regime_rpc_endpoint;
+        coord_opts.topology.regimed.url = c.regime_rpc_endpoint;
+      }
+    }
+    if (!c.regime_state_endpoint.empty()) {
+      coord_opts.topology.regimed.state_endpoint = c.regime_state_endpoint;
+    }
+
     CampaignConfig camp_cfg = MakeDefaultLab3SigmaConfig();
     if (!c.campaign_config_path.empty()) {
       if (!LoadCampaignConfigAuto(c.campaign_config_path, camp_cfg, error_out)) {
@@ -875,6 +916,20 @@ bool StationHost::Start(std::string& error_out) {
         (IsInprocEndpoint(coord_opts.topology.dqm.effective_rpc_endpoint()) &&
          IsInprocEndpoint(coord_opts.topology.dqm.state_endpoint));
 
+    auto slot_is_inproc = [](const DomainEndpointSlot& s) {
+      return s.presence == DomainPresence::kDisabled ||
+             (IsInprocEndpoint(s.effective_rpc_endpoint()) && IsInprocEndpoint(s.state_endpoint));
+    };
+    const bool coord_domains_inproc =
+        slot_is_inproc(coord_opts.topology.lv) &&
+        slot_is_inproc(coord_opts.topology.hv) &&
+        slot_is_inproc(coord_opts.topology.gas) &&
+        slot_is_inproc(coord_opts.topology.env_internal) &&
+        slot_is_inproc(coord_opts.topology.env_external) &&
+        slot_is_inproc(coord_opts.topology.vibration_internal) &&
+        slot_is_inproc(coord_opts.topology.vibration_external) &&
+        slot_is_inproc(coord_opts.topology.pose) &&
+        slot_is_inproc(coord_opts.topology.regimed);
     const bool all_inproc = c.ipc_dir.empty() && IsInprocEndpoint(impl_->rpc_ep) &&
                             IsInprocEndpoint(impl_->state_ep) &&
                             IsInprocEndpoint(c.daq_rpc_endpoint) &&
@@ -885,94 +940,105 @@ bool StationHost::Start(std::string& error_out) {
                             daq_is_inproc &&
                             dqm_is_inproc &&
                             history_rpc_is_inproc &&
-                            config_rpc_is_inproc;
+                            config_rpc_is_inproc &&
+                            ((c.role == StationRole::kFull) || coord_domains_inproc);
 
-    // 1. Create single shared BackboneContext + NodeHost + StatePublisher.
+    // 1. Create shared BackboneContext + NodeHost + StatePublisher.
+    // For kFull, isolate embedded domains + regime onto an internal inproc:// ServiceEndpoint actor
+    // so synchronous InstrumentControlService -> domain RPCs never re-enter the station RPC actor.
     impl_->bb_ctx = std::make_unique<muon::bb::BackboneContext>(all_inproc ? 0 : 1);
     impl_->node_host = std::make_unique<muon::bb::NodeHost>(*impl_->bb_ctx);
     impl_->rpc_endpoint_ptr = &impl_->node_host->add_endpoint("station", impl_->rpc_ep);
     impl_->state_pub = std::make_unique<muon::bb::StatePublisher>(*impl_->bb_ctx, impl_->state_ep);
 
-    // 2. Register all consolidated domain servers onto shared endpoint + publisher.
-    const std::vector<std::string> domains = {
-        "lv",           "hv",           "gas",          "env/internal",
-        "env/external", "vibration/internal", "vibration/external", "pose",
-    };
-    for (const auto& dom : domains) {
-      domains::DomainServerConfig dcfg{};
-      dcfg.domain_instance = dom;
-      dcfg.target_id = coord_opts.topology.machine_id;
-      dcfg.rpc_endpoint = impl_->rpc_ep;
-      dcfg.state_endpoint = impl_->state_ep;
-      dcfg.shared_context = impl_->bb_ctx.get();
-      dcfg.shared_rpc_endpoint = impl_->rpc_endpoint_ptr;
-      dcfg.shared_state_pub = impl_->state_pub.get();
-      dcfg.require_lease_for_commands = c.require_lease_for_domains;
-      dcfg.enable_background_loop = false;
-      dcfg.read_only = c.read_only;
-      dcfg.advance_trace_cursor_on_tick = false;
-      dcfg.publish_base_topic_alias = (dom == "env/internal" || dom == "vibration/internal");
-      if (dom == "hv") {
-        dcfg.local_env_rpc_endpoint = impl_->rpc_ep;
-        dcfg.local_env_rpc_service = "env/internal";
-      }
+    // 2 & 3. Consolidated in-process domain + regime servers (only in kFull host role).
+    if (c.role == StationRole::kFull) {
+      impl_->internal_domains_rpc_ep =
+          "inproc://muon/station_domains/" + c.instance_id + "_" +
+          std::to_string(reinterpret_cast<std::uintptr_t>(this)) + "/rpc";
+      impl_->domains_rpc_endpoint_ptr =
+          &impl_->node_host->add_endpoint("station_domains", impl_->internal_domains_rpc_ep);
 
-      domains::DomainAdaptersBinding bind{};
-      if (impl_->has_device_map &&
-          (c.mode == StationMode::kGen1 || c.sim_modbus_bus || !c.sim_modbus_buses.empty())) {
-        bind = domains::BuildModbusAdaptersFromDeviceMap(
-            impl_->device_map, dom, c.sim_modbus_bus,
-            c.sim_modbus_buses.empty() ? nullptr : &c.sim_modbus_buses);
-      }
-      if (impl_->has_device_map && dom == "pose") {
-        const auto pdevs = impl_->device_map.DevicesForDomain("pose");
-        if (!pdevs.empty()) {
-          dcfg.pose_ref_roll_deg = pdevs.front().pose_ref_roll_deg;
-          dcfg.pose_ref_pitch_deg = pdevs.front().pose_ref_pitch_deg;
-          dcfg.pose_tilt_warn_deg = pdevs.front().pose_tilt_warn_deg;
+      const std::vector<std::string> domains = {
+          "lv",           "hv",           "gas",          "env/internal",
+          "env/external", "vibration/internal", "vibration/external", "pose",
+      };
+      for (const auto& dom : domains) {
+        domains::DomainServerConfig dcfg{};
+        dcfg.domain_instance = dom;
+        dcfg.target_id = coord_opts.topology.machine_id;
+        dcfg.rpc_endpoint = impl_->internal_domains_rpc_ep;
+        dcfg.state_endpoint = impl_->state_ep;
+        dcfg.shared_context = impl_->bb_ctx.get();
+        dcfg.shared_rpc_endpoint = impl_->domains_rpc_endpoint_ptr;
+        dcfg.shared_state_pub = impl_->state_pub.get();
+        dcfg.require_lease_for_commands = c.require_lease_for_domains;
+        dcfg.enable_background_loop = false;
+        dcfg.read_only = c.read_only;
+        dcfg.advance_trace_cursor_on_tick = false;
+        dcfg.publish_base_topic_alias = (dom == "env/internal" || dom == "vibration/internal");
+        if (dom == "hv") {
+          dcfg.local_env_rpc_endpoint = impl_->internal_domains_rpc_ep;
+          dcfg.local_env_rpc_service = "env/internal";
         }
-      }
-      if (impl_->trace_cursor) {
-        bind.trace_cursor = impl_->trace_cursor;
+
+        domains::DomainAdaptersBinding bind{};
+        if (impl_->has_device_map &&
+            (c.mode == StationMode::kGen1 || c.sim_modbus_bus || !c.sim_modbus_buses.empty())) {
+          bind = domains::BuildModbusAdaptersFromDeviceMap(
+              impl_->device_map, dom, c.sim_modbus_bus,
+              c.sim_modbus_buses.empty() ? nullptr : &c.sim_modbus_buses);
+        }
+        if (impl_->has_device_map && dom == "pose") {
+          const auto pdevs = impl_->device_map.DevicesForDomain("pose");
+          if (!pdevs.empty()) {
+            dcfg.pose_ref_roll_deg = pdevs.front().pose_ref_roll_deg;
+            dcfg.pose_ref_pitch_deg = pdevs.front().pose_ref_pitch_deg;
+            dcfg.pose_tilt_warn_deg = pdevs.front().pose_tilt_warn_deg;
+          }
+        }
+        if (impl_->trace_cursor) {
+          bind.trace_cursor = impl_->trace_cursor;
+        }
+
+        auto srv = domains::MakeBackboneDomainServer(dcfg, std::move(bind));
+        if (!srv->Start(error_out)) {
+          Stop();
+          return false;
+        }
+        impl_->domain_servers.emplace(dom, std::move(srv));
       }
 
-      auto srv = domains::MakeBackboneDomainServer(dcfg, std::move(bind));
-      if (!srv->Start(error_out)) {
+      // 3. Register consolidated RegimeEngine + BackboneRegimeServer onto shared endpoint + publisher.
+      regime::RegimeEngineConfig reng_cfg{};
+      reng_cfg.campaign_id = c.campaign_id;
+      reng_cfg.instance_id = c.instance_id + "-regime";
+      impl_->regime_engine = std::make_unique<regime::RegimeEngine>(reng_cfg, &impl_->regime_store);
+
+      regime::RegimeServerConfig rsrv_cfg{};
+      rsrv_cfg.rpc_endpoint = impl_->internal_domains_rpc_ep;
+      rsrv_cfg.state_endpoint = impl_->state_ep;
+      rsrv_cfg.instance_id = reng_cfg.instance_id;
+      rsrv_cfg.shared_context = impl_->bb_ctx.get();
+      rsrv_cfg.shared_rpc_endpoint = impl_->domains_rpc_endpoint_ptr;
+      rsrv_cfg.shared_state_pub = impl_->state_pub.get();
+
+      regime::RegimeServerCallbacks rcb{};
+      rcb.get_status = [this]() { return impl_->regime_engine->SnapshotStatus(); };
+      rcb.ingest_observations = [this](const std::vector<regime::SignalObservation>& batch) {
+        return impl_->regime_engine->IngestObservations(batch);
+      };
+      rcb.get_backfill = [this](std::uint64_t since_id, std::size_t limit) {
+        return impl_->regime_engine->DrainOrQueryBackfill(since_id, limit);
+      };
+      rcb.get_openmetrics = [this]() { return impl_->regime_engine->RenderOpenMetrics(); };
+
+      impl_->regime_server = regime::MakeBackboneRegimeServer(rsrv_cfg, std::move(rcb));
+      impl_->regime_engine->AttachServer(impl_->regime_server.get());
+      if (!impl_->regime_server->Start(error_out)) {
         Stop();
         return false;
       }
-      impl_->domain_servers.emplace(dom, std::move(srv));
-    }
-
-    // 3. Register consolidated RegimeEngine + BackboneRegimeServer onto shared endpoint + publisher.
-    regime::RegimeEngineConfig reng_cfg{};
-    reng_cfg.campaign_id = c.campaign_id;
-    reng_cfg.instance_id = c.instance_id + "-regime";
-    impl_->regime_engine = std::make_unique<regime::RegimeEngine>(reng_cfg, &impl_->regime_store);
-
-    regime::RegimeServerConfig rsrv_cfg{};
-    rsrv_cfg.rpc_endpoint = impl_->rpc_ep;
-    rsrv_cfg.state_endpoint = impl_->state_ep;
-    rsrv_cfg.instance_id = reng_cfg.instance_id;
-    rsrv_cfg.shared_context = impl_->bb_ctx.get();
-    rsrv_cfg.shared_rpc_endpoint = impl_->rpc_endpoint_ptr;
-    rsrv_cfg.shared_state_pub = impl_->state_pub.get();
-
-    regime::RegimeServerCallbacks rcb{};
-    rcb.get_status = [this]() { return impl_->regime_engine->SnapshotStatus(); };
-    rcb.ingest_observations = [this](const std::vector<regime::SignalObservation>& batch) {
-      return impl_->regime_engine->IngestObservations(batch);
-    };
-    rcb.get_backfill = [this](std::uint64_t since_id, std::size_t limit) {
-      return impl_->regime_engine->DrainOrQueryBackfill(since_id, limit);
-    };
-    rcb.get_openmetrics = [this]() { return impl_->regime_engine->RenderOpenMetrics(); };
-
-    impl_->regime_server = regime::MakeBackboneRegimeServer(rsrv_cfg, std::move(rcb));
-    impl_->regime_engine->AttachServer(impl_->regime_server.get());
-    if (!impl_->regime_server->Start(error_out)) {
-      Stop();
-      return false;
     }
 
     // 4. Register BackboneInstrumentServer onto shared endpoint + publisher BEFORE bind!
@@ -1028,6 +1094,26 @@ bool StationHost::Start(std::string& error_out) {
       auto* p = safe_coord();
       return p ? p->RequestRunCalibration(r)
                : ControlActionResult{false, 503, "STARTING", "coordinator starting", {}};
+    };
+    icb.pause_recipe = [safe_coord](muon::v1::PauseReason rk, const std::string& reason) {
+      auto* p = safe_coord();
+      return p ? p->RequestPauseFromV2(rk, reason)
+               : ControlActionResult{false, 503, "STARTING", "coordinator starting", {}};
+    };
+    icb.resume_recipe = [safe_coord](const std::string& reason) {
+      auto* p = safe_coord();
+      return p ? p->RequestResumeFromV2(reason)
+               : ControlActionResult{false, 503, "STARTING", "coordinator starting", {}};
+    };
+    icb.fault_reset = [safe_coord](const std::string& reason) {
+      auto* p = safe_coord();
+      return p ? p->RequestFaultResetFromV2(reason)
+               : ControlActionResult{false, 503, "STARTING", "coordinator starting", {}};
+    };
+    icb.sync_authority = [safe_coord](bool manual, std::uint32_t ttl_s, const std::string& reason) {
+      if (auto* p = safe_coord()) {
+        p->SyncManualModeFromCore(manual, ttl_s, reason);
+      }
     };
     icb.get_openmetrics = [safe_coord]() {
       auto* p = safe_coord();
@@ -1094,9 +1180,12 @@ bool StationHost::Start(std::string& error_out) {
         double max_hv_abs_v = 0.0;
         if (auto* p = safe_coord()) {
           const auto st = p->SnapshotStatus();
-          if (st.lifecycle == CampaignLifecycleState::kCalibrating ||
-              st.lifecycle == CampaignLifecycleState::kCanaryVerify ||
-              st.lifecycle == CampaignLifecycleState::kRunningPhysics) {
+          if (st.lifecycle != CampaignLifecycleState::kIdle &&
+              st.lifecycle != CampaignLifecycleState::kManualHold) {
+            daq_active = true;
+          }
+          const auto v2_st = p->core().GetStatus();
+          if (v2_st.lifecycle() != muon::v1::LIFECYCLE_STATE_IDLE) {
             daq_active = true;
           }
         }
@@ -1107,7 +1196,10 @@ bool StationHost::Start(std::string& error_out) {
             muon::v1::DaqStatus ds;
             if (ds.ParseFromString(dit->second) &&
                 (ds.state() == muon::v1::DAQ_STATE_RUNNING ||
-                 ds.state() == muon::v1::DAQ_STATE_STARTING)) {
+                 ds.state() == muon::v1::DAQ_STATE_INITIALIZING ||
+                 ds.state() == muon::v1::DAQ_STATE_CONFIGURING ||
+                 ds.state() == muon::v1::DAQ_STATE_STARTING ||
+                 ds.state() == muon::v1::DAQ_STATE_STOPPING)) {
               daq_active = true;
             }
           }
@@ -1142,7 +1234,30 @@ bool StationHost::Start(std::string& error_out) {
         }
         return lock;
       };
+      cs_opts.profile_applied_callback =
+          [this, safe_coord](const std::string& dep_profile,
+                             const std::string& active_rec,
+                             const std::string& author) {
+            if (auto* p = safe_coord()) {
+              std::string perr;
+              (void)p->core().SetDeploymentProfile(dep_profile, active_rec, author, perr);
+              if (impl_->inst_server) {
+                impl_->inst_server->PublishCurrentState();
+              }
+            }
+          };
       impl_->config_service = std::make_unique<config_service::StationConfigService>(std::move(cs_opts));
+      if (coord_opts.deployment_profile.empty()) {
+        muon::v1::GetStationConfigRequest gcreq;
+        muon::v1::StationConfigSnapshot gcsnap;
+        impl_->config_service->GetStationConfig(gcreq, gcsnap);
+        if (gcsnap.has_active_deployment_profile() && !gcsnap.active_deployment_profile().empty()) {
+          coord_opts.deployment_profile = gcsnap.active_deployment_profile();
+        }
+        if (coord_opts.active_recipe.empty() && gcsnap.has_active_recipe()) {
+          coord_opts.active_recipe = gcsnap.active_recipe();
+        }
+      }
       muon::bb::ServiceEndpoint* cfg_ep =
           (c.config_rpc_endpoint.empty() || c.config_rpc_endpoint == "shared" ||
            c.config_rpc_endpoint == impl_->rpc_ep)
@@ -1151,9 +1266,43 @@ bool StationHost::Start(std::string& error_out) {
       config_service::RegisterConfigServiceRpcHandlers(*cfg_ep, *impl_->config_service);
     }
 
+    if (c.role == StationRole::kFull) {
+      impl_->rpc_endpoint_ptr->set_fallback_handler(
+          [this](const muon::bb::RpcContext& rctx,
+                 const std::string& req_bytes) -> muon::bb::RawRpcResponse {
+            muon::bb::RpcClient* proxy = nullptr;
+            {
+              std::lock_guard<std::mutex> dlk(impl_->domain_proxy_mu);
+              proxy = impl_->domain_proxy_client.get();
+            }
+            if (proxy == nullptr) {
+              return {muon::bb::RpcStatus::Error(503, "UNAVAILABLE",
+                                                 "Station domain proxy not ready"),
+                      {}};
+            }
+            muon::bb::RpcCallOptions opts{};
+            opts.timeout = std::chrono::milliseconds(3000);
+            opts.request_id = rctx.request_id;
+            opts.lease_token = rctx.lease_token;
+            opts.caller = rctx.caller;
+            opts.principal = rctx.principal;
+            opts.role = rctx.role;
+            opts.auth_source = rctx.auth_source;
+            opts.peer_uid = rctx.peer_uid;
+            opts.peer_gid = rctx.peer_gid;
+            return proxy->call_raw(rctx.service, rctx.method, req_bytes, opts);
+          });
+    }
+
     // 5. Bind ALL Backbone sockets BEFORE any StateSubscriber or RpcClient connects (ZMQ inproc:// rule!).
     impl_->state_pub->start();
     impl_->node_host->start_all();
+
+    if (c.role == StationRole::kFull) {
+      std::lock_guard<std::mutex> dlk(impl_->domain_proxy_mu);
+      impl_->domain_proxy_client = std::make_unique<muon::bb::RpcClient>(
+          *impl_->bb_ctx, impl_->internal_domains_rpc_ep);
+    }
 
     if (impl_->telem_tap) {
       if (!impl_->telem_tap->Start(error_out)) {
@@ -1163,7 +1312,7 @@ bool StationHost::Start(std::string& error_out) {
     }
 
     // 6. Attach overview cache subscriber(s).
-    {
+    if (c.role == StationRole::kFull) {
       auto sub = std::make_unique<muon::bb::StateSubscriber>(*impl_->bb_ctx, impl_->state_ep);
       sub->subscribe("domains/");
       sub->subscribe("regime/");
@@ -1172,10 +1321,40 @@ bool StationHost::Start(std::string& error_out) {
       });
       sub->start();
       impl_->overview_subs.push_back(std::move(sub));
+
+      // Populate initial LVC domain/regime states immediately.
+      impl_->TickDomains(0.05);
+    } else {
+      std::set<std::string> ext_eps;
+      const std::vector<const DomainEndpointSlot*> eps = {
+          &coord_opts.topology.lv,
+          &coord_opts.topology.hv,
+          &coord_opts.topology.gas,
+          &coord_opts.topology.env_internal,
+          &coord_opts.topology.env_external,
+          &coord_opts.topology.vibration_internal,
+          &coord_opts.topology.vibration_external,
+          &coord_opts.topology.pose,
+          &coord_opts.topology.regimed,
+      };
+      for (const auto* epcfg : eps) {
+        if (epcfg->presence != DomainPresence::kDisabled &&
+            !epcfg->state_endpoint.empty() && epcfg->state_endpoint != "none") {
+          ext_eps.insert(epcfg->state_endpoint);
+        }
+      }
+      for (const auto& state_ep : ext_eps) {
+        auto sub = std::make_unique<muon::bb::StateSubscriber>(*impl_->bb_ctx, state_ep);
+        sub->subscribe("domains/");
+        sub->subscribe("regime/");
+        sub->set_handler([this](std::string_view topic, std::string_view payload) {
+          impl_->CacheTopicBytes(topic, payload);
+        });
+        sub->start();
+        impl_->overview_subs.push_back(std::move(sub));
+      }
     }
 
-    // Populate initial LVC domain/regime states immediately.
-    impl_->TickDomains(0.05);
     if (!c.daq_state_endpoint.empty() && c.daq_state_endpoint != "none") {
       auto sub =
           std::make_unique<muon::bb::StateSubscriber>(*impl_->bb_ctx, c.daq_state_endpoint);
@@ -1187,8 +1366,10 @@ bool StationHost::Start(std::string& error_out) {
       impl_->overview_subs.push_back(std::move(sub));
     }
 
-    // Populate initial LVC domain/regime states immediately.
-    impl_->TickDomains(0.05);
+    if (c.role == StationRole::kFull) {
+      // Populate initial LVC domain/regime states immediately.
+      impl_->TickDomains(0.05);
+    }
 
     if (!c.pipe_state_endpoint.empty() && c.pipe_state_endpoint != "none") {
       auto sub =
@@ -1201,51 +1382,69 @@ bool StationHost::Start(std::string& error_out) {
       impl_->overview_subs.push_back(std::move(sub));
     }
 
-    // 7. Wire InstrumentCoordinator clients pointing at shared rpc_ep + optional external DAQ/Pipe.
-    coord_opts.topology.lv.rpc_endpoint = impl_->rpc_ep;
-    coord_opts.topology.hv.rpc_endpoint = impl_->rpc_ep;
-    coord_opts.topology.gas.rpc_endpoint = impl_->rpc_ep;
-    coord_opts.topology.env_internal.rpc_endpoint = impl_->rpc_ep;
-    coord_opts.topology.env_external.rpc_endpoint = impl_->rpc_ep;
-    coord_opts.topology.vibration_internal.rpc_endpoint = impl_->rpc_ep;
-    coord_opts.topology.vibration_external.rpc_endpoint = impl_->rpc_ep;
-    coord_opts.topology.pose.rpc_endpoint = impl_->rpc_ep;
-    coord_opts.topology.regimed.rpc_endpoint = impl_->rpc_ep;
+    // 7. Wire InstrumentCoordinator clients pointing at internal_domains_rpc_ep (kFull) or external endpoints (kCoordinator).
+    if (c.role == StationRole::kFull) {
+      coord_opts.topology.lv.rpc_endpoint = impl_->internal_domains_rpc_ep;
+      coord_opts.topology.hv.rpc_endpoint = impl_->internal_domains_rpc_ep;
+      coord_opts.topology.gas.rpc_endpoint = impl_->internal_domains_rpc_ep;
+      coord_opts.topology.env_internal.rpc_endpoint = impl_->internal_domains_rpc_ep;
+      coord_opts.topology.env_external.rpc_endpoint = impl_->internal_domains_rpc_ep;
+      coord_opts.topology.vibration_internal.rpc_endpoint = impl_->internal_domains_rpc_ep;
+      coord_opts.topology.vibration_external.rpc_endpoint = impl_->internal_domains_rpc_ep;
+      coord_opts.topology.pose.rpc_endpoint = impl_->internal_domains_rpc_ep;
+      coord_opts.topology.regimed.rpc_endpoint = impl_->internal_domains_rpc_ep;
+    }
 
     const int rto = static_cast<int>(coord_opts.topology.safety.domain_read_timeout_ms);
     StationDomainClients dom_clients{};
-    if (coord_opts.topology.regimed.presence != DomainPresence::kDisabled) {
-      dom_clients.context =
-          MakeBackboneContextServiceClient(*impl_->bb_ctx, impl_->rpc_ep, rto);
+    if (coord_opts.topology.regimed.presence != DomainPresence::kDisabled &&
+        !coord_opts.topology.regimed.effective_rpc_endpoint().empty()) {
+      dom_clients.context = MakeBackboneContextServiceClient(
+          *impl_->bb_ctx, coord_opts.topology.regimed.effective_rpc_endpoint(), rto);
     }
-    if (coord_opts.topology.lv.presence != DomainPresence::kDisabled) {
-      dom_clients.lv = MakeBackboneLvDomainClient(*impl_->bb_ctx, impl_->rpc_ep, rto, "lv");
+    if (coord_opts.topology.lv.presence != DomainPresence::kDisabled &&
+        !coord_opts.topology.lv.effective_rpc_endpoint().empty()) {
+      dom_clients.lv = MakeBackboneLvDomainClient(
+          *impl_->bb_ctx, coord_opts.topology.lv.effective_rpc_endpoint(), rto, "lv");
     }
-    if (coord_opts.topology.hv.presence != DomainPresence::kDisabled) {
-      dom_clients.hv = MakeBackboneHvDomainClient(*impl_->bb_ctx, impl_->rpc_ep, rto, "hv");
+    if (coord_opts.topology.hv.presence != DomainPresence::kDisabled &&
+        !coord_opts.topology.hv.effective_rpc_endpoint().empty()) {
+      dom_clients.hv = MakeBackboneHvDomainClient(
+          *impl_->bb_ctx, coord_opts.topology.hv.effective_rpc_endpoint(), rto, "hv");
     }
-    if (coord_opts.topology.gas.presence != DomainPresence::kDisabled) {
-      dom_clients.gas = MakeBackboneGasDomainClient(*impl_->bb_ctx, impl_->rpc_ep, rto, "gas");
+    if (coord_opts.topology.gas.presence != DomainPresence::kDisabled &&
+        !coord_opts.topology.gas.effective_rpc_endpoint().empty()) {
+      dom_clients.gas = MakeBackboneGasDomainClient(
+          *impl_->bb_ctx, coord_opts.topology.gas.effective_rpc_endpoint(), rto, "gas");
     }
-    if (coord_opts.topology.env_internal.presence != DomainPresence::kDisabled) {
-      dom_clients.env_internal =
-          MakeBackboneEnvDomainClient(*impl_->bb_ctx, impl_->rpc_ep, rto, "env/internal");
+    if (coord_opts.topology.env_internal.presence != DomainPresence::kDisabled &&
+        !coord_opts.topology.env_internal.effective_rpc_endpoint().empty()) {
+      dom_clients.env_internal = MakeBackboneEnvDomainClient(
+          *impl_->bb_ctx, coord_opts.topology.env_internal.effective_rpc_endpoint(), rto,
+          "env/internal");
     }
-    if (coord_opts.topology.env_external.presence != DomainPresence::kDisabled) {
-      dom_clients.env_external =
-          MakeBackboneEnvDomainClient(*impl_->bb_ctx, impl_->rpc_ep, rto, "env/external");
+    if (coord_opts.topology.env_external.presence != DomainPresence::kDisabled &&
+        !coord_opts.topology.env_external.effective_rpc_endpoint().empty()) {
+      dom_clients.env_external = MakeBackboneEnvDomainClient(
+          *impl_->bb_ctx, coord_opts.topology.env_external.effective_rpc_endpoint(), rto,
+          "env/external");
     }
-    if (coord_opts.topology.vibration_internal.presence != DomainPresence::kDisabled) {
+    if (coord_opts.topology.vibration_internal.presence != DomainPresence::kDisabled &&
+        !coord_opts.topology.vibration_internal.effective_rpc_endpoint().empty()) {
       dom_clients.vibration_internal = MakeBackboneVibrationDomainClient(
-          *impl_->bb_ctx, impl_->rpc_ep, rto, "vibration/internal");
+          *impl_->bb_ctx, coord_opts.topology.vibration_internal.effective_rpc_endpoint(), rto,
+          "vibration/internal");
     }
-    if (coord_opts.topology.vibration_external.presence != DomainPresence::kDisabled) {
+    if (coord_opts.topology.vibration_external.presence != DomainPresence::kDisabled &&
+        !coord_opts.topology.vibration_external.effective_rpc_endpoint().empty()) {
       dom_clients.vibration_external = MakeBackboneVibrationDomainClient(
-          *impl_->bb_ctx, impl_->rpc_ep, rto, "vibration/external");
+          *impl_->bb_ctx, coord_opts.topology.vibration_external.effective_rpc_endpoint(), rto,
+          "vibration/external");
     }
-    if (coord_opts.topology.pose.presence != DomainPresence::kDisabled) {
-      dom_clients.pose =
-          MakeBackbonePoseDomainClient(*impl_->bb_ctx, impl_->rpc_ep, rto, "pose");
+    if (coord_opts.topology.pose.presence != DomainPresence::kDisabled &&
+        !coord_opts.topology.pose.effective_rpc_endpoint().empty()) {
+      dom_clients.pose = MakeBackbonePoseDomainClient(
+          *impl_->bb_ctx, coord_opts.topology.pose.effective_rpc_endpoint(), rto, "pose");
     }
 
     std::unique_ptr<IDaqServiceClient> daq_client;
@@ -1281,9 +1480,12 @@ bool StationHost::Start(std::string& error_out) {
         std::move(calib_runner), nullptr, std::move(dom_clients));
     impl_->coord_ptr.store(impl_->coordinator.get(), std::memory_order_release);
     impl_->coordinator->AttachServer(impl_->inst_server.get());
+    impl_->inst_server->AttachCore(&impl_->coordinator->core());
 
-    impl_->domain_tick_timer = std::make_unique<asio::steady_timer>(*impl_->io_ctx);
-    impl_->ScheduleDomainTick();
+    if (c.role == StationRole::kFull) {
+      impl_->domain_tick_timer = std::make_unique<asio::steady_timer>(*impl_->io_ctx);
+      impl_->ScheduleDomainTick();
+    }
 
     impl_->io_thread = std::thread([this]() { impl_->io_ctx->run(); });
     impl_->inst_server->PublishCurrentState();
@@ -1310,6 +1512,12 @@ void StationHost::Stop() {
       impl_->domain_tick_timer->cancel();
     } catch (...) {
     }
+  }
+  if (impl_->rpc_endpoint_ptr) {
+    impl_->rpc_endpoint_ptr->set_fallback_handler(nullptr);
+  }
+  if (impl_->inst_server) {
+    impl_->inst_server->AttachCore(nullptr);
   }
   if (impl_->coordinator) {
     impl_->coordinator->Shutdown();
@@ -1341,6 +1549,13 @@ void StationHost::Stop() {
     impl_->inst_server->Stop();
     impl_->inst_server.reset();
   }
+  {
+    std::lock_guard<std::mutex> dlk(impl_->domain_proxy_mu);
+    if (impl_->domain_proxy_client) {
+      impl_->domain_proxy_client->stop();
+      impl_->domain_proxy_client.reset();
+    }
+  }
   if (impl_->regime_server) {
     impl_->regime_server->Stop();
     impl_->regime_server.reset();
@@ -1355,6 +1570,7 @@ void StationHost::Stop() {
     impl_->node_host.reset();
   }
   impl_->rpc_endpoint_ptr = nullptr;
+  impl_->domains_rpc_endpoint_ptr = nullptr;
   if (impl_->state_pub) {
     impl_->state_pub->stop();
     impl_->state_pub.reset();
