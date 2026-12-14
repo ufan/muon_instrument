@@ -152,7 +152,13 @@ void InstrumentCoordinator::StepBootstrap() {
   // adopt an already-running DAQ cosmic run without interrupting or claiming stop-ownership.
   if (options_.adopt_if_running && !eff_startup_baseline) {
     const auto cur_st = daq_client_->GetStatus();
-    if (cur_st.ok && cur_st.state == "running") {
+    if (!cur_st.ok) {
+      last_error_ = "Failed to query DAQ status for adoption: " + cur_st.error;
+      EmitEvent("muon.instrument.bootstrap_retry", "warning", last_error_);
+      ScheduleTick(std::chrono::milliseconds(options_.poll_interval_ms));
+      return;
+    }
+    if (cur_st.state == "running") {
       core_owns_active_daq_run_ = false;
       const auto run_man = daq_client_->GetCurrentRun();
       if (run_man.ok && !run_man.run_id.empty()) {
@@ -161,13 +167,6 @@ void InstrumentCoordinator::StepBootstrap() {
         bridge_run_id_ = current_run_id_;
       }
       (void)fsm_.Handle(CampaignEvent::kCanaryPassed);
-      if (core_) {
-        muon::v1::StartRecipeRequest sreq;
-        sreq.set_recipe_id(options_.active_recipe.empty() ? "continuous_campaign"
-                                                          : options_.active_recipe);
-        sreq.set_reason("adopted_running_daq");
-        (void)core_->StartRecipe(sreq, options_.instance_id);
-      }
       RefreshSnapshot();
       ScheduleTick(std::chrono::milliseconds(options_.poll_interval_ms));
       return;
@@ -254,11 +253,19 @@ void InstrumentCoordinator::StepCalibrating() {
     return;
   }
 
+  const auto pre_stop_run = daq_client_->GetCurrentRun();
   (void)daq_client_->Stop(lease_id_);
   core_owns_active_daq_run_ = false;
   calib_capture_running_ = false;
 
-  const auto run = daq_client_->GetCurrentRun();
+  auto run = daq_client_->GetCurrentRun();
+  if (run.run_id.empty() && !pre_stop_run.run_id.empty()) {
+    run.run_id = pre_stop_run.run_id;
+  }
+  if (run.run_dir.empty() && !pre_stop_run.run_dir.empty()) {
+    run.run_dir = pre_stop_run.run_dir;
+  }
+  run.ok = run.ok || !run.run_id.empty();
   std::string resolved_run_dir = run.run_dir;
   if (resolved_run_dir.empty() && !run.run_id.empty() && !options_.daq_output_dir.empty()) {
     resolved_run_dir = options_.daq_output_dir + "/" + run.run_id;

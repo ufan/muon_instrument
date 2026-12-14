@@ -175,6 +175,9 @@ struct InstrumentCore::Impl {
     if (!FindBuiltinDeploymentProfile(opts.active_deployment_profile, active_profile)) {
       (void)FindBuiltinDeploymentProfile("field_tbm", active_profile);
     }
+    if (!opts.default_recipe_id.empty()) {
+      active_profile.default_recipe = opts.default_recipe_id;
+    }
     if (opts.startup_baseline_override) {
       active_profile.startup_baseline = opts.startup_baseline_value;
     }
@@ -952,6 +955,28 @@ bool InstrumentCore::Start(std::string& error_out) {
   // Acquire core-held leases asynchronously on worker pool so Start() never blocks.
   impl_->PostWorker([this]() { impl_->EnsureAllDomainLeases(/*acquire_missing=*/true); });
 
+  {
+    std::string prof_id;
+    std::string rec_id;
+    {
+      std::lock_guard<std::mutex> lk(impl_->state_mu);
+      prof_id = impl_->active_profile.profile_id;
+      rec_id = !impl_->active_recipe.recipe_id.empty() ? impl_->active_recipe.recipe_id
+                                                      : impl_->active_profile.default_recipe;
+    }
+    muon::v1::JournalEntry je;
+    je.set_kind(muon::v1::JOURNAL_ENTRY_KIND_CONFIG_CHANGE);
+    je.set_principal(impl_->opts.identity.instance_id.empty()
+                         ? std::string{"instrument_core"}
+                         : impl_->opts.identity.instance_id);
+    je.set_role(muon::v1::ROLE_KIND_SERVICE);
+    je.set_verb("core_started");
+    je.set_target(prof_id);
+    je.set_accepted(true);
+    je.set_summary("InstrumentCore started (profile=" + prof_id + ", recipe=" + rec_id + ")");
+    (void)impl_->journal.Append(std::move(je));
+  }
+
   impl_->running.store(true, std::memory_order_release);
   return true;
 }
@@ -1262,8 +1287,12 @@ ControlActionOutcome InstrumentCore::StartRecipe(
       chosen = it->second;
       found = true;
     }
-    startup_bl = impl_->active_profile.startup_baseline;
-    adopt_run = impl_->active_profile.adopt_if_running;
+    startup_bl = impl_->opts.startup_baseline_override
+                     ? impl_->opts.startup_baseline_value
+                     : impl_->active_profile.startup_baseline;
+    adopt_run = impl_->opts.adopt_if_running_override
+                    ? impl_->opts.adopt_if_running_value
+                    : impl_->active_profile.adopt_if_running;
   }
 
   GuardEvaluationContext gctx{};
@@ -1964,6 +1993,12 @@ bool InstrumentCore::SetDeploymentProfile(const std::string& profile_id,
     if (!recipe_id.empty() && impl_->recipes.count(recipe_id) > 0U) {
       impl_->active_profile.default_recipe = recipe_id;
     }
+    if (impl_->opts.startup_baseline_override) {
+      impl_->active_profile.startup_baseline = impl_->opts.startup_baseline_value;
+    }
+    if (impl_->opts.adopt_if_running_override) {
+      impl_->active_profile.adopt_if_running = impl_->opts.adopt_if_running_value;
+    }
   }
   muon::v1::JournalEntry je;
   je.set_kind(muon::v1::JOURNAL_ENTRY_KIND_CONFIG_CHANGE);
@@ -2009,54 +2044,71 @@ void InstrumentCore::SyncObservedLifecycle(muon::v1::LifecycleState lifecycle,
     }
   }
   const auto cur = impl_->fsm.Snapshot().lifecycle;
+  auto record_tr = [&](bool accepted, const muon::v1::TransitionRecord& tr) {
+    if (accepted) {
+      impl_->RecordTransitionAndNotify(tr, reason);
+    }
+  };
   switch (lifecycle) {
     case muon::v1::LIFECYCLE_STATE_IDLE:
       if (cur != muon::v1::LIFECYCLE_STATE_IDLE && cur != muon::v1::LIFECYCLE_STATE_FAULT) {
-        (void)impl_->fsm.ReturnToIdle(reason, nullptr);
+        muon::v1::TransitionRecord tr;
+        record_tr(impl_->fsm.ReturnToIdle(reason, &tr), tr);
       }
       break;
     case muon::v1::LIFECYCLE_STATE_PREPARING:
       if (cur == muon::v1::LIFECYCLE_STATE_IDLE) {
-        (void)impl_->fsm.BeginPreparing(recipe_id, reason, nullptr);
+        muon::v1::TransitionRecord tr;
+        record_tr(impl_->fsm.BeginPreparing(recipe_id, reason, &tr), tr);
       }
       break;
     case muon::v1::LIFECYCLE_STATE_CALIBRATING:
       if (cur != muon::v1::LIFECYCLE_STATE_CALIBRATING) {
-        (void)impl_->fsm.EnterCalibrating(step_id, reason, nullptr);
+        muon::v1::TransitionRecord tr;
+        record_tr(impl_->fsm.EnterCalibrating(step_id, reason, &tr), tr);
       }
       break;
     case muon::v1::LIFECYCLE_STATE_VERIFYING:
       if (cur != muon::v1::LIFECYCLE_STATE_VERIFYING) {
-        (void)impl_->fsm.EnterVerifying(step_id, reason, nullptr);
+        muon::v1::TransitionRecord tr;
+        record_tr(impl_->fsm.EnterVerifying(step_id, reason, &tr), tr);
       }
       break;
     case muon::v1::LIFECYCLE_STATE_ROLLING_BACK:
       if (cur != muon::v1::LIFECYCLE_STATE_ROLLING_BACK) {
-        (void)impl_->fsm.EnterRollingBack(step_id, reason, nullptr);
+        muon::v1::TransitionRecord tr;
+        record_tr(impl_->fsm.EnterRollingBack(step_id, reason, &tr), tr);
       }
       break;
     case muon::v1::LIFECYCLE_STATE_ACQUIRING:
       if (cur == muon::v1::LIFECYCLE_STATE_IDLE) {
-        (void)impl_->fsm.BeginPreparing(recipe_id, reason, nullptr);
+        muon::v1::TransitionRecord tr;
+        record_tr(impl_->fsm.BeginPreparing(recipe_id, reason, &tr), tr);
       }
       if (cur != muon::v1::LIFECYCLE_STATE_ACQUIRING) {
-        (void)impl_->fsm.EnterAcquiring(step_id, reason, nullptr);
+        muon::v1::TransitionRecord tr;
+        record_tr(impl_->fsm.EnterAcquiring(step_id, reason, &tr), tr);
       }
       break;
     case muon::v1::LIFECYCLE_STATE_PAUSED:
       if (cur == muon::v1::LIFECYCLE_STATE_IDLE) {
-        (void)impl_->fsm.BeginPreparing(recipe_id, reason, nullptr);
+        muon::v1::TransitionRecord tr;
+        record_tr(impl_->fsm.BeginPreparing(recipe_id, reason, &tr), tr);
       }
       for (const auto pr : pause_reasons) {
-        (void)impl_->fsm.AddPauseReason(pr, reason, nullptr);
+        muon::v1::TransitionRecord tr;
+        record_tr(impl_->fsm.AddPauseReason(pr, reason, &tr), tr);
       }
       if (pause_reasons.empty()) {
-        (void)impl_->fsm.AddPauseReason(muon::v1::PAUSE_REASON_OPERATOR, reason, nullptr);
+        muon::v1::TransitionRecord tr;
+        record_tr(impl_->fsm.AddPauseReason(muon::v1::PAUSE_REASON_OPERATOR, reason, &tr), tr);
       }
       break;
     case muon::v1::LIFECYCLE_STATE_FAULT:
       if (cur != muon::v1::LIFECYCLE_STATE_FAULT) {
-        (void)impl_->fsm.LatchFault(muon::v1::FAULT_CAUSE_SAFETY_INTERLOCK, reason, true, nullptr);
+        muon::v1::TransitionRecord tr;
+        record_tr(impl_->fsm.LatchFault(muon::v1::FAULT_CAUSE_SAFETY_INTERLOCK, reason, true, &tr),
+                  tr);
       }
       break;
     default:

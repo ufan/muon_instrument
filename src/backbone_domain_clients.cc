@@ -311,6 +311,20 @@ DomainCommandOutcomeDto CallDomainGenericRpc(CallFn&& call_fn,
   });
 }
 
+std::string ResolveRunDirFromProto(const muon::v1::DaqStatus& s) {
+  if (!s.run_dir().empty()) {
+    return s.run_dir();
+  }
+  if (!s.last_run_dir().empty()) {
+    return s.last_run_dir();
+  }
+  if (!s.active_segment_path().empty()) {
+    const auto p = std::filesystem::path(s.active_segment_path());
+    return p.has_parent_path() ? p.parent_path().string() : s.active_segment_path();
+  }
+  return {};
+}
+
 class BackboneDaqServiceClient final : public IDaqServiceClient, public RpcEndpointClientBase {
  public:
   BackboneDaqServiceClient(muon::bb::BackboneContext& ctx,
@@ -345,9 +359,8 @@ class BackboneDaqServiceClient final : public IDaqServiceClient, public RpcEndpo
     if (!s.run_type().empty()) {
       cached_run_type_ = s.run_type();
     }
-    if (!s.active_segment_path().empty()) {
-      const auto p = std::filesystem::path(s.active_segment_path());
-      cached_run_dir_ = p.has_parent_path() ? p.parent_path().string() : s.active_segment_path();
+    if (const auto resolved_dir = ResolveRunDirFromProto(s); !resolved_dir.empty()) {
+      cached_run_dir_ = resolved_dir;
     }
     cached_threshold_epoch_id_ = s.threshold_epoch_id();
     return out;
@@ -368,9 +381,8 @@ class BackboneDaqServiceClient final : public IDaqServiceClient, public RpcEndpo
     out.run_type = !s.run_type().empty() ? s.run_type() : cached_run_type_;
     out.threshold_epoch_id =
         s.threshold_epoch_id() > 0U ? s.threshold_epoch_id() : cached_threshold_epoch_id_;
-    if (!s.active_segment_path().empty()) {
-      const auto p = std::filesystem::path(s.active_segment_path());
-      out.run_dir = p.has_parent_path() ? p.parent_path().string() : s.active_segment_path();
+    if (const auto resolved_dir = ResolveRunDirFromProto(s); !resolved_dir.empty()) {
+      out.run_dir = resolved_dir;
       cached_run_dir_ = out.run_dir;
     } else {
       out.run_dir = cached_run_dir_;

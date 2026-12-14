@@ -1058,6 +1058,88 @@ void TestStationHostCoordinatorRole() {
   std::cout << "  [PASS] Test 10: StationHost StationRole::kCoordinator + GetCapabilities over inproc://\n";
 }
 
+// Test 11: Startup/SyncObservedLifecycle journal entries + SetDeploymentProfile/StartRecipe override preservation.
+void TestStartupOverridesPreservedAndInitialJournal() {
+  ScopedTempDir tmp("muon_ic_m3_t11");
+
+  // Case A: Start() + SyncObservedLifecycle() immediately populate SQLite WAL journal.
+  {
+    InstrumentCoreOptions opts{};
+    opts.work_dir = (tmp.path / "sync_journal").string();
+    opts.journal_db_path = (tmp.path / "sync_journal.db").string();
+    opts.active_deployment_profile = "field_tbm";
+    opts.default_recipe_id = "continuous_campaign";
+    opts.require_lease_for_domains = false;
+
+    InstrumentCore core(opts);
+    std::string err;
+    EXPECT_TRUE(core.Start(err));
+
+    muon::v1::QueryJournalRequest q1;
+    q1.set_limit(20U);
+    const auto j1 = core.QueryJournal(q1);
+    EXPECT_TRUE(j1.entries_size() >= 1);
+    EXPECT_TRUE(j1.entries(0).verb() == "core_started");
+
+    core.SyncObservedLifecycle(muon::v1::LIFECYCLE_STATE_ACQUIRING, "continuous_campaign",
+                               "running_physics", "coordinator_phase", "live_cosmic", {},
+                               "adopted_running_daq");
+    const auto j2 = core.QueryJournal(q1);
+    EXPECT_TRUE(j2.entries_size() >= 2);
+    core.Shutdown();
+  }
+
+  // Case B: SetDeploymentProfile("field_tbm") preserves startup_baseline/adopt_if_running overrides
+  // and StartRecipe("continuous_campaign") adopts pre-running DAQ without running pedestal_calib.
+  {
+    auto daq = std::make_shared<MockDaqPort>();
+    daq->state = "configured";
+
+    InstrumentCoreOptions opts{};
+    opts.work_dir = (tmp.path / "override_adopt").string();
+    opts.active_deployment_profile = "field_tbm";
+    opts.default_recipe_id = "continuous_campaign";
+    opts.startup_baseline_override = true;
+    opts.startup_baseline_value = false;
+    opts.adopt_if_running_override = true;
+    opts.adopt_if_running_value = true;
+    opts.require_lease_for_domains = false;
+    InstrumentCorePorts ports{};
+    ports.daq = daq;
+
+    InstrumentCore core(opts, ports);
+    std::string err;
+    EXPECT_TRUE(core.Start(err));
+    EXPECT_TRUE(core.SetDeploymentProfile("field_tbm", "continuous_campaign", "op", err));
+
+    {
+      std::lock_guard<std::mutex> lk(daq->mu);
+      daq->state = "running";
+    }
+    muon::v1::StartRecipeRequest sreq;
+    sreq.set_recipe_id("continuous_campaign");
+    sreq.set_reason("adopt continuous campaign");
+    const auto sres = core.StartRecipe(sreq, "op");
+    EXPECT_TRUE(sres.ok);
+
+    EXPECT_TRUE(WaitUntil(
+        [&]() { return core.GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_ACQUIRING; },
+        3000));
+    EXPECT_TRUE(!core.core_owns_active_daq_run());
+    {
+      std::lock_guard<std::mutex> lk(daq->mu);
+      EXPECT_TRUE(daq->configure_calls == 0);
+      EXPECT_TRUE(daq->start_calls == 0);
+    }
+
+    core.Shutdown();
+    EXPECT_TRUE(daq->stop_calls == 0);
+    EXPECT_TRUE(daq->state == "running");
+  }
+
+  std::cout << "  [PASS] Test 11: Initial/SyncObservedLifecycle journal + override preservation across SetDeploymentProfile/StartRecipe\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1072,6 +1154,7 @@ int main() {
   TestSqliteInstrumentJournalWalAndAlarms();
   TestConfigServiceT2ProfilesAndSafetyLock();
   TestStationHostCoordinatorRole();
-  std::cout << "instrument.instrument_core_m3_test PASS (10/10)\n";
+  TestStartupOverridesPreservedAndInitialJournal();
+  std::cout << "instrument.instrument_core_m3_test PASS (11/11)\n";
   return 0;
 }
