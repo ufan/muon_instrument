@@ -1018,7 +1018,9 @@ class BackboneDomainServer final : public IDomainServer {
     rep.set_previous_state(CurrentStateSummaryLocked());
     rep.set_state(CurrentStateSummaryLocked());
     rep.set_health(ToProtoHealth(CurrentHealthLocked()));
-    rep.set_action_summary(LeaseSnapshotToJson(res.snapshot, action != "status").dump());
+    rep.set_action_summary(
+        LeaseSnapshotToJson(res.snapshot, res.ok && action != "status" && action != "release")
+            .dump());
     rep.set_error_code(res.error_code);
     rep.set_message(res.message);
     if (!res.ok) {
@@ -1330,7 +1332,9 @@ class BackboneDomainServer final : public IDomainServer {
             rep.set_message(res.message);
             const bool is_get = (req.action() == muon::v1::LEASE_ACTION_GET ||
                                  req.action() == muon::v1::LEASE_ACTION_UNSPECIFIED);
-            FillProtoLease(res.snapshot, rep.mutable_lease(), !is_get);
+            const bool include_token =
+                res.ok && !is_get && req.action() != muon::v1::LEASE_ACTION_RELEASE;
+            FillProtoLease(res.snapshot, rep.mutable_lease(), include_token);
             if (!res.ok) {
               const int code = res.locked_by_other ? 423 : 400;
               return MakeRpcError(code, res.error_code, res.message, "Control Lease Error",

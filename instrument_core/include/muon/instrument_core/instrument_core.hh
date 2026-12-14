@@ -62,6 +62,7 @@ class InstrumentCore {
   using JournalObserver = std::function<void(const muon::v1::JournalEntry&)>;
   using StatusObserver = std::function<void(const muon::v1::InstrumentStatus&)>;
   using LegacyEventObserver = std::function<void(const CoreEventNotification&)>;
+  using AuthorityExpiryObserver = std::function<void()>;
 
   explicit InstrumentCore(InstrumentCoreOptions options, InstrumentCorePorts ports = {});
   ~InstrumentCore();
@@ -76,6 +77,7 @@ class InstrumentCore {
   void SetJournalObserver(JournalObserver cb);
   void SetStatusObserver(StatusObserver cb);
   void SetLegacyEventObserver(LegacyEventObserver cb);
+  void SetAuthorityExpiryObserver(AuthorityExpiryObserver cb);
 
   /// Feeds fresh domain/safety/context health observations from StationPoller or tests.
   void OnStationObservation(const StationHealthObservation& obs);
@@ -93,23 +95,41 @@ class InstrumentCore {
 
   [[nodiscard]] ControlActionOutcome ReleaseAuthority(
       const muon::v1::ReleaseAuthorityRequest& req,
-      const std::string& principal = {});
+      const std::string& principal = {},
+      const std::string& caller_role = {});
+
+  /// Evaluates StartRecipe guards (role, authority, token, safety, lifecycle == IDLE, recipe_exists,
+  /// DAQ non-transitional) without launching `RunRecipeAsync`, used when delegating
+  /// `"continuous_campaign"` execution to `InstrumentCoordinator`.
+  [[nodiscard]] ControlActionOutcome ValidateStartRecipe(
+      const muon::v1::StartRecipeRequest& req,
+      const std::string& caller_role = {}) const;
+
+  /// Records a journal command entry when an external engine (`InstrumentCoordinator`) accepts
+  /// `StartRecipe("continuous_campaign")`.
+  void RecordExternalStartRecipe(const std::string& recipe_id,
+                                 const std::string& principal = {},
+                                 const std::string& reason = {});
 
   [[nodiscard]] ControlActionOutcome StartRecipe(
       const muon::v1::StartRecipeRequest& req,
-      const std::string& principal = {});
+      const std::string& principal = {},
+      const std::string& caller_role = {});
 
   [[nodiscard]] ControlActionOutcome StopRecipe(
       const muon::v1::StopRecipeRequest& req,
-      const std::string& principal = {});
+      const std::string& principal = {},
+      const std::string& caller_role = {});
 
   [[nodiscard]] ControlActionOutcome PauseRecipe(
       const muon::v1::PauseRecipeRequest& req,
-      const std::string& principal = {});
+      const std::string& principal = {},
+      const std::string& caller_role = {});
 
   [[nodiscard]] ControlActionOutcome ResumeRecipe(
       const muon::v1::ResumeRecipeRequest& req,
-      const std::string& principal = {});
+      const std::string& principal = {},
+      const std::string& caller_role = {});
 
   [[nodiscard]] muon::v1::ListRecipesResponse ListRecipes(
       const muon::v1::ListRecipesRequest& req) const;
@@ -119,42 +139,52 @@ class InstrumentCore {
 
   [[nodiscard]] ControlActionOutcome SafetyPreempt(
       const muon::v1::SafetyCommandRequest& req,
-      const std::string& actor = {});
+      const std::string& actor = {},
+      const std::string& caller_role = {});
 
   [[nodiscard]] ControlActionOutcome SafetyAck(
       const muon::v1::SafetyAckRequest& req,
-      const std::string& actor = {});
+      const std::string& actor = {},
+      const std::string& caller_role = {});
 
   [[nodiscard]] ControlActionOutcome FaultReset(
       const muon::v1::FaultResetRequest& req,
-      const std::string& actor = {});
+      const std::string& actor = {},
+      const std::string& caller_role = {});
 
   [[nodiscard]] muon::v1::SetBypassResponse SetBypass(
       const muon::v1::SetBypassRequest& req,
       const std::string& actor = {},
       muon::v1::ErrorCode* out_error = nullptr,
-      int* out_http_status = nullptr);
+      int* out_http_status = nullptr,
+      const std::string& caller_role = {});
 
   [[nodiscard]] ControlActionOutcome DomainCommand(
       const muon::v1::DomainCommandRequest& req,
-      const std::string& actor = {});
+      const std::string& actor = {},
+      const std::string& caller_role = {});
 
   [[nodiscard]] muon::v1::AckAlarmResponse AckAlarm(
       const muon::v1::AckAlarmRequest& req,
-      const std::string& actor = {});
+      const std::string& actor = {},
+      const std::string& caller_role = {});
 
   [[nodiscard]] muon::v1::QueryJournalResponse QueryJournal(
       const muon::v1::QueryJournalRequest& req) const;
 
   [[nodiscard]] muon::v1::SignOffQcResponse SignOffQc(
       const muon::v1::SignOffQcRequest& req,
-      const std::string& actor = {});
+      const std::string& actor = {},
+      const std::string& caller_role = {});
 
   // ---------------- Operational Helpers for StationHost / ConfigService / Coordinator ----------------
   bool SetDeploymentProfile(const std::string& profile_id,
                             const std::string& recipe_id,
                             const std::string& actor,
                             std::string& error_out);
+
+  bool RegisterOrUpdateDeploymentProfile(const DeploymentProfileDefinition& profile,
+                                         std::string& error_out);
 
   bool RegisterOrUpdateRecipe(const RecipeDefinition& recipe, std::string& error_out);
 
@@ -167,9 +197,16 @@ class InstrumentCore {
                              const std::vector<muon::v1::PauseReason>& pause_reasons,
                              const std::string& reason);
 
+  /// Synchronizes threshold/geometry epochs and run metadata without altering lifecycle state.
+  void SyncEpochAndRunMetadata(std::uint64_t threshold_epoch_id,
+                               std::uint64_t geometry_epoch_id,
+                               const std::string& current_run_id,
+                               const std::string& daq_state = {});
+
   [[nodiscard]] std::string active_deployment_profile() const;
   [[nodiscard]] std::string active_recipe_id() const;
   [[nodiscard]] bool core_owns_active_daq_run() const noexcept;
+  [[nodiscard]] bool has_active_core_recipe() const noexcept;
   [[nodiscard]] StatechartSnapshot SnapshotStatechart() const;
   [[nodiscard]] std::string CurrentDomainLeaseToken(std::string_view domain) const;
 

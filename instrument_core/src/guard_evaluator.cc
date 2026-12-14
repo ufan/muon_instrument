@@ -75,6 +75,92 @@ bool AreScopesRecognized(const std::vector<std::string>& scopes) {
   return true;
 }
 
+muon::v1::RoleKind ParseRoleKind(std::string_view role_str) noexcept {
+  std::string lower;
+  lower.reserve(role_str.size());
+  for (char c : role_str) {
+    lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  }
+  if (lower == "monitor_ro" || lower == "role_kind_monitor_ro" || lower == "readonly" ||
+      lower == "read_only" || lower == "viewer") {
+    return muon::v1::ROLE_KIND_MONITOR_RO;
+  }
+  if (lower == "operator" || lower == "role_kind_operator") {
+    return muon::v1::ROLE_KIND_OPERATOR;
+  }
+  if (lower == "engineer" || lower == "role_kind_engineer" || lower == "maintenance" ||
+      lower == "admin") {
+    return muon::v1::ROLE_KIND_ENGINEER;
+  }
+  if (lower == "oem_app" || lower == "role_kind_oem_app" || lower == "oem" ||
+      lower == "external") {
+    return muon::v1::ROLE_KIND_OEM_APP;
+  }
+  if (lower == "service" || lower == "role_kind_service" || lower == "internal" ||
+      lower == "system") {
+    return muon::v1::ROLE_KIND_SERVICE;
+  }
+  return muon::v1::ROLE_KIND_UNSPECIFIED;
+}
+
+bool RoleSatisfies(muon::v1::RoleKind actual, muon::v1::RoleKind required) noexcept {
+  if (required == muon::v1::ROLE_KIND_UNSPECIFIED ||
+      required == muon::v1::ROLE_KIND_MONITOR_RO) {
+    return actual != muon::v1::ROLE_KIND_UNSPECIFIED;
+  }
+  switch (actual) {
+    case muon::v1::ROLE_KIND_SERVICE:
+      return true;
+    case muon::v1::ROLE_KIND_ENGINEER:
+      return required == muon::v1::ROLE_KIND_MONITOR_RO ||
+             required == muon::v1::ROLE_KIND_OPERATOR ||
+             required == muon::v1::ROLE_KIND_ENGINEER;
+    case muon::v1::ROLE_KIND_OEM_APP:
+      // OEM_APP satisfies MONITOR_RO, OPERATOR, and OEM_APP, NEVER ENGINEER/SERVICE!
+      return required == muon::v1::ROLE_KIND_MONITOR_RO ||
+             required == muon::v1::ROLE_KIND_OPERATOR ||
+             required == muon::v1::ROLE_KIND_OEM_APP;
+    case muon::v1::ROLE_KIND_OPERATOR:
+      return required == muon::v1::ROLE_KIND_MONITOR_RO ||
+             required == muon::v1::ROLE_KIND_OPERATOR;
+    case muon::v1::ROLE_KIND_MONITOR_RO:
+      return required == muon::v1::ROLE_KIND_MONITOR_RO;
+    default:
+      return false;
+  }
+}
+
+bool MaintenanceScopeCoversDomain(const std::vector<std::string>& scopes,
+                                  std::string_view domain) noexcept {
+  if (scopes.empty()) {
+    return true;
+  }
+  for (const auto& s : scopes) {
+    if (s == domain || s == "maintenance_domain_ops") {
+      return true;
+    }
+    if (s == "env" && (domain == "env" || domain == "env/internal" || domain == "env/external")) {
+      return true;
+    }
+    if (s == "vibration" &&
+        (domain == "vibration" || domain == "vibration/internal" ||
+         domain == "vibration/external")) {
+      return true;
+    }
+    if ((s == "pose_tare" || s == "pose_tilt" || s == "pose:tilt_shifted") && domain == "pose") {
+      return true;
+    }
+    if (s == "gas:flow" && domain == "gas") {
+      return true;
+    }
+    if (s == "optional_domains" &&
+        (domain == "env/external" || domain == "vibration/external" || domain == "pose")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 struct GuardEvaluator::Impl {
@@ -121,6 +207,21 @@ struct GuardEvaluator::Impl {
     const auto& fsm = ctx.fsm;
     const auto& method = entry.rpc_method();
 
+    // 0. Enforce caller RoleKind lattice when caller_role is supplied, BEFORE safety_exempt!
+    if (check_request_fields && !ctx.caller_role.empty() &&
+        spec.required_role() != muon::v1::ROLE_KIND_UNSPECIFIED &&
+        spec.required_role() != muon::v1::ROLE_KIND_MONITOR_RO) {
+      const auto actual_role = ParseRoleKind(ctx.caller_role);
+      if (!RoleSatisfies(actual_role, spec.required_role())) {
+        out.allowed = false;
+        out.error_code = muon::v1::ERROR_CODE_PERMISSION_DENIED;
+        out.http_status = 403;
+        out.reason = "Role '" + ctx.caller_role + "' does not satisfy required role " +
+                     muon::v1::RoleKind_Name(spec.required_role()) + " for '" + method + "'";
+        return out;
+      }
+    }
+
     if (spec.safety_exempt()) {
       out.allowed = true;
       out.http_status = 200;
@@ -132,8 +233,8 @@ struct GuardEvaluator::Impl {
       out.allowed = false;
       out.error_code = muon::v1::ERROR_CODE_AUTHORITY_REQUIRED;
       out.http_status = 403;
-      out.reason = std::string("Action '") + method + "' requires Operator/Maintenance/External "
-                   "authority (current=" + ControlStatechart::ToString(fsm.authority) + ")";
+      out.reason = std::string("Action '") + method + "' requires explicit control authority "
+                   "(current=" + ControlStatechart::ToString(fsm.authority) + ")";
       return out;
     }
 
@@ -201,7 +302,7 @@ struct GuardEvaluator::Impl {
           out.reason = "SafetySupervisor is not interlocked";
           return out;
         }
-        if (check_request_fields && !ctx.hazards_clear) {
+        if (!ctx.hazards_clear) {
           out.allowed = false;
           out.error_code = muon::v1::ERROR_CODE_HAZARD_ACTIVE;
           out.http_status = 409;
@@ -216,7 +317,7 @@ struct GuardEvaluator::Impl {
           out.reason = "Lifecycle is not in Fault state";
           return out;
         }
-        if (check_request_fields && !ctx.hazards_clear) {
+        if (!ctx.hazards_clear) {
           out.allowed = false;
           out.error_code = muon::v1::ERROR_CODE_HAZARD_ACTIVE;
           out.http_status = 409;
@@ -228,13 +329,93 @@ struct GuardEvaluator::Impl {
             fsm.authority != muon::v1::AUTHORITY_KIND_AUTONOMOUS &&
             !fsm.authority_detail.authority_token.empty()) {
           // Strict token check for mutating commands while an explicit operator/maintenance
-          // session holds authority.
-          if (ctx.authority_token != fsm.authority_detail.authority_token) {
+          // session holds authority (empty token never bypasses held_token!).
+          if (ctx.authority_token.empty() ||
+              ctx.authority_token != fsm.authority_detail.authority_token) {
             out.allowed = false;
             out.error_code = muon::v1::ERROR_CODE_AUTHORITY_REQUIRED;
             out.http_status = 403;
             out.reason = "Authority token required or mismatched for current holder '" +
                          fsm.authority_detail.principal + "'";
+            return out;
+          }
+        }
+      } else if (gid == "authority_conflict_check") {
+        if (check_request_fields) {
+          if (fsm.authority == muon::v1::AUTHORITY_KIND_BREAK_GLASS &&
+              ctx.requested_authority != muon::v1::AUTHORITY_KIND_BREAK_GLASS) {
+            out.allowed = false;
+            out.error_code = muon::v1::ERROR_CODE_AUTHORITY_CONFLICT;
+            out.http_status = 409;
+            out.reason =
+                "BREAK_GLASS authority must be exited via ReleaseAuthority (latching recovery fault)";
+            return out;
+          }
+          const std::string eff_principal =
+              ctx.caller_principal.empty() ? std::string{"operator"} : ctx.caller_principal;
+          if (fsm.authority != muon::v1::AUTHORITY_KIND_AUTONOMOUS &&
+              !fsm.authority_detail.principal.empty() &&
+              fsm.authority_detail.principal != eff_principal &&
+              ctx.requested_authority != muon::v1::AUTHORITY_KIND_BREAK_GLASS &&
+              !ctx.preempt_existing) {
+            out.allowed = false;
+            out.error_code = muon::v1::ERROR_CODE_AUTHORITY_CONFLICT;
+            out.http_status = 409;
+            out.reason = "Control authority already held by '" +
+                         fsm.authority_detail.principal + "' (" +
+                         ControlStatechart::ToString(fsm.authority) + ")";
+            return out;
+          }
+        }
+      } else if (gid == "role_scope_check") {
+        if (check_request_fields) {
+          if (ctx.requested_authority == muon::v1::AUTHORITY_KIND_UNSPECIFIED) {
+            out.allowed = false;
+            out.error_code = muon::v1::ERROR_CODE_INVALID_ARGUMENT;
+            out.http_status = 400;
+            out.reason = "AuthorityKind must not be UNSPECIFIED";
+            return out;
+          }
+          if (ctx.requested_authority == muon::v1::AUTHORITY_KIND_BREAK_GLASS &&
+              !ctx.is_local_ipc) {
+            out.allowed = false;
+            out.error_code = muon::v1::ERROR_CODE_BREAK_GLASS_LOCAL_ONLY;
+            out.http_status = 403;
+            out.reason =
+                "BREAK_GLASS authority is only permitted over local ipc:// peer sockets";
+            return out;
+          }
+          if (ctx.requested_authority == muon::v1::AUTHORITY_KIND_MAINTENANCE &&
+              !ctx.caller_role.empty()) {
+            const auto actual_role = ParseRoleKind(ctx.caller_role);
+            if (!RoleSatisfies(actual_role, muon::v1::ROLE_KIND_ENGINEER)) {
+              out.allowed = false;
+              out.error_code = muon::v1::ERROR_CODE_PERMISSION_DENIED;
+              out.http_status = 403;
+              out.reason = "MAINTENANCE authority requires ROLE_KIND_ENGINEER (caller role='" +
+                           ctx.caller_role + "')";
+              return out;
+            }
+          }
+          if (!ctx.requested_scopes.empty() && !AreScopesRecognized(ctx.requested_scopes)) {
+            out.allowed = false;
+            out.error_code = muon::v1::ERROR_CODE_SCOPE_VIOLATION;
+            out.http_status = 400;
+            out.reason = "Requested authority scope contains unrecognized domain/scope token";
+            return out;
+          }
+        }
+      } else if (gid == "maintenance_scope_check") {
+        if (check_request_fields &&
+            fsm.authority == muon::v1::AUTHORITY_KIND_MAINTENANCE &&
+            !fsm.authority_detail.scopes.empty()) {
+          if (ctx.target_domain.empty() ||
+              !MaintenanceScopeCoversDomain(fsm.authority_detail.scopes, ctx.target_domain)) {
+            out.allowed = false;
+            out.error_code = muon::v1::ERROR_CODE_SCOPE_VIOLATION;
+            out.http_status = 403;
+            out.reason = "Domain '" + ctx.target_domain +
+                         "' is outside current MAINTENANCE authority scopes";
             return out;
           }
         }
@@ -254,8 +435,8 @@ struct GuardEvaluator::Impl {
           out.reason = "Requested recipe is not approved or registered";
           return out;
         }
-      } else if (gid == "bypass_ttl_bounded" && check_request_fields) {
-        if (ctx.bypass_enable) {
+      } else if (gid == "bypass_ttl_bounded") {
+        if (check_request_fields && ctx.bypass_enable) {
           if (ctx.bypass_ttl_seconds == 0U || ctx.bypass_ttl_seconds > 86400U ||
               ctx.bypass_reason.empty()) {
             out.allowed = false;
@@ -265,8 +446,8 @@ struct GuardEvaluator::Impl {
             return out;
           }
         }
-      } else if (gid == "bypass_scope_valid" && check_request_fields) {
-        if (ctx.bypass_enable) {
+      } else if (gid == "bypass_scope_valid") {
+        if (check_request_fields && ctx.bypass_enable) {
           if (ctx.bypass_scopes.empty() || ContainsNonBypassableToken(ctx.bypass_scopes) ||
               !AreScopesRecognized(ctx.bypass_scopes)) {
             out.allowed = false;
@@ -277,6 +458,37 @@ struct GuardEvaluator::Impl {
             return out;
           }
         }
+      } else if (gid == "alarm_exists") {
+        if (check_request_fields) {
+          if (ctx.alarm_id.empty()) {
+            out.allowed = false;
+            out.error_code = muon::v1::ERROR_CODE_INVALID_ARGUMENT;
+            out.http_status = 400;
+            out.reason = "alarm_id must not be empty";
+            return out;
+          }
+          if (!ctx.alarm_exists) {
+            out.allowed = false;
+            out.error_code = muon::v1::ERROR_CODE_NOT_FOUND;
+            out.http_status = 404;
+            out.reason = "Alarm not found: " + ctx.alarm_id;
+            return out;
+          }
+        }
+      } else if (gid == "qc_signoff_valid") {
+        if (check_request_fields && ctx.qc_decision.empty()) {
+          out.allowed = false;
+          out.error_code = muon::v1::ERROR_CODE_INVALID_ARGUMENT;
+          out.http_status = 400;
+          out.reason = "QC sign-off decision must not be empty";
+          return out;
+        }
+      } else {
+        out.allowed = false;
+        out.error_code = muon::v1::ERROR_CODE_INTERNAL;
+        out.http_status = 500;
+        out.reason = "Unrecognized fail-closed guard_id '" + gid + "'";
+        return out;
       }
     }
 

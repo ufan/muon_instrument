@@ -81,7 +81,7 @@ bool HasChannelAddress(const std::vector<ChannelAddress>& list, const ChannelAdd
 }  // namespace
 
 void InstrumentCoordinator::OnTick() {
-  if (shutting_down_ || !fsm_.is_autonomous()) {
+  if (shutting_down_ || !fsm_.is_autonomous() || operator_paused_) {
     RefreshSnapshot();
     return;
   }
@@ -179,7 +179,9 @@ void InstrumentCoordinator::StepBootstrap() {
     return;
   }
 
-  if (eff_startup_baseline || lkg_threshold_file_.empty()) {
+  const bool explicit_no_startup_baseline =
+      options_.has_startup_baseline_override && !options_.startup_baseline_override;
+  if (eff_startup_baseline || (lkg_threshold_file_.empty() && !explicit_no_startup_baseline)) {
     (void)fsm_.Handle(CampaignEvent::kBootstrapReady);
     calib_capture_running_ = false;
     ScheduleTick(std::chrono::milliseconds(10));

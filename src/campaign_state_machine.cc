@@ -174,7 +174,8 @@ struct SafetyDegraded : FSM::State {
   }
   void react(const CampaignEvent& ev, EventControl& control) {
     auto& ctx = control.context();
-    if (ev == CampaignEvent::kSafetyNormal || ev == CampaignEvent::kSafetyAckReset) {
+    if (ev == CampaignEvent::kSafetyNormal || ev == CampaignEvent::kSafetyAckReset ||
+        ev == CampaignEvent::kSafetyClearOnly) {
       ctx.handled = true;
       AppendSummary(ctx, "Safety: Degraded -> Normal");
       ChangeTo<SafetyNormal>(control);
@@ -188,7 +189,7 @@ struct SafetyInterlocked : FSM::State {
   }
   void react(const CampaignEvent& ev, EventControl& control) {
     auto& ctx = control.context();
-    if (ev == CampaignEvent::kSafetyAckReset) {
+    if (ev == CampaignEvent::kSafetyAckReset || ev == CampaignEvent::kSafetyClearOnly) {
       ctx.handled = true;
       AppendSummary(ctx, "Safety: Interlocked -> Normal (operator ack)");
       ChangeTo<SafetyNormal>(control);
@@ -202,7 +203,7 @@ struct SafetySafeShutdown : FSM::State {
   }
   void react(const CampaignEvent& ev, EventControl& control) {
     auto& ctx = control.context();
-    if (ev == CampaignEvent::kSafetyAckReset) {
+    if (ev == CampaignEvent::kSafetyAckReset || ev == CampaignEvent::kSafetyClearOnly) {
       ctx.handled = true;
       AppendSummary(ctx, "Safety: SafeShutdown -> Normal (operator ack)");
       ChangeTo<SafetyNormal>(control);
@@ -717,6 +718,7 @@ std::string_view CampaignStateMachine::ToString(CampaignEvent e) noexcept {
     case CampaignEvent::kSafetyInterlock: return "safety_interlock";
     case CampaignEvent::kSafetyShutdown: return "safety_shutdown";
     case CampaignEvent::kSafetyAckReset: return "safety_ack_reset";
+    case CampaignEvent::kSafetyClearOnly: return "safety_clear_only";
   }
   return "unknown";
 }

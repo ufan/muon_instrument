@@ -28,14 +28,6 @@ muon_provide_nlohmann_json()
 muon_provide_cli11()
 muon_provide_quill()
 
-# ADR-019: online pipeline must NEVER link libhv or libusb directly.
-if(TARGET PkgConfig::LIBUSB)
-  message(FATAL_ERROR "DAG purity violation: instrument/online_pipe must not depend on libusb")
-endif()
-if(TARGET Muon::LibHv OR TARGET hv_static)
-  message(FATAL_ERROR "DAG purity violation: instrument/online_pipe must not depend on libhv")
-endif()
-
 include(GNUInstallDirs)
 
 add_library(muon_online_pipe_lib SHARED
@@ -58,6 +50,11 @@ if(UNIX AND NOT APPLE)
     INSTALL_RPATH "\$ORIGIN"
   )
 endif()
+muon_assert_targets_forbid_links(
+  TARGETS muon_online_pipe_lib
+  FORBIDDEN PkgConfig::LIBUSB usb-1.0 Muon::Libhv Muon::LibHv muon_hv_static hv_static hv
+  MESSAGE "DAG purity violation: instrument/online_pipe must not link libhv or libusb"
+)
 
 target_include_directories(muon_online_pipe_lib
   PUBLIC

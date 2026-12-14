@@ -68,6 +68,70 @@ class IDaqPort {
   virtual DaqPortCommandResult Stop(const std::string& lease_token) = 0;
   virtual DaqPortCommandResult Abort(const std::string& lease_token) = 0;
   virtual DaqPortCommandResult Reset(const std::string& lease_token) = 0;
+
+  /// Forwards any typed `DomainCommandRequest` targeting DAQ without dropping fields.
+  /// Unit-test mocks inherit this default fallback onto Connect/Configure/Start/Stop/Abort/Reset.
+  virtual DaqPortCommandResult ExecuteDaqDomainCommand(
+      const muon::v1::DomainCommandRequest& req,
+      const std::string& lease_token) {
+    switch (req.command_case()) {
+      case muon::v1::DomainCommandRequest::kDaqPrepare:
+        return Connect(lease_token);
+      case muon::v1::DomainCommandRequest::kDaqConfigure: {
+        DaqPortConfigureParams cp{};
+        cp.run_type = req.daq_configure().has_run_type() ? req.daq_configure().run_type()
+                                                         : std::string{"cosmic"};
+        cp.work_mode =
+            (cp.run_type == "baseline" || cp.run_type == "baseline_calib") ? "baseline" : "cosmic";
+        if (req.daq_configure().has_thresholds_file()) {
+          cp.threshold_file = req.daq_configure().thresholds_file();
+        }
+        if (req.daq_configure().has_fired_strips()) {
+          cp.fired_strips = req.daq_configure().fired_strips();
+        }
+        if (req.daq_configure().has_trigger_layers()) {
+          cp.trigger_layers = req.daq_configure().trigger_layers();
+        }
+        return Configure(cp, lease_token);
+      }
+      case muon::v1::DomainCommandRequest::kDaqSetThresholds: {
+        DaqPortConfigureParams cp{};
+        cp.threshold_file = req.daq_set_thresholds().thresholds_file();
+        return Configure(cp, lease_token);
+      }
+      case muon::v1::DomainCommandRequest::kDaqStartBaseline: {
+        DaqPortConfigureParams cp{};
+        cp.work_mode = "baseline";
+        cp.run_type = "baseline_calib";
+        const auto cfg = Configure(cp, lease_token);
+        if (!cfg.ok) return cfg;
+        return Start(lease_token);
+      }
+      case muon::v1::DomainCommandRequest::kDaqStartRun:
+        return Start(lease_token);
+      case muon::v1::DomainCommandRequest::kDaqStopRun:
+        return Stop(lease_token);
+      case muon::v1::DomainCommandRequest::kDaqLifecycle: {
+        const std::string& r = req.daq_lifecycle().reason();
+        if (r == "abort" || r == "Abort") return Abort(lease_token);
+        return Reset(lease_token);
+      }
+      case muon::v1::DomainCommandRequest::kGeneric: {
+        const std::string& act = req.generic().command();
+        if (act == "start" || act == "StartRun") return Start(lease_token);
+        if (act == "stop" || act == "StopRun") return Stop(lease_token);
+        if (act == "abort" || act == "Abort") return Abort(lease_token);
+        if (act == "reset" || act == "Reset" || act == "reset_counters" ||
+            act == "ResetCounters" || act == "disconnect" || act == "Disconnect") {
+          return Reset(lease_token);
+        }
+        return Connect(lease_token);
+      }
+      default:
+        return {false, false, 400, "UNSUPPORTED_DAQ_COMMAND",
+                "Unsupported DAQ DomainCommand payload", "", ""};
+    }
+  }
 };
 
 struct DomainPortCommandResult {

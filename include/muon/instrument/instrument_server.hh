@@ -204,6 +204,12 @@ struct InstrumentServerCallbacks {
   std::function<ControlActionResult(const std::string&)> resume_recipe;
   std::function<ControlActionResult(const std::string&)> fault_reset;
   std::function<void(bool, std::uint32_t, const std::string&)> sync_authority;
+  std::function<void(const std::string& verb,
+                     const std::string& issued_by,
+                     const std::string& reason)>
+      sync_safety_preempt_only;
+  std::function<void(const std::string& reason)> sync_safety_ack_only;
+  std::function<void(const SafetyBypassRequest&)> sync_safety_bypass_only;
   std::function<std::string()> get_openmetrics;
   std::function<ControlActionResult(const std::string& verb,
                                     const std::string& issued_by,

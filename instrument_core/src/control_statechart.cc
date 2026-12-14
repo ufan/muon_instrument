@@ -508,6 +508,17 @@ ControlActionOutcome ControlStatechart::RequestAuthority(
   const std::string& cur_principal = impl_->ctx.snapshot.authority_detail.principal;
   const std::string eff_principal = principal.empty() ? "operator" : principal;
 
+  if (cur_kind == muon::v1::AUTHORITY_KIND_BREAK_GLASS &&
+      target_kind != muon::v1::AUTHORITY_KIND_BREAK_GLASS) {
+    out.ok = false;
+    out.status_code = 409;
+    out.error_code = "AUTHORITY_CONFLICT";
+    out.code = muon::v1::ERROR_CODE_AUTHORITY_CONFLICT;
+    out.message =
+        "BREAK_GLASS authority must be released via ReleaseAuthority to latch recovery fault";
+    return out;
+  }
+
   if (target_kind == muon::v1::AUTHORITY_KIND_AUTONOMOUS) {
     if (cur_kind == muon::v1::AUTHORITY_KIND_AUTONOMOUS) {
       out.ok = true;
@@ -592,12 +603,12 @@ ControlActionOutcome ControlStatechart::ReleaseAuthority(
   }
 
   const std::string& held_token = impl_->ctx.snapshot.authority_detail.authority_token;
-  if (!token.empty() && !held_token.empty() && token != held_token) {
+  if (!held_token.empty() && token != held_token) {
     out.ok = false;
     out.status_code = 403;
     out.error_code = "AUTHORITY_TOKEN_MISMATCH";
     out.code = muon::v1::ERROR_CODE_AUTHORITY_REQUIRED;
-    out.message = "Authority token does not match current holder";
+    out.message = "Authority token required or does not match current holder";
     return out;
   }
 

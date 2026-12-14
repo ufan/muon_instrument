@@ -1140,6 +1140,275 @@ void TestStartupOverridesPreservedAndInitialJournal() {
   std::cout << "  [PASS] Test 11: Initial/SyncObservedLifecycle journal + override preservation across SetDeploymentProfile/StartRecipe\n";
 }
 
+// Test 12: M3.5 regressions — Option C Asymmetric Hybrid + Pause/Resume/TTL Auto-Resume,
+// empty-token ReleaseAuthority block, Role/Maintenance scope enforcement, BuildAllowedActions
+// hazard gating, SetBypass clear propagation, and IDLE ReleaseAuthority non-spontaneous invariant.
+void TestM35OptionCAndSplitBrainRegressions() {
+  ScopedTempDir tmp("muon_ic_m35_t12");
+
+  // 12a. ToProtoParamSchema preserves default_toml and ui_schema_json distinctly.
+  {
+    muon::component::ParamSchemaSpec pspec{};
+    pspec.json_schema = R"({"type":"object"})";
+    pspec.defaults_json = R"({"k":1})";
+    pspec.default_toml = "k = 1\n";
+    pspec.ui_schema_json = R"({"ui:order":["k"]})";
+    const auto pproto = ToProtoParamSchema(pspec);
+    EXPECT_TRUE(pproto.default_toml() == "k = 1\n");
+    EXPECT_TRUE(pproto.ui_schema_json() == R"({"ui:order":["k"]})");
+  }
+
+  // 12b. Option C + PauseRecipe/ResumeRecipe DAQ restart + TTL expiry auto-resume + empty-token block
+  // + role/maintenance scope + SetBypass disable propagation + BuildAllowedActions hazard gating.
+  {
+    auto daq = std::make_shared<MockDaqPort>();
+    daq->state = "configured";
+    auto hv = std::make_shared<MockDomainPort>("hv");
+    auto pose = std::make_shared<MockDomainPort>("pose");
+
+    InstrumentCoreOptions opts{};
+    opts.work_dir = (tmp.path / "opt_c").string();
+    opts.active_deployment_profile = "field_tbm";
+    opts.require_lease_for_domains = false;
+    opts.poll_interval_ms = 80U;
+    InstrumentCorePorts ports{};
+    ports.daq = daq;
+    ports.hv = hv;
+    ports.pose = pose;
+
+    InstrumentCore core(opts, ports);
+    std::string err;
+    EXPECT_TRUE(core.Start(err));
+
+    // StartRecipe("cosmic_run") allowed under AUTONOMOUS (1-click autonomous kickoff from IDLE).
+    muon::v1::StartRecipeRequest sreq;
+    sreq.set_recipe_id("cosmic_run");
+    sreq.set_reason("autonomous kickoff");
+    const auto sres = core.StartRecipe(sreq, "op1", "operator");
+    EXPECT_TRUE(sres.ok);
+    EXPECT_TRUE(WaitUntil([&]() {
+      std::lock_guard<std::mutex> lk(daq->mu);
+      return core.GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_ACQUIRING &&
+             daq->state == "running" && daq->start_calls == 1;
+    }, 3000));
+
+    // Under AUTONOMOUS, PauseRecipe and StopRecipe MUST be rejected (403 AUTHORITY_REQUIRED)!
+    {
+      muon::v1::PauseRecipeRequest preq;
+      preq.set_reason("drive-by pause");
+      const auto prej = core.PauseRecipe(preq, "op1", "operator");
+      EXPECT_TRUE(!prej.ok && prej.status_code == 403 &&
+                  prej.code == muon::v1::ERROR_CODE_AUTHORITY_REQUIRED);
+
+      muon::v1::StopRecipeRequest streq;
+      streq.set_reason("drive-by stop");
+      const auto strej = core.StopRecipe(streq, "op1", "operator");
+      EXPECT_TRUE(!strej.ok && strej.status_code == 403 &&
+                  strej.code == muon::v1::ERROR_CODE_AUTHORITY_REQUIRED);
+    }
+
+    // Acquire OPERATOR authority -> empty-token ReleaseAuthority MUST fail 403!
+    muon::v1::RequestAuthorityRequest areq;
+    areq.set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
+    areq.set_principal("op1");
+    areq.set_ttl_seconds(30U);
+    areq.set_reason("pause checkout");
+    const auto ares = core.RequestAuthority(areq, "operator", true);
+    EXPECT_TRUE(ares.ok && !ares.authority_token.empty());
+
+    {
+      muon::v1::ReleaseAuthorityRequest empty_rel;
+      empty_rel.set_reason("empty token exploit");
+      const auto rrej = core.ReleaseAuthority(empty_rel, "attacker", "operator");
+      EXPECT_TRUE(!rrej.ok && rrej.status_code == 403 &&
+                  rrej.code == muon::v1::ERROR_CODE_AUTHORITY_REQUIRED);
+      EXPECT_TRUE(core.GetStatus().authority().kind() == muon::v1::AUTHORITY_KIND_OPERATOR);
+    }
+
+    // PauseRecipe under OPERATOR stops DAQ; ResumeRecipe restarts DAQ!
+    {
+      muon::v1::PauseRecipeRequest preq;
+      preq.set_authority_token(ares.authority_token);
+      preq.set_reason("operator pause");
+      const auto pok = core.PauseRecipe(preq, "op1", "operator");
+      EXPECT_TRUE(pok.ok);
+      EXPECT_TRUE(pok.status.lifecycle() == muon::v1::LIFECYCLE_STATE_PAUSED);
+      {
+        std::lock_guard<std::mutex> lk(daq->mu);
+        EXPECT_TRUE(daq->state == "configured" && daq->stop_calls == 1);
+      }
+
+      muon::v1::ResumeRecipeRequest rreq;
+      rreq.set_authority_token(ares.authority_token);
+      rreq.set_reason("operator resume");
+      const auto rok = core.ResumeRecipe(rreq, "op1", "operator");
+      EXPECT_TRUE(rok.ok);
+      EXPECT_TRUE(rok.status.lifecycle() == muon::v1::LIFECYCLE_STATE_ACQUIRING);
+      {
+        std::lock_guard<std::mutex> lk(daq->mu);
+        EXPECT_TRUE(daq->state == "running" && daq->start_calls == 2);
+      }
+    }
+
+    // Re-acquire OPERATOR with ttl=1s, PauseRecipe, then let TTL expire ->
+    // MUST auto-revert to AUTONOMOUS, auto-clear PAUSE_REASON_OPERATOR, and restart DAQ!
+    {
+      muon::v1::RequestAuthorityRequest short_req;
+      short_req.set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
+      short_req.set_principal("op1");
+      short_req.set_ttl_seconds(1U);
+      short_req.set_preempt_existing(true);
+      short_req.set_reason("short ttl pause");
+      const auto s_auth = core.RequestAuthority(short_req, "operator", true);
+      EXPECT_TRUE(s_auth.ok);
+
+      muon::v1::PauseRecipeRequest preq;
+      preq.set_authority_token(s_auth.authority_token);
+      preq.set_reason("pause before disconnect");
+      EXPECT_TRUE(core.PauseRecipe(preq, "op1", "operator").ok);
+      {
+        std::lock_guard<std::mutex> lk(daq->mu);
+        EXPECT_TRUE(daq->state == "configured");
+      }
+
+      EXPECT_TRUE(WaitUntil([&]() {
+        const auto st = core.GetStatus();
+        std::lock_guard<std::mutex> lk(daq->mu);
+        return st.authority().kind() == muon::v1::AUTHORITY_KIND_AUTONOMOUS &&
+               st.lifecycle() == muon::v1::LIFECYCLE_STATE_ACQUIRING &&
+               st.pause_reasons_size() == 0 && daq->state == "running" && daq->start_calls == 3;
+      }, 3000));
+    }
+
+    // Role lattice: MAINTENANCE rejected for "operator" and "oem_app", allowed for "engineer".
+    {
+      muon::v1::RequestAuthorityRequest mreq;
+      mreq.set_kind(muon::v1::AUTHORITY_KIND_MAINTENANCE);
+      mreq.set_principal("eng1");
+      mreq.set_ttl_seconds(30U);
+      mreq.add_scopes("pose");
+      EXPECT_TRUE(!core.RequestAuthority(mreq, "operator", true).ok);
+      EXPECT_TRUE(!core.RequestAuthority(mreq, "oem_app", true).ok);
+      const auto mok = core.RequestAuthority(mreq, "engineer", true);
+      EXPECT_TRUE(mok.ok);
+
+      // StopRecipe is allowed under MAINTENANCE!
+      muon::v1::StopRecipeRequest streq;
+      streq.set_authority_token(mok.authority_token);
+      streq.set_reason("maintenance stop");
+      EXPECT_TRUE(core.StopRecipe(streq, "eng1", "engineer").ok);
+      EXPECT_TRUE(core.GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_IDLE);
+
+      // Scoped MAINTENANCE(["pose"]) rejects HV DomainCommand (403 SCOPE_VIOLATION) and allows Pose!
+      muon::v1::DomainCommandRequest hv_cmd;
+      hv_cmd.set_instance_id("hv");
+      hv_cmd.set_authority_token(mok.authority_token);
+      hv_cmd.mutable_hv_ramp_all_off()->set_reason("out of scope");
+      const auto hv_rej = core.DomainCommand(hv_cmd, "eng1", "engineer");
+      EXPECT_TRUE(!hv_rej.ok && hv_rej.status_code == 403 &&
+                  hv_rej.code == muon::v1::ERROR_CODE_SCOPE_VIOLATION);
+
+      muon::v1::DomainCommandRequest pose_cmd;
+      pose_cmd.set_instance_id("pose");
+      pose_cmd.set_authority_token(mok.authority_token);
+      pose_cmd.mutable_pose_tare();
+      EXPECT_TRUE(core.DomainCommand(pose_cmd, "eng1", "engineer").ok);
+
+      // SetBypass enable + disable propagates enable=false downward to domain port!
+      muon::v1::SetBypassRequest ben;
+      ben.set_lease_token(mok.authority_token);
+      ben.set_issued_by("eng1");
+      ben.set_enable(true);
+      ben.set_ttl_seconds(60U);
+      ben.set_reason("maint ops");
+      ben.add_scopes("maintenance_domain_ops");
+      EXPECT_TRUE(core.SetBypass(ben, "eng1", nullptr, nullptr, "engineer").ok());
+      EXPECT_TRUE(hv->bypass_enabled);
+
+      muon::v1::SetBypassRequest bdis;
+      bdis.set_lease_token(mok.authority_token);
+      bdis.set_issued_by("eng1");
+      bdis.set_enable(false);
+      bdis.set_reason("done");
+      EXPECT_TRUE(core.SetBypass(bdis, "eng1", nullptr, nullptr, "engineer").ok());
+      EXPECT_TRUE(!hv->bypass_enabled);
+    }
+
+    // BuildAllowedActions disables SafetyAck and FaultReset while physical hazard is active!
+    {
+      StationHealthObservation haz{};
+      haz.hazards.push_back({"hv_trip", "ch0 trip", true, false});
+      core.OnStationObservation(haz);
+      const auto st = core.GetStatus();
+      bool found_ack = false;
+      bool found_rst = false;
+      for (const auto& aa : st.allowed_actions()) {
+        if (aa.rpc_method() == "SafetyAck") {
+          found_ack = true;
+          EXPECT_TRUE(!aa.enabled());
+        } else if (aa.rpc_method() == "FaultReset") {
+          found_rst = true;
+          EXPECT_TRUE(!aa.enabled());
+        }
+      }
+      EXPECT_TRUE(found_ack && found_rst);
+    }
+
+    core.Shutdown();
+  }
+
+  // 12c. StationHost RequestAuthority(OPERATOR) -> ReleaseAuthority from IDLE stays IDLE!
+  {
+    using namespace muon::instrument;
+    StationHostConfig hcfg{};
+    hcfg.mode = StationMode::kSim;
+    hcfg.role = StationRole::kCoordinator;
+    hcfg.deployment_profile = "lab";
+    hcfg.active_recipe = "continuous_campaign";
+    hcfg.db_dir = (tmp.path / "idle_host_db").string();
+    hcfg.work_dir = (tmp.path / "idle_host_work").string();
+    hcfg.journal_db_path = (tmp.path / "idle_host_journal.db").string();
+    hcfg.instance_id = "idle-release-check";
+    hcfg.require_lease_for_domains = false;
+    hcfg.auto_start = false;
+
+    StationHost host(hcfg);
+    std::string herr;
+    EXPECT_TRUE(host.Start(herr));
+    muon::bb::RpcClient rpc(*host.backbone_context(), host.rpc_endpoint());
+    muon::bb::RpcCallOptions ropts{};
+    ropts.timeout = std::chrono::milliseconds(1500);
+
+    muon::v1::RequestAuthorityRequest areq;
+    areq.set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
+    areq.set_principal("lab-user");
+    areq.set_ttl_seconds(30U);
+    const auto ares = rpc.call<muon::v1::RequestAuthorityRequest, muon::v1::RequestAuthorityResponse>(
+        "instrument", "RequestAuthority", areq, ropts);
+    EXPECT_TRUE(ares.status.ok && ares.reply.granted());
+
+    muon::v1::ReleaseAuthorityRequest rel;
+    rel.set_authority_token(ares.reply.authority_token());
+    rel.set_reason("done browsing");
+    const auto rres = rpc.call<muon::v1::ReleaseAuthorityRequest, muon::v1::ReleaseAuthorityResponse>(
+        "instrument", "ReleaseAuthority", rel, ropts);
+    EXPECT_TRUE(rres.status.ok && rres.reply.released());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    muon::v1::GetStatusRequest qreq;
+    const auto st = rpc.call<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
+        "instrument", "GetStatus", qreq, ropts);
+    EXPECT_TRUE(st.status.ok);
+    EXPECT_TRUE(st.reply.lifecycle() == muon::v1::LIFECYCLE_STATE_IDLE);
+    EXPECT_TRUE(host.coordinator()->SnapshotStatus().lifecycle == CampaignLifecycleState::kIdle);
+
+    rpc.stop();
+    host.Stop();
+  }
+
+  std::cout << "  [PASS] Test 12: M3.5 Option C, TTL auto-resume, token/role/scope guards & IDLE release invariant\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1155,6 +1424,7 @@ int main() {
   TestConfigServiceT2ProfilesAndSafetyLock();
   TestStationHostCoordinatorRole();
   TestStartupOverridesPreservedAndInitialJournal();
-  std::cout << "instrument.instrument_core_m3_test PASS (11/11)\n";
+  TestM35OptionCAndSplitBrainRegressions();
+  std::cout << "instrument.instrument_core_m3_test PASS (12/12)\n";
   return 0;
 }

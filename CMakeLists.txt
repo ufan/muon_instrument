@@ -801,10 +801,28 @@ if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND TARGET Muon::Core)
   muon_apply_compile_options(muon_workbench_replayd PEDANTIC)
 endif()
 
-# ADR-019 DAG purity guard: zero libhv or libusb anywhere inside instrument/!
-if(TARGET PkgConfig::LIBUSB OR TARGET Muon::LibHv OR TARGET hv_static OR TARGET hv)
-  message(FATAL_ERROR "DAG purity violation: instrument must NEVER depend on libhv or libusb")
-endif()
+# ADR-019 DAG purity guard: zero libhv or libusb anywhere inside instrument/ link graphs!
+muon_assert_targets_forbid_links(
+  TARGETS
+    muon_hal
+    muon_domains
+    muon_telem_tap_lib
+    muon_instrument_core
+    muon_config_service_lib
+    muon_stationd
+    muonctl
+    muon_instrument_sdk
+    muon_workbench_replay_lib
+  FORBIDDEN
+    PkgConfig::LIBUSB
+    usb-1.0
+    Muon::Libhv
+    Muon::LibHv
+    muon_hv_static
+    hv_static
+    hv
+  MESSAGE "DAG purity violation: instrument must NEVER link libhv or libusb"
+)
 
 install(DIRECTORY
   hal/include/

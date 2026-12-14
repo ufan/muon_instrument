@@ -101,6 +101,8 @@ struct StationHost::Impl {
 
   std::unique_ptr<asio::io_context> io_ctx;
   std::unique_ptr<asio::executor_work_guard<asio::io_context::executor_type>> work_guard;
+  std::unique_ptr<asio::io_context> domain_io_ctx;
+  std::unique_ptr<asio::executor_work_guard<asio::io_context::executor_type>> domain_work_guard;
   std::unique_ptr<asio::steady_timer> domain_tick_timer;
 
   std::unique_ptr<IInstrumentServer> inst_server;
@@ -117,6 +119,7 @@ struct StationHost::Impl {
   std::uint64_t last_fed_pipe_metrics_seq{0};
 
   std::thread io_thread;
+  std::thread domain_io_thread;
   std::atomic<bool> running{false};
   std::atomic<bool> stopping{false};
 
@@ -1115,6 +1118,23 @@ bool StationHost::Start(std::string& error_out) {
         p->SyncManualModeFromCore(manual, ttl_s, reason);
       }
     };
+    icb.sync_safety_preempt_only =
+        [safe_coord](const std::string& verb, const std::string& issued_by,
+                     const std::string& reason) {
+          if (auto* p = safe_coord()) {
+            p->SyncSafetyPreemptFromV2(verb, issued_by, reason);
+          }
+        };
+    icb.sync_safety_ack_only = [safe_coord](const std::string& reason) {
+      if (auto* p = safe_coord()) {
+        p->SyncSafetyAckOnlyFromV2(reason);
+      }
+    };
+    icb.sync_safety_bypass_only = [safe_coord](const SafetyBypassRequest& r) {
+      if (auto* p = safe_coord()) {
+        p->SyncSafetyBypassOnlyFromV2(r);
+      }
+    };
     icb.get_openmetrics = [safe_coord]() {
       auto* p = safe_coord();
       return p ? p->RenderOpenMetrics() : std::string{};
@@ -1234,6 +1254,36 @@ bool StationHost::Start(std::string& error_out) {
         }
         return lock;
       };
+      auto sync_entry_to_core = [](muon::instrument_core::InstrumentCore& core_ref,
+                                   const muon::v1::ApprovedProfileEntry& entry) {
+        std::string sync_err;
+        if (entry.kind() == "recipe") {
+          muon::instrument_core::RecipeDefinition parsed{};
+          muon::v1::ValidateRecipeResponse vrep;
+          if (muon::instrument_core::ValidateRecipeToml(
+                  entry.content_toml(), muon::v1::PRODUCT_PROFILE_UNSPECIFIED, &parsed, vrep)) {
+            if (parsed.recipe_id.empty()) parsed.recipe_id = entry.profile_id();
+            (void)core_ref.RegisterOrUpdateRecipe(parsed, sync_err);
+          }
+        } else if (entry.kind() == "deployment_profile") {
+          muon::instrument_core::DeploymentProfileDefinition dp{};
+          std::vector<muon::component::Diagnostic> diags;
+          if (muon::instrument_core::ValidateDeploymentProfileToml(entry.content_toml(), dp,
+                                                                   diags)) {
+            if (dp.profile_id.empty()) dp.profile_id = entry.profile_id();
+            (void)core_ref.RegisterOrUpdateDeploymentProfile(dp, sync_err);
+          }
+        }
+      };
+      cs_opts.profile_published_callback =
+          [this, safe_coord, sync_entry_to_core](const muon::v1::ApprovedProfileEntry& entry) {
+            if (auto* p = safe_coord()) {
+              sync_entry_to_core(p->core(), entry);
+              if (impl_->inst_server) {
+                impl_->inst_server->PublishCurrentState();
+              }
+            }
+          };
       cs_opts.profile_applied_callback =
           [this, safe_coord](const std::string& dep_profile,
                              const std::string& active_rec,
@@ -1478,16 +1528,47 @@ bool StationHost::Start(std::string& error_out) {
     impl_->coordinator = std::make_unique<InstrumentCoordinator>(
         *impl_->io_ctx, coord_opts, camp_cfg, std::move(daq_client), std::move(dqm_client),
         std::move(calib_runner), nullptr, std::move(dom_clients));
+    if (impl_->config_service) {
+      std::string sync_err;
+      for (const auto& entry : impl_->config_service->ListApprovedProfiles()) {
+        if (entry.kind() == "recipe") {
+          muon::instrument_core::RecipeDefinition parsed{};
+          muon::v1::ValidateRecipeResponse vrep;
+          if (muon::instrument_core::ValidateRecipeToml(
+                  entry.content_toml(), muon::v1::PRODUCT_PROFILE_UNSPECIFIED, &parsed, vrep)) {
+            if (parsed.recipe_id.empty()) parsed.recipe_id = entry.profile_id();
+            (void)impl_->coordinator->core().RegisterOrUpdateRecipe(parsed, sync_err);
+          }
+        } else if (entry.kind() == "deployment_profile") {
+          muon::instrument_core::DeploymentProfileDefinition dp{};
+          std::vector<muon::component::Diagnostic> diags;
+          if (muon::instrument_core::ValidateDeploymentProfileToml(entry.content_toml(), dp,
+                                                                   diags)) {
+            if (dp.profile_id.empty()) dp.profile_id = entry.profile_id();
+            (void)impl_->coordinator->core().RegisterOrUpdateDeploymentProfile(dp, sync_err);
+          }
+        }
+      }
+      if (!coord_opts.deployment_profile.empty() || !coord_opts.active_recipe.empty()) {
+        (void)impl_->coordinator->core().SetDeploymentProfile(
+            coord_opts.deployment_profile.empty() ? "field_tbm" : coord_opts.deployment_profile,
+            coord_opts.active_recipe, "station_host_init", sync_err);
+      }
+    }
     impl_->coord_ptr.store(impl_->coordinator.get(), std::memory_order_release);
     impl_->coordinator->AttachServer(impl_->inst_server.get());
     impl_->inst_server->AttachCore(&impl_->coordinator->core());
 
-    if (c.role == StationRole::kFull) {
-      impl_->domain_tick_timer = std::make_unique<asio::steady_timer>(*impl_->io_ctx);
-      impl_->ScheduleDomainTick();
-    }
-
     impl_->io_thread = std::thread([this]() { impl_->io_ctx->run(); });
+    if (c.role == StationRole::kFull) {
+      impl_->domain_io_ctx = std::make_unique<asio::io_context>();
+      impl_->domain_work_guard =
+          std::make_unique<asio::executor_work_guard<asio::io_context::executor_type>>(
+              asio::make_work_guard(*impl_->domain_io_ctx));
+      impl_->domain_tick_timer = std::make_unique<asio::steady_timer>(*impl_->domain_io_ctx);
+      impl_->ScheduleDomainTick();
+      impl_->domain_io_thread = std::thread([this]() { impl_->domain_io_ctx->run(); });
+    }
     impl_->inst_server->PublishCurrentState();
     impl_->running.store(true, std::memory_order_release);
 
@@ -1505,20 +1586,39 @@ bool StationHost::Start(std::string& error_out) {
 void StationHost::Stop() {
   impl_->stopping.store(true, std::memory_order_release);
   impl_->running.store(false, std::memory_order_release);
-  impl_->coord_ptr.store(nullptr, std::memory_order_release);
 
+  // 1. Stop periodic domain/telem_tap tick thread FIRST so no new Modbus/SQLite ticks begin.
   if (impl_->domain_tick_timer) {
     try {
       impl_->domain_tick_timer->cancel();
     } catch (...) {
     }
   }
+  if (impl_->domain_work_guard) {
+    impl_->domain_work_guard->reset();
+  }
+  if (impl_->domain_io_ctx) {
+    impl_->domain_io_ctx->stop();
+  }
+  if (impl_->domain_io_thread.joinable()) {
+    impl_->domain_io_thread.join();
+  }
+  impl_->domain_tick_timer.reset();
+  impl_->domain_work_guard.reset();
+  impl_->domain_io_ctx.reset();
+
+  // 2. Drain outer station RPC endpoint BEFORE nulling coord_ptr / shutting down Coordinator,
+  // while keeping internal `domains_rpc_endpoint_ptr` alive so Coordinator/Core lease release succeeds!
   if (impl_->rpc_endpoint_ptr) {
     impl_->rpc_endpoint_ptr->set_fallback_handler(nullptr);
+    impl_->rpc_endpoint_ptr->stop();
   }
   if (impl_->inst_server) {
     impl_->inst_server->AttachCore(nullptr);
   }
+  impl_->coord_ptr.store(nullptr, std::memory_order_release);
+
+  // 3. Shut down Coordinator + InstrumentCore while coordinator io_thread and internal domains RPC remain live.
   if (impl_->coordinator) {
     impl_->coordinator->Shutdown();
   }
@@ -1531,7 +1631,6 @@ void StationHost::Stop() {
   if (impl_->io_thread.joinable()) {
     impl_->io_thread.join();
   }
-  impl_->domain_tick_timer.reset();
   impl_->coordinator.reset();
   impl_->work_guard.reset();
   impl_->io_ctx.reset();

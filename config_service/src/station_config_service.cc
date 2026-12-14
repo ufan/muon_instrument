@@ -567,9 +567,6 @@ bool IsTopologyChangeSafeUiMetadataOnly(const std::string& old_topo_toml,
   }
 }
 
-#include "muon/instrument_core/recipe_components.hh"
-#include "muon/instrument_core/types.hh"
-
 #if defined(MUON_CONFIG_SERVICE_HAS_CORE) && MUON_CONFIG_SERVICE_HAS_CORE
 void EnsureCoreStagesRegisteredOnce() {
   static std::once_flag s_once;
@@ -1417,6 +1414,17 @@ void StationConfigService::SetProfileAppliedCallback(
   impl_->opts.profile_applied_callback = std::move(cb);
 }
 
+void StationConfigService::SetProfilePublishedCallback(
+    std::function<void(const muon::v1::ApprovedProfileEntry&)> cb) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  impl_->opts.profile_published_callback = std::move(cb);
+}
+
+std::vector<muon::v1::ApprovedProfileEntry> StationConfigService::ListApprovedProfiles() const {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  return impl_->approved_profiles;
+}
+
 void StationConfigService::GetStationConfig(const muon::v1::GetStationConfigRequest& req,
                                             muon::v1::StationConfigSnapshot& resp) const {
   std::lock_guard<std::mutex> lk(impl_->mu);
@@ -1839,9 +1847,6 @@ void StationConfigService::PublishApprovedProfile(
         return;
       }
     } else {
-#include "muon/instrument_core/recipe_components.hh"
-#include "muon/instrument_core/types.hh"
-
 #if defined(MUON_CONFIG_SERVICE_HAS_CORE) && MUON_CONFIG_SERVICE_HAS_CORE
       if (!ValidatePipelineProfileViaCore(in.content_toml(), impl_->config_dir.string(),
                                           pipe_err)) {
@@ -1886,7 +1891,11 @@ void StationConfigService::PublishApprovedProfile(
   resp.set_ok(true);
   resp.set_message(updated ? ("Updated approved profile '" + pub.profile_id() + "'")
                            : ("Published approved profile '" + pub.profile_id() + "'"));
-  *resp.mutable_published() = std::move(pub);
+  const auto pub_cb = impl_->opts.profile_published_callback;
+  *resp.mutable_published() = pub;
+  if (pub_cb) {
+    pub_cb(pub);
+  }
 }
 
 void RegisterConfigServiceRpcHandlers(muon::bb::ServiceEndpoint& endpoint,

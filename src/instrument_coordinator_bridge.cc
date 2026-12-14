@@ -239,7 +239,11 @@ void InstrumentCoordinator::ReleaseLeaseIfHeld() {
     lease_id_.clear();
     return;
   }
-  (void)daq_client_->ReleaseLease(lease_id_);
+  // When InstrumentCore is attached and still running, it shares the station DAQ lease
+  // (instance_id) and releases all domain leases deterministically during Shutdown().
+  if (!core_ || shutting_down_) {
+    (void)daq_client_->ReleaseLease(lease_id_);
+  }
   lease_held_ = false;
   lease_id_.clear();
 }

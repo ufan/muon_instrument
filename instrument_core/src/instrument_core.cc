@@ -125,13 +125,20 @@ struct InstrumentCore::Impl {
   SqliteInstrumentJournal journal{};
 
   mutable std::mutex state_mu;
+  std::mutex lease_op_mu;
   std::atomic<bool> running{false};
   std::atomic<bool> shutting_down_{false};
   std::atomic<bool> core_owns_active_daq_run{false};
+  std::atomic<bool> paused_owned_daq_run{false};
+  std::atomic<bool> recipe_worker_active{false};
   std::atomic<std::uint64_t> recipe_run_gen{0};
 
   DeploymentProfileDefinition active_profile{};
+  std::map<std::string, DeploymentProfileDefinition> custom_profiles{};
   std::map<std::string, RecipeDefinition> recipes{};
+  DaqPortConfigureParams last_daq_cfg{};
+  std::string candidate_threshold_file{};
+  std::string lkg_threshold_file{};
   struct ActiveRecipeSummaryView {
     std::string recipe_id{};
     std::string revision_id{"v1"};
@@ -155,6 +162,7 @@ struct InstrumentCore::Impl {
   JournalObserver journal_obs{};
   StatusObserver status_obs{};
   LegacyEventObserver legacy_obs{};
+  AuthorityExpiryObserver auth_expiry_obs{};
 
   // Private Asio strand + dedicated async worker threads (zero strand blocking!).
   std::unique_ptr<asio::io_context> io_ctx{};
@@ -432,7 +440,12 @@ struct InstrumentCore::Impl {
       const auto ds = ports.daq->GetStatus();
       if (ds.ok && !ds.state.empty()) {
         std::lock_guard<std::mutex> lk(state_mu);
+        std::string keep_run_id = latest_daq.current_run_id;
         const_cast<DaqPortStatus&>(latest_daq) = ds;
+        if (ds.current_run_id.empty() && !keep_run_id.empty() &&
+            (ds.state == "running" || ds.state == "starting")) {
+          const_cast<DaqPortStatus&>(latest_daq).current_run_id = std::move(keep_run_id);
+        }
         return ds.state;
       }
     }
@@ -451,7 +464,12 @@ struct InstrumentCore::Impl {
       const auto ds = ports.daq->GetStatus();
       {
         std::lock_guard<std::mutex> lk(state_mu);
+        std::string keep_run_id = latest_daq.current_run_id;
         const_cast<DaqPortStatus&>(latest_daq) = ds;
+        if (ds.current_run_id.empty() && !keep_run_id.empty() &&
+            (ds.state == "running" || ds.state == "starting")) {
+          const_cast<DaqPortStatus&>(latest_daq).current_run_id = std::move(keep_run_id);
+        }
       }
       if (final_state_out) *final_state_out = ds.state;
       if (!ds.ok || !IsDaqTransitionalState(ds.state)) {
@@ -466,6 +484,7 @@ struct InstrumentCore::Impl {
   }
 
   void EnsureAllDomainLeases(bool acquire_missing) {
+    std::lock_guard<std::mutex> op_lk(lease_op_mu);
     bool need_leases = false;
     std::unordered_map<std::string, DomainLeaseInfo> snapshot_leases;
     std::string holder;
@@ -535,6 +554,7 @@ struct InstrumentCore::Impl {
   }
 
   void ReleaseAllDomainLeases() {
+    std::lock_guard<std::mutex> op_lk(lease_op_mu);
     std::unordered_map<std::string, DomainLeaseInfo> copy;
     {
       std::lock_guard<std::mutex> lk(state_mu);
@@ -592,7 +612,97 @@ struct InstrumentCore::Impl {
     core_owns_active_daq_run.store(false, std::memory_order_release);
   }
 
+  bool RestartPausedOwnedDaqRun(std::string& err_out) {
+    if (!paused_owned_daq_run.exchange(false, std::memory_order_acq_rel)) {
+      return true;
+    }
+    if (!ports.daq) {
+      return true;
+    }
+    EnsureAllDomainLeases(/*acquire_missing=*/true);
+    std::string daq_tok;
+    DaqPortConfigureParams cfg_copy{};
+    {
+      std::lock_guard<std::mutex> lk(state_mu);
+      const auto it = domain_leases.find("daq");
+      if (it != domain_leases.end()) daq_tok = it->second.token;
+      cfg_copy = last_daq_cfg;
+    }
+    (void)WaitDaqSettledInternal(5000U, nullptr);
+    auto cur = ports.daq->GetStatus();
+    if (cur.ok && cur.state == "running") {
+      core_owns_active_daq_run.store(true, std::memory_order_release);
+      return true;
+    }
+    if (cur.state == "disconnected" || cur.state == "idle" || cur.state.empty()) {
+      (void)ports.daq->Connect(daq_tok);
+      (void)WaitDaqSettledInternal(5000U, nullptr);
+      cur = ports.daq->GetStatus();
+    }
+    if (cur.state != "configured") {
+      if (cfg_copy.campaign_id.empty()) cfg_copy.campaign_id = opts.identity.campaign_id;
+      if (cfg_copy.target_id.empty()) cfg_copy.target_id = opts.identity.station_id;
+      (void)ports.daq->Configure(cfg_copy, daq_tok);
+      (void)WaitDaqSettledInternal(5000U, nullptr);
+    }
+    const auto sr = ports.daq->Start(daq_tok);
+    (void)WaitDaqSettledInternal(5000U, nullptr);
+    if (!sr.ok) {
+      err_out = "DAQ resume start failed: " + sr.message;
+      muon::v1::TransitionRecord ftr;
+      if (fsm.LatchFault(muon::v1::FAULT_CAUSE_RECIPE_FAILURE, err_out, false, &ftr)) {
+        RecordTransitionAndNotify(ftr, err_out);
+      }
+      return false;
+    }
+    core_owns_active_daq_run.store(true, std::memory_order_release);
+    (void)CurrentDaqState();
+    return true;
+  }
+
+  void AutoClearOperatorPauseOnAutonomousRevert(const std::string& reason) {
+    const auto snap = fsm.Snapshot();
+    if (snap.authority != muon::v1::AUTHORITY_KIND_AUTONOMOUS) {
+      return;
+    }
+    const bool has_op_pause =
+        std::find(snap.pause_reasons.begin(), snap.pause_reasons.end(),
+                  muon::v1::PAUSE_REASON_OPERATOR) != snap.pause_reasons.end();
+    if (!has_op_pause) {
+      return;
+    }
+    muon::v1::TransitionRecord ptr;
+    const bool resumed =
+        fsm.RemovePauseReason(muon::v1::PAUSE_REASON_OPERATOR, reason, &ptr);
+    if (resumed) {
+      RecordTransitionAndNotify(ptr, "Auto-cleared operator pause on revert to AUTONOMOUS");
+      if (paused_owned_daq_run.load(std::memory_order_acquire)) {
+        std::string err;
+        (void)RestartPausedOwnedDaqRun(err);
+      }
+    }
+  }
+
   void RunRecipeAsync(std::uint64_t gen, RecipeDefinition recipe, bool startup_bl, bool adopt_run) {
+    recipe_worker_active.store(true, std::memory_order_release);
+    struct RecipeWorkerGuard {
+      Impl* self;
+      std::uint64_t run_gen;
+      ~RecipeWorkerGuard() {
+        self->recipe_worker_active.store(false, std::memory_order_release);
+        const auto st = self->fsm.Snapshot();
+        const bool aborted_or_terminal =
+            self->shutting_down_.load(std::memory_order_acquire) ||
+            self->recipe_run_gen.load(std::memory_order_acquire) != run_gen ||
+            st.lifecycle == muon::v1::LIFECYCLE_STATE_IDLE ||
+            st.lifecycle == muon::v1::LIFECYCLE_STATE_FAULT;
+        if (aborted_or_terminal &&
+            self->core_owns_active_daq_run.load(std::memory_order_acquire)) {
+          self->StopDaqOwnedRun(3000U);
+        }
+      }
+    } worker_guard{this, gen};
+
     const std::size_t nsteps = recipe.steps.size();
     EnsureAllDomainLeases(/*acquire_missing=*/true);
     std::string daq_tok;
@@ -699,10 +809,47 @@ struct InstrumentCore::Impl {
           (void)ports.daq->Start(daq_tok);
           core_owns_active_daq_run.store(true, std::memory_order_release);
           (void)WaitDaqSettledInternal(5000U, nullptr);
-          if (!sleep_interruptible(0.15)) return;
+          const double dwell_s =
+              ports.calib ? params.value("duration_s", static_cast<double>(opts.baseline_duration_s))
+                          : 0.15;
+          if (!sleep_interruptible(dwell_s)) return;
+          const auto pre_stop = ports.daq->GetStatus();
           (void)ports.daq->Stop(daq_tok);
           core_owns_active_daq_run.store(false, std::memory_order_release);
           (void)WaitDaqSettledInternal(5000U, nullptr);
+          const auto post_stop = ports.daq->GetStatus();
+          const std::string run_dir = !post_stop.current_run_dir.empty()
+                                          ? post_stop.current_run_dir
+                                          : pre_stop.current_run_dir;
+          if (ports.calib && !run_dir.empty()) {
+            std::filesystem::create_directories(opts.work_dir);
+            CalibBaselineRequest breq{};
+            breq.input_path = run_dir;
+            breq.out_csv = opts.work_dir + "/core_pedestal.csv";
+            breq.out_meta = opts.work_dir + "/core_pedestal.meta.json";
+            breq.campaign_id = opts.identity.campaign_id;
+            breq.snapshot_id = opts.identity.campaign_id + "-core-ped-" + std::to_string(gen);
+            breq.valid_from_utc_ns = NowUtcNs();
+            const auto bres = ports.calib->ExtractBaseline(breq);
+            if (bres.ok) {
+              CalibThresholdRequest treq{};
+              treq.pedestal_csv = bres.out_csv;
+              treq.pedestal_meta = bres.out_meta;
+              treq.out_csv = opts.work_dir + "/core_thresholds.csv";
+              treq.out_meta = opts.work_dir + "/core_thresholds.meta.json";
+              treq.daq_th_csv = opts.work_dir + "/core_daq_thresholds.csv";
+              treq.snapshot_id = breq.snapshot_id;
+              const auto tres = ports.calib->BuildThresholds(treq);
+              if (tres.ok) {
+                std::lock_guard<std::mutex> lk(state_mu);
+                candidate_threshold_file = !tres.daq_th_csv.empty() ? tres.daq_th_csv : tres.out_csv;
+                if (params.value("update_lkg", false)) {
+                  lkg_threshold_file = candidate_threshold_file;
+                  ++threshold_epoch_id;
+                }
+              }
+            }
+          }
         }
       } else if (step.step_type == "canary_verify") {
         if (!startup_bl && adopt_run && ports.daq) {
@@ -717,6 +864,13 @@ struct InstrumentCore::Impl {
         }
         NotifyStatus();
         if (!sleep_interruptible(0.1)) return;
+        {
+          std::lock_guard<std::mutex> lk(state_mu);
+          if (!candidate_threshold_file.empty()) {
+            lkg_threshold_file = candidate_threshold_file;
+            ++threshold_epoch_id;
+          }
+        }
       } else if (step.step_type == "daq_start") {
         const bool eff_adopt = adopt_run || params.value("adopt_if_running", false);
         if (ports.daq) {
@@ -739,6 +893,14 @@ struct InstrumentCore::Impl {
             cp.run_type = params.value("run_type", std::string{"cosmic"});
             cp.campaign_id = opts.identity.campaign_id;
             cp.target_id = opts.identity.station_id;
+            {
+              std::lock_guard<std::mutex> lk(state_mu);
+              if (!lkg_threshold_file.empty()) {
+                cp.threshold_file = lkg_threshold_file;
+                cp.threshold_epoch_id = threshold_epoch_id;
+              }
+              last_daq_cfg = cp;
+            }
             (void)ports.daq->Connect(daq_tok);
             (void)WaitDaqSettledInternal(5000U, nullptr);
             (void)ports.daq->Configure(cp, daq_tok);
@@ -789,6 +951,67 @@ struct InstrumentCore::Impl {
                 st.lifecycle == muon::v1::LIFECYCLE_STATE_FAULT) {
               return;
             }
+            if (st.authority == muon::v1::AUTHORITY_KIND_AUTONOMOUS) {
+              bool policy_motion = false;
+              bool policy_microphonics = false;
+              bool is_moving = false;
+              bool is_extreme_noise = false;
+              {
+                std::lock_guard<std::mutex> lk(state_mu);
+                policy_motion = active_profile.enabled_policies.count("motion_pause") > 0U;
+                policy_microphonics =
+                    active_profile.enabled_policies.count("microphonics_backoff") > 0U;
+                is_moving = (latest_obs.context_motion_state == "moving" ||
+                             latest_obs.context_motion_state == "vibration_moving");
+                is_extreme_noise = (latest_obs.context_noise_level == "extreme");
+              }
+              const bool has_motion_pause =
+                  std::find(st.pause_reasons.begin(), st.pause_reasons.end(),
+                            muon::v1::PAUSE_REASON_MOTION) != st.pause_reasons.end();
+              const bool has_micro_pause =
+                  std::find(st.pause_reasons.begin(), st.pause_reasons.end(),
+                            muon::v1::PAUSE_REASON_MICROPHONICS) != st.pause_reasons.end();
+              if (policy_motion && is_moving && !has_motion_pause) {
+                muon::v1::TransitionRecord ptr;
+                if (fsm.AddPauseReason(muon::v1::PAUSE_REASON_MOTION, "motion_pause_policy", &ptr)) {
+                  if (core_owns_active_daq_run.load(std::memory_order_acquire)) {
+                    paused_owned_daq_run.store(true, std::memory_order_release);
+                    StopDaqOwnedRun(3000U);
+                  }
+                  RecordTransitionAndNotify(ptr, "Motion policy paused acquisition");
+                  NotifyStatus();
+                }
+              } else if (has_motion_pause && !is_moving) {
+                muon::v1::TransitionRecord ptr;
+                if (fsm.RemovePauseReason(muon::v1::PAUSE_REASON_MOTION, "motion_settled", &ptr)) {
+                  std::string rerr;
+                  (void)RestartPausedOwnedDaqRun(rerr);
+                  RecordTransitionAndNotify(ptr, "Motion policy resumed acquisition");
+                  NotifyStatus();
+                }
+              }
+              if (policy_microphonics && is_extreme_noise && !has_micro_pause) {
+                muon::v1::TransitionRecord ptr;
+                if (fsm.AddPauseReason(muon::v1::PAUSE_REASON_MICROPHONICS,
+                                       "microphonics_backoff_policy", &ptr)) {
+                  if (core_owns_active_daq_run.load(std::memory_order_acquire)) {
+                    paused_owned_daq_run.store(true, std::memory_order_release);
+                    StopDaqOwnedRun(3000U);
+                  }
+                  RecordTransitionAndNotify(ptr, "Microphonics policy paused acquisition");
+                  NotifyStatus();
+                }
+              } else if (has_micro_pause && !is_extreme_noise) {
+                muon::v1::TransitionRecord ptr;
+                if (fsm.RemovePauseReason(muon::v1::PAUSE_REASON_MICROPHONICS, "noise_quiet",
+                                          &ptr)) {
+                  std::string rerr;
+                  (void)RestartPausedOwnedDaqRun(rerr);
+                  RecordTransitionAndNotify(ptr, "Microphonics policy resumed acquisition");
+                  NotifyStatus();
+                }
+              }
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
           }
           return;
@@ -799,50 +1022,60 @@ struct InstrumentCore::Impl {
       } else if (step.step_type == "daq_stop") {
         StopDaqOwnedRun(
             static_cast<std::uint32_t>(params.value("settle_timeout_s", 15.0) * 1000.0));
-      } else if (step.step_type == "hv_ramp_to" && ports.hv &&
-                 IsDomainEnabledInProfileLocked("hv")) {
+      } else if (step.step_type == "hv_ramp_to" && ports.hv) {
         std::string hv_tok;
+        bool hv_enabled = false;
         {
           std::lock_guard<std::mutex> lk(state_mu);
+          hv_enabled = IsDomainEnabledInProfileLocked("hv");
           const auto it = domain_leases.find("hv");
           if (it != domain_leases.end()) hv_tok = it->second.token;
         }
-        muon::v1::DomainCommandRequest dcmd;
-        dcmd.set_instance_id("hv");
-        dcmd.set_reason("recipe:" + step.step_id);
-        auto* hc = dcmd.mutable_hv_set_channel();
-        hc->set_channel_id("all");
-        hc->set_enable(true);
-        hc->set_setpoint_v(params.value("voltage_v", 850.0));
-        (void)ports.hv->ExecuteDomainCommand(dcmd, hv_tok);
-      } else if (step.step_type == "lv_set" && ports.lv && IsDomainEnabledInProfileLocked("lv")) {
+        if (hv_enabled) {
+          muon::v1::DomainCommandRequest dcmd;
+          dcmd.set_instance_id("hv");
+          dcmd.set_reason("recipe:" + step.step_id);
+          auto* hc = dcmd.mutable_hv_set_channel();
+          hc->set_channel_id("all");
+          hc->set_enable(true);
+          hc->set_setpoint_v(params.value("voltage_v", 850.0));
+          (void)ports.hv->ExecuteDomainCommand(dcmd, hv_tok);
+        }
+      } else if (step.step_type == "lv_set" && ports.lv) {
         std::string lv_tok;
+        bool lv_enabled = false;
         {
           std::lock_guard<std::mutex> lk(state_mu);
+          lv_enabled = IsDomainEnabledInProfileLocked("lv");
           const auto it = domain_leases.find("lv");
           if (it != domain_leases.end()) lv_tok = it->second.token;
         }
-        muon::v1::DomainCommandRequest dcmd;
-        dcmd.set_instance_id("lv");
-        dcmd.set_reason("recipe:" + step.step_id);
-        auto* lc = dcmd.mutable_lv_set_rail();
-        lc->set_rail_id(params.value("rail", std::string{"all"}));
-        lc->set_enable(params.value("enable", true));
-        (void)ports.lv->ExecuteDomainCommand(dcmd, lv_tok);
-      } else if (step.step_type == "gas_flow" && ports.gas &&
-                 IsDomainEnabledInProfileLocked("gas")) {
+        if (lv_enabled) {
+          muon::v1::DomainCommandRequest dcmd;
+          dcmd.set_instance_id("lv");
+          dcmd.set_reason("recipe:" + step.step_id);
+          auto* lc = dcmd.mutable_lv_set_rail();
+          lc->set_rail_id(params.value("rail", std::string{"all"}));
+          lc->set_enable(params.value("enable", true));
+          (void)ports.lv->ExecuteDomainCommand(dcmd, lv_tok);
+        }
+      } else if (step.step_type == "gas_flow" && ports.gas) {
         std::string gas_tok;
+        bool gas_enabled = false;
         {
           std::lock_guard<std::mutex> lk(state_mu);
+          gas_enabled = IsDomainEnabledInProfileLocked("gas");
           const auto it = domain_leases.find("gas");
           if (it != domain_leases.end()) gas_tok = it->second.token;
         }
-        muon::v1::DomainCommandRequest dcmd;
-        dcmd.set_instance_id("gas");
-        dcmd.set_reason("recipe:" + step.step_id);
-        auto* gc = dcmd.mutable_gas_set_flow();
-        gc->set_flow_set_sccm(params.value("flow_sccm", 40.0));
-        (void)ports.gas->ExecuteDomainCommand(dcmd, gas_tok);
+        if (gas_enabled) {
+          muon::v1::DomainCommandRequest dcmd;
+          dcmd.set_instance_id("gas");
+          dcmd.set_reason("recipe:" + step.step_id);
+          auto* gc = dcmd.mutable_gas_set_flow();
+          gc->set_flow_set_sccm(params.value("flow_sccm", 40.0));
+          (void)ports.gas->ExecuteDomainCommand(dcmd, gas_tok);
+        }
       }
     }
 
@@ -870,14 +1103,30 @@ struct InstrumentCore::Impl {
       muon::v1::TransitionRecord tr;
       if (fsm.TickAuthorityTtl(&tr)) {
         RecordTransitionAndNotify(tr, "Authority TTL expired; auto-reverted to AUTONOMOUS");
+        AutoClearOperatorPauseOnAutonomousRevert("authority_ttl_expired");
+        AuthorityExpiryObserver exp_cb;
+        {
+          std::lock_guard<std::mutex> lk(state_mu);
+          exp_cb = auth_expiry_obs;
+        }
+        if (exp_cb) {
+          PostWorker([exp_cb]() { exp_cb(); });
+        }
         NotifyStatus();
       }
       {
-        std::lock_guard<std::mutex> lk(state_mu);
-        if (bypass.active && bypass_deadline != std::chrono::steady_clock::time_point{} &&
-            std::chrono::steady_clock::now() >= bypass_deadline) {
-          bypass = {};
-          bypass_deadline = {};
+        std::vector<std::string> expired_scopes;
+        {
+          std::lock_guard<std::mutex> lk(state_mu);
+          if (bypass.active && bypass_deadline != std::chrono::steady_clock::time_point{} &&
+              std::chrono::steady_clock::now() >= bypass_deadline) {
+            expired_scopes = bypass.scopes;
+            bypass = {};
+            bypass_deadline = {};
+          }
+        }
+        if (!expired_scopes.empty()) {
+          NotifyStatus();
         }
       }
       ScheduleTick(std::chrono::milliseconds(opts.poll_interval_ms));
@@ -891,7 +1140,7 @@ struct InstrumentCore::Impl {
     lease_timer->expires_after(std::chrono::seconds(period_s));
     lease_timer->async_wait([this](const asio::error_code& ec) {
       if (ec || shutting_down_.load(std::memory_order_acquire)) return;
-      PostWorker([this]() { EnsureAllDomainLeases(/*acquire_missing=*/false); });
+      PostWorker([this]() { EnsureAllDomainLeases(/*acquire_missing=*/true); });
       ScheduleLeaseRenew();
     });
   }
@@ -1060,6 +1309,11 @@ void InstrumentCore::SetLegacyEventObserver(LegacyEventObserver cb) {
   impl_->legacy_obs = std::move(cb);
 }
 
+void InstrumentCore::SetAuthorityExpiryObserver(AuthorityExpiryObserver cb) {
+  std::lock_guard<std::mutex> lk(impl_->state_mu);
+  impl_->auth_expiry_obs = std::move(cb);
+}
+
 void InstrumentCore::OnStationObservation(const StationHealthObservation& obs) {
   std::vector<ActiveHazardInfo> effective_hazards;
   std::vector<ActiveHazardInfo> bypassed_hazards;
@@ -1212,23 +1466,37 @@ ControlActionOutcome InstrumentCore::RequestAuthority(
     const muon::v1::RequestAuthorityRequest& req,
     const std::string& caller_role,
     bool is_local_ipc) {
-  if (req.kind() == muon::v1::AUTHORITY_KIND_BREAK_GLASS && !is_local_ipc) {
+  GuardEvaluationContext gctx{};
+  gctx.fsm = impl_->fsm.Snapshot();
+  gctx.caller_role = caller_role;
+  gctx.caller_principal = req.principal();
+  gctx.requested_authority = req.kind();
+  gctx.requested_scopes.assign(req.scopes().begin(), req.scopes().end());
+  gctx.preempt_existing = req.preempt_existing();
+  gctx.is_local_ipc = is_local_ipc;
+  const auto gdec = impl_->guards.Evaluate("RequestAuthority", gctx);
+  if (!gdec.allowed) {
     ControlActionOutcome rej{};
     rej.ok = false;
-    rej.status_code = 403;
-    rej.error_code = "BREAK_GLASS_LOCAL_ONLY";
-    rej.code = muon::v1::ERROR_CODE_BREAK_GLASS_LOCAL_ONLY;
-    rej.message = "BREAK_GLASS authority is only permitted over local ipc:// peer sockets";
+    rej.status_code = gdec.http_status;
+    rej.code = gdec.error_code;
+    rej.error_code = muon::v1::ErrorCode_Name(gdec.error_code);
+    rej.message = gdec.reason;
     rej.status = impl_->BuildStatus();
     return rej;
   }
 
   auto res = impl_->fsm.RequestAuthority(
       req.kind(), req.principal(), caller_role, req.ttl_seconds(),
-      std::vector<std::string>(req.scopes().begin(), req.scopes().end()),
-      req.preempt_existing(), req.reason());
+      gctx.requested_scopes, req.preempt_existing(), req.reason());
   if (res.ok) {
-    impl_->PostWorker([impl = impl_.get()]() { impl->EnsureAllDomainLeases(/*acquire_missing=*/true); });
+    if (req.kind() == muon::v1::AUTHORITY_KIND_AUTONOMOUS) {
+      impl_->AutoClearOperatorPauseOnAutonomousRevert(
+          req.reason().empty() ? "request_authority_autonomous" : req.reason());
+    } else {
+      impl_->PostWorker(
+          [impl = impl_.get()]() { impl->EnsureAllDomainLeases(/*acquire_missing=*/true); });
+    }
     muon::v1::JournalEntry je;
     je.set_kind(req.kind() == muon::v1::AUTHORITY_KIND_BREAK_GLASS
                     ? muon::v1::JOURNAL_ENTRY_KIND_BREAK_GLASS
@@ -1249,11 +1517,32 @@ ControlActionOutcome InstrumentCore::RequestAuthority(
 
 ControlActionOutcome InstrumentCore::ReleaseAuthority(
     const muon::v1::ReleaseAuthorityRequest& req,
-    const std::string& principal) {
+    const std::string& principal,
+    const std::string& caller_role) {
   const auto prev = impl_->fsm.Snapshot();
+  GuardEvaluationContext gctx{};
+  gctx.fsm = prev;
+  gctx.authority_token = req.authority_token();
+  gctx.caller_role = caller_role;
+  const auto gdec = impl_->guards.Evaluate("ReleaseAuthority", gctx);
+  if (!gdec.allowed) {
+    ControlActionOutcome rej{};
+    rej.ok = false;
+    rej.status_code = gdec.http_status;
+    rej.code = gdec.error_code;
+    rej.error_code = muon::v1::ErrorCode_Name(gdec.error_code);
+    rej.message = gdec.reason;
+    rej.status = impl_->BuildStatus();
+    return rej;
+  }
+
   auto res = impl_->fsm.ReleaseAuthority(req.authority_token(), req.reason(),
                                          prev.authority == muon::v1::AUTHORITY_KIND_BREAK_GLASS);
   if (res.ok) {
+    if (prev.authority != muon::v1::AUTHORITY_KIND_BREAK_GLASS) {
+      impl_->AutoClearOperatorPauseOnAutonomousRevert(
+          req.reason().empty() ? "release_authority" : req.reason());
+    }
     muon::v1::JournalEntry je;
     je.set_kind(muon::v1::JOURNAL_ENTRY_KIND_AUTHORITY_CHANGE);
     je.set_principal(principal.empty() ? prev.authority_detail.principal : principal);
@@ -1270,14 +1559,67 @@ ControlActionOutcome InstrumentCore::ReleaseAuthority(
   return res;
 }
 
+ControlActionOutcome InstrumentCore::ValidateStartRecipe(
+    const muon::v1::StartRecipeRequest& req,
+    const std::string& caller_role) const {
+  bool found = false;
+  std::string rid = req.recipe_id();
+  if (rid == "pedestal_calibration") {
+    rid = "pedestal";
+  }
+  {
+    std::lock_guard<std::mutex> lk(impl_->state_mu);
+    if (rid.empty()) rid = impl_->active_profile.default_recipe;
+    found = (impl_->recipes.find(rid) != impl_->recipes.end());
+  }
+
+  GuardEvaluationContext gctx{};
+  gctx.fsm = impl_->fsm.Snapshot();
+  gctx.daq_state = impl_->CurrentDaqState();
+  gctx.recipe_exists = found;
+  gctx.authority_token = req.authority_token();
+  gctx.caller_role = caller_role;
+  const auto gdec = impl_->guards.Evaluate("StartRecipe", gctx);
+  ControlActionOutcome out{};
+  out.ok = gdec.allowed;
+  out.status_code = gdec.http_status;
+  out.code = gdec.error_code;
+  out.error_code = gdec.allowed ? std::string{} : muon::v1::ErrorCode_Name(gdec.error_code);
+  out.message = gdec.allowed ? rid : gdec.reason;
+  out.status = impl_->BuildStatus();
+  return out;
+}
+
+void InstrumentCore::RecordExternalStartRecipe(const std::string& recipe_id,
+                                               const std::string& principal,
+                                               const std::string& reason) {
+  const auto fs = impl_->fsm.Snapshot();
+  muon::v1::JournalEntry cmd;
+  cmd.set_kind(muon::v1::JOURNAL_ENTRY_KIND_COMMAND);
+  cmd.set_principal(principal.empty()
+                        ? (fs.authority_detail.principal.empty() ? std::string{"autonomous"}
+                                                                 : fs.authority_detail.principal)
+                        : principal);
+  cmd.set_role(muon::v1::ROLE_KIND_OPERATOR);
+  cmd.set_verb("start_recipe");
+  cmd.set_target(recipe_id);
+  cmd.set_accepted(true);
+  cmd.set_summary(reason.empty() ? ("Started recipe '" + recipe_id + "'") : reason);
+  (void)impl_->journal.Append(std::move(cmd));
+}
+
 ControlActionOutcome InstrumentCore::StartRecipe(
     const muon::v1::StartRecipeRequest& req,
-    const std::string& principal) {
+    const std::string& principal,
+    const std::string& caller_role) {
   RecipeDefinition chosen{};
   bool found = false;
   bool startup_bl = true;
   bool adopt_run = false;
   std::string rid = req.recipe_id();
+  if (rid == "pedestal_calibration") {
+    rid = "pedestal";
+  }
 
   {
     std::lock_guard<std::mutex> lk(impl_->state_mu);
@@ -1300,6 +1642,7 @@ ControlActionOutcome InstrumentCore::StartRecipe(
   gctx.daq_state = impl_->CurrentDaqState();
   gctx.recipe_exists = found;
   gctx.authority_token = req.authority_token();
+  gctx.caller_role = caller_role;
   const auto gdec = impl_->guards.Evaluate("StartRecipe", gctx);
   if (!gdec.allowed) {
     ControlActionOutcome rej{};
@@ -1324,7 +1667,9 @@ ControlActionOutcome InstrumentCore::StartRecipe(
     return rej;
   }
 
+  impl_->paused_owned_daq_run.store(false, std::memory_order_release);
   const std::uint64_t gen = ++impl_->recipe_run_gen;
+  impl_->recipe_worker_active.store(true, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lk(impl_->state_mu);
     impl_->active_recipe.recipe_id = chosen.recipe_id;
@@ -1367,11 +1712,13 @@ ControlActionOutcome InstrumentCore::StartRecipe(
 
 ControlActionOutcome InstrumentCore::StopRecipe(
     const muon::v1::StopRecipeRequest& req,
-    const std::string& principal) {
+    const std::string& principal,
+    const std::string& caller_role) {
   GuardEvaluationContext gctx{};
   gctx.fsm = impl_->fsm.Snapshot();
   gctx.daq_state = impl_->CurrentDaqState();
   gctx.authority_token = req.authority_token();
+  gctx.caller_role = caller_role;
   const auto gdec = impl_->guards.Evaluate("StopRecipe", gctx);
   if (!gdec.allowed) {
     ControlActionOutcome rej{};
@@ -1385,6 +1732,7 @@ ControlActionOutcome InstrumentCore::StopRecipe(
   }
 
   ++impl_->recipe_run_gen;
+  impl_->paused_owned_daq_run.store(false, std::memory_order_release);
   impl_->StopDaqOwnedRun(3000U);
   {
     std::lock_guard<std::mutex> lk(impl_->state_mu);
@@ -1418,11 +1766,13 @@ ControlActionOutcome InstrumentCore::StopRecipe(
 
 ControlActionOutcome InstrumentCore::PauseRecipe(
     const muon::v1::PauseRecipeRequest& req,
-    const std::string& principal) {
+    const std::string& principal,
+    const std::string& caller_role) {
   GuardEvaluationContext gctx{};
   gctx.fsm = impl_->fsm.Snapshot();
   gctx.daq_state = impl_->CurrentDaqState();
   gctx.authority_token = req.authority_token();
+  gctx.caller_role = caller_role;
   const auto gdec = impl_->guards.Evaluate("PauseRecipe", gctx);
   if (!gdec.allowed) {
     ControlActionOutcome rej{};
@@ -1443,7 +1793,8 @@ ControlActionOutcome InstrumentCore::PauseRecipe(
   muon::v1::TransitionRecord tr;
   const bool transitioned = impl_->fsm.AddPauseReason(reason_kind, req.reason(), &tr);
   if (impl_->core_owns_active_daq_run.load(std::memory_order_acquire)) {
-    impl_->PostWorker([this]() { impl_->StopDaqOwnedRun(3000U); });
+    impl_->paused_owned_daq_run.store(true, std::memory_order_release);
+    impl_->StopDaqOwnedRun(3000U);
   }
   if (transitioned) {
     impl_->RecordTransitionAndNotify(tr, "Paused recipe (" +
@@ -1473,11 +1824,13 @@ ControlActionOutcome InstrumentCore::PauseRecipe(
 
 ControlActionOutcome InstrumentCore::ResumeRecipe(
     const muon::v1::ResumeRecipeRequest& req,
-    const std::string& principal) {
+    const std::string& principal,
+    const std::string& caller_role) {
   GuardEvaluationContext gctx{};
   gctx.fsm = impl_->fsm.Snapshot();
   gctx.daq_state = impl_->CurrentDaqState();
   gctx.authority_token = req.authority_token();
+  gctx.caller_role = caller_role;
   const auto gdec = impl_->guards.Evaluate("ResumeRecipe", gctx);
   if (!gdec.allowed) {
     ControlActionOutcome rej{};
@@ -1503,6 +1856,22 @@ ControlActionOutcome InstrumentCore::ResumeRecipe(
     blocked.message = "Operator pause cleared, but environmental/policy pause reasons remain active";
     blocked.status = impl_->BuildStatus();
     return blocked;
+  }
+
+  if (after.lifecycle == muon::v1::LIFECYCLE_STATE_ACQUIRING &&
+      impl_->paused_owned_daq_run.load(std::memory_order_acquire)) {
+    std::string rerr;
+    if (!impl_->RestartPausedOwnedDaqRun(rerr)) {
+      impl_->NotifyStatus();
+      ControlActionOutcome fail{};
+      fail.ok = false;
+      fail.status_code = 409;
+      fail.code = muon::v1::ERROR_CODE_FAULT_LATCHED;
+      fail.error_code = "DAQ_RESUME_FAILED";
+      fail.message = rerr;
+      fail.status = impl_->BuildStatus();
+      return fail;
+    }
   }
 
   if (resumed) {
@@ -1569,8 +1938,26 @@ muon::v1::ValidateRecipeResponse InstrumentCore::ValidateRecipe(
 
 ControlActionOutcome InstrumentCore::SafetyPreempt(
     const muon::v1::SafetyCommandRequest& req,
-    const std::string& actor) {
+    const std::string& actor,
+    const std::string& caller_role) {
+  if (!caller_role.empty()) {
+    GuardEvaluationContext gctx{};
+    gctx.fsm = impl_->fsm.Snapshot();
+    gctx.caller_role = caller_role;
+    const auto gdec = impl_->guards.Evaluate("SafetyPreempt", gctx);
+    if (!gdec.allowed) {
+      ControlActionOutcome rej{};
+      rej.ok = false;
+      rej.status_code = gdec.http_status;
+      rej.code = gdec.error_code;
+      rej.error_code = muon::v1::ErrorCode_Name(gdec.error_code);
+      rej.message = gdec.reason;
+      rej.status = impl_->BuildStatus();
+      return rej;
+    }
+  }
   ++impl_->recipe_run_gen;
+  impl_->paused_owned_daq_run.store(false, std::memory_order_release);
   const bool hard = (req.verb() == muon::v1::SAFETY_PREEMPTION_ABORT);
   const std::string who = !req.issued_by().empty() ? req.issued_by()
                                                    : (actor.empty() ? "operator" : actor);
@@ -1621,7 +2008,8 @@ ControlActionOutcome InstrumentCore::SafetyPreempt(
 
 ControlActionOutcome InstrumentCore::SafetyAck(
     const muon::v1::SafetyAckRequest& req,
-    const std::string& actor) {
+    const std::string& actor,
+    const std::string& caller_role) {
   std::vector<ActiveHazardInfo> effective_hazards;
   std::vector<ActiveHazardInfo> bypassed;
   {
@@ -1631,6 +2019,23 @@ ControlActionOutcome InstrumentCore::SafetyAck(
   std::string haz_summary;
   if (!effective_hazards.empty()) {
     haz_summary = effective_hazards.front().key;
+  }
+
+  GuardEvaluationContext gctx{};
+  gctx.fsm = impl_->fsm.Snapshot();
+  gctx.caller_role = caller_role;
+  gctx.hazards_clear = effective_hazards.empty();
+  gctx.hazard_summary = haz_summary;
+  const auto gdec = impl_->guards.Evaluate("SafetyAck", gctx);
+  if (!gdec.allowed) {
+    ControlActionOutcome rej{};
+    rej.ok = false;
+    rej.status_code = gdec.http_status;
+    rej.code = gdec.error_code;
+    rej.error_code = muon::v1::ErrorCode_Name(gdec.error_code);
+    rej.message = gdec.reason;
+    rej.status = impl_->BuildStatus();
+    return rej;
   }
 
   const std::string who = !req.issued_by().empty() ? req.issued_by()
@@ -1665,10 +2070,12 @@ ControlActionOutcome InstrumentCore::SafetyAck(
 
 ControlActionOutcome InstrumentCore::FaultReset(
     const muon::v1::FaultResetRequest& req,
-    const std::string& actor) {
+    const std::string& actor,
+    const std::string& caller_role) {
   GuardEvaluationContext gctx{};
   gctx.fsm = impl_->fsm.Snapshot();
   gctx.authority_token = req.authority_token();
+  gctx.caller_role = caller_role;
 
   std::vector<ActiveHazardInfo> effective_hazards;
   std::vector<ActiveHazardInfo> bypassed;
@@ -1717,11 +2124,13 @@ muon::v1::SetBypassResponse InstrumentCore::SetBypass(
     const muon::v1::SetBypassRequest& req,
     const std::string& actor,
     muon::v1::ErrorCode* out_error,
-    int* out_http_status) {
+    int* out_http_status,
+    const std::string& caller_role) {
   muon::v1::SetBypassResponse rep;
   GuardEvaluationContext gctx{};
   gctx.fsm = impl_->fsm.Snapshot();
   gctx.authority_token = req.lease_token();
+  gctx.caller_role = caller_role;
   gctx.bypass_enable = req.enable() && req.ttl_seconds() > 0U;
   gctx.bypass_ttl_seconds = req.ttl_seconds();
   gctx.bypass_reason = req.reason();
@@ -1745,18 +2154,47 @@ muon::v1::SetBypassResponse InstrumentCore::SetBypass(
     bi.remaining_seconds = static_cast<double>(req.ttl_seconds());
     bi.scopes = gctx.bypass_scopes;
   }
+  std::vector<std::string> prev_scopes;
+  std::vector<std::string> obs_degraded;
+  std::vector<std::string> obs_fault;
+  std::vector<ActiveHazardInfo> bypassed_hazards;
   {
     std::lock_guard<std::mutex> lk(impl_->state_mu);
+    prev_scopes = impl_->bypass.scopes;
     impl_->bypass = bi;
     impl_->bypass_deadline =
         bi.active ? (std::chrono::steady_clock::now() + std::chrono::seconds(req.ttl_seconds()))
                   : std::chrono::steady_clock::time_point{};
+    obs_degraded = impl_->latest_obs.degraded_domains;
+    obs_fault = impl_->latest_obs.fault_domains;
+    (void)impl_->FilterActiveHazardsLocked(impl_->latest_obs.hazards, bypassed_hazards);
   }
+  impl_->fsm.UpdateDegradedAndHazards(obs_degraded, obs_fault, bypassed_hazards, bi);
 
-  // Forward bypass downward to relevant domain services (e.g., pose, hv, lv, gas).
-  for (const auto& sc : bi.scopes) {
-    if (IDomainPort* dp = impl_->ResolveDomainPort(sc)) {
-      (void)dp->SetBypass(req, CurrentDomainLeaseToken(sc));
+  // Forward bypass enable OR clear downward to all affected domain services.
+  const auto& target_scopes =
+      bi.active ? bi.scopes : (!gctx.bypass_scopes.empty() ? gctx.bypass_scopes : prev_scopes);
+  std::set<std::string> domain_targets;
+  for (const auto& sc : target_scopes) {
+    if (sc == "maintenance_domain_ops") {
+      domain_targets.insert("lv");
+      domain_targets.insert("hv");
+      domain_targets.insert("gas");
+    } else if (sc.rfind("pose", 0) == 0) {
+      domain_targets.insert("pose");
+    } else if (sc == "gas:flow" || sc == "gas") {
+      domain_targets.insert("gas");
+    } else if (sc.rfind("vibration", 0) == 0) {
+      domain_targets.insert("vibration/internal");
+    } else if (sc.rfind("env", 0) == 0) {
+      domain_targets.insert("env/internal");
+    } else {
+      domain_targets.insert(sc);
+    }
+  }
+  for (const auto& dom : domain_targets) {
+    if (IDomainPort* dp = impl_->ResolveDomainPort(dom)) {
+      (void)dp->SetBypass(req, CurrentDomainLeaseToken(dom));
     }
   }
 
@@ -1787,7 +2225,8 @@ muon::v1::SetBypassResponse InstrumentCore::SetBypass(
 
 ControlActionOutcome InstrumentCore::DomainCommand(
     const muon::v1::DomainCommandRequest& req,
-    const std::string& actor) {
+    const std::string& actor,
+    const std::string& caller_role) {
   const std::string target_domain = TargetDomainForCommand(req);
   bool equipped = false;
   {
@@ -1801,6 +2240,7 @@ ControlActionOutcome InstrumentCore::DomainCommand(
   gctx.fsm = impl_->fsm.Snapshot();
   gctx.daq_state = impl_->CurrentDaqState();
   gctx.authority_token = req.authority_token();
+  gctx.caller_role = caller_role;
   gctx.target_domain = target_domain;
   gctx.domain_equipped = equipped;
   gctx.domain_command_is_read_only = IsSafeRecoveryOrOffCommand(req);
@@ -1827,99 +2267,30 @@ ControlActionOutcome InstrumentCore::DomainCommand(
 
   DomainPortCommandResult dres{};
   if (target_domain == "daq" && impl_->ports.daq) {
-    switch (req.command_case()) {
-      case muon::v1::DomainCommandRequest::kDaqStartRun: {
-        const auto cr = impl_->ports.daq->Start(lease_tok);
-        dres.ok = cr.ok;
-        dres.status_code = cr.status_code;
-        dres.error_code = cr.error_code;
-        dres.message = cr.message;
-        dres.state = cr.state;
-        dres.previous_state = cr.previous_state;
-        if (cr.ok) impl_->core_owns_active_daq_run.store(true, std::memory_order_release);
-        break;
+    const auto cr = impl_->ports.daq->ExecuteDaqDomainCommand(req, lease_tok);
+    dres.ok = cr.ok;
+    dres.locked_by_other = cr.lease_locked;
+    dres.status_code = cr.status_code;
+    dres.error_code = cr.error_code;
+    dres.message = cr.message;
+    dres.state = cr.state;
+    dres.previous_state = cr.previous_state;
+    if (cr.ok) {
+      if (req.command_case() == muon::v1::DomainCommandRequest::kDaqStartRun ||
+          req.command_case() == muon::v1::DomainCommandRequest::kDaqStartBaseline ||
+          (req.command_case() == muon::v1::DomainCommandRequest::kGeneric &&
+           (req.generic().command() == "start" || req.generic().command() == "StartRun"))) {
+        impl_->core_owns_active_daq_run.store(true, std::memory_order_release);
+      } else if (req.command_case() == muon::v1::DomainCommandRequest::kDaqStopRun ||
+                 (req.command_case() == muon::v1::DomainCommandRequest::kDaqLifecycle &&
+                  (req.daq_lifecycle().reason() == "abort" ||
+                   req.daq_lifecycle().reason() == "Abort")) ||
+                 (req.command_case() == muon::v1::DomainCommandRequest::kGeneric &&
+                  (req.generic().command() == "stop" || req.generic().command() == "StopRun" ||
+                   req.generic().command() == "abort" || req.generic().command() == "Abort"))) {
+        impl_->core_owns_active_daq_run.store(false, std::memory_order_release);
       }
-      case muon::v1::DomainCommandRequest::kDaqStopRun: {
-        const auto sr = impl_->ports.daq->Stop(lease_tok);
-        dres.ok = sr.ok;
-        dres.status_code = sr.status_code;
-        dres.error_code = sr.error_code;
-        dres.message = sr.message;
-        dres.state = sr.state;
-        dres.previous_state = sr.previous_state;
-        if (sr.ok) impl_->core_owns_active_daq_run.store(false, std::memory_order_release);
-        break;
-      }
-      case muon::v1::DomainCommandRequest::kDaqPrepare: {
-        const auto cr = impl_->ports.daq->Connect(lease_tok);
-        dres.ok = cr.ok;
-        dres.status_code = cr.status_code;
-        dres.error_code = cr.error_code;
-        dres.message = cr.message;
-        dres.state = cr.state;
-        dres.previous_state = cr.previous_state;
-        break;
-      }
-      case muon::v1::DomainCommandRequest::kDaqConfigure: {
-        DaqPortConfigureParams cp{};
-        cp.run_type = req.daq_configure().has_run_type() ? req.daq_configure().run_type()
-                                                         : std::string{"cosmic"};
-        cp.work_mode = (cp.run_type == "baseline" || cp.run_type == "baseline_calib") ? "baseline"
-                                                                                       : "cosmic";
-        if (req.daq_configure().has_thresholds_file()) {
-          cp.threshold_file = req.daq_configure().thresholds_file();
-        }
-        if (req.daq_configure().has_fired_strips()) {
-          cp.fired_strips = req.daq_configure().fired_strips();
-        }
-        if (req.daq_configure().has_trigger_layers()) {
-          cp.trigger_layers = req.daq_configure().trigger_layers();
-        }
-        const auto cr = impl_->ports.daq->Configure(cp, lease_tok);
-        dres.ok = cr.ok;
-        dres.status_code = cr.status_code;
-        dres.error_code = cr.error_code;
-        dres.message = cr.message;
-        dres.state = cr.state;
-        dres.previous_state = cr.previous_state;
-        break;
-      }
-      case muon::v1::DomainCommandRequest::kDaqLifecycle: {
-        const auto cr = impl_->ports.daq->Reset(lease_tok);
-        dres.ok = cr.ok;
-        dres.status_code = cr.status_code;
-        dres.error_code = cr.error_code;
-        dres.message = cr.message;
-        dres.state = cr.state;
-        dres.previous_state = cr.previous_state;
-        break;
-      }
-      case muon::v1::DomainCommandRequest::kGeneric: {
-        const std::string& act = req.generic().command();
-        DaqPortCommandResult cr{};
-        if (act == "start") cr = impl_->ports.daq->Start(lease_tok);
-        else if (act == "stop") cr = impl_->ports.daq->Stop(lease_tok);
-        else if (act == "abort") cr = impl_->ports.daq->Abort(lease_tok);
-        else if (act == "reset") cr = impl_->ports.daq->Reset(lease_tok);
-        else cr = impl_->ports.daq->Connect(lease_tok);
-        dres.ok = cr.ok;
-        dres.status_code = cr.status_code;
-        dres.error_code = cr.error_code;
-        dres.message = cr.message;
-        dres.state = cr.state;
-        dres.previous_state = cr.previous_state;
-        if (cr.ok && act == "start") impl_->core_owns_active_daq_run.store(true, std::memory_order_release);
-        if (cr.ok && (act == "stop" || act == "abort")) {
-          impl_->core_owns_active_daq_run.store(false, std::memory_order_release);
-        }
-        break;
-      }
-      default:
-        dres.ok = false;
-        dres.status_code = 400;
-        dres.error_code = "UNSUPPORTED_DAQ_COMMAND";
-        dres.message = "Unsupported DAQ DomainCommand payload";
-        break;
+      (void)impl_->CurrentDaqState();
     }
   } else if (IDomainPort* dp = impl_->ResolveDomainPort(target_domain)) {
     dres = dp->ExecuteDomainCommand(req, lease_tok);
@@ -1949,7 +2320,21 @@ ControlActionOutcome InstrumentCore::DomainCommand(
 
 muon::v1::AckAlarmResponse InstrumentCore::AckAlarm(
     const muon::v1::AckAlarmRequest& req,
-    const std::string& actor) {
+    const std::string& actor,
+    const std::string& caller_role) {
+  GuardEvaluationContext gctx{};
+  gctx.fsm = impl_->fsm.Snapshot();
+  gctx.caller_role = caller_role;
+  gctx.alarm_id = req.alarm_id();
+  gctx.alarm_exists = true;
+  const auto gdec = impl_->guards.Evaluate("AckAlarm", gctx);
+  if (!gdec.allowed) {
+    muon::v1::AckAlarmResponse rep;
+    rep.set_ok(false);
+    rep.set_code(gdec.error_code);
+    rep.set_message(gdec.reason);
+    return rep;
+  }
   auto rep = impl_->journal.AckAlarm(req, actor, muon::v1::ROLE_KIND_OPERATOR);
   impl_->NotifyStatus();
   return rep;
@@ -1962,7 +2347,20 @@ muon::v1::QueryJournalResponse InstrumentCore::QueryJournal(
 
 muon::v1::SignOffQcResponse InstrumentCore::SignOffQc(
     const muon::v1::SignOffQcRequest& req,
-    const std::string& actor) {
+    const std::string& actor,
+    const std::string& caller_role) {
+  GuardEvaluationContext gctx{};
+  gctx.fsm = impl_->fsm.Snapshot();
+  gctx.caller_role = caller_role;
+  gctx.qc_decision = req.decision();
+  const auto gdec = impl_->guards.Evaluate("SignOffQc", gctx);
+  if (!gdec.allowed) {
+    muon::v1::SignOffQcResponse rep;
+    rep.set_ok(false);
+    rep.set_code(gdec.error_code);
+    rep.set_message(gdec.reason);
+    return rep;
+  }
   return impl_->journal.SignOffQc(req, actor, muon::v1::ROLE_KIND_ENGINEER);
 }
 
@@ -1983,7 +2381,16 @@ bool InstrumentCore::SetDeploymentProfile(const std::string& profile_id,
     return false;
   }
   DeploymentProfileDefinition prof{};
-  if (!FindBuiltinDeploymentProfile(profile_id, prof)) {
+  bool found = false;
+  {
+    std::lock_guard<std::mutex> lk(impl_->state_mu);
+    const auto cit = impl_->custom_profiles.find(profile_id);
+    if (cit != impl_->custom_profiles.end()) {
+      prof = cit->second;
+      found = true;
+    }
+  }
+  if (!found && !FindBuiltinDeploymentProfile(profile_id, prof)) {
     error_out = "Unknown deployment_profile '" + profile_id + "'";
     return false;
   }
@@ -2013,6 +2420,18 @@ bool InstrumentCore::SetDeploymentProfile(const std::string& profile_id,
   return true;
 }
 
+bool InstrumentCore::RegisterOrUpdateDeploymentProfile(
+    const DeploymentProfileDefinition& profile,
+    std::string& error_out) {
+  if (profile.profile_id.empty()) {
+    error_out = "profile_id must not be empty";
+    return false;
+  }
+  std::lock_guard<std::mutex> lk(impl_->state_mu);
+  impl_->custom_profiles[profile.profile_id] = profile;
+  return true;
+}
+
 bool InstrumentCore::RegisterOrUpdateRecipe(const RecipeDefinition& recipe,
                                             std::string& error_out) {
   if (recipe.recipe_id.empty()) {
@@ -2024,6 +2443,26 @@ bool InstrumentCore::RegisterOrUpdateRecipe(const RecipeDefinition& recipe,
   return true;
 }
 
+void InstrumentCore::SyncEpochAndRunMetadata(std::uint64_t threshold_epoch_id,
+                                             std::uint64_t geometry_epoch_id,
+                                             const std::string& current_run_id,
+                                             const std::string& daq_state) {
+  std::lock_guard<std::mutex> lk(impl_->state_mu);
+  if (threshold_epoch_id > 0U) {
+    impl_->threshold_epoch_id = std::max(impl_->threshold_epoch_id, threshold_epoch_id);
+  }
+  if (geometry_epoch_id > 0U) {
+    impl_->geometry_epoch_id = std::max(impl_->geometry_epoch_id, geometry_epoch_id);
+  }
+  if (!current_run_id.empty() || (!daq_state.empty() && daq_state != "running" &&
+                                  daq_state != "starting")) {
+    impl_->latest_daq.current_run_id = current_run_id;
+  }
+  if (!daq_state.empty()) {
+    impl_->latest_daq.state = daq_state;
+  }
+}
+
 void InstrumentCore::SyncObservedLifecycle(muon::v1::LifecycleState lifecycle,
                                            const std::string& recipe_id,
                                            const std::string& step_id,
@@ -2033,7 +2472,9 @@ void InstrumentCore::SyncObservedLifecycle(muon::v1::LifecycleState lifecycle,
                                            const std::string& reason) {
   {
     std::lock_guard<std::mutex> lk(impl_->state_mu);
-    impl_->latest_daq.current_run_id = current_run_id;
+    if (!current_run_id.empty() || lifecycle == muon::v1::LIFECYCLE_STATE_IDLE) {
+      impl_->latest_daq.current_run_id = current_run_id;
+    }
     if (lifecycle == muon::v1::LIFECYCLE_STATE_IDLE) {
       impl_->active_recipe = {};
     } else if (!recipe_id.empty()) {
@@ -2043,7 +2484,8 @@ void InstrumentCore::SyncObservedLifecycle(muon::v1::LifecycleState lifecycle,
       impl_->active_recipe.message = reason;
     }
   }
-  const auto cur = impl_->fsm.Snapshot().lifecycle;
+  const auto cur_snap = impl_->fsm.Snapshot();
+  const auto cur = cur_snap.lifecycle;
   auto record_tr = [&](bool accepted, const muon::v1::TransitionRecord& tr) {
     if (accepted) {
       impl_->RecordTransitionAndNotify(tr, reason);
@@ -2084,26 +2526,38 @@ void InstrumentCore::SyncObservedLifecycle(muon::v1::LifecycleState lifecycle,
       if (cur == muon::v1::LIFECYCLE_STATE_IDLE) {
         muon::v1::TransitionRecord tr;
         record_tr(impl_->fsm.BeginPreparing(recipe_id, reason, &tr), tr);
+      } else if (cur == muon::v1::LIFECYCLE_STATE_PAUSED) {
+        for (const auto existing_pr : cur_snap.pause_reasons) {
+          muon::v1::TransitionRecord tr;
+          record_tr(impl_->fsm.RemovePauseReason(existing_pr, reason, &tr), tr);
+        }
       }
-      if (cur != muon::v1::LIFECYCLE_STATE_ACQUIRING) {
+      if (impl_->fsm.Snapshot().lifecycle != muon::v1::LIFECYCLE_STATE_ACQUIRING) {
         muon::v1::TransitionRecord tr;
         record_tr(impl_->fsm.EnterAcquiring(step_id, reason, &tr), tr);
       }
       break;
-    case muon::v1::LIFECYCLE_STATE_PAUSED:
+    case muon::v1::LIFECYCLE_STATE_PAUSED: {
       if (cur == muon::v1::LIFECYCLE_STATE_IDLE) {
         muon::v1::TransitionRecord tr;
         record_tr(impl_->fsm.BeginPreparing(recipe_id, reason, &tr), tr);
       }
-      for (const auto pr : pause_reasons) {
+      const std::vector<muon::v1::PauseReason> desired =
+          pause_reasons.empty()
+              ? std::vector<muon::v1::PauseReason>{muon::v1::PAUSE_REASON_OPERATOR}
+              : pause_reasons;
+      for (const auto pr : desired) {
         muon::v1::TransitionRecord tr;
         record_tr(impl_->fsm.AddPauseReason(pr, reason, &tr), tr);
       }
-      if (pause_reasons.empty()) {
-        muon::v1::TransitionRecord tr;
-        record_tr(impl_->fsm.AddPauseReason(muon::v1::PAUSE_REASON_OPERATOR, reason, &tr), tr);
+      for (const auto existing_pr : cur_snap.pause_reasons) {
+        if (std::find(desired.begin(), desired.end(), existing_pr) == desired.end()) {
+          muon::v1::TransitionRecord tr;
+          record_tr(impl_->fsm.RemovePauseReason(existing_pr, reason, &tr), tr);
+        }
       }
       break;
+    }
     case muon::v1::LIFECYCLE_STATE_FAULT:
       if (cur != muon::v1::LIFECYCLE_STATE_FAULT) {
         muon::v1::TransitionRecord tr;
@@ -2129,6 +2583,10 @@ std::string InstrumentCore::active_recipe_id() const {
 
 bool InstrumentCore::core_owns_active_daq_run() const noexcept {
   return impl_->core_owns_active_daq_run.load(std::memory_order_acquire);
+}
+
+bool InstrumentCore::has_active_core_recipe() const noexcept {
+  return impl_->recipe_worker_active.load(std::memory_order_acquire);
 }
 
 StatechartSnapshot InstrumentCore::SnapshotStatechart() const {

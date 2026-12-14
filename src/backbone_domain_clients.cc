@@ -31,6 +31,7 @@
 #include "muon/v1/gas.pb.h"
 #include "muon/v1/hv.pb.h"
 #include "muon/v1/instrument.pb.h"
+#include "muon/v1/instrument_control.pb.h"
 #include "muon/v1/lv.pb.h"
 #include "muon/v1/pose.pb.h"
 #include "muon/v1/regime.pb.h"
@@ -351,16 +352,21 @@ class BackboneDaqServiceClient final : public IDaqServiceClient, public RpcEndpo
     out.valid_frames = s.valid_frames();
     out.dropped_frames = s.dropped_frames();
     out.crc_errors = s.crc_errors();
+    out.run_id = s.run_id();
+    out.run_type = s.run_type();
+    out.run_dir = ResolveRunDirFromProto(s);
 
     std::lock_guard<std::mutex> lk(cache_mu_);
     if (!s.run_id().empty()) {
       cached_run_id_ = s.run_id();
+    } else if (out.state == "running") {
+      out.run_id = cached_run_id_;
     }
     if (!s.run_type().empty()) {
       cached_run_type_ = s.run_type();
     }
-    if (const auto resolved_dir = ResolveRunDirFromProto(s); !resolved_dir.empty()) {
-      cached_run_dir_ = resolved_dir;
+    if (!out.run_dir.empty()) {
+      cached_run_dir_ = out.run_dir;
     }
     cached_threshold_epoch_id_ = s.threshold_epoch_id();
     return out;
@@ -475,6 +481,96 @@ class BackboneDaqServiceClient final : public IDaqServiceClient, public RpcEndpo
     const auto res =
         Call<muon::v1::DaqLifecycleRequest, muon::v1::CommandResponse>("daq", "Reset", req);
     return MapCommandReply(res);
+  }
+
+  DaqCommandResultDto ExecuteDomainCommand(
+      const muon::v1::DomainCommandRequest& dreq,
+      const std::string& lease_id) override {
+    switch (dreq.command_case()) {
+      case muon::v1::DomainCommandRequest::kDaqPrepare: {
+        muon::v1::DaqPrepareRequest req = dreq.daq_prepare();
+        req.set_lease_token(lease_id);
+        if (req.issued_by().empty()) req.set_issued_by("muon_instrument_core");
+        return MapCommandReply(
+            Call<muon::v1::DaqPrepareRequest, muon::v1::CommandResponse>("daq", "Prepare", req));
+      }
+      case muon::v1::DomainCommandRequest::kDaqConfigure: {
+        muon::v1::DaqConfigureRequest req = dreq.daq_configure();
+        req.set_lease_token(lease_id);
+        if (req.issued_by().empty()) req.set_issued_by("muon_instrument_core");
+        return MapCommandReply(Call<muon::v1::DaqConfigureRequest, muon::v1::CommandResponse>(
+            "daq", "Configure", req));
+      }
+      case muon::v1::DomainCommandRequest::kDaqSetThresholds: {
+        muon::v1::DaqSetThresholdsRequest req = dreq.daq_set_thresholds();
+        req.set_lease_token(lease_id);
+        if (req.issued_by().empty()) req.set_issued_by("muon_instrument_core");
+        return MapCommandReply(Call<muon::v1::DaqSetThresholdsRequest, muon::v1::CommandResponse>(
+            "daq", "SetThresholds", req));
+      }
+      case muon::v1::DomainCommandRequest::kDaqStartBaseline: {
+        muon::v1::DaqStartBaselineRequest req = dreq.daq_start_baseline();
+        req.set_lease_token(lease_id);
+        if (req.issued_by().empty()) req.set_issued_by("muon_instrument_core");
+        return MapCommandReply(Call<muon::v1::DaqStartBaselineRequest, muon::v1::CommandResponse>(
+            "daq", "StartBaseline", req));
+      }
+      case muon::v1::DomainCommandRequest::kDaqStartRun: {
+        muon::v1::DaqStartRunRequest req = dreq.daq_start_run();
+        req.set_lease_token(lease_id);
+        return MapCommandReply(
+            Call<muon::v1::DaqStartRunRequest, muon::v1::CommandResponse>("daq", "StartRun", req));
+      }
+      case muon::v1::DomainCommandRequest::kDaqStopRun: {
+        muon::v1::DaqStopRunRequest req = dreq.daq_stop_run();
+        req.set_lease_token(lease_id);
+        if (req.reason().empty() && !dreq.reason().empty()) req.set_reason(dreq.reason());
+        return MapCommandReply(
+            Call<muon::v1::DaqStopRunRequest, muon::v1::CommandResponse>("daq", "StopRun", req));
+      }
+      case muon::v1::DomainCommandRequest::kDaqLifecycle: {
+        muon::v1::DaqLifecycleRequest req = dreq.daq_lifecycle();
+        req.set_lease_token(lease_id);
+        if (req.issued_by().empty()) req.set_issued_by("muon_instrument_core");
+        std::string method = "Reset";
+        const std::string& hint = req.reason();
+        if (hint == "disconnect" || hint == "Disconnect") {
+          method = "Disconnect";
+        } else if (hint == "abort" || hint == "Abort") {
+          method = "Abort";
+        } else if (hint == "reset_counters" || hint == "ResetCounters") {
+          method = "ResetCounters";
+        }
+        return MapCommandReply(
+            Call<muon::v1::DaqLifecycleRequest, muon::v1::CommandResponse>("daq", method, req));
+      }
+      case muon::v1::DomainCommandRequest::kGeneric: {
+        const std::string& act = dreq.generic().command();
+        if (act == "start" || act == "StartRun") return Start(lease_id);
+        if (act == "stop" || act == "StopRun") return Stop(lease_id);
+        if (act == "abort" || act == "Abort") return Abort(lease_id);
+        if (act == "disconnect" || act == "Disconnect") {
+          muon::v1::DaqLifecycleRequest req;
+          req.set_lease_token(lease_id);
+          req.set_issued_by("muon_instrument_core");
+          req.set_reason(dreq.reason());
+          return MapCommandReply(Call<muon::v1::DaqLifecycleRequest, muon::v1::CommandResponse>(
+              "daq", "Disconnect", req));
+        }
+        if (act == "reset_counters" || act == "ResetCounters") {
+          muon::v1::DaqLifecycleRequest req;
+          req.set_lease_token(lease_id);
+          req.set_issued_by("muon_instrument_core");
+          req.set_reason(dreq.reason());
+          return MapCommandReply(Call<muon::v1::DaqLifecycleRequest, muon::v1::CommandResponse>(
+              "daq", "ResetCounters", req));
+        }
+        if (act == "reset" || act == "Reset") return Reset(lease_id);
+        return Connect(lease_id);
+      }
+      default:
+        return {false, false, 400, "", "", "Unsupported DAQ DomainCommand payload"};
+    }
   }
 
  private:

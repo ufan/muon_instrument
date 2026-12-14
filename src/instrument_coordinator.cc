@@ -128,6 +128,9 @@ class DaqPortAdapter final : public muon::instrument_core::IDaqPort {
     out.valid_frames = st.valid_frames;
     out.dropped_frames = st.dropped_frames;
     out.crc_errors = st.crc_errors;
+    out.current_run_id = st.run_id;
+    out.current_run_dir = st.run_dir;
+    out.current_run_type = st.run_type;
     return out;
   }
 
@@ -194,6 +197,17 @@ class DaqPortAdapter final : public muon::instrument_core::IDaqPort {
   muon::instrument_core::DaqPortCommandResult Reset(const std::string& lease_token) override {
     if (!client_) return {};
     const auto r = client_->Reset(lease_token);
+    return {r.ok, r.lease_locked, r.status_code, r.error, r.error, r.previous_state, r.state};
+  }
+
+  muon::instrument_core::DaqPortCommandResult ExecuteDaqDomainCommand(
+      const muon::v1::DomainCommandRequest& req,
+      const std::string& lease_token) override {
+    if (!client_) return {};
+    const auto r = client_->ExecuteDomainCommand(req, lease_token);
+    if (r.status_code == 501) {
+      return muon::instrument_core::IDaqPort::ExecuteDaqDomainCommand(req, lease_token);
+    }
     return {r.ok, r.lease_locked, r.status_code, r.error, r.error, r.previous_state, r.state};
   }
 
@@ -498,9 +512,6 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
   if (options_.replay_clock_frozen_fn) {
     poller_->SetReplayClockFrozenFn(options_.replay_clock_frozen_fn);
   }
-  if (poller_->has_any_source()) {
-    poller_->Start([this](const StationSnapshot& snap) { BridgeCycle(snap); });
-  }
 
   muon::instrument_core::InstrumentCoreOptions copts{};
   copts.identity.instance_id = options_.instance_id;
@@ -566,8 +577,44 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
 
   core_ = std::make_unique<muon::instrument_core::InstrumentCore>(std::move(copts),
                                                                     std::move(cports));
+  core_->SetAuthorityExpiryObserver([this]() {
+    asio::post(strand_, [this]() {
+      if (shutting_down_) return;
+      v2_manual_authority_ = false;
+      CancelManualAutoRevert();
+      if (fsm_.lifecycle() == CampaignLifecycleState::kManualHold && !fsm_.is_safety_tripped()) {
+        const auto rec = fsm_.Handle(CampaignEvent::kResumeAutonomous);
+        if (rec.accepted) {
+          EmitEvent("muon.instrument.manual_auto_reverted", "warning",
+                    "Manual hold auto-revert timer expired; resuming autonomous mode");
+        }
+      }
+      if (operator_paused_) {
+        operator_paused_ = false;
+        if (paused_owned_coordinator_daq_ && !fsm_.is_safety_tripped()) {
+          paused_owned_coordinator_daq_ = false;
+          std::string err;
+          const std::string th_file =
+              !active_threshold_file_.empty() ? active_threshold_file_ : lkg_threshold_file_;
+          const std::string th_sha =
+              !active_threshold_sha256_.empty() ? active_threshold_sha256_ : lkg_threshold_sha256_;
+          if (!StartPhysicsWithThreshold(th_file, th_sha, "cosmic", err)) {
+            last_error_ = err;
+          }
+        }
+      }
+      if (fsm_.is_autonomous()) {
+        ScheduleTick(std::chrono::milliseconds(10));
+      }
+      RefreshSnapshot();
+    });
+  });
   std::string jerr;
   (void)core_->Start(jerr);
+  RefreshSnapshot();
+  if (poller_->has_any_source()) {
+    poller_->Start([this](const StationSnapshot& snap) { BridgeCycle(snap); });
+  }
 }
 
 InstrumentCoordinator::~InstrumentCoordinator() {
@@ -727,12 +774,19 @@ ControlActionResult InstrumentCoordinator::RequestStopCampaign() {
   auto fut = prom.get_future();
   asio::post(strand_, [this, &prom]() {
     ControlActionResult res{};
+    operator_paused_ = false;
+    paused_owned_coordinator_daq_ = false;
     CancelManualAutoRevert();
     tick_timer_.cancel();
     lease_timer_.cancel();
     const auto rec = fsm_.Handle(CampaignEvent::kStopCampaign);
     HandleTeardownFromTransition(rec);
     StopDaqIfRunning();
+    current_run_id_.clear();
+    {
+      std::lock_guard<std::mutex> blk(bridge_mu_);
+      bridge_run_id_.clear();
+    }
     ReleaseLeaseIfHeld();
     RefreshSnapshot();
     EmitEvent("muon.instrument.campaign_stopped", "info",
@@ -772,12 +826,8 @@ ControlActionResult InstrumentCoordinator::RequestSetMode(const ModeChangeReques
       } else if (config_.control_lease.manual_auto_revert_enabled) {
         revert_s = config_.control_lease.manual_auto_revert_seconds;
       }
-      if (revert_s > 0U) {
-        ArmManualAutoRevert(revert_s);
-      } else {
-        CancelManualAutoRevert();
-      }
       if (core_) {
+        CancelManualAutoRevert();
         muon::v1::RequestAuthorityRequest areq;
         areq.set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
         areq.set_principal("operator");
@@ -785,6 +835,11 @@ ControlActionResult InstrumentCoordinator::RequestSetMode(const ModeChangeReques
         areq.set_preempt_existing(true);
         areq.set_reason(req.reason);
         (void)core_->RequestAuthority(areq, "operator", true);
+        v2_manual_authority_ = true;
+      } else if (revert_s > 0U) {
+        ArmManualAutoRevert(revert_s);
+      } else {
+        CancelManualAutoRevert();
       }
       RefreshSnapshot();
       EmitEvent("muon.instrument.mode_changed",
@@ -825,8 +880,10 @@ ControlActionResult InstrumentCoordinator::RequestSetMode(const ModeChangeReques
         return;
       }
       last_error_.clear();
+      v2_manual_authority_ = false;
       if (core_) {
         muon::v1::ReleaseAuthorityRequest rel;
+        rel.set_authority_token(core_->SnapshotStatechart().authority_detail.authority_token);
         rel.set_reason(req.reason);
         (void)core_->ReleaseAuthority(rel, "operator");
       }
@@ -998,9 +1055,107 @@ ControlActionResult InstrumentCoordinator::RequestSafetyBypass(const SafetyBypas
 }
 
 ControlActionResult InstrumentCoordinator::RequestRunCalibration(const CalibrationRunParams& req) {
+  const std::string kind = req.kind.empty() ? std::string{"full"} : req.kind;
+  if (kind == "alignment") {
+    struct PrepOutcome {
+      bool proceed{false};
+      ControlActionResult early{};
+      AlignmentCalibRequest areq{};
+      std::uint64_t base_geom_epoch{1};
+    };
+    std::promise<PrepOutcome> prep_prom;
+    auto prep_fut = prep_prom.get_future();
+    asio::post(strand_, [this, req, &prep_prom]() {
+      PrepOutcome po{};
+      if (shutting_down_) {
+        po.early.ok = false;
+        po.early.status_code = 409;
+        po.early.error_code = "SHUTTING_DOWN";
+        po.early.detail = "Coordinator is shutting down.";
+        po.early.snapshot = SnapshotStatus();
+        prep_prom.set_value(std::move(po));
+        return;
+      }
+      if (fsm_.is_safety_tripped()) {
+        po.early.ok = false;
+        po.early.status_code = 409;
+        po.early.error_code = "SAFETY_INTERLOCKED";
+        po.early.detail = "Cannot run calibration while SafetySupervisor is interlocked (" +
+                          safety_reason_ + ").";
+        po.early.snapshot = SnapshotStatus();
+        prep_prom.set_value(std::move(po));
+        return;
+      }
+      if (!fsm_.is_autonomous()) {
+        po.early.ok = false;
+        po.early.status_code = 409;
+        po.early.error_code = "INVALID_STATE_TRANSITION";
+        po.early.detail = "Cannot trigger calibration outside autonomous campaign mode.";
+        po.early.snapshot = SnapshotStatus();
+        prep_prom.set_value(std::move(po));
+        return;
+      }
+      po.proceed = true;
+      po.base_geom_epoch = geometry_epoch_id_;
+      po.areq.input_path = options_.daq_output_dir;
+      po.areq.conditions_db_dir = options_.conditions_db_dir;
+      po.areq.contracts_dir = options_.contracts_dir;
+      po.areq.trigger_reason = alignment_recalib_needed_ && !alignment_recalib_reason_.empty()
+                                   ? alignment_recalib_reason_
+                                   : std::string("manual_calibration");
+      po.areq.publish_conditions = true;
+      prep_prom.set_value(std::move(po));
+    });
+    auto prep = prep_fut.get();
+    if (!prep.proceed) {
+      return prep.early;
+    }
+
+    // Execute alignment subprocess/runner OFF-STRAND so SafetySupervisor never blocks!
+    AlignmentCalibResult ares{};
+    if (calib_runner_) {
+      ares = calib_runner_->RunAlignment(prep.areq);
+    } else {
+      ares.ok = true;
+      ares.shadow_canary_passed = true;
+      ares.geometry_epoch_id = prep.base_geom_epoch + 1U;
+    }
+
+    std::promise<ControlActionResult> fin_prom;
+    auto fin_fut = fin_prom.get_future();
+    asio::post(strand_, [this, ares = std::move(ares), &fin_prom]() {
+      ControlActionResult res{};
+      if (!ares.ok) {
+        res.ok = false;
+        res.status_code = 500;
+        res.error_code = "ALIGNMENT_CALIBRATION_FAILED";
+        res.detail = ares.error.empty() ? "Alignment calibration failed" : ares.error;
+        res.snapshot = SnapshotStatus();
+        fin_prom.set_value(std::move(res));
+        return;
+      }
+      geometry_epoch_id_ = std::max(geometry_epoch_id_, ares.geometry_epoch_id);
+      alignment_recalib_needed_ = false;
+      alignment_recalib_reason_.clear();
+      RefreshSnapshot();
+      EmitEvent("muon.instrument.alignment_calibrated", "info",
+                "Detector alignment calibration completed (geometry_epoch_id=" +
+                    std::to_string(geometry_epoch_id_) + ")",
+                Json{{"geometry_epoch_id", geometry_epoch_id_},
+                     {"shadow_canary_passed", ares.shadow_canary_passed},
+                     {"published", ares.published}}
+                    .dump());
+      res.ok = true;
+      res.status_code = 200;
+      res.snapshot = SnapshotStatus();
+      fin_prom.set_value(std::move(res));
+    });
+    return fin_fut.get();
+  }
+
   std::promise<ControlActionResult> prom;
   auto fut = prom.get_future();
-  asio::post(strand_, [this, req, &prom]() {
+  asio::post(strand_, [this, req, kind, &prom]() {
     ControlActionResult res{};
     if (shutting_down_) {
       res.ok = false;
@@ -1035,50 +1190,6 @@ ControlActionResult InstrumentCoordinator::RequestRunCalibration(const Calibrati
     }
     if (req.has_duration_s && req.duration_s > 0U) {
       config_.baseline_schedule.duration_seconds = req.duration_s;
-    }
-    const std::string kind = req.kind.empty() ? std::string{"full"} : req.kind;
-    if (kind == "alignment") {
-      AlignmentCalibRequest areq{};
-      areq.input_path = options_.daq_output_dir;
-      areq.conditions_db_dir = options_.conditions_db_dir;
-      areq.contracts_dir = options_.contracts_dir;
-      areq.trigger_reason = alignment_recalib_needed_ && !alignment_recalib_reason_.empty()
-                                ? alignment_recalib_reason_
-                                : std::string("manual_calibration");
-      areq.publish_conditions = true;
-      AlignmentCalibResult ares{};
-      if (calib_runner_) {
-        ares = calib_runner_->RunAlignment(areq);
-      } else {
-        ares.ok = true;
-        ares.shadow_canary_passed = true;
-        ares.geometry_epoch_id = geometry_epoch_id_ + 1U;
-      }
-      if (!ares.ok) {
-        res.ok = false;
-        res.status_code = 500;
-        res.error_code = "ALIGNMENT_CALIBRATION_FAILED";
-        res.detail = ares.error.empty() ? "Alignment calibration failed" : ares.error;
-        res.snapshot = SnapshotStatus();
-        prom.set_value(std::move(res));
-        return;
-      }
-      geometry_epoch_id_ = std::max(geometry_epoch_id_, ares.geometry_epoch_id);
-      alignment_recalib_needed_ = false;
-      alignment_recalib_reason_.clear();
-      RefreshSnapshotLocked();
-      EmitEvent("muon.instrument.alignment_calibrated", "info",
-                "Detector alignment calibration completed (geometry_epoch_id=" +
-                    std::to_string(geometry_epoch_id_) + ")",
-                Json{{"geometry_epoch_id", geometry_epoch_id_},
-                     {"shadow_canary_passed", ares.shadow_canary_passed},
-                     {"published", ares.published}}
-                    .dump());
-      res.ok = true;
-      res.status_code = 200;
-      res.snapshot = SnapshotStatus();
-      prom.set_value(std::move(res));
-      return;
     }
     if (fsm_.lifecycle() == CampaignLifecycleState::kCalibrating ||
         fsm_.lifecycle() == CampaignLifecycleState::kBootstrap) {
@@ -1134,8 +1245,8 @@ ControlActionResult InstrumentCoordinator::RequestPauseFromV2(
   auto fut = prom.get_future();
   asio::post(strand_, [this, reason_kind, reason, &prom]() {
     ControlActionResult res{};
-    if (fsm_.lifecycle() != CampaignLifecycleState::kRunningPhysics &&
-        fsm_.lifecycle() != CampaignLifecycleState::kManualHold) {
+    if (fsm_.lifecycle() == CampaignLifecycleState::kIdle ||
+        fsm_.lifecycle() == CampaignLifecycleState::kSafeFault) {
       res.ok = true;
       res.status_code = 200;
       res.snapshot = SnapshotStatus();
@@ -1146,10 +1257,14 @@ ControlActionResult InstrumentCoordinator::RequestPauseFromV2(
       (void)fsm_.Handle(CampaignEvent::kEnterMovingBackoff);
     } else if (reason_kind == muon::v1::PAUSE_REASON_EMI_RUNAWAY) {
       (void)fsm_.Handle(CampaignEvent::kEmiRunawayDetected);
-    } else {
+    } else if (reason_kind == muon::v1::PAUSE_REASON_MICROPHONICS) {
       (void)fsm_.Handle(CampaignEvent::kEnterExcavatingBackoff);
+    } else {
+      operator_paused_ = true;
+      tick_timer_.cancel();
     }
     if (core_owns_active_daq_run_) {
+      paused_owned_coordinator_daq_ = true;
       StopDaqIfRunning();
     }
     RefreshSnapshot();
@@ -1167,13 +1282,36 @@ ControlActionResult InstrumentCoordinator::RequestResumeFromV2(const std::string
   auto fut = prom.get_future();
   asio::post(strand_, [this, reason, &prom]() {
     ControlActionResult res{};
+    operator_paused_ = false;
     if (fsm_.lifecycle() == CampaignLifecycleState::kPausedMoving) {
       (void)fsm_.Handle(CampaignEvent::kExitMovingBackoff);
     } else if (fsm_.lifecycle() == CampaignLifecycleState::kPausedExcavating) {
       (void)fsm_.Handle(CampaignEvent::kExitExcavatingBackoff);
     }
+    if (paused_owned_coordinator_daq_ && !fsm_.is_safety_tripped()) {
+      paused_owned_coordinator_daq_ = false;
+      std::string err;
+      const std::string th_file =
+          !active_threshold_file_.empty() ? active_threshold_file_ : lkg_threshold_file_;
+      const std::string th_sha =
+          !active_threshold_sha256_.empty() ? active_threshold_sha256_ : lkg_threshold_sha256_;
+      if (!StartPhysicsWithThreshold(th_file, th_sha, "cosmic", err)) {
+        last_error_ = err;
+        (void)fsm_.Handle(CampaignEvent::kFatalFault);
+        RefreshSnapshot();
+        res.ok = false;
+        res.status_code = 409;
+        res.error_code = "DAQ_RESUME_FAILED";
+        res.detail = err;
+        res.snapshot = SnapshotStatus();
+        prom.set_value(std::move(res));
+        return;
+      }
+    }
     RefreshSnapshot();
-    ScheduleTick(std::chrono::milliseconds(10));
+    if (fsm_.is_autonomous()) {
+      ScheduleTick(std::chrono::milliseconds(10));
+    }
     res.ok = true;
     res.status_code = 200;
     res.detail = reason;
@@ -1188,8 +1326,10 @@ ControlActionResult InstrumentCoordinator::RequestFaultResetFromV2(const std::st
   auto fut = prom.get_future();
   asio::post(strand_, [this, reason, &prom]() {
     ControlActionResult res{};
+    operator_paused_ = false;
+    paused_owned_coordinator_daq_ = false;
     if (fsm_.lifecycle() == CampaignLifecycleState::kSafeFault) {
-      (void)fsm_.Handle(CampaignEvent::kSafetyAckReset);
+      (void)fsm_.Handle(CampaignEvent::kResetFromFault);
       safety_reason_.clear();
       last_error_.clear();
     }
@@ -1204,25 +1344,100 @@ ControlActionResult InstrumentCoordinator::RequestFaultResetFromV2(const std::st
 }
 
 void InstrumentCoordinator::SyncManualModeFromCore(bool manual,
-                                                   std::uint32_t ttl_seconds,
+                                                   std::uint32_t /*ttl_seconds*/,
                                                    const std::string&) {
   std::promise<void> prom;
   auto fut = prom.get_future();
-  asio::post(strand_, [this, manual, ttl_seconds, &prom]() {
-    if (manual) {
-      tick_timer_.cancel();
-      (void)fsm_.Handle(CampaignEvent::kEnterManualHold);
-      if (ttl_seconds > 0U) {
-        ArmManualAutoRevert(ttl_seconds);
-      } else {
-        CancelManualAutoRevert();
+  asio::post(strand_, [this, manual, &prom]() {
+    // Under v2 (ADR-023 / ADR-025), Authority is orthogonal to Lifecycle:
+    // acquiring/releasing Operator or Maintenance authority NEVER transitions Idle -> Bootstrap
+    // or tears down an active cosmic campaign; InstrumentCore::TickAuthorityTtl owns TTL expiry.
+    CancelManualAutoRevert();
+    v2_manual_authority_ = manual;
+    if (!manual) {
+      if (fsm_.lifecycle() == CampaignLifecycleState::kManualHold && !fsm_.is_safety_tripped()) {
+        (void)fsm_.Handle(CampaignEvent::kStopCampaign);
       }
-    } else {
-      CancelManualAutoRevert();
-      (void)fsm_.Handle(CampaignEvent::kResumeAutonomous);
-      ScheduleTick(std::chrono::milliseconds(10));
+      if (operator_paused_) {
+        operator_paused_ = false;
+        if (paused_owned_coordinator_daq_ && !fsm_.is_safety_tripped()) {
+          paused_owned_coordinator_daq_ = false;
+          std::string err;
+          const std::string th_file =
+              !active_threshold_file_.empty() ? active_threshold_file_ : lkg_threshold_file_;
+          const std::string th_sha =
+              !active_threshold_sha256_.empty() ? active_threshold_sha256_ : lkg_threshold_sha256_;
+          if (!StartPhysicsWithThreshold(th_file, th_sha, "cosmic", err)) {
+            last_error_ = err;
+          }
+        }
+      }
+      if (fsm_.is_autonomous()) {
+        ScheduleTick(std::chrono::milliseconds(10));
+      }
     }
     RefreshSnapshot();
+    prom.set_value();
+  });
+  fut.get();
+}
+
+void InstrumentCoordinator::SyncSafetyPreemptFromV2(const std::string& verb,
+                                                    const std::string& issued_by,
+                                                    const std::string& reason) {
+  std::promise<void> prom;
+  auto fut = prom.get_future();
+  asio::post(strand_, [this, verb, issued_by, reason, &prom]() {
+    const bool hard_shutdown = (verb == "abort" || verb == "SAFETY_PREEMPTION_ABORT");
+    operator_paused_ = false;
+    paused_owned_coordinator_daq_ = false;
+    core_owns_active_daq_run_ = false;
+    CancelManualAutoRevert();
+    tick_timer_.cancel();
+    lease_timer_.cancel();
+    ++safety_preemptions_executed_;
+    safety_reason_ = hard_shutdown ? "operator_abort" : "operator_safe_standby";
+    const std::string actor = issued_by.empty() ? std::string{"operator"} : issued_by;
+    last_error_ = "Safety preemption: " + safety_reason_ + " (issued_by=" + actor +
+                  (reason.empty() ? "" : "; " + reason) + ")";
+    ++calib_job_gen_;
+    calib_job_inflight_ = false;
+    calib_capture_running_ = false;
+    canary_running_ = false;
+    (void)fsm_.Handle(hard_shutdown ? CampaignEvent::kSafetyShutdown
+                                    : CampaignEvent::kSafetyInterlock);
+    (void)fsm_.Handle(CampaignEvent::kFatalFault);
+    std::lock_guard<std::mutex> lk(snapshot_mu_);
+    RefreshSnapshotLocked();
+    prom.set_value();
+  });
+  fut.get();
+}
+
+void InstrumentCoordinator::SyncSafetyAckOnlyFromV2(const std::string&) {
+  std::promise<void> prom;
+  auto fut = prom.get_future();
+  asio::post(strand_, [this, &prom]() {
+    (void)fsm_.Handle(CampaignEvent::kSafetyClearOnly);
+    safety_reason_.clear();
+    std::lock_guard<std::mutex> lk(snapshot_mu_);
+    RefreshSnapshotLocked();
+    prom.set_value();
+  });
+  fut.get();
+}
+
+void InstrumentCoordinator::SyncSafetyBypassOnlyFromV2(const SafetyBypassRequest& req) {
+  std::promise<void> prom;
+  auto fut = prom.get_future();
+  asio::post(strand_, [this, req, &prom]() {
+    if (req.ttl_seconds == 0U) {
+      CancelMaintenanceBypass();
+    } else {
+      ArmMaintenanceBypass(req.ttl_seconds, req.reason, req.operator_id, req.scope);
+    }
+    std::lock_guard<std::mutex> lk(snapshot_mu_);
+    RefreshSnapshotLocked();
     prom.set_value();
   });
   fut.get();
@@ -1234,12 +1449,12 @@ void InstrumentCoordinator::Shutdown() {
     poller_->WaitDispatchIdle(std::chrono::milliseconds(3000));
     poller_->Stop();
   }
-  std::promise<void> prom;
-  auto fut = prom.get_future();
-  asio::post(strand_, [this, &prom]() {
+  auto do_teardown = [this]() {
     shutting_down_ = true;
     ++calib_job_gen_;
     calib_job_inflight_ = false;
+    operator_paused_ = false;
+    paused_owned_coordinator_daq_ = false;
     CancelManualAutoRevert();
     CancelMaintenanceBypass();
     tick_timer_.cancel();
@@ -1252,9 +1467,18 @@ void InstrumentCoordinator::Shutdown() {
     ReleaseLeaseIfHeld();
     conditions_bridge_.Close();
     RefreshSnapshot();
-    prom.set_value();
-  });
-  fut.get();
+  };
+  if (io_ctx_.stopped()) {
+    do_teardown();
+  } else {
+    std::promise<void> prom;
+    auto fut = prom.get_future();
+    asio::post(strand_, [&do_teardown, &prom]() {
+      do_teardown();
+      prom.set_value();
+    });
+    fut.get();
+  }
   // Join any in-flight off-strand calibration worker outside the strand (no deadlock).
   JoinCalibWorker();
   if (core_) {
@@ -1630,6 +1854,7 @@ void InstrumentCoordinator::ArmManualAutoRevert(std::uint32_t seconds) {
       if (rec.accepted) {
         if (core_) {
           muon::v1::ReleaseAuthorityRequest rel;
+          rel.set_authority_token(core_->SnapshotStatechart().authority_detail.authority_token);
           rel.set_reason("manual_auto_revert");
           (void)core_->ReleaseAuthority(rel, "auto_revert");
         }
@@ -1727,10 +1952,10 @@ void InstrumentCoordinator::RefreshSnapshotLocked() {
   snapshot_.context_origin_tier = context_origin_tier_;
   snapshot_.context_disagreement = context_disagreement_;
 
-  if (fsm_.is_autonomous()) {
-    snapshot_.mode = "autonomous";
-  } else if (fsm_.lifecycle() == CampaignLifecycleState::kManualHold) {
+  if (v2_manual_authority_ || fsm_.lifecycle() == CampaignLifecycleState::kManualHold) {
     snapshot_.mode = "manual";
+  } else if (fsm_.is_autonomous()) {
+    snapshot_.mode = "autonomous";
   } else if (fsm_.lifecycle() == CampaignLifecycleState::kSafeFault) {
     snapshot_.mode = "fault";
   } else {
@@ -1739,7 +1964,7 @@ void InstrumentCoordinator::RefreshSnapshotLocked() {
 
   if (fsm_.is_safety_tripped() || fsm_.lifecycle() == CampaignLifecycleState::kSafeFault) {
     snapshot_.health = "fault";
-  } else if (fsm_.safety() == SafetySupervisorState::kDegraded ||
+  } else if (fsm_.safety() == SafetySupervisorState::kDegraded || operator_paused_ ||
              fsm_.lifecycle() == CampaignLifecycleState::kEmiBackoff ||
              fsm_.lifecycle() == CampaignLifecycleState::kRollbackPending ||
              fsm_.lifecycle() == CampaignLifecycleState::kPausedExcavating ||
@@ -1806,51 +2031,62 @@ void InstrumentCoordinator::RefreshSnapshot() {
     RefreshSnapshotLocked();
   }
   if (core_) {
-    muon::v1::LifecycleState v2_lc = muon::v1::LIFECYCLE_STATE_IDLE;
-    std::vector<muon::v1::PauseReason> preasons;
-    switch (fsm_.lifecycle()) {
-      case CampaignLifecycleState::kIdle:
-        v2_lc = muon::v1::LIFECYCLE_STATE_IDLE;
-        break;
-      case CampaignLifecycleState::kBootstrap:
-        v2_lc = muon::v1::LIFECYCLE_STATE_PREPARING;
-        break;
-      case CampaignLifecycleState::kCalibrating:
-        v2_lc = muon::v1::LIFECYCLE_STATE_CALIBRATING;
-        break;
-      case CampaignLifecycleState::kCanaryVerify:
-        v2_lc = muon::v1::LIFECYCLE_STATE_VERIFYING;
-        break;
-      case CampaignLifecycleState::kRollbackPending:
-        v2_lc = muon::v1::LIFECYCLE_STATE_ROLLING_BACK;
-        break;
-      case CampaignLifecycleState::kRunningPhysics:
-        v2_lc = muon::v1::LIFECYCLE_STATE_ACQUIRING;
-        break;
-      case CampaignLifecycleState::kPausedExcavating:
+    core_->SyncEpochAndRunMetadata(threshold_epoch_id_, geometry_epoch_id_, current_run_id_);
+    const bool skip_lc_sync =
+        (fsm_.lifecycle() == CampaignLifecycleState::kManualHold) ||
+        (fsm_.lifecycle() == CampaignLifecycleState::kIdle && core_->has_active_core_recipe());
+    if (!skip_lc_sync) {
+      muon::v1::LifecycleState v2_lc = muon::v1::LIFECYCLE_STATE_IDLE;
+      std::vector<muon::v1::PauseReason> preasons;
+      switch (fsm_.lifecycle()) {
+        case CampaignLifecycleState::kIdle:
+          v2_lc = muon::v1::LIFECYCLE_STATE_IDLE;
+          break;
+        case CampaignLifecycleState::kBootstrap:
+          v2_lc = muon::v1::LIFECYCLE_STATE_PREPARING;
+          break;
+        case CampaignLifecycleState::kCalibrating:
+          v2_lc = muon::v1::LIFECYCLE_STATE_CALIBRATING;
+          break;
+        case CampaignLifecycleState::kCanaryVerify:
+          v2_lc = muon::v1::LIFECYCLE_STATE_VERIFYING;
+          break;
+        case CampaignLifecycleState::kRollbackPending:
+          v2_lc = muon::v1::LIFECYCLE_STATE_ROLLING_BACK;
+          break;
+        case CampaignLifecycleState::kRunningPhysics:
+          v2_lc = muon::v1::LIFECYCLE_STATE_ACQUIRING;
+          break;
+        case CampaignLifecycleState::kPausedExcavating:
+          v2_lc = muon::v1::LIFECYCLE_STATE_PAUSED;
+          preasons.push_back(muon::v1::PAUSE_REASON_MICROPHONICS);
+          break;
+        case CampaignLifecycleState::kPausedMoving:
+          v2_lc = muon::v1::LIFECYCLE_STATE_PAUSED;
+          preasons.push_back(muon::v1::PAUSE_REASON_MOTION);
+          break;
+        case CampaignLifecycleState::kEmiBackoff:
+          v2_lc = muon::v1::LIFECYCLE_STATE_PAUSED;
+          preasons.push_back(muon::v1::PAUSE_REASON_EMI_RUNAWAY);
+          break;
+        case CampaignLifecycleState::kManualHold:
+          break;
+        case CampaignLifecycleState::kSafeFault:
+          v2_lc = muon::v1::LIFECYCLE_STATE_FAULT;
+          break;
+      }
+      if (operator_paused_ && v2_lc != muon::v1::LIFECYCLE_STATE_IDLE &&
+          v2_lc != muon::v1::LIFECYCLE_STATE_FAULT) {
         v2_lc = muon::v1::LIFECYCLE_STATE_PAUSED;
-        preasons.push_back(muon::v1::PAUSE_REASON_MICROPHONICS);
-        break;
-      case CampaignLifecycleState::kPausedMoving:
-        v2_lc = muon::v1::LIFECYCLE_STATE_PAUSED;
-        preasons.push_back(muon::v1::PAUSE_REASON_MOTION);
-        break;
-      case CampaignLifecycleState::kEmiBackoff:
-        v2_lc = muon::v1::LIFECYCLE_STATE_PAUSED;
-        preasons.push_back(muon::v1::PAUSE_REASON_EMI_RUNAWAY);
-        break;
-      case CampaignLifecycleState::kManualHold:
-        // Under v2, Authority::OPERATOR is independent of Lifecycle; do not force Paused.
-        return;
-      case CampaignLifecycleState::kSafeFault:
-        v2_lc = muon::v1::LIFECYCLE_STATE_FAULT;
-        break;
+        preasons.push_back(muon::v1::PAUSE_REASON_OPERATOR);
+      }
+      core_->SyncObservedLifecycle(
+          v2_lc,
+          options_.active_recipe.empty() ? std::string{"continuous_campaign"}
+                                         : options_.active_recipe,
+          std::string(CampaignStateMachine::ToString(fsm_.lifecycle())),
+          "coordinator_phase", current_run_id_, preasons, last_error_);
     }
-    core_->SyncObservedLifecycle(
-        v2_lc,
-        options_.active_recipe.empty() ? std::string{"continuous_campaign"} : options_.active_recipe,
-        std::string(CampaignStateMachine::ToString(fsm_.lifecycle())),
-        "coordinator_phase", current_run_id_, preasons, last_error_);
   }
   if (server_ != nullptr) {
     server_->PublishCurrentState();

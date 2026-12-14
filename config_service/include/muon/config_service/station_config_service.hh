@@ -40,6 +40,11 @@ struct StationConfigServiceOptions {
                      const std::string& active_recipe,
                      const std::string& author)>
       profile_applied_callback{};
+
+  /// Invoked after PublishApprovedProfile persists an approved profile entry (`recipe`,
+  /// `deployment_profile`, `pipeline`, `qc`, etc.).
+  std::function<void(const muon::v1::ApprovedProfileEntry& entry)>
+      profile_published_callback{};
 };
 
 /// Thread-safe, atomic, revisioned implementation of `muon.v1.ConfigService` (`ADR-022` §4).
@@ -56,6 +61,9 @@ class StationConfigService {
   void SetSafetyLockCallback(std::function<muon::v1::ConfigSafetyLock()> cb);
   void SetProfileAppliedCallback(
       std::function<void(const std::string&, const std::string&, const std::string&)> cb);
+  void SetProfilePublishedCallback(
+      std::function<void(const muon::v1::ApprovedProfileEntry&)> cb);
+  [[nodiscard]] std::vector<muon::v1::ApprovedProfileEntry> ListApprovedProfiles() const;
 
   void GetStationConfig(const muon::v1::GetStationConfigRequest& req,
                         muon::v1::StationConfigSnapshot& resp) const;

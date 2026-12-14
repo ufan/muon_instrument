@@ -29,6 +29,10 @@ struct GuardEvaluationContext {
   bool alarm_exists{true};
   std::string qc_decision{};
   bool is_local_ipc{false};
+  std::string caller_role{};
+  std::string caller_principal{};
+  muon::v1::AuthorityKind requested_authority{muon::v1::AUTHORITY_KIND_UNSPECIFIED};
+  bool preempt_existing{false};
 };
 
 struct GuardDecision {

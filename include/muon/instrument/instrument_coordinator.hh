@@ -87,12 +87,17 @@ class InstrumentCoordinator {
   ControlActionResult RequestRunCalibration(const CalibrationRunParams& req);
 
   ControlActionResult RequestPauseFromV2(muon::v1::PauseReason reason_kind,
-                                           const std::string& reason);
+                                         const std::string& reason);
   ControlActionResult RequestResumeFromV2(const std::string& reason);
   ControlActionResult RequestFaultResetFromV2(const std::string& reason);
   void SyncManualModeFromCore(bool manual,
                               std::uint32_t ttl_seconds,
                               const std::string& reason);
+  void SyncSafetyPreemptFromV2(const std::string& verb,
+                               const std::string& issued_by,
+                               const std::string& reason);
+  void SyncSafetyAckOnlyFromV2(const std::string& reason);
+  void SyncSafetyBypassOnlyFromV2(const SafetyBypassRequest& req);
 
   [[nodiscard]] muon::instrument_core::InstrumentCore& core() noexcept { return *core_; }
   [[nodiscard]] const muon::instrument_core::InstrumentCore& core() const noexcept { return *core_; }
@@ -187,6 +192,9 @@ class InstrumentCoordinator {
   // Strand-owned orchestration state (never touched outside strand_ except copied into snapshot_).
   bool shutting_down_{false};
   bool core_owns_active_daq_run_{false};
+  bool v2_manual_authority_{false};
+  bool operator_paused_{false};
+  bool paused_owned_coordinator_daq_{false};
   bool lease_held_{false};
   std::string lease_id_{};
   std::string current_run_id_{};

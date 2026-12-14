@@ -78,6 +78,7 @@ enum class CampaignEvent {
   kSafetyInterlock,
   kSafetyShutdown,
   kSafetyAckReset,
+  kSafetyClearOnly,
 };
 
 struct StateTransitionRecord {

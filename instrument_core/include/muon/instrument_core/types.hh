@@ -78,7 +78,8 @@ namespace muon::instrument_core {
   muon::v1::ParamSchema out;
   out.set_schema_json(spec.json_schema);
   out.set_default_json(spec.defaults_json);
-  out.set_default_toml(spec.ui_schema_json);
+  out.set_default_toml(spec.default_toml);
+  out.set_ui_schema_json(spec.ui_schema_json);
   return out;
 }
 
@@ -94,6 +95,8 @@ namespace muon::instrument_core {
       return muon::v1::COMPONENT_KIND_POLICY_PLUGIN;
     case muon::component::ComponentKind::kHalDriver:
       return muon::v1::COMPONENT_KIND_HAL_DRIVER;
+    case muon::component::ComponentKind::kBoardAdapter:
+      return muon::v1::COMPONENT_KIND_BOARD_ADAPTER;
     default:
       return muon::v1::COMPONENT_KIND_UNSPECIFIED;
   }
@@ -106,15 +109,22 @@ namespace muon::instrument_core {
   muon::v1::ComponentDescriptor out;
   out.set_type_name(meta.type_id);
   out.set_kind(ToProtoComponentKind(meta.kind));
-  out.set_category(std::string(category));
+  out.set_category(!category.empty() ? std::string(category) : meta.category);
   out.set_description(meta.description);
+  for (const auto& port : meta.ports) {
+    auto* pp = out.add_ports();
+    pp->set_port_name(port.port_name);
+    pp->set_type_name(port.type_name);
+    pp->set_direction(port.direction);
+    pp->set_required(port.required);
+  }
   *out.mutable_param_schema() = ToProtoParamSchema(meta.param_schema);
   auto* pi = out.mutable_plugin_info();
   pi->set_abi_version(meta.abi_version);
-  pi->set_core_version(meta.version);
+  pi->set_core_version(!meta.core_version.empty() ? meta.core_version : meta.version);
   pi->set_kind(ToProtoComponentKind(meta.kind));
-  pi->set_plugin_id(meta.type_id);
-  pi->set_is_dynamic_plugin(!meta.plugin_origin.empty());
+  pi->set_plugin_id(!meta.plugin_id.empty() ? meta.plugin_id : meta.type_id);
+  pi->set_is_dynamic_plugin(meta.is_dynamic_plugin);
   return out;
 }
 

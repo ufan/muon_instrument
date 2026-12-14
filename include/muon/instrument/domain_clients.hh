@@ -13,6 +13,10 @@ namespace muon::bb {
 class BackboneContext;
 }  // namespace muon::bb
 
+namespace muon::v1 {
+class DomainCommandRequest;
+}  // namespace muon::v1
+
 namespace muon::instrument {
 
 // Pure C++17 transport-agnostic DTO interfaces for domain services (ADR-015, ADR-017, ADR-018, ADR-019).
@@ -27,6 +31,9 @@ struct DaqStatusDto {
   std::uint64_t valid_frames{0};
   std::uint64_t dropped_frames{0};
   std::uint64_t crc_errors{0};
+  std::string run_id{};
+  std::string run_dir{};
+  std::string run_type{};
 };
 
 struct DaqRunManifestDto {
@@ -89,6 +96,11 @@ class IDaqServiceClient {
   virtual DaqCommandResultDto Stop(const std::string& lease_id) = 0;
   virtual DaqCommandResultDto Abort(const std::string& lease_id) = 0;
   virtual DaqCommandResultDto Reset(const std::string& lease_id) = 0;
+  virtual DaqCommandResultDto ExecuteDomainCommand(
+      const muon::v1::DomainCommandRequest& /*req*/,
+      const std::string& /*lease_id*/) {
+    return {false, false, 501, "", "", "ExecuteDomainCommand not implemented"};
+  }
 };
 
 struct DqmHotStripDto {
