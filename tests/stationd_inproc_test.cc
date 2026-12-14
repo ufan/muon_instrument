@@ -544,6 +544,14 @@ void TestIpcStationHostAndMuonctlCli() {
   EXPECT_TRUE(run_ctl({"overview"}) == 0);
   EXPECT_TRUE(run_ctl({"domains", "hv"}) == 0);
   EXPECT_TRUE(run_ctl({"watch", "--count=1", "--duration-ms=1500"}) == 0);
+  // M4 Tier-4 local ipc:// break-glass via fallback proxy latches Fault(BREAK_GLASS) in core!
+  const std::string bg_j = base + "/bg.jsonl";
+  EXPECT_TRUE(run_ctl({"--break-glass", "--break-glass-reason=ipc_test",
+                       "--break-glass-journal=" + bg_j, "hv", "ramp-all-off",
+                       "--rpc=" + host.rpc_endpoint()}) == 0);
+  EXPECT_TRUE(host.coordinator()->core().GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_FAULT);
+  EXPECT_TRUE(host.coordinator()->core().GetStatus().fault().cause() ==
+              muon::v1::FAULT_CAUSE_BREAK_GLASS);
 
   host.Stop();
   std::filesystem::remove_all(base);

@@ -2,6 +2,7 @@
 #include "muon/config_service/station_config_service.hh"
 #include "muon/hal/mbusd_server.hh"
 #include "muon/instrument/overview_helpers.hh"
+#include "muon/v1/instrument_control.pb.h"
 #include "muon/v1/common.pb.h"
 #include "muon/v1/daq.pb.h"
 #include "muon/v1/env.pb.h"
@@ -16,6 +17,7 @@
 #include "muonctl_tui.hh"
 
 #include <sqlite3.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -1416,6 +1418,122 @@ void TestDualPlaneHwAndConfigCli() {
   std::cout << "  [PASS] Dual-plane muonctl hw (usb/modbus/ipc/sqlite/clock) & muonctl config CLI\n";
 }
 
+void TestM4FiveTierMuonctlCli() {
+  const std::string base = "/tmp/muonctl_m4_tiers_" + std::to_string(::getpid());
+  fs::remove_all(base);
+  fs::create_directories(base);
+
+  const std::string st_ep = "ipc://" + base + "/station_rpc.ipc";
+  const std::string hv_ep = "ipc://" + base + "/hv_rpc.ipc";
+  muon::bb::BackboneContext ctx(1);
+  muon::bb::NodeHost host(ctx);
+  auto& ep = host.add_endpoint("m4_station", st_ep);
+  auto& hep = host.add_endpoint("m4_hv", hv_ep);
+
+  bool saw_bg_auth = false;
+  bool saw_bg_rel = false;
+  bool saw_local_bg_hv = false;
+
+  ep.register_handler<muon::v1::RequestAuthorityRequest, muon::v1::RequestAuthorityResponse>(
+      "instrument", "RequestAuthority",
+      [&](const muon::bb::RpcContext& rctx, const muon::v1::RequestAuthorityRequest& req,
+          muon::v1::RequestAuthorityResponse& rep) {
+        if (req.kind() == muon::v1::AUTHORITY_KIND_BREAK_GLASS) {
+          saw_bg_auth = muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx);
+        }
+        rep.set_granted(true);
+        rep.set_authority_token("tok-m4-cli");
+        rep.mutable_authority()->set_kind(req.kind());
+        rep.mutable_authority()->set_principal(req.principal());
+        return muon::bb::RpcStatus::Ok();
+      });
+  ep.register_handler<muon::v1::DomainCommandRequest, muon::v1::CommandResponse>(
+      "instrument", "DomainCommand",
+      [&](const muon::bb::RpcContext&, const muon::v1::DomainCommandRequest& req,
+          muon::v1::CommandResponse& rep) {
+        rep.set_accepted(req.authority_token() == "tok-m4-cli");
+        rep.set_state("executed");
+        return muon::bb::RpcStatus::Ok();
+      });
+  ep.register_handler<muon::v1::ReleaseAuthorityRequest, muon::v1::ReleaseAuthorityResponse>(
+      "instrument", "ReleaseAuthority",
+      [&](const muon::bb::RpcContext&, const muon::v1::ReleaseAuthorityRequest& req,
+          muon::v1::ReleaseAuthorityResponse& rep) {
+        if (saw_bg_auth) saw_bg_rel = true;
+        rep.set_released(req.authority_token() == "tok-m4-cli");
+        return muon::bb::RpcStatus::Ok();
+      });
+  ep.register_handler<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
+      "instrument", "SafetyPreempt",
+      [&](const muon::bb::RpcContext&, const muon::v1::SafetyCommandRequest&,
+          muon::v1::CommandResponse& rep) {
+        rep.set_accepted(true);
+        rep.set_state("interlocked");
+        return muon::bb::RpcStatus::Ok();
+      });
+  hep.register_handler<muon::v1::HvRampAllOffRequest, muon::v1::CommandResponse>(
+      "hv", "RampAllOff",
+      [&](const muon::bb::RpcContext& rctx, const muon::v1::HvRampAllOffRequest&,
+          muon::v1::CommandResponse& rep) {
+        saw_local_bg_hv = (rctx.auth_source == "local_break_glass") &&
+                          muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx);
+        rep.set_accepted(saw_local_bg_hv);
+        rep.set_state("HV_STATE_OFF");
+        return muon::bb::RpcStatus::Ok();
+      });
+
+  host.start_all();
+
+  // 1. Tier-2 `maint acquire` -> `maint cmd` -> `maint release`
+  {
+    const auto acq = RunMuonctlProcess(
+        {"--station-rpc", st_ep, "--json", "maint", "acquire", "--scope", "hv", "--ttl", "120",
+         "--reason", "tier2-check"});
+    EXPECT_TRUE(acq.exit_code == 0 && Json::parse(acq.out)["granted"].get<bool>());
+    const auto cmd = RunMuonctlProcess(
+        {"--station-rpc", st_ep, "--json", "maint", "cmd", "hv", "ramp_all_off", "--token",
+         "tok-m4-cli", "--reason", "tier2-maint-cmd"});
+    EXPECT_TRUE(cmd.exit_code == 0 && Json::parse(cmd.out)["accepted"].get<bool>());
+    const auto rel = RunMuonctlProcess(
+        {"--station-rpc", st_ep, "--json", "maint", "release", "--token", "tok-m4-cli",
+         "--reason", "done"});
+    EXPECT_TRUE(rel.exit_code == 0 && Json::parse(rel.out)["released"].get<bool>());
+  }
+
+  // 2. Tier-3 `safety standby`
+  {
+    const auto sf = RunMuonctlProcess(
+        {"--station-rpc", st_ep, "--json", "safety", "standby", "--reason", "tier3"});
+    EXPECT_TRUE(sf.exit_code == 0 && Json::parse(sf.out)["accepted"].get<bool>());
+  }
+
+  // 3. Tier-4 `--break-glass` rejects tcp:// and succeeds on local ipc:// with 0600 journal!
+  const std::string bg_journal = base + "/bg_journal.jsonl";
+  {
+    const auto bad = RunMuonctlProcess(
+        {"--station-rpc", st_ep, "--break-glass", "--break-glass-reason", "remote-try",
+         "--break-glass-journal", bg_journal, "--json", "hv", "ramp-all-off", "--rpc",
+         "tcp://127.0.0.1:9999"});
+    EXPECT_TRUE(bad.exit_code != 0);
+    EXPECT_TRUE(bad.out.find("BREAK_GLASS_LOCAL_ONLY") != std::string::npos);
+
+    const auto good = RunMuonctlProcess(
+        {"--station-rpc", st_ep, "--break-glass", "--break-glass-reason", "emergency-cut",
+         "--break-glass-journal", bg_journal, "--json", "hv", "ramp-all-off", "--rpc", hv_ep});
+    EXPECT_TRUE(good.exit_code == 0 && Json::parse(good.out)["accepted"].get<bool>());
+    EXPECT_TRUE(saw_local_bg_hv && saw_bg_auth && saw_bg_rel);
+
+    struct stat st{};
+    EXPECT_TRUE(::stat(bg_journal.c_str(), &st) == 0);
+    EXPECT_TRUE((st.st_mode & 0777) == 0600);
+  }
+
+  host.stop_all();
+  ctx.shutdown();
+  fs::remove_all(base);
+  std::cout << "  [PASS] Tier 2/3/4 muonctl CLI (maint, safety, local ipc:// --break-glass + 0600 journal)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1424,6 +1542,7 @@ int main() {
   TestLiveIpcSubcommandsAndTuiDumpFrames();
   TestStandaloneDomainEndpointsWithoutStationd();
   TestDualPlaneHwAndConfigCli();
+  TestM4FiveTierMuonctlCli();
   std::cout << "instrument.muonctl_tunnel_tui_test PASS\n";
   return 0;
 }

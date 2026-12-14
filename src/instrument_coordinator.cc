@@ -153,6 +153,18 @@ class DaqPortAdapter final : public muon::instrument_core::IDaqPort {
     return ToCoreLease("daq", client_->ReleaseLease(token));
   }
 
+  muon::instrument_core::DomainLeaseInfo GetLeaseStatus() override {
+    if (!client_) return {};
+    return ToCoreLease("daq", client_->GetLeaseStatus());
+  }
+
+  muon::instrument_core::DomainLeaseInfo ForceReclaimLease(const std::string& holder,
+                                                           std::uint32_t ttl_seconds) override {
+    if (!client_) return {};
+    return ToCoreLease("daq",
+                       client_->ForceReclaimLease(holder, static_cast<double>(ttl_seconds)));
+  }
+
   muon::instrument_core::DaqPortCommandResult Connect(const std::string& lease_token) override {
     if (!client_) return {};
     const auto r = client_->Connect(lease_token);

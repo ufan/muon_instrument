@@ -60,6 +60,11 @@ class IDaqPort {
                                        const std::string& existing_token) = 0;
   virtual DomainLeaseInfo RenewLease(const std::string& token, std::uint32_t ttl_seconds) = 0;
   virtual DomainLeaseInfo ReleaseLease(const std::string& token) = 0;
+  virtual DomainLeaseInfo GetLeaseStatus() { return {}; }
+  virtual DomainLeaseInfo ForceReclaimLease(const std::string& holder,
+                                            std::uint32_t ttl_seconds) {
+    return AcquireLease(holder, ttl_seconds, {});
+  }
 
   virtual DaqPortCommandResult Connect(const std::string& lease_token) = 0;
   virtual DaqPortCommandResult Configure(const DaqPortConfigureParams& params,
@@ -195,6 +200,8 @@ struct StationHealthObservation {
   bool lv_enabled{false};
   bool alignment_recalib_needed{false};
   std::string alignment_recalib_reason{};
+  bool break_glass_detected{false};
+  std::string break_glass_detail{};
 
   std::vector<muon::v1::DomainSnapshot> domain_snapshots{};
   std::vector<muon::v1::DomainSummary> domain_summaries{};

@@ -856,6 +856,104 @@ void TestFrDom007BackboneServerAndModbusE2e() {
   std::filesystem::remove_all(tmp_dir);
 }
 
+void TestM4LeaseForceReclaimAndBreakGlassSecurity() {
+  const std::string tmp_dir =
+      "/tmp/muon_dom_m4_sec_" + std::to_string(static_cast<long>(::getpid()));
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  muon::domains::DomainServerConfig hv_cfg{};
+  hv_cfg.domain_instance = "hv";
+  hv_cfg.rpc_endpoint = "ipc://" + tmp_dir + "/hv_rpc.ipc";
+  hv_cfg.state_endpoint = "ipc://" + tmp_dir + "/hv_state.ipc";
+  hv_cfg.require_lease_for_commands = true;
+  auto hv_srv = muon::domains::MakeBackboneDomainServer(hv_cfg);
+  std::string err;
+  assert(hv_srv->Start(err));
+  assert(hv_srv->TickOnce(0.1, err));
+
+  muon::bb::BackboneContext ctx(1);
+  muon::bb::RpcClient ipc_rpc(ctx, hv_cfg.rpc_endpoint);
+
+  // Core service acquires lease.
+  std::string core_tok;
+  {
+    muon::v1::ManageLeaseRequest lreq;
+    lreq.set_action(muon::v1::LEASE_ACTION_ACQUIRE);
+    lreq.set_holder("instrument_core");
+    lreq.set_ttl_seconds(60U);
+    muon::bb::RpcCallOptions ropts{};
+    ropts.role = "service";
+    ropts.principal = "instrument_core";
+    const auto r = ipc_rpc.call<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>(
+        "hv", "ManageLease", lreq, ropts);
+    assert(r.status.ok && r.reply.ok());
+    core_tok = r.reply.lease().token();
+  }
+
+  // Ordinary operator CANNOT FORCE_RECLAIM.
+  {
+    muon::v1::ManageLeaseRequest lreq;
+    lreq.set_action(muon::v1::LEASE_ACTION_FORCE_RECLAIM);
+    lreq.set_holder("rogue-op");
+    lreq.set_ttl_seconds(60U);
+    muon::bb::RpcCallOptions ropts{};
+    ropts.role = "operator";
+    ropts.principal = "alice";
+    ropts.auth_source = "gateway";
+    const auto r = ipc_rpc.call<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>(
+        "hv", "ManageLease", lreq, ropts);
+    assert(!r.status.ok && r.status.status == 403);
+  }
+
+  // Gateway CANNOT spoof local break-glass over tcp:// (backbone scrubs auth_source -> tcp_unverified,
+  // so domain rejects unleased command with 423)!
+  muon::domains::DomainServerConfig tcp_cfg{};
+  tcp_cfg.domain_instance = "lv";
+  tcp_cfg.rpc_endpoint = "tcp://127.0.0.1:24689";
+  tcp_cfg.state_endpoint = "inproc://muon/test_lv_m4_state";
+  tcp_cfg.require_lease_for_commands = true;
+  auto lv_srv = muon::domains::MakeBackboneDomainServer(tcp_cfg);
+  assert(lv_srv->Start(err));
+  muon::bb::RpcClient tcp_rpc(ctx, tcp_cfg.rpc_endpoint);
+  {
+    muon::v1::LvAllOffRequest req;
+    req.set_reason("spoof_tcp");
+    muon::bb::RpcCallOptions ropts{};
+    ropts.auth_source = "local_break_glass";
+    ropts.role = "break_glass";
+    const auto r = tcp_rpc.call<muon::v1::LvAllOffRequest, muon::v1::CommandResponse>(
+        "lv", "AllOff", req, ropts);
+    assert(!r.status.ok && r.status.status == 423);  // scrubbed to tcp_unverified -> lease required
+  }
+
+  // Genuine local ipc:// SO_PEERCRED break-glass succeeds even while core holds lease, and marks holder break_glass:<user>!
+  {
+    muon::v1::HvRampAllOffRequest req;
+    req.set_reason("local_emergency");
+    muon::bb::RpcCallOptions ropts{};
+    ropts.auth_source = "local_break_glass";
+    ropts.role = "break_glass";
+    const auto r = ipc_rpc.call<muon::v1::HvRampAllOffRequest, muon::v1::CommandResponse>(
+        "hv", "RampAllOff", req, ropts);
+    assert(r.status.ok && r.reply.accepted());
+
+    muon::v1::ManageLeaseRequest greq;
+    greq.set_action(muon::v1::LEASE_ACTION_GET);
+    const auto gr = ipc_rpc.call<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>(
+        "hv", "ManageLease", greq, DefaultRpcOpts());
+    assert(gr.status.ok && gr.reply.lease().token().empty());
+    assert(gr.reply.lease().holder().rfind("break_glass:", 0U) == 0U);
+  }
+
+  tcp_rpc.stop();
+  ipc_rpc.stop();
+  lv_srv->Stop();
+  hv_srv->Stop();
+  ctx.shutdown();
+  std::filesystem::remove_all(tmp_dir);
+}
+
 }  // namespace
 
 int main() {
@@ -866,6 +964,7 @@ int main() {
   TestFrDom005VibrationShockLatch();
   TestFrDom006PoseGuardedTare();
   TestFrDom007BackboneServerAndModbusE2e();
+  TestM4LeaseForceReclaimAndBreakGlassSecurity();
   std::cout << "All domain controllers & Backbone/Modbus E2E tests passed.\n";
   return 0;
 }

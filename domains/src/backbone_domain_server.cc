@@ -131,6 +131,17 @@ bool IsInprocEndpoint(std::string_view ep) noexcept {
   return ep.rfind("inproc://", 0U) == 0U;
 }
 
+bool IsServiceOrCoreCaller(const muon::bb::RpcContext* rctx) noexcept {
+  if (rctx == nullptr) return true;
+  return rctx->role == "service" || rctx->caller == "muon_instrument_core" ||
+         rctx->caller == "muon_stationd" || rctx->principal == "instrument_core" ||
+         rctx->principal == "coordinator" || rctx->principal == "service";
+}
+
+bool IsLocalBreakGlassRequest(const muon::bb::RpcContext* rctx) noexcept {
+  return rctx != nullptr && rctx->auth_source == "local_break_glass";
+}
+
 muon::bb::RpcStatus MakeRpcError(int status,
                                   const std::string& code,
                                   const std::string& detail,
@@ -916,7 +927,8 @@ class BackboneDomainServer final : public IDomainServer {
   bool AuthorizeMutationLocked(const std::string& lease_tok,
                                bool bypass_lease,
                                const std::string& req_id,
-                               muon::bb::RpcStatus& err_out) {
+                               muon::bb::RpcStatus& err_out,
+                               const muon::bb::RpcContext* rctx = nullptr) {
     if (cfg_.read_only) {
       err_out = MakeRpcError(
           409, "READ_ONLY_MODE",
@@ -925,6 +937,19 @@ class BackboneDomainServer final : public IDomainServer {
       return false;
     }
     if (!bypass_lease) {
+      if (IsLocalBreakGlassRequest(rctx)) {
+        std::string bg_deny;
+        if (!muon::bb::IsAuthorizedLocalBreakGlassPeer(*rctx, &bg_deny)) {
+          err_out = MakeRpcError(403, "BREAK_GLASS_LOCAL_ONLY", bg_deny,
+                                 "Break-Glass Local Only", req_id);
+          return false;
+        }
+        const std::string bg_owner =
+            "break_glass:" + muon::bb::ResolvePeerUsername(rctx->peer_uid);
+        (void)lease_.ForceReclaim(bg_owner, 300.0);
+        PublishCurrentStateLocked();
+        return true;
+      }
       bool locked_by_other = false;
       std::string err_code;
       std::string detail;
@@ -994,14 +1019,15 @@ class BackboneDomainServer final : public IDomainServer {
 
   muon::bb::RpcStatus HandleLeaseActionLocked(const Json& p,
                                               const std::string& req_id,
-                                              muon::v1::CommandResponse& rep) {
+                                              muon::v1::CommandResponse& rep,
+                                              const muon::bb::RpcContext* rctx = nullptr) {
     const std::string action = p.value("action", p.value("op", std::string{"status"}));
     LeaseResult res{};
-    if (action == "status") {
+    if (action == "status" || action == "get") {
       res.ok = true;
       res.snapshot = lease_.GetSnapshot();
     } else if (action == "acquire") {
-      const std::string owner = p.value("owner", std::string{"operator"});
+      const std::string owner = p.value("owner", p.value("holder", std::string{"operator"}));
       const double ttl = p.value("ttl_seconds", 30.0);
       const std::string existing = p.value("lease_id", std::string{});
       res = lease_.Acquire(owner, ttl, existing);
@@ -1009,6 +1035,24 @@ class BackboneDomainServer final : public IDomainServer {
       res = lease_.Renew(p.value("lease_id", std::string{}), p.value("ttl_seconds", 30.0));
     } else if (action == "release") {
       res = lease_.Release(p.value("lease_id", std::string{}));
+    } else if (action == "force_reclaim") {
+      std::string bg_deny;
+      const bool is_bg = rctx != nullptr && IsLocalBreakGlassRequest(rctx) &&
+                         muon::bb::IsAuthorizedLocalBreakGlassPeer(*rctx, &bg_deny);
+      if (!IsServiceOrCoreCaller(rctx) && !is_bg) {
+        const std::string ec = IsLocalBreakGlassRequest(rctx) ? "BREAK_GLASS_LOCAL_ONLY"
+                                                              : "FORCE_RECLAIM_FORBIDDEN";
+        const std::string msg =
+            !bg_deny.empty()
+                ? bg_deny
+                : "FORCE_RECLAIM is restricted to InstrumentCore or local SO_PEERCRED break-glass";
+        return MakeRpcError(403, ec, msg, "Force Reclaim Forbidden", req_id);
+      }
+      const std::string owner =
+          is_bg ? ("break_glass:" + muon::bb::ResolvePeerUsername(rctx->peer_uid))
+                : p.value("owner", p.value("holder", std::string{"instrument_core"}));
+      const double ttl = p.value("ttl_seconds", 30.0);
+      res = lease_.ForceReclaim(owner, ttl);
     } else {
       return MakeRpcError(400, "INVALID_LEASE_ACTION", "Unknown lease action: " + action,
                           "Invalid Lease Action", req_id);
@@ -1018,25 +1062,27 @@ class BackboneDomainServer final : public IDomainServer {
     rep.set_previous_state(CurrentStateSummaryLocked());
     rep.set_state(CurrentStateSummaryLocked());
     rep.set_health(ToProtoHealth(CurrentHealthLocked()));
-    rep.set_action_summary(
-        LeaseSnapshotToJson(res.snapshot, res.ok && action != "status" && action != "release")
-            .dump());
+    const bool include_tok = res.ok && action != "status" && action != "get" && action != "release";
+    rep.set_action_summary(LeaseSnapshotToJson(res.snapshot, include_tok).dump());
     rep.set_error_code(res.error_code);
     rep.set_message(res.message);
     if (!res.ok) {
       const int code = res.locked_by_other ? 423 : 400;
       return MakeRpcError(code, res.error_code, res.message, "Control Lease Error", req_id);
     }
+    PublishCurrentStateLocked();
     return muon::bb::RpcStatus::Ok();
   }
 
   muon::bb::RpcStatus HandleBypassActionLocked(const Json& p,
                                                const std::string& req_id,
                                                const std::string& issued_by,
-                                               muon::v1::CommandResponse& rep) {
-    if (cfg_.read_only) {
-      return MakeRpcError(409, "READ_ONLY_MODE", "Domain is in read-only mode",
-                          "Read Only Mode", req_id);
+                                               muon::v1::CommandResponse& rep,
+                                               const std::string& lease_tok = {},
+                                               const muon::bb::RpcContext* rctx = nullptr) {
+    muon::bb::RpcStatus auth_err = muon::bb::RpcStatus::Ok();
+    if (!AuthorizeMutationLocked(lease_tok, IsServiceOrCoreCaller(rctx), req_id, auth_err, rctx)) {
+      return auth_err;
     }
     double ttl_s = 0.0;
     try {
@@ -1109,15 +1155,16 @@ class BackboneDomainServer final : public IDomainServer {
 
     std::lock_guard<std::mutex> lk(mu_);
     if (cmd == "manage_lease" || cmd == "lease" || cmd == "acquire" || cmd == "renew" ||
-        cmd == "release") {
+        cmd == "release" || cmd == "force_reclaim") {
       Json lp = subp;
-      if (!lp.contains("action") && (cmd == "acquire" || cmd == "renew" || cmd == "release")) {
+      if (!lp.contains("action") &&
+          (cmd == "acquire" || cmd == "renew" || cmd == "release" || cmd == "force_reclaim")) {
         lp["action"] = cmd;
       }
-      return HandleLeaseActionLocked(lp, req_id, rep);
+      return HandleLeaseActionLocked(lp, req_id, rep, &rctx);
     }
     if (cmd == "set_bypass" || cmd == "bypass") {
-      return HandleBypassActionLocked(subp, req_id, req.issued_by(), rep);
+      return HandleBypassActionLocked(subp, req_id, req.issued_by(), rep, tok, &rctx);
     }
     if (cmd == "safe_standby") {
       return ExecuteSafetyVerbLocked(muon::v1::SAFETY_PREEMPTION_SAFE_STANDBY, req_id,
@@ -1129,7 +1176,7 @@ class BackboneDomainServer final : public IDomainServer {
     }
 
     muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
-    if (!AuthorizeMutationLocked(tok, /*bypass_lease=*/false, req_id, err_st)) {
+    if (!AuthorizeMutationLocked(tok, /*bypass_lease=*/false, req_id, err_st, &rctx)) {
       rep.set_request_id(req_id);
       rep.set_accepted(false);
       rep.set_error_code(err_st.error_code);
@@ -1317,9 +1364,30 @@ class BackboneDomainServer final : public IDomainServer {
               case muon::v1::LEASE_ACTION_RELEASE:
                 res = lease_.Release(req.token());
                 break;
-              case muon::v1::LEASE_ACTION_FORCE_RECLAIM:
-                res = lease_.ForceReclaim(owner, ttl);
+              case muon::v1::LEASE_ACTION_FORCE_RECLAIM: {
+                std::string bg_deny;
+                const bool is_bg = IsLocalBreakGlassRequest(&rctx) &&
+                                   muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx, &bg_deny);
+                if (!IsServiceOrCoreCaller(&rctx) && !is_bg) {
+                  rep.set_ok(false);
+                  const std::string ec = IsLocalBreakGlassRequest(&rctx)
+                                             ? "BREAK_GLASS_LOCAL_ONLY"
+                                             : "FORCE_RECLAIM_FORBIDDEN";
+                  const std::string msg =
+                      !bg_deny.empty()
+                          ? bg_deny
+                          : "FORCE_RECLAIM is restricted to InstrumentCore or local SO_PEERCRED break-glass";
+                  rep.set_error_code(ec);
+                  rep.set_message(msg);
+                  FillProtoLease(lease_.GetSnapshot(), rep.mutable_lease(), /*include_token=*/false);
+                  return MakeRpcError(403, ec, msg, "Force Reclaim Forbidden", rctx.request_id);
+                }
+                const std::string bg_owner =
+                    is_bg ? ("break_glass:" + muon::bb::ResolvePeerUsername(rctx.peer_uid))
+                          : owner;
+                res = lease_.ForceReclaim(bg_owner, ttl);
                 break;
+              }
               default:
                 res.ok = false;
                 res.error_code = "INVALID_LEASE_ACTION";
@@ -1349,13 +1417,16 @@ class BackboneDomainServer final : public IDomainServer {
           [this](const muon::bb::RpcContext& rctx, const muon::v1::SetBypassRequest& req,
                  muon::v1::SetBypassResponse& rep) {
             std::lock_guard<std::mutex> lk(mu_);
-            if (cfg_.read_only) {
+            const std::string tok = !req.lease_token().empty() ? req.lease_token()
+                                                               : rctx.lease_token;
+            muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+            if (!AuthorizeMutationLocked(tok, IsServiceOrCoreCaller(&rctx), rctx.request_id,
+                                         err_st, &rctx)) {
               rep.set_ok(false);
-              rep.set_error_code("READ_ONLY_MODE");
-              rep.set_message("Domain is in read-only mode");
+              rep.set_error_code(err_st.error_code);
+              rep.set_message(err_st.detail);
               FillProtoBypass(bypass_.GetSnapshot(), rep.mutable_bypass());
-              return MakeRpcError(409, "READ_ONLY_MODE", "Domain is in read-only mode",
-                                  "Read Only Mode", rctx.request_id);
+              return err_st;
             }
             const std::string actor = !req.issued_by().empty() ? req.issued_by()
                                                                : std::string{"operator"};
@@ -1410,7 +1481,7 @@ class BackboneDomainServer final : public IDomainServer {
                                                                  : rctx.lease_token;
               std::lock_guard<std::mutex> lk(mu_);
               muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
-              if (!AuthorizeMutationLocked(tok, false, req_id, err_st)) {
+              if (!AuthorizeMutationLocked(tok, false, req_id, err_st, &rctx)) {
                 return err_st;
               }
               const std::string prev = lv_->state_summary();
@@ -1440,7 +1511,7 @@ class BackboneDomainServer final : public IDomainServer {
                                                                  : rctx.lease_token;
               std::lock_guard<std::mutex> lk(mu_);
               muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
-              if (!AuthorizeMutationLocked(tok, false, req_id, err_st)) {
+              if (!AuthorizeMutationLocked(tok, false, req_id, err_st, &rctx)) {
                 return err_st;
               }
               const std::string prev = lv_->state_summary();
@@ -1474,7 +1545,7 @@ class BackboneDomainServer final : public IDomainServer {
                                                                  : rctx.lease_token;
               std::lock_guard<std::mutex> lk(mu_);
               muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
-              if (!AuthorizeMutationLocked(tok, false, req_id, err_st)) {
+              if (!AuthorizeMutationLocked(tok, false, req_id, err_st, &rctx)) {
                 return err_st;
               }
               HvChannelConfigUpdate upd{};
@@ -1531,7 +1602,7 @@ class BackboneDomainServer final : public IDomainServer {
                                                                  : rctx.lease_token;
               std::lock_guard<std::mutex> lk(mu_);
               muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
-              if (!AuthorizeMutationLocked(tok, false, req_id, err_st)) {
+              if (!AuthorizeMutationLocked(tok, false, req_id, err_st, &rctx)) {
                 return err_st;
               }
               const std::string prev = hv_->state_summary();
@@ -1556,7 +1627,7 @@ class BackboneDomainServer final : public IDomainServer {
                                                                  : rctx.lease_token;
               std::lock_guard<std::mutex> lk(mu_);
               muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
-              if (!AuthorizeMutationLocked(tok, false, req_id, err_st)) {
+              if (!AuthorizeMutationLocked(tok, false, req_id, err_st, &rctx)) {
                 return err_st;
               }
               const std::string prev = hv_->state_summary();
@@ -1599,7 +1670,7 @@ class BackboneDomainServer final : public IDomainServer {
                                                              : rctx.lease_token;
           std::lock_guard<std::mutex> lk(mu_);
           muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
-          if (!AuthorizeMutationLocked(tok, false, req_id, err_st)) {
+          if (!AuthorizeMutationLocked(tok, false, req_id, err_st, &rctx)) {
             return err_st;
           }
           const std::string prev = gas_->state_summary();
@@ -1659,7 +1730,7 @@ class BackboneDomainServer final : public IDomainServer {
                                                                  : rctx.lease_token;
               std::lock_guard<std::mutex> lk(mu_);
               muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
-              if (!AuthorizeMutationLocked(tok, false, req_id, err_st)) {
+              if (!AuthorizeMutationLocked(tok, false, req_id, err_st, &rctx)) {
                 return err_st;
               }
               const std::string prev = gas_->state_summary();
@@ -1695,7 +1766,7 @@ class BackboneDomainServer final : public IDomainServer {
                                                                  : rctx.lease_token;
               std::lock_guard<std::mutex> lk(mu_);
               muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
-              if (!AuthorizeMutationLocked(tok, false, req_id, err_st)) {
+              if (!AuthorizeMutationLocked(tok, false, req_id, err_st, &rctx)) {
                 return err_st;
               }
               const std::string prev = gas_->state_summary();
@@ -1738,7 +1809,7 @@ class BackboneDomainServer final : public IDomainServer {
                                                                  : rctx.lease_token;
               std::lock_guard<std::mutex> lk(mu_);
               muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
-              if (!AuthorizeMutationLocked(tok, false, req_id, err_st)) {
+              if (!AuthorizeMutationLocked(tok, false, req_id, err_st, &rctx)) {
                 return err_st;
               }
               const std::string prev = vib_->state_summary();
@@ -1771,7 +1842,7 @@ class BackboneDomainServer final : public IDomainServer {
                                                                  : rctx.lease_token;
               std::lock_guard<std::mutex> lk(mu_);
               muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
-              if (!AuthorizeMutationLocked(tok, false, req_id, err_st)) {
+              if (!AuthorizeMutationLocked(tok, false, req_id, err_st, &rctx)) {
                 return err_st;
               }
               const std::string prev = pose_->state_summary();

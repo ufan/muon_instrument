@@ -88,6 +88,10 @@ class IDaqServiceClient {
                                    const std::string& existing_lease_id = {}) = 0;
   virtual DaqLeaseDto RenewLease(const std::string& lease_id, double ttl_seconds) = 0;
   virtual DaqLeaseDto ReleaseLease(const std::string& lease_id) = 0;
+  virtual DaqLeaseDto GetLeaseStatus() { return {}; }
+  virtual DaqLeaseDto ForceReclaimLease(const std::string& owner, double ttl_seconds) {
+    return AcquireLease(owner, ttl_seconds, {});
+  }
 
   virtual DaqCommandResultDto Connect(const std::string& lease_id) = 0;
   virtual DaqCommandResultDto Configure(const DaqConfigureParams& params,

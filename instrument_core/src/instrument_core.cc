@@ -483,6 +483,38 @@ struct InstrumentCore::Impl {
     }
   }
 
+  void LatchBreakGlassFault(std::string_view source, std::string_view holder_or_detail) {
+    const auto snap = fsm.Snapshot();
+    if (snap.lifecycle == muon::v1::LIFECYCLE_STATE_FAULT &&
+        snap.fault.cause == muon::v1::FAULT_CAUSE_BREAK_GLASS) {
+      return;
+    }
+    const std::string msg = "Local SO_PEERCRED break-glass recovery observed on " +
+                            std::string(source) + " (" + std::string(holder_or_detail) +
+                            "); FaultReset required to reclaim leases";
+    muon::v1::TransitionRecord tr;
+    const bool changed = fsm.LatchFault(muon::v1::FAULT_CAUSE_BREAK_GLASS, msg,
+                                        /*requires_safety_ack=*/false, &tr);
+    (void)journal.RaiseAlarm("break_glass_recovery", muon::v1::HEALTH_FAULT,
+                             "BREAK_GLASS_INVOKED", std::string(source), msg, true);
+    muon::v1::JournalEntry je;
+    je.set_kind(muon::v1::JOURNAL_ENTRY_KIND_BREAK_GLASS);
+    je.set_principal(std::string(holder_or_detail));
+    je.set_role(muon::v1::ROLE_KIND_SERVICE);
+    je.set_verb("break_glass_detected");
+    je.set_target(std::string(source));
+    je.set_accepted(true);
+    je.set_summary(msg);
+    if (changed) {
+      *je.mutable_transition() = tr;
+      (void)journal.Append(std::move(je));
+      RecordTransitionAndNotify(tr, msg);
+    } else {
+      (void)journal.Append(std::move(je));
+    }
+    NotifyStatus();
+  }
+
   void EnsureAllDomainLeases(bool acquire_missing) {
     std::lock_guard<std::mutex> op_lk(lease_op_mu);
     bool need_leases = false;
@@ -507,18 +539,44 @@ struct InstrumentCore::Impl {
              (d == "vibration" && enabled_domains.count("vibration/internal") > 0U);
     };
 
+    auto check_break_glass = [&](std::string_view dn, const DomainLeaseInfo& res,
+                                 auto&& get_fn) {
+      if (res.holder.rfind("break_glass:", 0U) == 0U ||
+          res.message.find("break_glass:") != std::string::npos) {
+        LatchBreakGlassFault(dn, !res.holder.empty() ? res.holder : res.message);
+        return;
+      }
+      const auto gl = get_fn();
+      if (gl.holder.rfind("break_glass:", 0U) == 0U ||
+          gl.message.find("break_glass:") != std::string::npos) {
+        LatchBreakGlassFault(dn, !gl.holder.empty() ? gl.holder : gl.message);
+      }
+    };
+
     if (ports.daq && is_dom_enabled("daq")) {
       auto& info = snapshot_leases["daq"];
       if (!info.active && acquire_missing) {
         auto acq = ports.daq->AcquireLease(holder, ttl, info.token);
-        if (acq.ok) info = std::move(acq);
+        if (acq.ok) {
+          info = std::move(acq);
+        } else {
+          check_break_glass("daq", acq, [&]() { return ports.daq->GetLeaseStatus(); });
+        }
       } else if (info.active) {
         auto ren = ports.daq->RenewLease(info.token, ttl);
-        if (ren.ok) info = std::move(ren);
-        else if (acquire_missing) {
-          auto acq = ports.daq->AcquireLease(holder, ttl, info.token);
-          if (acq.ok) info = std::move(acq);
-          else info.active = false;
+        if (ren.ok) {
+          info = std::move(ren);
+        } else {
+          check_break_glass("daq", ren, [&]() { return ports.daq->GetLeaseStatus(); });
+          if (acquire_missing) {
+            auto acq = ports.daq->AcquireLease(holder, ttl, info.token);
+            if (acq.ok) {
+              info = std::move(acq);
+            } else {
+              check_break_glass("daq", acq, [&]() { return ports.daq->GetLeaseStatus(); });
+              info.active = false;
+            }
+          }
         }
       }
     }
@@ -530,21 +588,82 @@ struct InstrumentCore::Impl {
       IDomainPort* dp = ResolveDomainPort(dn);
       if (dp == nullptr || !is_dom_enabled(dn)) continue;
       auto& info = snapshot_leases[dn];
+      auto query_dom = [&]() {
+        return dp->ManageLease(muon::v1::LEASE_ACTION_GET, holder, 0U, {}, "inspect");
+      };
       if (!info.active && acquire_missing) {
         auto acq = dp->ManageLease(muon::v1::LEASE_ACTION_ACQUIRE, holder, ttl, info.token,
                                    "instrument_core_lease");
-        if (acq.ok) info = std::move(acq);
+        if (acq.ok) {
+          info = std::move(acq);
+        } else {
+          check_break_glass(dn, acq, query_dom);
+        }
       } else if (info.active) {
         auto ren = dp->ManageLease(muon::v1::LEASE_ACTION_RENEW, holder, ttl, info.token,
                                    "instrument_core_renew");
-        if (ren.ok) info = std::move(ren);
-        else if (acquire_missing) {
-          auto acq = dp->ManageLease(muon::v1::LEASE_ACTION_ACQUIRE, holder, ttl, info.token,
-                                     "instrument_core_reacquire");
-          if (acq.ok) info = std::move(acq);
-          else info.active = false;
+        if (ren.ok) {
+          info = std::move(ren);
+        } else {
+          check_break_glass(dn, ren, query_dom);
+          if (acquire_missing) {
+            auto acq = dp->ManageLease(muon::v1::LEASE_ACTION_ACQUIRE, holder, ttl, info.token,
+                                       "instrument_core_reacquire");
+            if (acq.ok) {
+              info = std::move(acq);
+            } else {
+              check_break_glass(dn, acq, query_dom);
+              info.active = false;
+            }
+          }
         }
       }
+    }
+
+    std::lock_guard<std::mutex> lk(state_mu);
+    for (auto& [k, v] : snapshot_leases) {
+      domain_leases[k] = std::move(v);
+    }
+  }
+
+  void ForceReclaimAllDomainLeases() {
+    std::lock_guard<std::mutex> op_lk(lease_op_mu);
+    bool need_leases = false;
+    std::unordered_map<std::string, DomainLeaseInfo> snapshot_leases;
+    std::string holder;
+    std::uint32_t ttl = 30U;
+    std::set<std::string> enabled_domains;
+    {
+      std::lock_guard<std::mutex> lk(state_mu);
+      need_leases = opts.require_lease_for_domains && active_profile.require_domain_leases;
+      if (!need_leases) return;
+      snapshot_leases = domain_leases;
+      holder = opts.identity.instance_id;
+      ttl = std::max<std::uint32_t>(10U, opts.domain_lease_ttl_seconds);
+      enabled_domains = active_profile.enabled_domains;
+    }
+
+    auto is_dom_enabled = [&enabled_domains](std::string_view d) {
+      if (enabled_domains.empty()) return true;
+      return enabled_domains.count(std::string(d)) > 0U ||
+             (d == "env" && enabled_domains.count("env/internal") > 0U) ||
+             (d == "vibration" && enabled_domains.count("vibration/internal") > 0U);
+    };
+
+    if (ports.daq && is_dom_enabled("daq")) {
+      auto rec = ports.daq->ForceReclaimLease(holder, ttl);
+      if (rec.ok) snapshot_leases["daq"] = std::move(rec);
+    }
+
+    const std::vector<std::string> dom_names = {
+        "hv", "lv", "gas", "pose", "vibration/internal", "vibration/external",
+        "env/internal", "env/external", "regime"};
+    for (const auto& dn : dom_names) {
+      IDomainPort* dp = ResolveDomainPort(dn);
+      if (dp == nullptr || !is_dom_enabled(dn)) continue;
+      auto rec = dp->ManageLease(muon::v1::LEASE_ACTION_FORCE_RECLAIM, holder, ttl, {},
+                                 "fault_reset_reclaim");
+      if (rec.ok) snapshot_leases[dn] = std::move(rec);
     }
 
     std::lock_guard<std::mutex> lk(state_mu);
@@ -1370,6 +1489,16 @@ void InstrumentCore::OnStationObservation(const StationHealthObservation& obs) {
   impl_->fsm.UpdateDegradedAndHazards(obs.degraded_domains, obs.fault_domains,
                                       bypassed_hazards, bypass_copy);
 
+  if (obs.break_glass_detected) {
+    impl_->LatchBreakGlassFault("station", obs.break_glass_detail);
+  }
+  for (const auto& ds : obs.domain_snapshots) {
+    if (ds.has_hv() && ds.hv().has_lease() &&
+        ds.hv().lease().holder().rfind("break_glass:", 0U) == 0U) {
+      impl_->LatchBreakGlassFault("hv", ds.hv().lease().holder());
+    }
+  }
+
   if (!effective_hazards.empty()) {
     bool any_hard = false;
     std::string combined;
@@ -2104,6 +2233,9 @@ ControlActionOutcome InstrumentCore::FaultReset(
   auto res = impl_->fsm.ResetFault(!effective_hazards.empty(), gctx.hazard_summary, who,
                                    req.reason());
   if (res.ok) {
+    (void)impl_->journal.ClearAlarmCondition("break_glass_recovery",
+                                             req.reason().empty() ? "FaultReset" : req.reason());
+    impl_->ForceReclaimAllDomainLeases();
     muon::v1::JournalEntry je;
     je.set_kind(muon::v1::JOURNAL_ENTRY_KIND_COMMAND);
     je.set_principal(who);

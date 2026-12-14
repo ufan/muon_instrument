@@ -629,12 +629,27 @@ class BackboneInstrumentServer final : public IInstrumentServer {
                  const muon::v1::RequestAuthorityRequest& req,
                  muon::v1::RequestAuthorityResponse& rep) {
             if (auto* core = core_.load(std::memory_order_acquire)) {
-              const bool local_ipc =
-                  IsInprocEndpoint(cfg_.rpc_endpoint) ||
-                  cfg_.rpc_endpoint.rfind("ipc://", 0U) == 0U ||
-                  rctx.auth_source == "unix_peer";
-              const auto o = core->RequestAuthority(
-                  req, rctx.role.empty() ? "operator" : rctx.role, local_ipc);
+              const bool inproc_ep = IsInprocEndpoint(cfg_.rpc_endpoint);
+              const bool local_ipc = inproc_ep || muon::bb::IsLocalKernelPeer(rctx);
+              if (req.kind() == muon::v1::AUTHORITY_KIND_BREAK_GLASS && !inproc_ep &&
+                  !muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx)) {
+                return MakeRpcError(
+                    403, "BREAK_GLASS_LOCAL_ONLY",
+                    "BREAK_GLASS authority requires an authorized local ipc:// peer",
+                    rctx.request_id);
+              }
+              muon::v1::RequestAuthorityRequest eff_req = req;
+              if (rctx.auth_source.rfind("gateway", 0U) == 0U && !rctx.principal.empty()) {
+                if (!eff_req.principal().empty() && eff_req.principal() != rctx.principal) {
+                  return MakeRpcError(
+                      403, "PERMISSION_DENIED",
+                      "Authority principal '" + eff_req.principal() +
+                          "' does not match authenticated gateway principal '" + rctx.principal + "'",
+                      rctx.request_id);
+                }
+                eff_req.set_principal(rctx.principal);
+              }
+              const auto o = core->RequestAuthority(eff_req, rctx.role, local_ipc);
               if (o.ok && cb_.sync_authority) {
                 const bool is_manual =
                     (o.status.authority().kind() != muon::v1::AUTHORITY_KIND_AUTONOMOUS);

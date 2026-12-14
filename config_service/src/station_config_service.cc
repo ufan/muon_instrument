@@ -417,23 +417,112 @@ std::string FormatTomlNumber(double v) {
   return s;
 }
 
-bool ApplySiteParamsToTopologyToml(const std::string& base_toml,
-                                   const google::protobuf::Map<std::string, std::string>& site_params,
-                                   std::string& merged_out,
-                                   std::string& err_out) {
+struct PatchedConfigTomls {
+  std::string topology_toml;
+  std::string device_map_toml;
+  std::string gateway_toml;
+  bool touched_topology{false};
+  bool touched_device_map{false};
+  bool touched_gateway{false};
+};
+
+std::string CanonDomainKeyForToml(std::string_view key) {
+  std::string s(key);
+  std::replace(s.begin(), s.end(), '_', '/');
+  if (s == "env_internal") return "env/internal";
+  if (s == "env_external") return "env/external";
+  if (s == "vibration_internal") return "vibration/internal";
+  if (s == "vibration_external") return "vibration/external";
+  return s;
+}
+
+std::string UnderscoreDomainKey(std::string_view key) {
+  std::string s(key);
+  std::replace(s.begin(), s.end(), '/', '_');
+  return s;
+}
+
+bool ParseFiniteDoubleStrict(const std::string& v, const std::string& k, double& out, std::string& err) {
+  std::size_t pos = 0;
+  try {
+    out = std::stod(v, &pos);
+  } catch (...) {
+    err = "site_params['" + k + "'] is not a valid number: " + v;
+    return false;
+  }
+  if (pos != v.size() || !std::isfinite(out)) {
+    err = "site_params['" + k + "'] is not a finite number: " + v;
+    return false;
+  }
+  return true;
+}
+
+bool ParseInt64Strict(const std::string& v, const std::string& k, long long& out, std::string& err) {
+  std::size_t pos = 0;
+  try {
+    out = std::stoll(v, &pos);
+  } catch (...) {
+    err = "site_params['" + k + "'] is not a valid integer: " + v;
+    return false;
+  }
+  if (pos != v.size()) {
+    err = "site_params['" + k + "'] must be an integer: " + v;
+    return false;
+  }
+  return true;
+}
+
+bool ApplySiteParamsToAllTomls(const std::string& base_topo,
+                                const std::string& base_dev,
+                                const std::string& base_gw,
+                                const google::protobuf::Map<std::string, std::string>& site_params,
+                                PatchedConfigTomls& out,
+                                std::string& err_out) {
+  out.topology_toml = base_topo;
+  out.device_map_toml = base_dev;
+  out.gateway_toml = base_gw;
   if (site_params.empty()) {
-    merged_out = base_toml;
     return true;
   }
   try {
-    toml::table root = base_toml.empty() ? toml::table{} : toml::parse(base_toml);
-    if (base_toml.empty()) {
-      root.insert_or_assign("schema_version", 1);
-      root.insert_or_assign("machine_id", "muon-station-01");
+    toml::table topo_root = base_topo.empty() ? toml::table{} : toml::parse(base_topo);
+    if (base_topo.empty()) {
+      topo_root.insert_or_assign("schema_version", 1);
+      topo_root.insert_or_assign("machine_id", "muon-station-01");
     }
     toml::table site_tbl;
-    if (const auto* existing_site = root["site"].as_table()) {
+    if (const auto* existing_site = topo_root["site"].as_table()) {
       site_tbl = *existing_site;
+    }
+    toml::table storage_tbl;
+    if (const auto* existing_st = topo_root["storage"].as_table()) {
+      storage_tbl = *existing_st;
+    }
+    toml::table domains_tbl;
+    if (const auto* existing_doms = topo_root["domains"].as_table()) {
+      domains_tbl = *existing_doms;
+    }
+    toml::table devpath_tbl;
+    if (const auto* existing_dp = topo_root["device_map"].as_table()) {
+      devpath_tbl = *existing_dp;
+    }
+
+    toml::table gw_root = base_gw.empty() ? toml::table{} : toml::parse(base_gw);
+    if (base_gw.empty()) {
+      gw_root.insert_or_assign("schema_version", 1);
+    }
+    toml::table gw_http_tbl;
+    if (const auto* existing_http = gw_root["http"].as_table()) {
+      gw_http_tbl = *existing_http;
+    }
+    toml::table gw_ui_tbl;
+    if (const auto* existing_ui = gw_root["ui"].as_table()) {
+      gw_ui_tbl = *existing_ui;
+    }
+
+    toml::table dev_root = base_dev.empty() ? toml::table{} : toml::parse(base_dev);
+    if (base_dev.empty()) {
+      dev_root.insert_or_assign("schema_version", 1);
     }
 
     static const std::set<std::string> kFloatSiteKeys = {
@@ -444,30 +533,165 @@ bool ApplySiteParamsToTopologyToml(const std::string& base_toml,
     };
     static const std::set<std::string> kIntSiteKeys = {"geometry_epoch_id"};
 
+    std::string twin_tag;
+    std::string twin_url;
+    bool has_twin_tag = false;
+    bool has_twin_url = false;
+
     for (const auto& [k, v] : site_params) {
       if (k == "machine_id") {
-        root.insert_or_assign("machine_id", v);
+        topo_root.insert_or_assign("machine_id", v);
+        out.touched_topology = true;
         continue;
       }
       if (k == "site_origin_id") {
-        root.insert_or_assign("site_origin_id", v);
+        topo_root.insert_or_assign("site_origin_id", v);
         site_tbl.insert_or_assign("site_origin_id", v);
+        out.touched_topology = true;
         continue;
       }
-      if (kFloatSiteKeys.count(k) > 0U) {
-        std::size_t pos = 0;
-        const double dv = std::stod(v, &pos);
-        if (pos != v.size() || !std::isfinite(dv)) {
-          err_out = "site_params['" + k + "'] is not a finite number: " + v;
+      if (k.rfind("storage.", 0U) == 0U) {
+        const std::string sub = k.substr(8U);
+        if (sub == "mcap_root_dir") {
+          storage_tbl.insert_or_assign("mcap_root_dir", v);
+        } else if (sub == "low_disk_warn_gb" || sub == "low_disk_stop_gb" ||
+                   sub == "ring_buffer_max_gb" || sub == "ring_max_gb") {
+          double dv = 0.0;
+          if (!ParseFiniteDoubleStrict(v, k, dv, err_out)) return false;
+          if ((sub == "low_disk_warn_gb" || sub == "low_disk_stop_gb") && dv <= 0.0) {
+            err_out = "site_params['" + k + "'] must be > 0";
+            return false;
+          }
+          if (dv < 0.0) {
+            err_out = "site_params['" + k + "'] must be >= 0";
+            return false;
+          }
+          storage_tbl.insert_or_assign(sub, dv);
+          if (sub == "ring_buffer_max_gb") storage_tbl.insert_or_assign("ring_max_gb", dv);
+        } else if (sub == "retention_hours") {
+          double dv = 0.0;
+          if (!ParseFiniteDoubleStrict(v, k, dv, err_out)) return false;
+          if (dv < 0.0) {
+            err_out = "site_params['" + k + "'] must be >= 0";
+            return false;
+          }
+          storage_tbl.insert_or_assign("retention_hours", dv);
+        } else {
+          storage_tbl.insert_or_assign(sub, v);
+        }
+        out.touched_topology = true;
+        continue;
+      }
+      if (k.rfind("domain_presence.", 0U) == 0U) {
+        if (v != "required" && v != "optional" && v != "disabled") {
+          err_out = "site_params['" + k + "'] must be required|optional|disabled (got '" + v + "')";
           return false;
         }
+        const std::string raw_dom = k.substr(16U);
+        const std::string canon_dom = CanonDomainKeyForToml(raw_dom);
+        const std::string under_dom = UnderscoreDomainKey(canon_dom);
+        std::string target_key = canon_dom;
+        if (!domains_tbl.contains(canon_dom) && domains_tbl.contains(under_dom)) {
+          target_key = under_dom;
+        }
+        if (const auto* dt = domains_tbl[target_key].as_table()) {
+          toml::table updated = *dt;
+          updated.insert_or_assign("presence", v);
+          domains_tbl.insert_or_assign(target_key, std::move(updated));
+        } else if (domains_tbl[target_key].is_string()) {
+          domains_tbl.insert_or_assign(target_key, v);
+        } else {
+          toml::table created;
+          created.insert_or_assign("presence", v);
+          domains_tbl.insert_or_assign(target_key, std::move(created));
+        }
+        out.touched_topology = true;
+        continue;
+      }
+      if (k.rfind("gateway.", 0U) == 0U) {
+        const std::string sub = k.substr(8U);
+        if (sub == "bind_host") {
+          gw_http_tbl.insert_or_assign("bind_host", v);
+        } else if (sub == "http_port" || sub == "bind_port") {
+          long long iv = 0;
+          if (!ParseInt64Strict(v, k, iv, err_out) || iv < 1 || iv > 65535) {
+            if (err_out.empty()) err_out = "site_params['" + k + "'] must be in [1, 65535]";
+            return false;
+          }
+          gw_http_tbl.insert_or_assign("bind_port", static_cast<std::int64_t>(iv));
+        } else if (sub == "cors_allowed_origin") {
+          gw_http_tbl.insert_or_assign("cors_allowed_origin", v);
+        } else if (sub == "default_app") {
+          gw_ui_tbl.insert_or_assign("default_app", v);
+        } else if (sub == "twin_plugin_tag") {
+          twin_tag = v;
+          has_twin_tag = true;
+        } else if (sub == "twin_plugin_url") {
+          twin_url = v;
+          has_twin_url = true;
+        } else {
+          gw_http_tbl.insert_or_assign(sub, v);
+        }
+        out.touched_gateway = true;
+        continue;
+      }
+      if (k.rfind("device_map.", 0U) == 0U) {
+        const std::string sub = k.substr(11U);
+        if (sub == "machine_id") {
+          dev_root.insert_or_assign("machine_id", v);
+          out.touched_device_map = true;
+        } else if (sub == "path") {
+          devpath_tbl.insert_or_assign("path", v);
+          out.touched_topology = true;
+        } else if (sub == "devices_json") {
+          Json parsed = Json::parse(v, nullptr, false);
+          if (!parsed.is_array()) {
+            err_out = "site_params['device_map.devices_json'] must be a JSON array";
+            return false;
+          }
+          toml::table buses_tbl;
+          if (const auto* eb = dev_root["buses"].as_table()) {
+            buses_tbl = *eb;
+          }
+          toml::array devs_arr;
+          for (const auto& item : parsed) {
+            if (!item.is_object()) continue;
+            const std::string bid = item.value("bus_id", std::string{});
+            const std::string buri = item.value("bus_uri", std::string{});
+            if (!bid.empty() && !buri.empty()) {
+              toml::table bt;
+              if (const auto* ebt = buses_tbl[bid].as_table()) bt = *ebt;
+              bt.insert_or_assign("uri", buri);
+              buses_tbl.insert_or_assign(bid, std::move(bt));
+            }
+            toml::table dt;
+            dt.insert_or_assign("component_id", item.value("component_id", std::string{}));
+            dt.insert_or_assign("domain_instance", item.value("domain_instance", std::string{}));
+            dt.insert_or_assign("bus_id", bid);
+            dt.insert_or_assign("unit_id", static_cast<std::int64_t>(item.value("unit_id", 1)));
+            dt.insert_or_assign("driver_model", item.value("driver_model", std::string{}));
+            if (item.contains("poll_ms")) {
+              dt.insert_or_assign("poll_ms", static_cast<std::int64_t>(item.value("poll_ms", 500)));
+            }
+            devs_arr.push_back(std::move(dt));
+          }
+          dev_root.insert_or_assign("buses", std::move(buses_tbl));
+          dev_root.insert_or_assign("devices", std::move(devs_arr));
+          out.touched_device_map = true;
+        }
+        continue;
+      }
+
+      out.touched_topology = true;
+      if (kFloatSiteKeys.count(k) > 0U) {
+        double dv = 0.0;
+        if (!ParseFiniteDoubleStrict(v, k, dv, err_out)) return false;
         (void)FormatTomlNumber(dv);
         site_tbl.insert_or_assign(k, dv);
       } else if (kIntSiteKeys.count(k) > 0U) {
-        std::size_t pos = 0;
-        const long long iv = std::stoll(v, &pos);
-        if (pos != v.size() || iv < 0) {
-          err_out = "site_params['" + k + "'] must be a non-negative integer: " + v;
+        long long iv = 0;
+        if (!ParseInt64Strict(v, k, iv, err_out) || iv < 0) {
+          if (err_out.empty()) err_out = "site_params['" + k + "'] must be a non-negative integer";
           return false;
         }
         site_tbl.insert_or_assign(k, static_cast<std::int64_t>(iv));
@@ -475,48 +699,153 @@ bool ApplySiteParamsToTopologyToml(const std::string& base_toml,
         site_tbl.insert_or_assign(k, v);
       }
     }
-    root.insert_or_assign("site", std::move(site_tbl));
-    std::ostringstream oss;
-    oss << root << "\n";
-    merged_out = oss.str();
+
+    if (out.touched_topology) {
+      if (!site_tbl.empty()) topo_root.insert_or_assign("site", std::move(site_tbl));
+      if (!storage_tbl.empty()) topo_root.insert_or_assign("storage", std::move(storage_tbl));
+      if (!domains_tbl.empty()) topo_root.insert_or_assign("domains", std::move(domains_tbl));
+      if (!devpath_tbl.empty()) topo_root.insert_or_assign("device_map", std::move(devpath_tbl));
+      std::ostringstream oss;
+      oss << topo_root << "\n";
+      out.topology_toml = oss.str();
+    }
+    if (out.touched_gateway) {
+      if (has_twin_tag || has_twin_url) {
+        if (!twin_tag.empty() && !twin_url.empty()) {
+          toml::array arr;
+          toml::table entry;
+          entry.insert_or_assign("tag", twin_tag);
+          entry.insert_or_assign("module_url", twin_url);
+          entry.insert_or_assign("label", twin_tag);
+          arr.push_back(std::move(entry));
+          gw_ui_tbl.insert_or_assign("twin_plugins", std::move(arr));
+        } else if (has_twin_tag && has_twin_url && twin_tag.empty() && twin_url.empty()) {
+          gw_ui_tbl.insert_or_assign("twin_plugins", toml::array{});
+        }
+      }
+      if (!gw_http_tbl.empty()) gw_root.insert_or_assign("http", std::move(gw_http_tbl));
+      if (!gw_ui_tbl.empty()) gw_root.insert_or_assign("ui", std::move(gw_ui_tbl));
+      std::ostringstream oss;
+      oss << gw_root << "\n";
+      out.gateway_toml = oss.str();
+    }
+    if (out.touched_device_map) {
+      std::ostringstream oss;
+      oss << dev_root << "\n";
+      out.device_map_toml = oss.str();
+    }
     return true;
   } catch (const std::exception& ex) {
-    err_out = std::string("failed to merge site_params into station_topology.toml: ") + ex.what();
+    err_out = std::string("failed to merge site_params: ") + ex.what();
     return false;
   }
 }
 
-void ExtractSiteParamsFromTopology(const std::string& topo_toml,
-                                   std::string& station_id_out,
-                                   google::protobuf::Map<std::string, std::string>& site_out) {
-  if (topo_toml.empty()) {
-    return;
-  }
-  try {
-    const toml::table root = toml::parse(topo_toml);
-    if (const auto* mid = root["machine_id"].as_string()) {
-      if (!mid->get().empty()) {
-        station_id_out = mid->get();
-      }
-    }
-    if (const auto* sid = root["site_origin_id"].as_string()) {
-      site_out["site_origin_id"] = sid->get();
-    }
-    if (const auto* st = root["site"].as_table()) {
-      for (const auto& [k, v] : *st) {
-        const std::string key(k.str());
-        if (const auto* s = v.as_string()) {
-          site_out[key] = s->get();
-        } else if (const auto* i = v.as_integer()) {
-          site_out[key] = std::to_string(i->get());
-        } else if (const auto* f = v.as_floating_point()) {
-          site_out[key] = FormatTomlNumber(f->get());
-        } else if (const auto* b = v.as_boolean()) {
-          site_out[key] = b->get() ? "true" : "false";
+void ExtractSiteParamsFromConfigTomls(const std::string& topo_toml,
+                                       const std::string& dev_toml,
+                                       const std::string& gw_toml,
+                                       std::string& station_id_out,
+                                       google::protobuf::Map<std::string, std::string>& site_out) {
+  if (!topo_toml.empty()) {
+    try {
+      const toml::table root = toml::parse(topo_toml);
+      if (const auto* mid = root["machine_id"].as_string()) {
+        if (!mid->get().empty()) {
+          station_id_out = mid->get();
         }
       }
+      if (const auto* sid = root["site_origin_id"].as_string()) {
+        site_out["site_origin_id"] = sid->get();
+      }
+      if (const auto* st = root["site"].as_table()) {
+        for (const auto& [k, v] : *st) {
+          const std::string key(k.str());
+          if (const auto* s = v.as_string()) {
+            site_out[key] = s->get();
+          } else if (const auto* i = v.as_integer()) {
+            site_out[key] = std::to_string(i->get());
+          } else if (const auto* f = v.as_floating_point()) {
+            site_out[key] = FormatTomlNumber(f->get());
+          } else if (const auto* b = v.as_boolean()) {
+            site_out[key] = b->get() ? "true" : "false";
+          }
+        }
+      }
+      if (const auto* stg = root["storage"].as_table()) {
+        for (const auto& [k, v] : *stg) {
+          const std::string key = "storage." + std::string(k.str());
+          if (const auto* s = v.as_string()) {
+            site_out[key] = s->get();
+          } else if (const auto* i = v.as_integer()) {
+            site_out[key] = std::to_string(i->get());
+          } else if (const auto* f = v.as_floating_point()) {
+            site_out[key] = FormatTomlNumber(f->get());
+          } else if (const auto* b = v.as_boolean()) {
+            site_out[key] = b->get() ? "true" : "false";
+          }
+        }
+      }
+      if (const auto* doms = root["domains"].as_table()) {
+        for (const auto& [dk, dv] : *doms) {
+          const std::string dkey = "domain_presence." + UnderscoreDomainKey(dk.str());
+          if (const auto* ps = dv.as_string()) {
+            site_out[dkey] = ps->get();
+          } else if (const auto* dt = dv.as_table()) {
+            if (const auto* pnode = (*dt)["presence"].as_string()) {
+              site_out[dkey] = pnode->get();
+            }
+          }
+        }
+      }
+      if (const auto* dm = root["device_map"].as_table()) {
+        if (const auto* p = (*dm)["path"].as_string()) {
+          site_out["device_map.path"] = p->get();
+        }
+      }
+    } catch (...) {
     }
-  } catch (...) {
+  }
+  if (!gw_toml.empty()) {
+    try {
+      const toml::table gw = toml::parse(gw_toml);
+      if (const auto* http = gw["http"].as_table()) {
+        if (const auto* bh = (*http)["bind_host"].as_string()) {
+          site_out["gateway.bind_host"] = bh->get();
+        }
+        if (const auto* bp = (*http)["bind_port"].as_integer()) {
+          site_out["gateway.http_port"] = std::to_string(bp->get());
+          site_out["gateway.bind_port"] = std::to_string(bp->get());
+        }
+        if (const auto* co = (*http)["cors_allowed_origin"].as_string()) {
+          site_out["gateway.cors_allowed_origin"] = co->get();
+        }
+      }
+      if (const auto* ui = gw["ui"].as_table()) {
+        if (const auto* da = (*ui)["default_app"].as_string()) {
+          site_out["gateway.default_app"] = da->get();
+        }
+        if (const auto* tp = (*ui)["twin_plugins"].as_array(); tp && !tp->empty()) {
+          if (const auto* first = (*tp)[0].as_table()) {
+            if (const auto* t = (*first)["tag"].as_string()) {
+              site_out["gateway.twin_plugin_tag"] = t->get();
+            }
+            if (const auto* u = (*first)["module_url"].as_string()) {
+              site_out["gateway.twin_plugin_url"] = u->get();
+            }
+          }
+        }
+      }
+    } catch (...) {
+    }
+  }
+  if (!dev_toml.empty()) {
+    try {
+      const toml::table dev = toml::parse(dev_toml);
+      if (const auto* mid = dev["machine_id"].as_string()) {
+        site_out["device_map.machine_id"] = mid->get();
+      }
+    } catch (...) {
+    }
   }
 }
 
@@ -953,7 +1282,8 @@ struct StationConfigService::Impl {
     const std::string gw_toml = ReadTextFileIfExists(gateway_file);
 
     std::string station_id = opts.default_station_id;
-    ExtractSiteParamsFromTopology(topo_toml, station_id, *out.mutable_site_params());
+    ExtractSiteParamsFromConfigTomls(topo_toml, dev_toml, gw_toml, station_id,
+                                     *out.mutable_site_params());
     if (station_id == opts.default_station_id && !dev_toml.empty()) {
       try {
         const toml::table dt = toml::parse(dev_toml);
@@ -994,7 +1324,7 @@ struct StationConfigService::Impl {
 
   void ValidateLocked(const muon::v1::ValidateStationConfigRequest& req,
                       muon::v1::ValidateStationConfigResponse& resp,
-                      std::string* merged_topo_out = nullptr) const {
+                      PatchedConfigTomls* merged_out = nullptr) const {
     resp.Clear();
 
     const std::string disk_topo = ReadTextFileIfExists(topology_file);
@@ -1002,21 +1332,27 @@ struct StationConfigService::Impl {
     const std::string disk_gw = ReadTextFileIfExists(gateway_file);
 
     std::string eff_topo = req.has_station_topology_toml() ? req.station_topology_toml() : disk_topo;
+    std::string eff_dev = req.has_device_map_toml() ? req.device_map_toml() : disk_dev;
+    std::string eff_gw = req.has_gateway_toml() ? req.gateway_toml() : disk_gw;
+    PatchedConfigTomls patched{};
     if (!req.site_params().empty()) {
       std::string merge_err;
-      std::string merged;
-      if (!ApplySiteParamsToTopologyToml(eff_topo, req.site_params(), merged, merge_err)) {
+      if (!ApplySiteParamsToAllTomls(eff_topo, eff_dev, eff_gw, req.site_params(), patched,
+                                     merge_err)) {
         AddDiag(resp, "ERROR", "site_params", "site", merge_err);
       } else {
-        eff_topo = std::move(merged);
+        eff_topo = patched.topology_toml;
+        eff_dev = patched.device_map_toml;
+        eff_gw = patched.gateway_toml;
       }
     }
-    if (merged_topo_out != nullptr) {
-      *merged_topo_out = eff_topo;
+    if (merged_out != nullptr) {
+      patched.topology_toml = eff_topo;
+      patched.device_map_toml = eff_dev;
+      patched.gateway_toml = eff_gw;
+      *merged_out = patched;
     }
 
-    const std::string eff_dev = req.has_device_map_toml() ? req.device_map_toml() : disk_dev;
-    const std::string eff_gw = req.has_gateway_toml() ? req.gateway_toml() : disk_gw;
     const std::string eff_pipe =
         req.has_active_pipeline_profile() ? req.active_pipeline_profile() : active_pipeline_profile;
     const std::string eff_mva = req.has_active_mva_working_point() ? req.active_mva_working_point()
@@ -1030,16 +1366,16 @@ struct StationConfigService::Impl {
         req.has_active_recipe() ? req.active_recipe() : active_recipe;
 
     // Track changed scopes accurately.
-    if ((req.has_station_topology_toml() || !req.site_params().empty()) && eff_topo != disk_topo) {
+    if ((req.has_station_topology_toml() || patched.touched_topology) && eff_topo != disk_topo) {
       resp.add_changed_scopes("station_topology");
     }
     if (!req.site_params().empty()) {
       resp.add_changed_scopes("site_params");
     }
-    if (req.has_device_map_toml() && eff_dev != disk_dev) {
+    if ((req.has_device_map_toml() || patched.touched_device_map) && eff_dev != disk_dev) {
       resp.add_changed_scopes("device_map");
     }
-    if (req.has_gateway_toml() && eff_gw != disk_gw) {
+    if ((req.has_gateway_toml() || patched.touched_gateway) && eff_gw != disk_gw) {
       resp.add_changed_scopes("gateway");
     }
     if (req.has_active_pipeline_profile() && eff_pipe != active_pipeline_profile) {
@@ -1307,7 +1643,7 @@ struct StationConfigService::Impl {
     }
 
     // 3. Validate gateway.toml (optional)
-    if (req.has_gateway_toml() && !eff_gw.empty()) {
+    if ((req.has_gateway_toml() || patched.touched_gateway) && !eff_gw.empty()) {
       try {
         const toml::table root = toml::parse(eff_gw);
         if (const auto* http = root["http"].as_table()) {
@@ -1448,8 +1784,8 @@ void StationConfigService::ApplyStationConfig(const muon::v1::ApplyStationConfig
     std::lock_guard<std::mutex> lk(impl_->mu);
     resp.Clear();
 
-    std::string merged_topo;
-    impl_->ValidateLocked(req.staged(), *resp.mutable_validation(), &merged_topo);
+    PatchedConfigTomls patched{};
+    impl_->ValidateLocked(req.staged(), *resp.mutable_validation(), &patched);
     if (!resp.validation().valid()) {
       resp.set_ok(false);
       std::string first_err = "Configuration validation failed";
@@ -1469,12 +1805,14 @@ void StationConfigService::ApplyStationConfig(const muon::v1::ApplyStationConfig
     const std::string disk_gw = ReadTextFileIfExists(impl_->gateway_file);
 
     const bool write_topo =
-        req.staged().has_station_topology_toml() || !req.staged().site_params().empty();
-    const std::string next_topo = write_topo ? merged_topo : disk_topo;
-    const std::string next_dev =
-        req.staged().has_device_map_toml() ? req.staged().device_map_toml() : disk_dev;
-    const std::string next_gw =
-        req.staged().has_gateway_toml() ? req.staged().gateway_toml() : disk_gw;
+        req.staged().has_station_topology_toml() || patched.touched_topology;
+    const bool write_dev =
+        req.staged().has_device_map_toml() || patched.touched_device_map;
+    const bool write_gw =
+        req.staged().has_gateway_toml() || patched.touched_gateway;
+    const std::string next_topo = write_topo ? patched.topology_toml : disk_topo;
+    const std::string next_dev = write_dev ? patched.device_map_toml : disk_dev;
+    const std::string next_gw = write_gw ? patched.gateway_toml : disk_gw;
     const std::string next_pipe = req.staged().has_active_pipeline_profile()
                                       ? req.staged().active_pipeline_profile()
                                       : impl_->active_pipeline_profile;
@@ -1559,14 +1897,14 @@ void StationConfigService::ApplyStationConfig(const muon::v1::ApplyStationConfig
       impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
       return;
     }
-    if (req.staged().has_device_map_toml() && !next_dev.empty() &&
+    if (write_dev && !next_dev.empty() &&
         !AtomicWriteFile(impl_->device_map_file, next_dev, err)) {
       resp.set_ok(false);
       resp.set_message(err);
       impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
       return;
     }
-    if (req.staged().has_gateway_toml() && !next_gw.empty() &&
+    if (write_gw && !next_gw.empty() &&
         !AtomicWriteFile(impl_->gateway_file, next_gw, err)) {
       resp.set_ok(false);
       resp.set_message(err);
@@ -1901,6 +2239,18 @@ void StationConfigService::PublishApprovedProfile(
 void RegisterConfigServiceRpcHandlers(muon::bb::ServiceEndpoint& endpoint,
                                       StationConfigService& service) {
   StationConfigService* svc_ptr = &service;
+  auto require_engineer_if_gateway = [](const muon::bb::RpcContext& rctx,
+                                        muon::bb::RpcStatus& err_out) -> bool {
+    if (rctx.auth_source.rfind("gateway", 0U) == 0U &&
+        rctx.role != "engineer" && rctx.role != "service") {
+      err_out = muon::bb::RpcStatus::FromErrorCode(
+          muon::v1::ERROR_CODE_PERMISSION_DENIED,
+          "ConfigService mutation via gateway requires ENGINEER role");
+      err_out.request_id = rctx.request_id;
+      return false;
+    }
+    return true;
+  };
   for (const char* svc_name : {"config", "muon.v1.ConfigService"}) {
     endpoint.register_handler<muon::v1::GetStationConfigRequest, muon::v1::StationConfigSnapshot>(
         svc_name, "GetStationConfig",
@@ -1920,25 +2270,50 @@ void RegisterConfigServiceRpcHandlers(muon::bb::ServiceEndpoint& endpoint,
     endpoint
         .register_handler<muon::v1::ApplyStationConfigRequest, muon::v1::ApplyStationConfigResponse>(
             svc_name, "ApplyStationConfig",
-            [svc_ptr](const muon::bb::RpcContext&, const muon::v1::ApplyStationConfigRequest& req,
-                      muon::v1::ApplyStationConfigResponse& rep) {
-              svc_ptr->ApplyStationConfig(req, rep);
+            [svc_ptr, require_engineer_if_gateway](const muon::bb::RpcContext& rctx,
+                                                  const muon::v1::ApplyStationConfigRequest& req,
+                                                  muon::v1::ApplyStationConfigResponse& rep) {
+              muon::bb::RpcStatus auth_err = muon::bb::RpcStatus::Ok();
+              if (!require_engineer_if_gateway(rctx, auth_err)) return auth_err;
+              muon::v1::ApplyStationConfigRequest eff = req;
+              if (!rctx.principal.empty() &&
+                  (eff.author().empty() || rctx.auth_source.rfind("gateway", 0U) == 0U)) {
+                eff.set_author(rctx.principal);
+              }
+              svc_ptr->ApplyStationConfig(eff, rep);
               return muon::bb::RpcStatus::Ok();
             });
     endpoint.register_handler<muon::v1::RollbackStationConfigRequest,
                               muon::v1::ApplyStationConfigResponse>(
         svc_name, "RollbackStationConfig",
-        [svc_ptr](const muon::bb::RpcContext&, const muon::v1::RollbackStationConfigRequest& req,
-                  muon::v1::ApplyStationConfigResponse& rep) {
-          svc_ptr->RollbackStationConfig(req, rep);
+        [svc_ptr, require_engineer_if_gateway](const muon::bb::RpcContext& rctx,
+                                              const muon::v1::RollbackStationConfigRequest& req,
+                                              muon::v1::ApplyStationConfigResponse& rep) {
+          muon::bb::RpcStatus auth_err = muon::bb::RpcStatus::Ok();
+          if (!require_engineer_if_gateway(rctx, auth_err)) return auth_err;
+          muon::v1::RollbackStationConfigRequest eff = req;
+          if (!rctx.principal.empty() &&
+              (eff.author().empty() || rctx.auth_source.rfind("gateway", 0U) == 0U)) {
+            eff.set_author(rctx.principal);
+          }
+          svc_ptr->RollbackStationConfig(eff, rep);
           return muon::bb::RpcStatus::Ok();
         });
     endpoint.register_handler<muon::v1::PublishApprovedProfileRequest,
                               muon::v1::PublishApprovedProfileResponse>(
         svc_name, "PublishApprovedProfile",
-        [svc_ptr](const muon::bb::RpcContext&, const muon::v1::PublishApprovedProfileRequest& req,
-                  muon::v1::PublishApprovedProfileResponse& rep) {
-          svc_ptr->PublishApprovedProfile(req, rep);
+        [svc_ptr, require_engineer_if_gateway](const muon::bb::RpcContext& rctx,
+                                              const muon::v1::PublishApprovedProfileRequest& req,
+                                              muon::v1::PublishApprovedProfileResponse& rep) {
+          muon::bb::RpcStatus auth_err = muon::bb::RpcStatus::Ok();
+          if (!require_engineer_if_gateway(rctx, auth_err)) return auth_err;
+          muon::v1::PublishApprovedProfileRequest eff = req;
+          if (!rctx.principal.empty() &&
+              (eff.profile().published_by().empty() ||
+               rctx.auth_source.rfind("gateway", 0U) == 0U)) {
+            eff.mutable_profile()->set_published_by(rctx.principal);
+          }
+          svc_ptr->PublishApprovedProfile(eff, rep);
           return muon::bb::RpcStatus::Ok();
         });
   }

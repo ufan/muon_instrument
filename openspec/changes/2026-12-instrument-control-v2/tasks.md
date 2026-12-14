@@ -11,8 +11,8 @@ Iteration: `platform/iterations/2026-12-instrument-control-iteration-1/` (`M1` b
 
 ## 2. M4 Authority, Principal Propagation & 5-Tier `muonctl`
 
-- [ ] 2.1 Consume `RpcEnvelope` caller principal/role, enforce core-held domain leases (`require_lease_for_commands = true`) & `FORCE_RECLAIM` restriction across domain servers (`FR-004`, `ADR-025`).
-- [ ] 2.2 Implement 5-tier `muonctl` (`Normal`, `maint` under `Maintenance` scope, lease-exempt direct `Safety`, local `ipc://` `SO_PEERCRED` `--break-glass` with fallback journal + `Fault(break_glass)` recovery, and Action Catalog-generated verb tables in M7) (`FR-007`, `ADR-025`).
+- [x] 2.1 Consume `RpcEnvelope` caller principal/role, enforce core-held domain leases (`require_lease_for_commands = true`) & `FORCE_RECLAIM` restriction across domain servers (`FR-004`, `ADR-025`).
+- [x] 2.2 Implement 5-tier `muonctl` (`Normal`, `maint` under `Maintenance` scope, lease-exempt direct `Safety`, local `ipc://` `SO_PEERCRED` `--break-glass` with fallback journal + `Fault(break_glass)` recovery, and Action Catalog-generated verb tables in M7) (`FR-007`, `ADR-025`).
 
 ## 3. M6 SDK, `nanobind` Python Bindings & Open HAL Drivers
 
@@ -22,6 +22,6 @@ Iteration: `platform/iterations/2026-12-instrument-control-iteration-1/` (`M1` b
 
 ## Verification
 
-- [ ] V.1 Run `openspec validate --all --strict` inside `instrument/` and verify 0 errors across `campaign-coordinator` and `station-domains`.
-- [ ] V.2 Run `muon verify instrument` covering `RunCoordinatorV1GoldenTraceParityTest`, FSM/guard/safety/authority tests (`FR-001`..`FR-009`), `ldd` zero-`libusb` check on `libmuon_instrument_sdk.so`, and GIL-deadlock Python regression suite.
-- [ ] V.3 Deploy to `shentie-device-3` (`field_tbm` + `continuous_campaign`) and verify `Station` status, authority handover, and live telemetry. *(Hardware tests skipped during automated runs: destructive live physical HV `SafetyPreempt(ABORT)` / over-voltage trips against energized Micromegas chambers `~879–985 V` run only in explicitly scheduled supervised hardware test windows.)*
+- [x] V.1 Run `openspec validate --all --strict` inside `instrument/` and verify 0 errors across `campaign-coordinator` and `station-domains`.
+- [x] V.2 Run `muon verify instrument` covering `RunCoordinatorV1GoldenTraceParityTest`, FSM/guard/safety/authority tests (`FR-001`..`FR-009`), `ldd` zero-`libusb` check on `libmuon_instrument_sdk.so`, and GIL-deadlock Python regression suite.
+- [x] V.3 Deploy to `shentie-device-3` (`field_tbm` + `continuous_campaign`) and verify `Station` status, authority handover, and live telemetry. *(Hardware tests skipped during automated runs: destructive live physical HV `SafetyPreempt(ABORT)` / over-voltage trips against energized Micromegas chambers `~879–985 V` run only in explicitly scheduled supervised hardware test windows.)*

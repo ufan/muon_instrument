@@ -28,6 +28,16 @@ bool IsInprocEndpoint(std::string_view ep) noexcept {
   return ep.rfind("inproc://", 0U) == 0U;
 }
 
+bool IsServiceOrCoreCaller(const muon::bb::RpcContext& rctx) noexcept {
+  return rctx.role == "service" || rctx.caller == "muon_instrument_core" ||
+         rctx.caller == "muon_stationd" || rctx.principal == "instrument_core" ||
+         rctx.principal == "coordinator" || rctx.principal == "service";
+}
+
+bool IsLocalBreakGlassRequest(const muon::bb::RpcContext& rctx) noexcept {
+  return rctx.auth_source == "local_break_glass";
+}
+
 muon::v1::Health ToProtoHealth(std::string_view h) noexcept {
   if (h == "fault") return muon::v1::HEALTH_FAULT;
   if (h == "degraded") return muon::v1::HEALTH_DEGRADED;
@@ -502,11 +512,14 @@ class BackboneRegimeServer final : public IRegimeServer {
                 1000000000ULL;
             const std::string owner = !req.holder().empty() ? req.holder()
                                                             : std::string{"operator"};
-            auto fill_ok = [&](std::string msg) {
+            auto fill_ok = [&](std::string msg, bool include_token) {
               rep.set_ok(true);
               rep.set_message(std::move(msg));
               if (lease_active_) {
                 *rep.mutable_lease() = lease_;
+                if (!include_token) {
+                  rep.mutable_lease()->clear_token();
+                }
               }
               return muon::bb::RpcStatus::Ok();
             };
@@ -516,6 +529,7 @@ class BackboneRegimeServer final : public IRegimeServer {
               rep.set_message(msg);
               if (lease_active_) {
                 *rep.mutable_lease() = lease_;
+                rep.mutable_lease()->clear_token();
               }
               return MakeRpcError(code, ec, msg, rctx.request_id);
             };
@@ -523,7 +537,7 @@ class BackboneRegimeServer final : public IRegimeServer {
             switch (req.action()) {
               case muon::v1::LEASE_ACTION_GET:
               case muon::v1::LEASE_ACTION_UNSPECIFIED:
-                return fill_ok("lease status");
+                return fill_ok("lease status", false);
               case muon::v1::LEASE_ACTION_ACQUIRE:
                 if (lease_active_ && req.token() != lease_.token() &&
                     (!req.token().empty() || owner != lease_.holder())) {
@@ -538,7 +552,7 @@ class BackboneRegimeServer final : public IRegimeServer {
                 lease_.set_expires_mono_ns(now_ns + ttl_ns);
                 lease_.set_manual_override(req.manual_override());
                 lease_active_ = true;
-                return fill_ok("lease acquired");
+                return fill_ok("lease acquired", true);
               case muon::v1::LEASE_ACTION_RENEW:
                 if (!lease_active_) {
                   return fail_with(400, "LEASE_NOT_ACTIVE", "no active regime lease");
@@ -548,10 +562,10 @@ class BackboneRegimeServer final : public IRegimeServer {
                                    "regime lease token mismatch");
                 }
                 lease_.set_expires_mono_ns(now_ns + ttl_ns);
-                return fill_ok("lease renewed");
+                return fill_ok("lease renewed", true);
               case muon::v1::LEASE_ACTION_RELEASE:
                 if (!lease_active_) {
-                  return fill_ok("no active lease");
+                  return fill_ok("no active lease", false);
                 }
                 if (req.token() != lease_.token()) {
                   return fail_with(423, "LEASE_LOCKED_BY_OTHER",
@@ -559,15 +573,31 @@ class BackboneRegimeServer final : public IRegimeServer {
                 }
                 lease_active_ = false;
                 lease_.Clear();
-                return fill_ok("lease released");
-              case muon::v1::LEASE_ACTION_FORCE_RECLAIM:
+                return fill_ok("lease released", false);
+              case muon::v1::LEASE_ACTION_FORCE_RECLAIM: {
+                std::string bg_deny;
+                const bool is_bg = IsLocalBreakGlassRequest(rctx) &&
+                                   muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx, &bg_deny);
+                if (!IsServiceOrCoreCaller(rctx) && !is_bg) {
+                  return fail_with(
+                      403,
+                      IsLocalBreakGlassRequest(rctx) ? "BREAK_GLASS_LOCAL_ONLY"
+                                                     : "FORCE_RECLAIM_FORBIDDEN",
+                      !bg_deny.empty()
+                          ? bg_deny
+                          : "FORCE_RECLAIM is restricted to InstrumentCore or local SO_PEERCRED break-glass");
+                }
+                const std::string eff_owner =
+                    is_bg ? ("break_glass:" + muon::bb::ResolvePeerUsername(rctx.peer_uid))
+                          : owner;
                 lease_.set_token("regime-lease-" + std::to_string(++lease_seq_));
-                lease_.set_holder(owner);
+                lease_.set_holder(eff_owner);
                 lease_.set_acquired_mono_ns(now_ns);
                 lease_.set_expires_mono_ns(now_ns + ttl_ns);
-                lease_.set_manual_override(req.manual_override());
+                lease_.set_manual_override(is_bg ? true : req.manual_override());
                 lease_active_ = true;
-                return fill_ok("lease reclaimed");
+                return fill_ok("lease reclaimed", true);
+              }
               default:
                 return fail_with(400, "INVALID_LEASE_ACTION", "unknown lease action");
             }

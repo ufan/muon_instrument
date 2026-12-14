@@ -2,11 +2,18 @@
 
 #include <google/protobuf/util/json_util.h>
 
+#include <fcntl.h>
+#include <pwd.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -27,6 +34,7 @@
 #include "muon/v1/gas.pb.h"
 #include "muon/v1/hv.pb.h"
 #include "muon/v1/instrument.pb.h"
+#include "muon/v1/instrument_control.pb.h"
 #include "muon/v1/lv.pb.h"
 #include "muon/v1/pose.pb.h"
 #include "muon/v1/regime.pb.h"
@@ -161,6 +169,123 @@ std::string DecodeStatePayloadSummary(std::string_view topic, std::string_view p
                  : ("[" + std::string(topic) + "] " + std::string(payload));
 }
 
+std::string ResolveBreakGlassReason(int argc, char** argv, std::string_view bg_opt) {
+  if (!bg_opt.empty()) {
+    return std::string(bg_opt);
+  }
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg(argv[i]);
+    if (arg == "--reason" && (i + 1) < argc) {
+      return std::string(argv[i + 1]);
+    }
+    if (arg.rfind("--reason=", 0U) == 0U) {
+      return std::string(arg.substr(9U));
+    }
+  }
+  return {};
+}
+
+bool IsLocalIpcEndpoint(std::string_view ep) noexcept {
+  return ep.rfind("ipc://", 0U) == 0U;
+}
+
+bool RejectNonLocalBreakGlass(std::string_view ep, bool as_json) {
+  if (IsLocalIpcEndpoint(ep)) return false;
+  muon::bb::RpcStatus st = muon::bb::RpcStatus::Error(
+      403, "BREAK_GLASS_LOCAL_ONLY",
+      "ERROR_CODE_BREAK_GLASS_LOCAL_ONLY: --break-glass requires a local ipc:// Unix socket "
+      "endpoint (refused endpoint '" +
+          std::string(ep) + "')",
+      "Break-Glass Local Only");
+  PrintRpcFailure(st, as_json);
+  return true;
+}
+
+std::string CurrentLocalUsername() {
+  const uid_t uid = ::geteuid();
+  if (struct passwd* pw = ::getpwuid(uid)) {
+    if (pw->pw_name != nullptr && pw->pw_name[0] != '\0') {
+      return std::string(pw->pw_name);
+    }
+  }
+  return "uid-" + std::to_string(static_cast<unsigned long>(uid));
+}
+
+std::string ResolveBreakGlassJournalPath(const std::string& explicit_path) {
+  if (!explicit_path.empty()) return explicit_path;
+  if (const char* env_p = std::getenv("MUON_BREAK_GLASS_JOURNAL"); env_p && env_p[0] != '\0') {
+    return std::string(env_p);
+  }
+  const char* xdg = std::getenv("XDG_STATE_HOME");
+  const std::filesystem::path base =
+      (xdg && xdg[0] != '\0') ? std::filesystem::path(xdg) : std::filesystem::path("/tmp");
+  return (base / "muon" / "break_glass_journal.jsonl").string();
+}
+
+void WriteBreakGlassJournalEntry(const std::string& explicit_path,
+                                 std::string_view target,
+                                 std::string_view verb,
+                                 std::string_view reason,
+                                 bool accepted,
+                                 std::string_view detail) {
+  const std::string jpath = ResolveBreakGlassJournalPath(explicit_path);
+  std::error_code ec;
+  const std::filesystem::path p(jpath);
+  if (!p.parent_path().empty()) {
+    std::filesystem::create_directories(p.parent_path(), ec);
+  }
+  const int fd = ::open(jpath.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+  if (fd < 0) return;
+  (void)::fchmod(fd, 0600);
+  const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+  const Json row = {
+      {"utc_ns", now_ns},
+      {"uid", static_cast<std::uint64_t>(::geteuid())},
+      {"user", CurrentLocalUsername()},
+      {"target", std::string(target)},
+      {"verb", std::string(verb)},
+      {"reason", std::string(reason)},
+      {"accepted", accepted},
+      {"detail", std::string(detail)},
+  };
+  const std::string line = row.dump() + "\n";
+  (void)::write(fd, line.data(), line.size());
+  ::close(fd);
+}
+
+void NotifyStationBreakGlassIfReachable(muon::bb::BackboneContext& ctx,
+                                        std::string_view station_rpc,
+                                        int timeout_ms,
+                                        std::string_view reason) {
+  if (!IsLocalIpcEndpoint(station_rpc) || !muon::ctl::IsEndpointLikelyReachable(station_rpc)) {
+    return;
+  }
+  muon::bb::RpcClient srpc(ctx, std::string(station_rpc));
+  muon::bb::RpcCallOptions ropts{};
+  ropts.timeout = std::chrono::milliseconds(std::max(100, timeout_ms));
+  ropts.auth_source = "local_break_glass";
+  ropts.role = "break_glass";
+  ropts.caller = "muonctl:break_glass";
+
+  muon::v1::RequestAuthorityRequest areq;
+  areq.set_kind(muon::v1::AUTHORITY_KIND_BREAK_GLASS);
+  areq.set_principal(CurrentLocalUsername());
+  areq.set_reason(reason.empty() ? std::string{"local_break_glass"} : std::string(reason));
+  areq.set_preempt_existing(true);
+  const auto ares = srpc.call<muon::v1::RequestAuthorityRequest, muon::v1::RequestAuthorityResponse>(
+      "instrument", "RequestAuthority", areq, ropts);
+  if (ares.status.ok && ares.reply.granted() && !ares.reply.authority_token().empty()) {
+    muon::v1::ReleaseAuthorityRequest rreq;
+    rreq.set_authority_token(ares.reply.authority_token());
+    rreq.set_reason("break_glass_recovery_completed");
+    (void)srpc.call<muon::v1::ReleaseAuthorityRequest, muon::v1::ReleaseAuthorityResponse>(
+        "instrument", "ReleaseAuthority", rreq, ropts);
+  }
+  srpc.stop();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -216,6 +341,15 @@ int main(int argc, char** argv) {
       ->envname("MUONCTL_TIMEOUT_MS");
   app.add_flag("--json", as_json, "Output structured JSON")
       ->envname("MUONCTL_JSON");
+  bool break_glass = false;
+  std::string break_glass_reason;
+  std::string break_glass_journal_path;
+  app.add_flag("--break-glass", break_glass,
+               "Tier-4 local kernel SO_PEERCRED emergency bypass (ipc:// only; writes 0600 journal)");
+  app.add_option("--break-glass-reason", break_glass_reason,
+                 "Mandatory non-empty reason when --break-glass is used");
+  app.add_option("--break-glass-journal", break_glass_journal_path,
+                 "Override 0600 JSONL audit journal path for --break-glass");
 
   auto* sc_status = app.add_subcommand("status", "Show coordinator/station status");
   auto* sc_overview = app.add_subcommand("overview", "Show full StationOverview");
@@ -276,6 +410,68 @@ int main(int argc, char** argv) {
   sc_preempt->add_option("verb", sp_verb, "safe_standby | abort")->required();
   sc_preempt->add_option("--target", sp_target, "Target service (station|daq|hv|lv|gas)");
   sc_preempt->add_option("--reason", sp_reason, "Preemption reason");
+
+  // ---- Tier-2 Maintenance (`muonctl maint`) & Tier-3 Safety (`muonctl safety`) ----
+  auto* sc_maint = app.add_subcommand(
+      "maint", "Tier-2 Maintenance workflow via InstrumentControlService (acquire | cmd | release)");
+  sc_maint->require_subcommand(1);
+  sc_maint->fallthrough();
+
+  std::vector<std::string> maint_scopes;
+  std::uint32_t maint_ttl_s = 600U;
+  std::string maint_reason = "maintenance";
+  std::string maint_principal = CurrentLocalUsername();
+  auto* sc_maint_acq =
+      sc_maint->add_subcommand("acquire", "Acquire scoped Maintenance authority lease");
+  sc_maint_acq->add_option("--scope", maint_scopes, "Scoped domain(s) (hv|lv|gas|pose|daq|...)");
+  sc_maint_acq->add_option("--ttl", maint_ttl_s, "Lease TTL in seconds");
+  sc_maint_acq->add_option("--reason", maint_reason, "Maintenance reason")->required();
+  sc_maint_acq->add_option("--principal", maint_principal, "Operator/engineer principal");
+
+  std::string maint_cmd_dom;
+  std::string maint_cmd_verb;
+  std::string maint_token;
+  std::string maint_params_json;
+  std::string maint_ch = "mesh_top";
+  double maint_sp = 0.0;
+  bool maint_enable = true;
+  double maint_flow = 0.0;
+  auto* sc_maint_cmd =
+      sc_maint->add_subcommand("cmd", "Execute proxied DomainCommand under Maintenance authority");
+  sc_maint_cmd->add_option("domain", maint_cmd_dom, "Domain (hv|lv|gas|pose|vibration|daq)")
+      ->required();
+  sc_maint_cmd->add_option("verb", maint_cmd_verb,
+                           "Command verb (set_channel|ramp_all_off|clear_trip|set_rail|all_off|"
+                           "set_flow|stop_flow|tare|ack_shock|start|stop|abort|reset|connect)")
+      ->required();
+  sc_maint_cmd->add_option("--token", maint_token, "Maintenance authority_token")->required();
+  sc_maint_cmd->add_option("--reason", maint_reason, "Command reason");
+  sc_maint_cmd->add_option("--channel", maint_ch, "Target channel/rail ID");
+  auto* opt_mc_sp = sc_maint_cmd->add_option("--setpoint-v", maint_sp, "HV setpoint voltage");
+  auto* opt_mc_en = sc_maint_cmd->add_flag("--enable,!--disable", maint_enable, "Enable/disable");
+  auto* opt_mc_fl = sc_maint_cmd->add_option("--flow-sccm", maint_flow, "Gas flow sccm");
+  sc_maint_cmd->add_option("--params", maint_params_json, "Optional JSON params for generic verbs");
+
+  auto* sc_maint_rel = sc_maint->add_subcommand("release", "Release Maintenance authority lease");
+  sc_maint_rel->add_option("--token", maint_token, "Maintenance authority_token")->required();
+  sc_maint_rel->add_option("--reason", maint_reason, "Release reason");
+
+  auto* sc_safety = app.add_subcommand(
+      "safety", "Tier-3 Lease-exempt emergency standby/abort preemption (station + direct IPC)");
+  sc_safety->require_subcommand(1);
+  sc_safety->fallthrough();
+  std::string safety_reason = "operator_safety_preempt";
+  std::string safety_direct_dir;
+  auto* sc_safety_standby =
+      sc_safety->add_subcommand("standby", "Trigger SAFE_STANDBY preemption");
+  sc_safety_standby->add_option("--reason", safety_reason, "Reason");
+  sc_safety_standby->add_option("--direct-ipc-dir", safety_direct_dir,
+                                "Also dispatch direct ipc:// domain/daq preemption in this dir");
+  auto* sc_safety_abort =
+      sc_safety->add_subcommand("abort", "Trigger emergency ABORT preemption");
+  sc_safety_abort->add_option("--reason", safety_reason, "Reason");
+  sc_safety_abort->add_option("--direct-ipc-dir", safety_direct_dir,
+                              "Also dispatch direct ipc:// domain/daq abort in this dir");
 
   std::string dom_name = "all";
   std::string dom_rpc_override;
@@ -857,18 +1053,52 @@ int main(int argc, char** argv) {
   auto make_opts = [&]() {
     muon::bb::RpcCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(std::max(100, timeout_ms));
+    if (break_glass) {
+      ropts.auth_source = "local_break_glass";
+      ropts.role = "break_glass";
+      ropts.caller = "muonctl:break_glass";
+    } else {
+      ropts.caller = "muonctl";
+    }
     return ropts;
   };
+
+  const std::string eff_bg_reason =
+      break_glass ? ResolveBreakGlassReason(argc, argv, break_glass_reason) : std::string{};
+  if (break_glass && eff_bg_reason.empty()) {
+    if (as_json) {
+      std::cout << Json{{"ok", false},
+                        {"error_code", "BREAK_GLASS_REASON_REQUIRED"},
+                        {"detail", "--break-glass requires a non-empty --reason or --break-glass-reason"}}
+                       .dump(2)
+                << "\n";
+    } else {
+      std::cerr << "--break-glass requires a non-empty --reason or --break-glass-reason\n";
+    }
+    return 2;
+  }
 
   auto is_inproc = [](std::string_view ep) { return ep.rfind("inproc://", 0U) == 0U; };
   muon::bb::BackboneContext ctx(is_inproc(station_rpc) ? 0 : 1);
   int exit_code = 0;
 
-  auto handle_cmd_res = [&](const auto& res) {
+  auto handle_cmd_res = [&](const auto& res, std::string_view bg_target = {},
+                            std::string_view bg_verb = {}) {
     if (!res.status.ok) {
+      if (break_glass && !bg_target.empty()) {
+        WriteBreakGlassJournalEntry(break_glass_journal_path, bg_target, bg_verb, eff_bg_reason,
+                                    false, res.status.detail);
+      }
       PrintRpcFailure(res.status, as_json);
       exit_code = 1;
     } else {
+      if (break_glass && !bg_target.empty()) {
+        WriteBreakGlassJournalEntry(break_glass_journal_path, bg_target, bg_verb, eff_bg_reason,
+                                    res.reply.accepted(), res.reply.message());
+        if (bg_target != "station") {
+          NotifyStationBreakGlassIfReachable(ctx, station_rpc, timeout_ms, eff_bg_reason);
+        }
+      }
       PrintCommandResponse(res.reply, as_json);
     }
   };
@@ -979,6 +1209,12 @@ int main(int argc, char** argv) {
     }
   } else if (*sc_lease) {
     const std::string target_ep = topo.RpcForService(lease_target);
+    if (break_glass && RejectNonLocalBreakGlass(target_ep, as_json)) {
+      WriteBreakGlassJournalEntry(break_glass_journal_path, lease_target, "lease:" + lease_op,
+                                  eff_bg_reason, false, "non_local_endpoint");
+      ctx.shutdown();
+      return 1;
+    }
     muon::bb::RpcClient rpc(ctx, target_ep);
     if (lease_target == "station" && lease_op == "acquire") {
       muon::v1::AcquireLeaseRequest req;
@@ -998,22 +1234,34 @@ int main(int argc, char** argv) {
       req.set_token(lease_token);
       req.set_ttl_seconds(lease_ttl);
       req.set_manual_override(lease_manual);
-      req.set_reason("muonctl");
+      req.set_reason(break_glass ? eff_bg_reason : "muonctl");
       if (lease_target == "station") {
         handle_cmd_res(rpc.call<muon::v1::ManageLeaseRequest, muon::v1::CommandResponse>(
-            "station", "ManageLease", req, make_opts()));
+            "station", "ManageLease", req, make_opts()),
+            lease_target, "lease:" + lease_op);
       } else {
         const auto res = rpc.call<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>(
             lease_target, "ManageLease", req, make_opts());
         if (!res.status.ok) {
+          if (break_glass) {
+            WriteBreakGlassJournalEntry(break_glass_journal_path, lease_target, "lease:" + lease_op,
+                                        eff_bg_reason, false, res.status.detail);
+          }
           PrintRpcFailure(res.status, as_json);
           exit_code = 1;
-        } else if (as_json) {
-          std::cout << ProtoToJson(res.reply).dump(2) << "\n";
         } else {
-          std::cout << (res.reply.ok() ? "OK" : "ERR")
-                    << " token=" << res.reply.lease().token()
-                    << " holder=" << res.reply.lease().holder() << "\n";
+          if (break_glass && lease_op == "reclaim") {
+            WriteBreakGlassJournalEntry(break_glass_journal_path, lease_target, "lease:reclaim",
+                                        eff_bg_reason, res.reply.ok(), res.reply.lease().holder());
+            NotifyStationBreakGlassIfReachable(ctx, station_rpc, timeout_ms, eff_bg_reason);
+          }
+          if (as_json) {
+            std::cout << ProtoToJson(res.reply).dump(2) << "\n";
+          } else {
+            std::cout << (res.reply.ok() ? "OK" : "ERR")
+                      << " token=" << res.reply.lease().token()
+                      << " holder=" << res.reply.lease().holder() << "\n";
+          }
         }
       }
     }
@@ -1049,7 +1297,12 @@ int main(int argc, char** argv) {
       }
     }
   } else if (*sc_preempt) {
-    muon::bb::RpcClient rpc(ctx, topo.RpcForService(sp_target));
+    const std::string sp_ep = topo.RpcForService(sp_target);
+    if (break_glass && RejectNonLocalBreakGlass(sp_ep, as_json)) {
+      ctx.shutdown();
+      return 1;
+    }
+    muon::bb::RpcClient rpc(ctx, sp_ep);
     muon::v1::SafetyCommandRequest req;
     req.set_verb(sp_verb == "abort" ? muon::v1::SAFETY_PREEMPTION_ABORT
                                     : muon::v1::SAFETY_PREEMPTION_SAFE_STANDBY);
@@ -1057,7 +1310,166 @@ int main(int argc, char** argv) {
     req.set_reason(sp_reason);
     const std::string method = (sp_target == "station") ? "SafetyPreempt" : "SafetyCommand";
     handle_cmd_res(rpc.call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
-        sp_target, method, req, make_opts()));
+        sp_target, method, req, make_opts()),
+        sp_target, sp_verb);
+  } else if (*sc_maint) {
+    if (break_glass && RejectNonLocalBreakGlass(station_rpc, as_json)) {
+      ctx.shutdown();
+      return 1;
+    }
+    muon::bb::RpcClient rpc(ctx, station_rpc);
+    muon::bb::RpcCallOptions maint_opts = make_opts();
+    if (!break_glass) maint_opts.role = "engineer";
+    if (*sc_maint_acq) {
+      muon::v1::RequestAuthorityRequest req;
+      req.set_kind(muon::v1::AUTHORITY_KIND_MAINTENANCE);
+      req.set_principal(maint_principal);
+      req.set_ttl_seconds(maint_ttl_s);
+      req.set_reason(maint_reason);
+      for (const auto& s : maint_scopes) req.add_scopes(s);
+      const auto res =
+          rpc.call<muon::v1::RequestAuthorityRequest, muon::v1::RequestAuthorityResponse>(
+              "instrument", "RequestAuthority", req, maint_opts);
+      if (!res.status.ok) {
+        PrintRpcFailure(res.status, as_json);
+        exit_code = 1;
+      } else if (as_json) {
+        std::cout << ProtoToJson(res.reply).dump(2) << "\n";
+      } else {
+        std::cout << (res.reply.granted() ? "GRANTED" : "REJECTED")
+                  << " token=" << res.reply.authority_token()
+                  << " principal=" << res.reply.authority().principal() << "\n";
+      }
+      if (res.status.ok && !res.reply.granted()) exit_code = 1;
+    } else if (*sc_maint_rel) {
+      muon::v1::ReleaseAuthorityRequest req;
+      req.set_authority_token(maint_token);
+      req.set_reason(maint_reason);
+      const auto res =
+          rpc.call<muon::v1::ReleaseAuthorityRequest, muon::v1::ReleaseAuthorityResponse>(
+              "instrument", "ReleaseAuthority", req, maint_opts);
+      if (!res.status.ok) {
+        PrintRpcFailure(res.status, as_json);
+        exit_code = 1;
+      } else if (as_json) {
+        std::cout << ProtoToJson(res.reply).dump(2) << "\n";
+      } else {
+        std::cout << (res.reply.released() ? "RELEASED" : "REJECTED") << "\n";
+      }
+      if (res.status.ok && !res.reply.released()) exit_code = 1;
+    } else if (*sc_maint_cmd) {
+      muon::v1::DomainCommandRequest req;
+      req.set_instance_id(maint_cmd_dom);
+      req.set_authority_token(maint_token);
+      req.set_reason(maint_reason);
+      if (maint_cmd_dom == "hv" && maint_cmd_verb == "set_channel") {
+        auto* h = req.mutable_hv_set_channel();
+        h->set_channel_id(maint_ch);
+        if (opt_mc_en->count() > 0) h->set_enable(maint_enable);
+        if (opt_mc_sp->count() > 0) h->set_setpoint_v(maint_sp);
+        h->set_issued_by(CurrentLocalUsername());
+      } else if (maint_cmd_dom == "hv" && maint_cmd_verb == "ramp_all_off") {
+        req.mutable_hv_ramp_all_off()->set_reason(maint_reason);
+      } else if (maint_cmd_dom == "hv" && maint_cmd_verb == "clear_trip") {
+        auto* c = req.mutable_hv_clear_trip();
+        c->set_channel_id(maint_ch);
+        c->set_reason(maint_reason);
+      } else if (maint_cmd_dom == "lv" && maint_cmd_verb == "set_rail") {
+        auto* l = req.mutable_lv_set_rail();
+        l->set_rail_id(maint_ch);
+        l->set_enable(maint_enable);
+      } else if (maint_cmd_dom == "lv" && maint_cmd_verb == "all_off") {
+        req.mutable_lv_all_off()->set_reason(maint_reason);
+      } else if (maint_cmd_dom == "gas" && maint_cmd_verb == "set_flow") {
+        auto* g = req.mutable_gas_set_flow();
+        if (opt_mc_fl->count() > 0) g->set_flow_set_sccm(maint_flow);
+      } else if (maint_cmd_dom == "gas" && maint_cmd_verb == "stop_flow") {
+        req.mutable_gas_stop_flow()->set_reason(maint_reason);
+      } else if (maint_cmd_dom == "pose" && maint_cmd_verb == "tare") {
+        req.mutable_pose_tare()->set_clear_tare(!maint_enable);
+      } else if (maint_cmd_dom == "vibration" && maint_cmd_verb == "ack_shock") {
+        req.mutable_vibration_ack_shock()->set_reason(maint_reason);
+      } else if (maint_cmd_dom == "daq" && maint_cmd_verb == "start") {
+        req.mutable_daq_start_run()->set_comment(maint_reason);
+      } else if (maint_cmd_dom == "daq" && maint_cmd_verb == "stop") {
+        req.mutable_daq_stop_run()->set_reason(maint_reason);
+      } else if (maint_cmd_dom == "daq" && maint_cmd_verb == "connect") {
+        req.mutable_daq_prepare();
+      } else {
+        auto* gen = req.mutable_generic();
+        gen->set_command(maint_cmd_verb);
+        if (!maint_params_json.empty()) gen->set_json_params(maint_params_json);
+      }
+      handle_cmd_res(rpc.call<muon::v1::DomainCommandRequest, muon::v1::CommandResponse>(
+          "instrument", "DomainCommand", req, maint_opts),
+          maint_cmd_dom, maint_cmd_verb);
+    }
+    rpc.stop();
+  } else if (*sc_safety) {
+    const auto verb = *sc_safety_abort ? muon::v1::SAFETY_PREEMPTION_ABORT
+                                       : muon::v1::SAFETY_PREEMPTION_SAFE_STANDBY;
+    if (break_glass && RejectNonLocalBreakGlass(station_rpc, as_json)) {
+      ctx.shutdown();
+      return 1;
+    }
+    muon::bb::RpcClient srpc(ctx, station_rpc);
+    muon::v1::SafetyCommandRequest req;
+    req.set_verb(verb);
+    req.set_issued_by(CurrentLocalUsername());
+    req.set_reason(safety_reason);
+    const auto st_res = srpc.call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
+        "instrument", "SafetyPreempt", req, make_opts());
+    srpc.stop();
+    if (!safety_direct_dir.empty() || !st_res.status.ok) {
+      Json dir_rep = Json::object();
+      auto direct_ep = [&](std::string_view svc) {
+        if (!safety_direct_dir.empty()) {
+          if (svc == "daq") return "ipc://" + safety_direct_dir + "/muon_daq_rpc.ipc";
+          return "ipc://" + safety_direct_dir + "/muon_domain_" + std::string(svc) + "_rpc.ipc";
+        }
+        return topo.RpcForService(svc);
+      };
+      for (const char* dom : {"hv", "lv", "gas"}) {
+        const std::string ep = direct_ep(dom);
+        if (!muon::ctl::IsEndpointLikelyReachable(ep)) continue;
+        muon::bb::RpcClient drpc(ctx, ep);
+        auto r = drpc.call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
+            dom, "SafetyCommand", req, make_opts());
+        dir_rep[dom] = r.status.ok && r.reply.accepted();
+        drpc.stop();
+      }
+      const std::string daq_ep = direct_ep("daq");
+      if (muon::ctl::IsEndpointLikelyReachable(daq_ep)) {
+        muon::bb::RpcClient drpc(ctx, daq_ep);
+        if (*sc_safety_abort) {
+          muon::v1::DaqLifecycleRequest dreq;
+          dreq.set_issued_by(CurrentLocalUsername());
+          dreq.set_reason(safety_reason);
+          auto r = drpc.call<muon::v1::DaqLifecycleRequest, muon::v1::CommandResponse>(
+              "daq", "Abort", dreq, make_opts());
+          dir_rep["daq"] = r.status.ok && r.reply.accepted();
+        } else {
+          muon::v1::DaqStopRunRequest dreq;
+          dreq.set_reason(safety_reason);
+          auto r = drpc.call<muon::v1::DaqStopRunRequest, muon::v1::CommandResponse>(
+              "daq", "StopRun", dreq, make_opts());
+          dir_rep["daq"] = r.status.ok && r.reply.accepted();
+        }
+        drpc.stop();
+      }
+      if (as_json) {
+        std::cout << Json{{"station_ok", st_res.status.ok && st_res.reply.accepted()},
+                          {"direct", dir_rep}}.dump(2)
+                  << "\n";
+      } else {
+        std::cout << "safety " << (*sc_safety_abort ? "abort" : "standby")
+                  << " station=" << (st_res.status.ok ? "OK" : "UNREACHABLE")
+                  << " direct=" << dir_rep.dump() << "\n";
+      }
+      if (!st_res.status.ok && dir_rep.empty()) exit_code = 1;
+    } else {
+      handle_cmd_res(st_res, "station", *sc_safety_abort ? "safety:abort" : "safety:standby");
+    }
   } else if (*sc_domains || is_hv_status || is_lv_status || is_gas_status || is_env_status ||
              is_pose_status) {
     std::string eff_dom = dom_name;
@@ -1129,8 +1541,15 @@ int main(int argc, char** argv) {
     if (out_map.empty()) exit_code = 1;
   } else if (*sc_hv_set || *sc_hv_noun_set) {
     const std::string eff_rpc = !hv_rpc.empty() ? hv_rpc : dom_rpc_override;
+    const std::string ep = topo.RpcForService("hv", eff_rpc);
+    if (break_glass && RejectNonLocalBreakGlass(ep, as_json)) {
+      WriteBreakGlassJournalEntry(break_glass_journal_path, "hv", "SetChannel", eff_bg_reason,
+                                  false, "non_local_endpoint");
+      ctx.shutdown();
+      return 1;
+    }
     const auto& refs = *sc_hv_noun_set ? hv_set_opts_noun : hv_set_opts_flat;
-    muon::bb::RpcClient rpc(ctx, topo.RpcForService("hv", eff_rpc));
+    muon::bb::RpcClient rpc(ctx, ep);
     muon::v1::HvSetChannelRequest req;
     req.set_channel_id(hv_ch);
     if (refs.en->count() > 0) req.set_enable(hv_enable);
@@ -1142,49 +1561,87 @@ int main(int argc, char** argv) {
     req.set_issued_by("muonctl");
     req.set_lease_token(hv_lease);
     handle_cmd_res(rpc.call<muon::v1::HvSetChannelRequest, muon::v1::CommandResponse>(
-        "hv", "SetChannel", req, make_opts()));
+        "hv", "SetChannel", req, make_opts()),
+        "hv", "SetChannel:" + hv_ch);
   } else if (*sc_hv_clr || *sc_hv_noun_clr) {
     const std::string eff_rpc = !hv_clr_rpc.empty() ? hv_clr_rpc : dom_rpc_override;
-    muon::bb::RpcClient rpc(ctx, topo.RpcForService("hv", eff_rpc));
+    const std::string ep = topo.RpcForService("hv", eff_rpc);
+    if (break_glass && RejectNonLocalBreakGlass(ep, as_json)) {
+      ctx.shutdown();
+      return 1;
+    }
+    muon::bb::RpcClient rpc(ctx, ep);
     muon::v1::HvClearTripRequest req;
     req.set_channel_id(hv_clr_ch);
     req.set_issued_by("muonctl");
-    req.set_reason(hv_clr_reason);
+    req.set_reason(break_glass ? eff_bg_reason : hv_clr_reason);
     req.set_lease_token(hv_clr_lease);
     handle_cmd_res(rpc.call<muon::v1::HvClearTripRequest, muon::v1::CommandResponse>(
-        "hv", "ClearTrip", req, make_opts()));
+        "hv", "ClearTrip", req, make_opts()),
+        "hv", "ClearTrip:" + hv_clr_ch);
   } else if (*sc_hv_off || *sc_hv_noun_off) {
     const std::string eff_rpc = !hv_off_rpc.empty() ? hv_off_rpc : dom_rpc_override;
-    muon::bb::RpcClient rpc(ctx, topo.RpcForService("hv", eff_rpc));
+    const std::string ep = topo.RpcForService("hv", eff_rpc);
+    if (break_glass && RejectNonLocalBreakGlass(ep, as_json)) {
+      WriteBreakGlassJournalEntry(break_glass_journal_path, "hv", "RampAllOff", eff_bg_reason,
+                                  false, "non_local_endpoint");
+      ctx.shutdown();
+      return 1;
+    }
+    muon::bb::RpcClient rpc(ctx, ep);
     muon::v1::HvRampAllOffRequest req;
     req.set_issued_by("muonctl");
-    req.set_reason(hv_off_reason);
+    req.set_reason(break_glass ? eff_bg_reason : hv_off_reason);
     req.set_lease_token(hv_off_lease);
     handle_cmd_res(rpc.call<muon::v1::HvRampAllOffRequest, muon::v1::CommandResponse>(
-        "hv", "RampAllOff", req, make_opts()));
+        "hv", "RampAllOff", req, make_opts()),
+        "hv", "RampAllOff");
   } else if (*sc_lv_set || *sc_lv_noun_set) {
     const std::string eff_rpc = !lv_rpc.empty() ? lv_rpc : dom_rpc_override;
-    muon::bb::RpcClient rpc(ctx, topo.RpcForService("lv", eff_rpc));
+    const std::string ep = topo.RpcForService("lv", eff_rpc);
+    if (break_glass && RejectNonLocalBreakGlass(ep, as_json)) {
+      WriteBreakGlassJournalEntry(break_glass_journal_path, "lv", "SetRail", eff_bg_reason, false,
+                                  "non_local_endpoint");
+      ctx.shutdown();
+      return 1;
+    }
+    muon::bb::RpcClient rpc(ctx, ep);
     muon::v1::LvSetRailRequest req;
     req.set_rail_id(lv_rail);
     req.set_enable(lv_enable);
     req.set_issued_by("muonctl");
     req.set_lease_token(lv_lease);
     handle_cmd_res(rpc.call<muon::v1::LvSetRailRequest, muon::v1::CommandResponse>(
-        "lv", "SetRail", req, make_opts()));
+        "lv", "SetRail", req, make_opts()),
+        "lv", "SetRail:" + lv_rail);
   } else if (*sc_lv_off || *sc_lv_noun_off) {
     const std::string eff_rpc = !lv_off_rpc.empty() ? lv_off_rpc : dom_rpc_override;
-    muon::bb::RpcClient rpc(ctx, topo.RpcForService("lv", eff_rpc));
+    const std::string ep = topo.RpcForService("lv", eff_rpc);
+    if (break_glass && RejectNonLocalBreakGlass(ep, as_json)) {
+      WriteBreakGlassJournalEntry(break_glass_journal_path, "lv", "AllOff", eff_bg_reason, false,
+                                  "non_local_endpoint");
+      ctx.shutdown();
+      return 1;
+    }
+    muon::bb::RpcClient rpc(ctx, ep);
     muon::v1::LvAllOffRequest req;
     req.set_issued_by("muonctl");
-    req.set_reason(lv_off_reason);
+    req.set_reason(break_glass ? eff_bg_reason : lv_off_reason);
     req.set_lease_token(lv_off_lease);
     handle_cmd_res(rpc.call<muon::v1::LvAllOffRequest, muon::v1::CommandResponse>(
-        "lv", "AllOff", req, make_opts()));
+        "lv", "AllOff", req, make_opts()),
+        "lv", "AllOff");
   } else if (*sc_gas_set || *sc_gas_noun_set) {
     const std::string eff_rpc = !gas_rpc.empty() ? gas_rpc : dom_rpc_override;
+    const std::string ep = topo.RpcForService("gas", eff_rpc);
+    if (break_glass && RejectNonLocalBreakGlass(ep, as_json)) {
+      WriteBreakGlassJournalEntry(break_glass_journal_path, "gas", "Command", eff_bg_reason, false,
+                                  "non_local_endpoint");
+      ctx.shutdown();
+      return 1;
+    }
     const auto& refs = *sc_gas_noun_set ? gas_set_opts_noun : gas_set_opts_flat;
-    muon::bb::RpcClient rpc(ctx, topo.RpcForService("gas", eff_rpc));
+    muon::bb::RpcClient rpc(ctx, ep);
     muon::v1::GasCommandRequest req;
     if (refs.mode->count() > 0) {
       if (gas_mode == "continuous") req.set_mode(muon::v1::GAS_MODE_CONTINUOUS);
@@ -1199,39 +1656,63 @@ int main(int argc, char** argv) {
     req.set_issued_by("muonctl");
     req.set_lease_token(gas_lease);
     handle_cmd_res(rpc.call<muon::v1::GasCommandRequest, muon::v1::CommandResponse>(
-        "gas", "Command", req, make_opts()));
+        "gas", "Command", req, make_opts()),
+        "gas", "Command");
   } else if (*sc_gas_flow || *sc_gas_noun_flow) {
     const std::string eff_rpc = !gas_sf_rpc.empty() ? gas_sf_rpc : dom_rpc_override;
+    const std::string ep = topo.RpcForService("gas", eff_rpc);
+    if (break_glass && RejectNonLocalBreakGlass(ep, as_json)) {
+      ctx.shutdown();
+      return 1;
+    }
     auto* eff_purge = *sc_gas_noun_flow ? opt_gsf_purge_noun : opt_gsf_purge;
-    muon::bb::RpcClient rpc(ctx, topo.RpcForService("gas", eff_rpc));
+    muon::bb::RpcClient rpc(ctx, ep);
     muon::v1::GasSetFlowRequest req;
     req.set_flow_set_sccm(gas_sf_sccm);
     if (eff_purge->count() > 0) req.set_purge(gas_sf_purge);
     req.set_issued_by("muonctl");
     req.set_lease_token(gas_sf_lease);
     handle_cmd_res(rpc.call<muon::v1::GasSetFlowRequest, muon::v1::CommandResponse>(
-        "gas", "SetFlow", req, make_opts()));
+        "gas", "SetFlow", req, make_opts()),
+        "gas", "SetFlow");
   } else if (*sc_gas_stop || *sc_gas_noun_stop) {
     const std::string eff_rpc = !gas_stop_rpc.empty() ? gas_stop_rpc : dom_rpc_override;
-    muon::bb::RpcClient rpc(ctx, topo.RpcForService("gas", eff_rpc));
+    const std::string ep = topo.RpcForService("gas", eff_rpc);
+    if (break_glass && RejectNonLocalBreakGlass(ep, as_json)) {
+      ctx.shutdown();
+      return 1;
+    }
+    muon::bb::RpcClient rpc(ctx, ep);
     muon::v1::GasStopFlowRequest req;
     req.set_issued_by("muonctl");
-    req.set_reason(gas_stop_reason);
+    req.set_reason(break_glass ? eff_bg_reason : gas_stop_reason);
     req.set_lease_token(gas_stop_lease);
     handle_cmd_res(rpc.call<muon::v1::GasStopFlowRequest, muon::v1::CommandResponse>(
-        "gas", "StopFlow", req, make_opts()));
+        "gas", "StopFlow", req, make_opts()),
+        "gas", "StopFlow");
   } else if (*sc_vib_ack) {
-    muon::bb::RpcClient rpc(ctx, topo.RpcForService(vib_zone, vib_rpc));
+    const std::string ep = topo.RpcForService(vib_zone, vib_rpc);
+    if (break_glass && RejectNonLocalBreakGlass(ep, as_json)) {
+      ctx.shutdown();
+      return 1;
+    }
+    muon::bb::RpcClient rpc(ctx, ep);
     muon::v1::VibrationAckShockRequest req;
     req.set_issued_by("muonctl");
-    req.set_reason(vib_ack_reason);
+    req.set_reason(break_glass ? eff_bg_reason : vib_ack_reason);
     req.set_lease_token(vib_lease);
     handle_cmd_res(rpc.call<muon::v1::VibrationAckShockRequest, muon::v1::CommandResponse>(
-        vib_zone, "AckShock", req, make_opts()));
+        vib_zone, "AckShock", req, make_opts()),
+        vib_zone, "AckShock");
   } else if (*sc_pose_tare || *sc_pose_noun_tare) {
     const std::string eff_rpc = !pose_rpc.empty() ? pose_rpc : dom_rpc_override;
+    const std::string ep = topo.RpcForService("pose", eff_rpc);
+    if (break_glass && RejectNonLocalBreakGlass(ep, as_json)) {
+      ctx.shutdown();
+      return 1;
+    }
     const auto& refs = *sc_pose_noun_tare ? pose_tare_opts_noun : pose_tare_opts_flat;
-    muon::bb::RpcClient rpc(ctx, topo.RpcForService("pose", eff_rpc));
+    muon::bb::RpcClient rpc(ctx, ep);
     muon::v1::PoseTareRequest req;
     req.set_issued_by("muonctl");
     req.set_lease_token(pose_lease);
@@ -1240,7 +1721,8 @@ int main(int argc, char** argv) {
     if (refs.pitch->count() > 0) req.set_ref_pitch_deg(pose_ref_pitch);
     if (refs.yaw->count() > 0) req.set_ref_yaw_deg(pose_ref_yaw);
     handle_cmd_res(rpc.call<muon::v1::PoseTareRequest, muon::v1::CommandResponse>(
-        "pose", "Tare", req, make_opts()));
+        "pose", "Tare", req, make_opts()),
+        "pose", "Tare");
   } else if (*sc_regime) {
     muon::bb::RpcClient rpc(ctx, resolved_regime_rpc);
     if (reg_op == "backfill") {
@@ -1276,6 +1758,12 @@ int main(int argc, char** argv) {
       }
     }
   } else if (*sc_daq) {
+    if (break_glass && daq_op != "status" && RejectNonLocalBreakGlass(daq_rpc, as_json)) {
+      WriteBreakGlassJournalEntry(break_glass_journal_path, "daq", daq_op, eff_bg_reason, false,
+                                  "non_local_endpoint");
+      ctx.shutdown();
+      return 1;
+    }
     muon::bb::RpcClient rpc(ctx, daq_rpc);
     if (daq_op == "status") {
       muon::v1::GetStatusRequest req;
@@ -1353,7 +1841,8 @@ int main(int argc, char** argv) {
       req.set_reason("muonctl_stop");
       req.set_lease_token(daq_lease);
       handle_cmd_res(rpc.call<muon::v1::DaqStopRunRequest, muon::v1::CommandResponse>(
-          "daq", "StopRun", req, make_opts()));
+          "daq", "StopRun", req, make_opts()),
+          "daq", "StopRun");
     } else {
       std::string method = "Reset";
       if (daq_op == "disconnect") method = "Disconnect";
@@ -1361,11 +1850,12 @@ int main(int argc, char** argv) {
       else if (daq_op == "recover") method = "Recover";
       else if (daq_op == "reset-counters") method = "ResetCounters";
       muon::v1::DaqLifecycleRequest req;
-      req.set_reason("muonctl_" + daq_op);
+      req.set_reason(break_glass ? eff_bg_reason : ("muonctl_" + daq_op));
       req.set_issued_by("muonctl");
       req.set_lease_token(daq_lease);
       handle_cmd_res(rpc.call<muon::v1::DaqLifecycleRequest, muon::v1::CommandResponse>(
-          "daq", method, req, make_opts()));
+          "daq", method, req, make_opts()),
+          "daq", method);
     }
   } else if (*sc_pipe || *sc_pipe_rec) {
     muon::bb::RpcClient rpc(ctx, pipe_rpc);

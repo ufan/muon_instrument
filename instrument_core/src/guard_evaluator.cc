@@ -89,7 +89,7 @@ muon::v1::RoleKind ParseRoleKind(std::string_view role_str) noexcept {
     return muon::v1::ROLE_KIND_OPERATOR;
   }
   if (lower == "engineer" || lower == "role_kind_engineer" || lower == "maintenance" ||
-      lower == "admin") {
+      lower == "admin" || lower == "break_glass" || lower == "role_kind_break_glass") {
     return muon::v1::ROLE_KIND_ENGINEER;
   }
   if (lower == "oem_app" || lower == "role_kind_oem_app" || lower == "oem" ||

@@ -422,12 +422,75 @@ void TestShippedGatewayTomlConfigs() {
   }
 }
 
+void TestStructuredSiteParamsPatching() {
+  ScopedTempDir tmp("muon_cfg_site_params");
+  const fs::path cfg_dir = tmp.path / "station_cfg";
+  fs::create_directories(cfg_dir);
+
+  WriteText(cfg_dir / "station_topology.toml",
+            "schema_version = 1\n"
+            "machine_id = \"bench-sp\"\n"
+            "[site]\n"
+            "site_origin_id = \"orig\"\n"
+            "[domains.hv]\n"
+            "presence = \"required\"\n"
+            "rpc_endpoint = \"ipc:///tmp/hv.ipc\"\n"
+            "[domains.\"env/internal\"]\n"
+            "presence = \"optional\"\n"
+            "rpc_endpoint = \"ipc:///tmp/env_i.ipc\"\n");
+  WriteText(cfg_dir / "device_map.toml",
+            "schema_version = 1\n"
+            "machine_id = \"bench-sp\"\n"
+            "[buses.b0]\nuri = \"tcp://127.0.0.1:1502\"\n"
+            "[[devices]]\ncomponent_id = \"hv0\"\ndomain_instance = \"hv\"\n"
+            "bus_id = \"b0\"\nunit_id = 8\ndriver_model = \"gen1_hv_4ch\"\n");
+  WriteText(cfg_dir / "gateway.toml",
+            "schema_version = 1\n"
+            "[http]\n"
+            "bind_host = \"127.0.0.1\"\n"
+            "bind_port = 8080\n"
+            "cors_allowed_origin = \"http://localhost:8080\"\n");
+
+  muon::config_service::StationConfigServiceOptions opts{};
+  opts.config_dir = cfg_dir.string();
+  muon::config_service::StationConfigService svc(std::move(opts));
+
+  muon::v1::ApplyStationConfigRequest areq;
+  areq.set_author("eng-sp");
+  areq.set_comment("Structured site_params update across topology + gateway + device_map");
+  auto& sp = *areq.mutable_staged()->mutable_site_params();
+  sp["storage.mcap_root_dir"] = "/var/muon/mcap";
+  sp["storage.low_disk_warn_gb"] = "12.5";
+  sp["storage.low_disk_stop_gb"] = "3.0";
+  sp["storage.ring_buffer_max_gb"] = "80.0";
+  sp["domain_presence.env_internal"] = "required";
+  sp["gateway.bind_host"] = "0.0.0.0";
+  sp["gateway.http_port"] = "9090";
+  sp["gateway.cors_allowed_origin"] = "https://ops.example";
+  sp["device_map.machine_id"] = "bench-sp";
+  sp["device_map.path"] = cfg_dir.string() + "/device_map.toml";
+
+  muon::v1::ApplyStationConfigResponse aresp;
+  svc.ApplyStationConfig(areq, aresp);
+  EXPECT_TRUE(aresp.ok());
+  const auto& snap = aresp.snapshot();
+  EXPECT_TRUE(snap.site_params().at("storage.mcap_root_dir") == "/var/muon/mcap");
+  EXPECT_TRUE(snap.site_params().at("storage.low_disk_warn_gb") == "12.5");
+  EXPECT_TRUE(snap.site_params().at("storage.ring_buffer_max_gb") == "80.0");
+  EXPECT_TRUE(snap.site_params().at("domain_presence.env_internal") == "required");
+  EXPECT_TRUE(snap.site_params().at("gateway.bind_host") == "0.0.0.0");
+  EXPECT_TRUE(snap.site_params().at("gateway.http_port") == "9090");
+  EXPECT_TRUE(snap.gateway_toml().find("bind_port = 9090") != std::string::npos);
+  EXPECT_TRUE(snap.station_topology_toml().find("required") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
   TestValidateApplySafetyLockRollbackAndPublish();
   TestStationHostConfigServiceRpcWiring();
   TestShippedGatewayTomlConfigs();
+  TestStructuredSiteParamsPatching();
   std::cout << "instrument.config_service_test PASS\n";
   return 0;
 }

@@ -192,6 +192,9 @@ class RpcEndpointClientBase {
     }
     muon::bb::RpcCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(timeout_ms_);
+    ropts.caller = "muon_instrument_core";
+    ropts.principal = "instrument_core";
+    ropts.role = "service";
     return cli->call<TReq, TRep>(std::string(service), std::string(method), req, ropts);
   }
 
@@ -412,6 +415,14 @@ class BackboneDaqServiceClient final : public IDaqServiceClient, public RpcEndpo
 
   DaqLeaseDto ReleaseLease(const std::string& lease_id) override {
     return CallManageLease(muon::v1::LEASE_ACTION_RELEASE, "", 0.0, lease_id);
+  }
+
+  DaqLeaseDto GetLeaseStatus() override {
+    return CallManageLease(muon::v1::LEASE_ACTION_GET, "", 0.0, "");
+  }
+
+  DaqLeaseDto ForceReclaimLease(const std::string& owner, double ttl_seconds) override {
+    return CallManageLease(muon::v1::LEASE_ACTION_FORCE_RECLAIM, owner, ttl_seconds, "");
   }
 
   DaqCommandResultDto Connect(const std::string& lease_id) override {

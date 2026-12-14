@@ -207,6 +207,14 @@ class MockDomainPort final : public IDomainPort {
       lease_active = false;
       return {true, domain_, "", "", 0U, false, false, ""};
     }
+    if (action == muon::v1::LEASE_ACTION_FORCE_RECLAIM) {
+      ++force_reclaim_calls;
+      lease_active = true;
+      lease_holder = holder;
+      return {true, domain_, holder,
+              reclaim_token.empty() ? (domain_ + "-lease") : reclaim_token,
+              ttl_seconds, true, false, ""};
+    }
     lease_active = true;
     lease_holder = holder;
     return {true, domain_, holder, token.empty() ? (domain_ + "-lease") : token, ttl_seconds, true,
@@ -244,6 +252,8 @@ class MockDomainPort final : public IDomainPort {
   std::string lease_holder{};
   bool hv_tripped{false};
   int safety_preempts{0};
+  int force_reclaim_calls{0};
+  std::string reclaim_token{};
   bool bypass_enabled{false};
   std::vector<muon::v1::DomainCommandRequest::CommandCase> executed_cases;
 };
@@ -1409,6 +1419,121 @@ void TestM35OptionCAndSplitBrainRegressions() {
   std::cout << "  [PASS] Test 12: M3.5 Option C, TTL auto-resume, token/role/scope guards & IDLE release invariant\n";
 }
 
+void TestM4BreakGlassFaultAndLeaseRecovery() {
+  ScopedTempDir tmp("muon_m4_bg");
+
+  // 1. InstrumentCore detects local break-glass lease holder on HV/DAQ -> latches Fault(BREAK_GLASS),
+  //    then FaultReset force-reclaims domain lease & clears fault back to IDLE!
+  {
+    auto hv = std::make_shared<MockDomainPort>("hv");
+    auto daq = std::make_shared<MockDaqPort>();
+    hv->reclaim_token = "tok-hv-reclaimed";
+
+    InstrumentCoreOptions opts{};
+    opts.identity.instance_id = "inst-m4-test";
+    opts.work_dir = (tmp.path / "core_work").string();
+    opts.journal_db_path = (tmp.path / "core_journal.db").string();
+    opts.active_deployment_profile = "field_tbm";
+    opts.require_lease_for_domains = true;
+    opts.domain_lease_ttl_seconds = 10U;
+
+    InstrumentCorePorts ports{};
+    ports.hv = hv;
+    ports.daq = daq;
+    InstrumentCore core(opts, ports);
+    std::string err;
+    EXPECT_TRUE(core.Start(err));
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+    // Simulate local break-glass takeover reported via observation / snapshot!
+    StationHealthObservation bg_obs{};
+    bg_obs.break_glass_detected = true;
+    bg_obs.break_glass_detail = "break_glass:yong";
+    core.OnStationObservation(bg_obs);
+
+    const auto st1 = core.GetStatus();
+    EXPECT_TRUE(st1.lifecycle() == muon::v1::LIFECYCLE_STATE_FAULT);
+    EXPECT_TRUE(st1.fault().cause() == muon::v1::FAULT_CAUSE_BREAK_GLASS);
+    EXPECT_TRUE(!st1.fault().requires_safety_ack());
+    EXPECT_TRUE(st1.fault().requires_fault_reset());
+
+    // FaultReset clears FAULT_CAUSE_BREAK_GLASS -> IDLE AND force-reclaims HV lease!
+    muon::v1::FaultResetRequest fr;
+    fr.set_reason("post_break_glass_recovery");
+    const auto fres = core.FaultReset(fr, "eng-recover", "engineer");
+    EXPECT_TRUE(fres.ok);
+    EXPECT_TRUE(fres.status.lifecycle() == muon::v1::LIFECYCLE_STATE_IDLE);
+    EXPECT_TRUE(hv->force_reclaim_calls >= 1);
+    EXPECT_TRUE(core.CurrentDomainLeaseToken("hv") == "tok-hv-reclaimed");
+    core.Shutdown();
+  }
+
+  // 2. ConfigService Gateway Role Enforcement + RequestAuthority principal anti-impersonation!
+  {
+    using namespace muon::instrument;
+    StationHostConfig hcfg{};
+    hcfg.mode = StationMode::kSim;
+    hcfg.role = StationRole::kCoordinator;
+    hcfg.deployment_profile = "lab";
+    hcfg.active_recipe = "continuous_campaign";
+    hcfg.config_dir = (tmp.path / "cfg").string();
+    std::filesystem::create_directories(hcfg.config_dir);
+    WriteFileText(std::filesystem::path(hcfg.config_dir) / "station_topology.toml",
+                  "schema_version = 1\nmachine_id = \"m4-test\"\n");
+    WriteFileText(std::filesystem::path(hcfg.config_dir) / "device_map.toml",
+                  "schema_version = 1\nmachine_id = \"m4-test\"\n[buses.b0]\nuri = \"tcp://127.0.0.1:1502\"\n"
+                  "[[devices]]\ncomponent_id = \"hv0\"\ndomain_instance = \"hv\"\nbus_id = \"b0\"\nunit_id = 8\ndriver_model = \"gen1_hv_4ch\"\n");
+    WriteFileText(std::filesystem::path(hcfg.config_dir) / "gateway.toml",
+                  "schema_version = 1\n[http]\nbind_port = 8080\n");
+    hcfg.db_dir = (tmp.path / "host_db").string();
+    hcfg.work_dir = (tmp.path / "host_work").string();
+    hcfg.journal_db_path = (tmp.path / "host_journal.db").string();
+    hcfg.require_lease_for_domains = false;
+    hcfg.auto_start = false;
+
+    StationHost host(hcfg);
+    std::string herr;
+    EXPECT_TRUE(host.Start(herr));
+    muon::bb::RpcClient rpc(*host.backbone_context(), host.rpc_endpoint());
+
+    // Gateway principal spoofing must fail 403!
+    muon::v1::RequestAuthorityRequest spoof;
+    spoof.set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
+    spoof.set_principal("admin_other");
+    spoof.set_ttl_seconds(30U);
+    muon::bb::RpcCallOptions gw_op{};
+    gw_op.auth_source = "gateway";
+    gw_op.principal = "alice";
+    gw_op.role = "operator";
+    const auto sres = rpc.call<muon::v1::RequestAuthorityRequest, muon::v1::RequestAuthorityResponse>(
+        "instrument", "RequestAuthority", spoof, gw_op);
+    EXPECT_TRUE(!sres.status.ok && sres.status.status == 403);
+
+    // Operator cannot ApplyStationConfig via gateway (requires ENGINEER) -> 403!
+    muon::v1::ApplyStationConfigRequest areq;
+    areq.mutable_staged()->set_active_qc_profile("open_sky_bench");
+    const auto cres = rpc.call<muon::v1::ApplyStationConfigRequest, muon::v1::ApplyStationConfigResponse>(
+        "config", "ApplyStationConfig", areq, gw_op);
+    EXPECT_TRUE(!cres.status.ok && cres.status.status == 403);
+
+    // Engineer succeeds and author is bound to principal!
+    muon::bb::RpcCallOptions gw_eng = gw_op;
+    gw_eng.role = "engineer";
+    gw_eng.principal = "eng_bob";
+    const auto eres = rpc.call<muon::v1::ApplyStationConfigRequest, muon::v1::ApplyStationConfigResponse>(
+        "config", "ApplyStationConfig", areq, gw_eng);
+    EXPECT_TRUE(eres.status.ok && eres.reply.ok());
+    EXPECT_TRUE(eres.reply.snapshot().history_size() >= 1);
+    EXPECT_TRUE(eres.reply.snapshot().history(eres.reply.snapshot().history_size() - 1).author() ==
+                "eng_bob");
+
+    rpc.stop();
+    host.Stop();
+  }
+
+  std::cout << "  [PASS] Test 13: Break-glass Fault(BREAK_GLASS) latch/FaultReset reclaim & Gateway anti-impersonation\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1425,6 +1550,7 @@ int main() {
   TestStationHostCoordinatorRole();
   TestStartupOverridesPreservedAndInitialJournal();
   TestM35OptionCAndSplitBrainRegressions();
-  std::cout << "instrument.instrument_core_m3_test PASS (12/12)\n";
+  TestM4BreakGlassFaultAndLeaseRecovery();
+  std::cout << "instrument.instrument_core_m3_test PASS (13/13)\n";
   return 0;
 }
