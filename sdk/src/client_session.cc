@@ -94,11 +94,6 @@ bool ResolveGeneratedProtoRpc(std::string_view service_in,
     out.proto_svc_full = "muon.v1.InstrumentControlService";
     out.wire_service = "instrument";
     out.group_key = "station";
-  } else if (low == "station" || low == "coordinator" ||
-             low == "stationservice" || low == "muon.v1.stationservice") {
-    out.proto_svc_full = "muon.v1.StationService";
-    out.wire_service = "station";
-    out.group_key = "station";
   } else if (low == "scenario_replay" || low == "scenarioreplayservice" ||
              low == "muon.v1.scenarioreplayservice") {
     out.proto_svc_full = "muon.v1.ScenarioReplayService";
@@ -219,9 +214,6 @@ std::string InferProtoTypeForTopic(std::string_view topic, std::string_view payl
   }
   if (topic == "station/capabilities") {
     return "muon.v1.CapabilityDescriptor";
-  }
-  if (topic == "coordinator/status" || topic == "station/status") {
-    return "muon.v1.CoordinatorStatus";
   }
   if (topic == "station/overview") {
     return "muon.v1.StationOverview";

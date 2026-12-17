@@ -1,4 +1,4 @@
-#include "muon/instrument/campaign_state_machine.hh"
+#include "muon/instrument_core/control_statechart.hh"
 #include "muon/instrument/feedback_controller.hh"
 #include "muon/instrument/safety_supervisor_service.hh"
 
@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <thread>
 
 #define EXPECT_TRUE(cond)                                                              \
   do {                                                                                 \
@@ -17,109 +18,125 @@
 
 int main() {
   using namespace muon::instrument;
+  using namespace muon::instrument_core;
 
-  // instrument:FR-001: 3-region orthogonal HFSM2 v2.12.1 statechart & guaranteed LCA exit chains.
-  CampaignStateMachine fsm;
-  EXPECT_TRUE(fsm.safety() == SafetySupervisorState::kNormal);
-  EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kIdle);
-  EXPECT_TRUE(fsm.regime() == AcousticRegime::kQuiet);
-  EXPECT_TRUE(fsm.noise_level() == ContextNoiseLevel::kQuiet);
-  EXPECT_TRUE(fsm.motion_state() == ContextMotionState::kStationary);
-  EXPECT_TRUE(!fsm.is_autonomous());
-  EXPECT_TRUE(!fsm.is_active());
+  // instrument:FR-001: 4-region orthogonal HFSM2 ControlStatechart & strict per-state edges.
+  ControlStatechart fsm;
+  {
+    const auto s0 = fsm.Snapshot();
+    EXPECT_TRUE(s0.authority == muon::v1::AUTHORITY_KIND_AUTONOMOUS);
+    EXPECT_TRUE(s0.lifecycle == muon::v1::LIFECYCLE_STATE_IDLE);
+    EXPECT_TRUE(s0.safety == muon::v1::SAFETY_STATE_NORMAL);
+    EXPECT_TRUE(s0.context.noise_level == "quiet");
+    EXPECT_TRUE(s0.context.motion_state == "stationary");
+  }
 
-  // Start autonomous -> Bootstrap -> Calibrating -> CanaryVerify -> RunningPhysics.
-  auto r = fsm.Handle(CampaignEvent::kStartAutonomous);
-  EXPECT_TRUE(r.accepted);
-  EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kBootstrap);
-  EXPECT_TRUE(fsm.is_autonomous());
-  EXPECT_TRUE(!fsm.is_active());
+  // Strict per-state edges: Idle cannot jump directly to Verifying, RollingBack, or Acquiring
+  // without first entering Preparing (or adopting running DAQ via BeginPreparing).
+  EXPECT_TRUE(!fsm.EnterVerifying("illegal_v", "should_fail"));
+  EXPECT_TRUE(fsm.Snapshot().lifecycle == muon::v1::LIFECYCLE_STATE_IDLE);
+  EXPECT_TRUE(!fsm.EnterRollingBack("illegal_rb", "should_fail"));
+  EXPECT_TRUE(fsm.Snapshot().lifecycle == muon::v1::LIFECYCLE_STATE_IDLE);
 
-  r = fsm.Handle(CampaignEvent::kBootstrapReady);
-  EXPECT_TRUE(r.accepted);
-  EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kCalibrating);
-  EXPECT_TRUE(fsm.is_active());
+  // Legal forward progression: Idle -> Preparing -> Calibrating -> Verifying -> Acquiring.
+  EXPECT_TRUE(fsm.BeginPreparing("continuous_campaign", "start"));
+  EXPECT_TRUE(fsm.Snapshot().lifecycle == muon::v1::LIFECYCLE_STATE_PREPARING);
+  EXPECT_TRUE(fsm.EnterCalibrating("step_pedestal", "calib"));
+  EXPECT_TRUE(fsm.Snapshot().lifecycle == muon::v1::LIFECYCLE_STATE_CALIBRATING);
+  EXPECT_TRUE(fsm.EnterVerifying("step_canary", "canary"));
+  EXPECT_TRUE(fsm.Snapshot().lifecycle == muon::v1::LIFECYCLE_STATE_VERIFYING);
+  EXPECT_TRUE(fsm.EnterAcquiring("step_acq", "physics"));
+  EXPECT_TRUE(fsm.Snapshot().lifecycle == muon::v1::LIFECYCLE_STATE_ACQUIRING);
 
-  // Region 3 (OperationalContext: Noise x Motion) transitions stay strictly orthogonal to Lifecycle!
-  r = fsm.Handle(CampaignEvent::kRegimeExcavating);
-  EXPECT_TRUE(r.accepted);
-  EXPECT_TRUE(fsm.regime() == AcousticRegime::kExcavating);
-  EXPECT_TRUE(fsm.noise_level() == ContextNoiseLevel::kElevatedCoherent);
-  EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kCalibrating);
-  EXPECT_TRUE(r.active_exits_triggered == 0U);
-  EXPECT_TRUE(r.autonomous_exits_triggered == 0U);
+  // Context region stays strictly orthogonal to Lifecycle & Authority!
+  EXPECT_TRUE(fsm.UpdateContext(
+      {"elevated_coherent", "moving", "excavating", "self", false, false, 12.0, 12.0}));
+  EXPECT_TRUE(fsm.Snapshot().lifecycle == muon::v1::LIFECYCLE_STATE_ACQUIRING);
+  EXPECT_TRUE(fsm.Snapshot().context.noise_level == "elevated_coherent");
+  EXPECT_TRUE(fsm.Snapshot().context.motion_state == "moving");
 
-  r = fsm.Handle(CampaignEvent::kMotionMoving);
-  EXPECT_TRUE(r.accepted);
-  EXPECT_TRUE(fsm.motion_state() == ContextMotionState::kMoving);
-  EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kCalibrating);
+  // Canary rollback path: Acquiring -> Calibrating -> Verifying -> RollingBack -> Acquiring.
+  EXPECT_TRUE(fsm.EnterCalibrating("recal_0x0F", "drift"));
+  EXPECT_TRUE(fsm.EnterVerifying("canary_recal", "verify"));
+  EXPECT_TRUE(fsm.EnterRollingBack("rollback_lkg", "canary fail"));
+  EXPECT_TRUE(fsm.Snapshot().lifecycle == muon::v1::LIFECYCLE_STATE_ROLLING_BACK);
+  EXPECT_TRUE(fsm.EnterAcquiring("resume_lkg", "lkg restored"));
+  EXPECT_TRUE(fsm.Snapshot().lifecycle == muon::v1::LIFECYCLE_STATE_ACQUIRING);
 
-  r = fsm.Handle(CampaignEvent::kBaselineComplete);
-  EXPECT_TRUE(r.accepted);
-  EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kCanaryVerify);
-  EXPECT_TRUE(fsm.regime() == AcousticRegime::kExcavating);
+  // Pause & resume preserves paused_from across Operator/Context pause reasons.
+  EXPECT_TRUE(fsm.AddPauseReason(muon::v1::PAUSE_REASON_MICROPHONICS, "excavating"));
+  EXPECT_TRUE(fsm.Snapshot().lifecycle == muon::v1::LIFECYCLE_STATE_PAUSED);
+  EXPECT_TRUE(fsm.RemovePauseReason(muon::v1::PAUSE_REASON_MICROPHONICS, "quiet"));
+  EXPECT_TRUE(fsm.Snapshot().lifecycle == muon::v1::LIFECYCLE_STATE_ACQUIRING);
 
-  // Canary FAIL -> RollbackPending -> RunningPhysics.
-  r = fsm.Handle(CampaignEvent::kCanaryFailed);
-  EXPECT_TRUE(r.accepted);
-  EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kRollbackPending);
-  r = fsm.Handle(CampaignEvent::kRollbackComplete);
-  EXPECT_TRUE(r.accepted);
-  EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kRunningPhysics);
+  // CSPRNG "auth-" token randomness, no-peer-steal preemption, and Maintenance escalation.
+  const auto auth1 = fsm.RequestAuthority(
+      muon::v1::AUTHORITY_KIND_OPERATOR, "op_alice", "operator", 30U, {}, false, "take control");
+  EXPECT_TRUE(auth1.ok);
+  EXPECT_TRUE(auth1.authority_token.rfind("auth-", 0U) == 0U);
+  EXPECT_TRUE(auth1.authority_token.size() >= 37U);
 
-  // Exiting from deep Autonomous::Active::RunningPhysics to ManualHold triggers BOTH
-  // Active::exit() AND Autonomous::exit() via HFSM2 LCA teardown!
-  r = fsm.Handle(CampaignEvent::kEnterManualHold);
-  EXPECT_TRUE(r.accepted);
-  EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kManualHold);
-  EXPECT_TRUE(!fsm.is_autonomous());
-  EXPECT_TRUE(!fsm.is_active());
-  EXPECT_TRUE(r.active_exits_triggered == 1U);
-  EXPECT_TRUE(r.autonomous_exits_triggered == 1U);
-  EXPECT_TRUE(fsm.regime() == AcousticRegime::kExcavating);
-  EXPECT_TRUE(fsm.motion_state() == ContextMotionState::kMoving);
+  // Peer OPERATOR stealing WITHOUT valid token MUST fail (even with preempt_existing=true)!
+  const auto steal = fsm.RequestAuthority(
+      muon::v1::AUTHORITY_KIND_OPERATOR, "op_bob", "operator", 30U, {}, true, "peer steal");
+  EXPECT_TRUE(!steal.ok && steal.status_code == 409);
 
-  // Region 1 (SafetySupervisor) preempts even in ManualHold & blocks Autonomous until acked!
-  r = fsm.Handle(CampaignEvent::kSafetyInterlock);
-  EXPECT_TRUE(r.accepted);
-  EXPECT_TRUE(fsm.safety() == SafetySupervisorState::kInterlocked);
-  EXPECT_TRUE(fsm.is_safety_tripped());
-  EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kManualHold);
-  // Attempting ResumeAutonomous while interlocked MUST be rejected!
-  EXPECT_TRUE(!fsm.Handle(CampaignEvent::kResumeAutonomous).accepted);
-  EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kManualHold);
+  // MAINTENANCE escalating over OPERATOR with preempt_existing succeeds & invalidates op_alice token!
+  const auto maint = fsm.RequestAuthority(
+      muon::v1::AUTHORITY_KIND_MAINTENANCE, "eng_carol", "engineer", 30U, {"hv"}, true, "escalate");
+  EXPECT_TRUE(maint.ok);
+  EXPECT_TRUE(maint.authority_token != auth1.authority_token);
+  EXPECT_TRUE(maint.authority_token.rfind("auth-", 0U) == 0U);
+  EXPECT_TRUE(fsm.Snapshot().authority == muon::v1::AUTHORITY_KIND_MAINTENANCE);
 
-  // Operator safety ack clears Interlocked -> Normal so Autonomous can resume!
-  r = fsm.Handle(CampaignEvent::kSafetyAckReset);
-  EXPECT_TRUE(r.accepted);
-  EXPECT_TRUE(fsm.safety() == SafetySupervisorState::kNormal);
-  EXPECT_TRUE(!fsm.is_safety_tripped());
+  // >= 5 invalid tokens trigger 429 RATE_LIMITED throttle!
+  for (int i = 0; i < 5; ++i) {
+    const auto bad = fsm.RequestAuthority(
+        muon::v1::AUTHORITY_KIND_OPERATOR, "op_bob", "operator", 30U, {}, true, "bad tok",
+        "auth-0000000000000000000000000000000" + std::to_string(i));
+    EXPECT_TRUE(!bad.ok && bad.status_code == 409);
+  }
+  const auto throttled = fsm.RequestAuthority(
+      muon::v1::AUTHORITY_KIND_OPERATOR, "op_bob", "operator", 30U, {}, true, "throttled",
+      "auth-11111111111111111111111111111111");
+  EXPECT_TRUE(!throttled.ok && throttled.status_code == 429 &&
+              throttled.code == muon::v1::ERROR_CODE_RATE_LIMITED);
 
-  // Return to Quiet & Stationary while in ManualHold.
-  EXPECT_TRUE(fsm.Handle(CampaignEvent::kRegimeQuiet).accepted);
-  EXPECT_TRUE(fsm.Handle(CampaignEvent::kMotionStationary).accepted);
-  EXPECT_TRUE(fsm.regime() == AcousticRegime::kQuiet);
-  EXPECT_TRUE(fsm.motion_state() == ContextMotionState::kStationary);
+  // Use a clean ControlStatechart for safety/fault recovery checks (unthrottled).
+  ControlStatechart fsm_sf;
+  EXPECT_TRUE(fsm_sf.BeginPreparing("continuous_campaign", "start"));
+  EXPECT_TRUE(fsm_sf.EnterAcquiring("step_acq", "physics"));
+  EXPECT_TRUE(fsm_sf.RaiseSafetyInterlock(true, true, "e_stop", {}, nullptr));
+  EXPECT_TRUE(fsm_sf.Snapshot().safety == muon::v1::SAFETY_STATE_SAFE_SHUTDOWN);
+  EXPECT_TRUE(fsm_sf.Snapshot().lifecycle == muon::v1::LIFECYCLE_STATE_FAULT);
+  // P0-2: SfSafeShutdown cannot exit via UpdateDegradedAndHazards without SafetyAck reset!
+  fsm_sf.UpdateDegradedAndHazards({}, {}, {}, {});
+  EXPECT_TRUE(fsm_sf.Snapshot().safety == muon::v1::SAFETY_STATE_SAFE_SHUTDOWN);
+  // P0-1: MAINTENANCE escalation requires ROLE_KIND_ENGINEER (fail-closed on operator/empty).
+  EXPECT_TRUE(fsm_sf.RequestAuthority(muon::v1::AUTHORITY_KIND_MAINTENANCE, "op_x", "operator",
+                                      30U, {"hv"}, true, "bad role")
+                  .status_code == 403);
+  EXPECT_TRUE(!fsm_sf.EnterAcquiring("illegal_exit", "must fail while faulted"));
+  EXPECT_TRUE(!fsm_sf.ResetFault(false, "", "eng", "must ack safety first").ok);
+  EXPECT_TRUE(fsm_sf.AcknowledgeSafety(false, "", "eng", "hazards cleared").ok);
+  EXPECT_TRUE(fsm_sf.Snapshot().safety == muon::v1::SAFETY_STATE_NORMAL);
+  EXPECT_TRUE(fsm_sf.Snapshot().lifecycle == muon::v1::LIFECYCLE_STATE_FAULT);
+  EXPECT_TRUE(fsm_sf.ResetFault(false, "", "eng", "reset fault").ok);
+  EXPECT_TRUE(fsm_sf.Snapshot().lifecycle == muon::v1::LIFECYCLE_STATE_IDLE);
 
-  // Resume Autonomous -> Bootstrap -> Active -> SafetyShutdown preempts Autonomous -> SafeFault!
-  EXPECT_TRUE(fsm.Handle(CampaignEvent::kResumeAutonomous).accepted);
-  EXPECT_TRUE(fsm.Handle(CampaignEvent::kBootstrapReady).accepted);
-  EXPECT_TRUE(fsm.Handle(CampaignEvent::kBaselineComplete).accepted);
-  EXPECT_TRUE(fsm.Handle(CampaignEvent::kCanaryPassed).accepted);
-  EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kRunningPhysics);
-
-  r = fsm.Handle(CampaignEvent::kSafetyShutdown);
-  EXPECT_TRUE(r.accepted);
-  EXPECT_TRUE(fsm.safety() == SafetySupervisorState::kSafeShutdown);
-  EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kSafeFault);
-  EXPECT_TRUE(r.active_exits_triggered == 1U);
-  EXPECT_TRUE(r.autonomous_exits_triggered == 1U);
-  EXPECT_TRUE(fsm.active_exit_count() == 2U);
-  EXPECT_TRUE(fsm.autonomous_exit_count() == 2U);
-
-  EXPECT_TRUE(fsm.Handle(CampaignEvent::kSafetyAckReset).accepted);
-  EXPECT_TRUE(fsm.safety() == SafetySupervisorState::kNormal);
-  EXPECT_TRUE(fsm.lifecycle() == CampaignLifecycleState::kIdle);
+  // P1-1: IDLE + INTERLOCKED must reject EnterCalibrating / Verifying / RollingBack / Acquiring.
+  {
+    ControlStatechart fsm_il;
+    EXPECT_TRUE(fsm_il.RaiseSafetyInterlock(false, false, "interlock_in_idle", {}, nullptr));
+    EXPECT_TRUE(fsm_il.Snapshot().lifecycle == muon::v1::LIFECYCLE_STATE_IDLE);
+    EXPECT_TRUE(fsm_il.Snapshot().safety == muon::v1::SAFETY_STATE_INTERLOCKED);
+    EXPECT_TRUE(!fsm_il.EnterCalibrating("s", "blocked"));
+    EXPECT_TRUE(!fsm_il.EnterVerifying("s", "blocked"));
+    EXPECT_TRUE(!fsm_il.EnterRollingBack("s", "blocked"));
+    EXPECT_TRUE(!fsm_il.EnterAcquiring("s", "blocked"));
+    EXPECT_TRUE(fsm_il.AcknowledgeSafety(false, "", "eng", "clear").ok);
+    EXPECT_TRUE(fsm_il.Snapshot().safety == muon::v1::SAFETY_STATE_NORMAL);
+  }
 
   // Standalone SafetySupervisorService tests (P2-4 pose:tilt_shifted -> degraded, P2-6 decoupled).
   {
@@ -201,8 +218,6 @@ int main() {
     EXPECT_TRUE(fc.slow_drift_triggers() >= 1U);
   }
 
-  std::cout << "instrument.hfsm2_statechart_test PASS (transitions=" << fsm.transition_count()
-            << ", active_exits=" << fsm.active_exit_count()
-            << ", autonomous_exits=" << fsm.autonomous_exit_count() << ")\n";
+  std::cout << "instrument.hfsm2_statechart_test PASS (ControlStatechart + Safety + Feedback)\n";
   return 0;
 }

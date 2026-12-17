@@ -294,14 +294,14 @@ void TestInprocDynamicRpcAndQcHelpers() {
   muon::bb::BackboneContext ctx(0);
   muon::bb::NodeHost host(ctx);
   auto& ep = host.add_endpoint("inproc_all", "inproc://muonctl_unit_rpc");
-  ep.register_handler<muon::v1::GetStatusRequest, muon::v1::CoordinatorStatus>(
-      "station", "GetStatus",
+  ep.register_handler<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
+      "instrument", "GetStatus",
       [](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest& req,
-         muon::v1::CoordinatorStatus& rep) {
+         muon::v1::InstrumentStatus& rep) {
         rep.mutable_identity()->set_instance_id("inproc-station-1");
         rep.set_health(muon::v1::HEALTH_OK);
-        rep.set_safety_state("normal");
-        rep.set_lifecycle_state("running_physics");
+        rep.set_safety(muon::v1::SAFETY_STATE_NORMAL);
+        rep.set_lifecycle(muon::v1::LIFECYCLE_STATE_ACQUIRING);
         rep.set_current_run_id("run-" + req.request_id());
         return muon::bb::RpcStatus::Ok();
       });
@@ -309,7 +309,7 @@ void TestInprocDynamicRpcAndQcHelpers() {
 
   muon::ctl::MuonctlResolvedTopology topo{};
   topo.station_rpc = "inproc://muonctl_unit_rpc";
-  topo.service_rpc_map["station"] = "inproc://muonctl_unit_rpc";
+  topo.service_rpc_map["instrument"] = "inproc://muonctl_unit_rpc";
 
   muon::ctl::DynamicRpcCatalog catalog;
   std::string derr;
@@ -318,7 +318,7 @@ void TestInprocDynamicRpcAndQcHelpers() {
 
   std::string reply_json;
   muon::bb::RpcStatus st{};
-  EXPECT_TRUE(catalog.InvokeRpc(ctx, topo, "muon.v1.StationService", "GetStatus",
+  EXPECT_TRUE(catalog.InvokeRpc(ctx, topo, "muon.v1.InstrumentControlService", "GetStatus",
                                 "{\"request_id\":\"inproc42\"}", "", 1000, reply_json, st));
   EXPECT_TRUE(st.ok);
   const auto parsed = Json::parse(reply_json);
@@ -476,14 +476,14 @@ void TestLiveIpcSubcommandsAndTuiDumpFrames() {
 
   // 1. Station + HV service endpoint
   auto& st_ep = host.add_endpoint("station_ep", station_rpc);
-  st_ep.register_handler<muon::v1::GetStatusRequest, muon::v1::CoordinatorStatus>(
-      "station", "GetStatus",
+  st_ep.register_handler<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
+      "instrument", "GetStatus",
       [](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
-         muon::v1::CoordinatorStatus& rep) {
+         muon::v1::InstrumentStatus& rep) {
         rep.mutable_identity()->set_instance_id("tunnel-station-e2e");
         rep.set_health(muon::v1::HEALTH_OK);
-        rep.set_safety_state("normal");
-        rep.set_lifecycle_state("running_physics");
+        rep.set_safety(muon::v1::SAFETY_STATE_NORMAL);
+        rep.set_lifecycle(muon::v1::LIFECYCLE_STATE_ACQUIRING);
         rep.set_current_run_id("run-tunnel-007");
         rep.set_threshold_epoch_id(5);
         rep.set_geometry_epoch_id(3);
@@ -526,13 +526,6 @@ void TestLiveIpcSubcommandsAndTuiDumpFrames() {
   };
   st_ep.register_handler<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
       "instrument", "GetOverview",
-      [&](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
-          muon::v1::StationOverview& ov) {
-        build_ov(ov);
-        return muon::bb::RpcStatus::Ok();
-      });
-  st_ep.register_handler<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
-      "station", "GetOverview",
       [&](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
           muon::v1::StationOverview& ov) {
         build_ov(ov);
@@ -699,7 +692,7 @@ void TestLiveIpcSubcommandsAndTuiDumpFrames() {
   {
     const auto list_txt = RunMuonctlProcess({"rpc", "--list"});
     EXPECT_TRUE(list_txt.exit_code == 0);
-    EXPECT_TRUE(list_txt.out.find("muon.v1.StationService") != std::string::npos);
+    EXPECT_TRUE(list_txt.out.find("muon.v1.InstrumentControlService") != std::string::npos);
     EXPECT_TRUE(list_txt.out.find("muon.v1.PipelineService") != std::string::npos);
     EXPECT_TRUE(list_txt.out.find("muon.v1.ReplayService") != std::string::npos);
 
@@ -712,12 +705,12 @@ void TestLiveIpcSubcommandsAndTuiDumpFrames() {
   // ---- Test B: Dynamic JSON-to-Protobuf `muonctl rpc` over IPC via --topology ----
   {
     const auto st_cap = RunMuonctlProcess(
-        {"--topology", topo_path, "rpc", "StationService", "GetStatus",
+        {"--topology", topo_path, "rpc", "InstrumentControlService", "GetStatus",
          "{\"request_id\":\"ipc-dyn\"}"});
     EXPECT_TRUE(st_cap.exit_code == 0);
     const auto st_j = Json::parse(st_cap.out);
     EXPECT_TRUE(st_j["identity"]["instance_id"] == "tunnel-station-e2e");
-    EXPECT_TRUE(st_j["lifecycle_state"] == "running_physics");
+    EXPECT_TRUE(st_j["lifecycle"] == "LIFECYCLE_STATE_ACQUIRING");
 
     const auto hv_cap = RunMuonctlProcess(
         {"--topology", topo_path, "rpc", "HvService", "SetChannel",
@@ -1376,10 +1369,10 @@ void TestDualPlaneHwAndConfigCli() {
   muon::bb::BackboneContext ctx(1);
   muon::bb::NodeHost host(ctx);
   auto& ep = host.add_endpoint("station_cfg_ep", cfg_rpc);
-  ep.register_handler<muon::v1::GetStatusRequest, muon::v1::CoordinatorStatus>(
-      "station", "GetStatus",
+  ep.register_handler<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
+      "instrument", "GetStatus",
       [](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
-         muon::v1::CoordinatorStatus& rep) {
+         muon::v1::InstrumentStatus& rep) {
         rep.set_health(muon::v1::HEALTH_OK);
         return muon::bb::RpcStatus::Ok();
       });

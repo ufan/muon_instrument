@@ -1197,7 +1197,7 @@ void RunLiveWorkspaceProcessE2E() {
   const auto st = coord.SnapshotStatus();
   if (!reached_physics || st.lifecycle != CampaignLifecycleState::kRunningPhysics) {
     std::cerr << "FAIL: live E2E did not reach RunningPhysics (lifecycle="
-              << CampaignStateMachine::ToString(st.lifecycle) << ", last_error=" << st.last_error
+              << ToString(st.lifecycle) << ", last_error=" << st.last_error
               << ")\n";
     coord.Shutdown();
     server->Stop();
@@ -1219,19 +1219,21 @@ void RunLiveWorkspaceProcessE2E() {
   const auto locked_probe = daq_client_probe->Stop("");
   EXPECT_TRUE(locked_probe.lease_locked);
 
-  // Switch to Operator authority via station/AcquireLease (with 1s TTL auto-revert):
+  // Switch to Operator authority via instrument/RequestAuthority (with 1s TTL auto-revert):
   // under v2 ADR-025, Operator authority retains coordinator-held DAQ/domain leases!
   {
     muon::bb::RpcClient inst_rpc(bb_ctx, inst_rpc_ep);
-    muon::v1::AcquireLeaseRequest mcmd;
-    mcmd.set_holder("live_e2e_handoff");
+    muon::v1::RequestAuthorityRequest mcmd;
+    mcmd.set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
+    mcmd.set_principal("live_e2e_handoff");
     mcmd.set_ttl_seconds(1U);
-    mcmd.set_manual_override(true);
+    mcmd.set_reason("live_e2e_handoff");
     muon::bb::RpcCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(3000);
-    const auto mres = inst_rpc.call<muon::v1::AcquireLeaseRequest, muon::v1::CommandResponse>(
-        "station", "AcquireLease", mcmd, ropts);
-    EXPECT_TRUE(mres.status.ok && mres.reply.accepted());
+    const auto mres =
+        inst_rpc.call<muon::v1::RequestAuthorityRequest, muon::v1::RequestAuthorityResponse>(
+            "instrument", "RequestAuthority", mcmd, ropts);
+    EXPECT_TRUE(mres.status.ok && mres.reply.granted());
     EXPECT_TRUE(coord.SnapshotStatus().lease_held);
   }
 
@@ -1431,11 +1433,10 @@ void RunBackboneInstrumentServerTest() {
   EXPECT_TRUE(srv->Start(err));
 
   muon::bb::BackboneContext cli_ctx(1);
-  std::atomic<int> lvc_msgs{0};
   std::atomic<int> inst_msgs{0};
+  std::atomic<int> ov_msgs{0};
   muon::bb::StateSubscriber sub(cli_ctx, cfg.state_endpoint);
   sub.subscribe("instrument/status");
-  sub.subscribe("coordinator/status");
   sub.subscribe("station/overview");
   sub.set_handler([&](std::string_view topic, std::string_view payload) {
     if (topic == "instrument/status") {
@@ -1444,16 +1445,16 @@ void RunBackboneInstrumentServerTest() {
           is.identity().instance_id() == "inst-bb-01") {
         inst_msgs.fetch_add(1, std::memory_order_relaxed);
       }
-    } else if (topic == "coordinator/status") {
-      muon::v1::CoordinatorStatus cs;
-      if (muon::bb::StateSubscriber::parse_proto(payload, cs) &&
-          cs.identity().instance_id() == "inst-bb-01") {
-        lvc_msgs.fetch_add(1, std::memory_order_relaxed);
+    } else if (topic == "station/overview") {
+      muon::v1::StationOverview ov;
+      if (muon::bb::StateSubscriber::parse_proto(payload, ov) &&
+          ov.instrument().identity().instance_id() == "inst-bb-01") {
+        ov_msgs.fetch_add(1, std::memory_order_relaxed);
       }
     }
   });
   sub.start();
-  EXPECT_TRUE(WaitUntil([&]() { return lvc_msgs.load() >= 1 && inst_msgs.load() >= 1; }, 2000));
+  EXPECT_TRUE(WaitUntil([&]() { return inst_msgs.load() >= 1 && ov_msgs.load() >= 1; }, 2000));
 
   muon::bb::RpcClient rpc(cli_ctx, cfg.rpc_endpoint);
   muon::bb::RpcCallOptions ropts{};
@@ -1461,11 +1462,6 @@ void RunBackboneInstrumentServerTest() {
   {
     muon::v1::GetStatusRequest qreq;
     qreq.set_request_id("e2e-get-status");
-    const auto res = rpc.call<muon::v1::GetStatusRequest, muon::v1::CoordinatorStatus>(
-        "station", "GetStatus", qreq, ropts);
-    EXPECT_TRUE(res.status.ok);
-    EXPECT_TRUE(res.reply.identity().instance_id() == "inst-bb-01");
-
     const auto is_res = rpc.call<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
         "instrument", "GetStatus", qreq, ropts);
     EXPECT_TRUE(is_res.status.ok);
@@ -1477,7 +1473,7 @@ void RunBackboneInstrumentServerTest() {
     sreq.set_issued_by("test");
     sreq.set_reason("e2e_check");
     const auto sres = rpc.call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
-        "station", "SafetyPreempt", sreq, ropts);
+        "instrument", "SafetyPreempt", sreq, ropts);
     EXPECT_TRUE(sres.status.ok && sres.reply.accepted());
     EXPECT_TRUE(snap.safety == SafetySupervisorState::kInterlocked);
   }
@@ -1629,7 +1625,7 @@ class FakeLvClient final : public ILvDomainClient {
 
 void RunM0SafetyPreemptAndLeaseRedactionTest() {
   // M0.1, M0.2 & M0.6a:
-  // 1) StationService/SafetyPreempt dispatches downward HV/LV/DAQ cutoffs via InstrumentCoordinator;
+  // 1) InstrumentControlService/SafetyPreempt dispatches downward HV/LV/DAQ cutoffs;
   // 2) Lease token is never leaked in GetStatus/GetOverview/action_summary and Idle holder is empty;
   // 3) Unwired safety_preempt callback fails hard with 500 NO_CALLBACK (never StopCampaign fallback).
   const std::string base = "/tmp/muon_inst_m0_safety_" + std::to_string(::getpid());
@@ -1663,7 +1659,7 @@ void RunM0SafetyPreemptAndLeaseRedactionTest() {
     sreq.set_issued_by("test");
     sreq.set_reason("unwired_check");
     const auto sres = rpc.call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
-        "station", "SafetyPreempt", sreq, ropts);
+        "instrument", "SafetyPreempt", sreq, ropts);
     EXPECT_TRUE(!sres.status.ok);
     EXPECT_TRUE(sres.status.status == 500);
     EXPECT_TRUE(sres.status.error_code == "NO_CALLBACK");
@@ -1728,7 +1724,6 @@ void RunM0SafetyPreemptAndLeaseRedactionTest() {
     return coord.RequestSafetyPreempt(verb, issued_by, reason);
   };
   cb.safety_bypass = [&](const SafetyBypassRequest& r) { return coord.RequestSafetyBypass(r); };
-  cb.run_calibration = [&](const CalibrationRunParams& r) { return coord.RequestRunCalibration(r); };
 
   auto srv = MakeBackboneInstrumentServer(srv_cfg, std::move(cb));
   coord.AttachServer(srv.get());
@@ -1741,17 +1736,16 @@ void RunM0SafetyPreemptAndLeaseRedactionTest() {
   muon::bb::RpcCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(1500);
 
-  // Idle check: holder empty, token empty, manual_override false.
+  // Idle check: authority is AUTONOMOUS, principal "autonomous".
   {
     muon::v1::GetStatusRequest qreq;
     qreq.set_request_id("m0-idle-status");
-    const auto gs = rpc.call<muon::v1::GetStatusRequest, muon::v1::CoordinatorStatus>(
-        "station", "GetStatus", qreq, ropts);
+    const auto gs = rpc.call<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
+        "instrument", "GetStatus", qreq, ropts);
     EXPECT_TRUE(gs.status.ok);
-    EXPECT_TRUE(gs.reply.lifecycle_state() == "idle");
-    EXPECT_TRUE(gs.reply.lease().holder().empty());
-    EXPECT_TRUE(gs.reply.lease().token().empty());
-    EXPECT_TRUE(!gs.reply.lease().manual_override());
+    EXPECT_TRUE(gs.reply.lifecycle() == muon::v1::LIFECYCLE_STATE_IDLE);
+    EXPECT_TRUE(gs.reply.authority().kind() == muon::v1::AUTHORITY_KIND_AUTONOMOUS);
+    EXPECT_TRUE(gs.reply.authority().principal() == "autonomous");
   }
 
   // Wait until poller marks required domains fresh, then start campaign.
@@ -1763,10 +1757,11 @@ void RunM0SafetyPreemptAndLeaseRedactionTest() {
       },
       3000));
   {
-    muon::v1::CampaignControlRequest creq;
-    creq.set_issued_by("m0_test");
-    const auto cres = rpc.call<muon::v1::CampaignControlRequest, muon::v1::CommandResponse>(
-        "station", "StartCampaign", creq, ropts);
+    muon::v1::StartRecipeRequest creq;
+    creq.set_recipe_id("continuous_campaign");
+    creq.set_reason("m0_test");
+    const auto cres = rpc.call<muon::v1::StartRecipeRequest, muon::v1::CommandResponse>(
+        "instrument", "StartRecipe", creq, ropts);
     EXPECT_TRUE(cres.status.ok && cres.reply.accepted());
     EXPECT_TRUE(cres.reply.action_summary().find("fake-lease-1") == std::string::npos);
   }
@@ -1777,21 +1772,21 @@ void RunM0SafetyPreemptAndLeaseRedactionTest() {
       },
       6000));
 
-  // Running check: lease_id MUST remain redacted across GetStatus and GetOverview!
+  // Running check: lease token MUST remain redacted across GetStatus and GetOverview!
   {
     muon::v1::GetStatusRequest qreq;
     qreq.set_request_id("m0-run-status");
-    const auto gs = rpc.call<muon::v1::GetStatusRequest, muon::v1::CoordinatorStatus>(
-        "station", "GetStatus", qreq, ropts);
+    const auto gs = rpc.call<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
+        "instrument", "GetStatus", qreq, ropts);
     EXPECT_TRUE(gs.status.ok);
-    EXPECT_TRUE(gs.reply.lease().holder() == "inst-m0-01");
-    EXPECT_TRUE(gs.reply.lease().token().empty());
-    EXPECT_TRUE(!gs.reply.lease().manual_override());
+    EXPECT_TRUE(gs.reply.identity().instance_id() == "inst-m0-01");
+    EXPECT_TRUE(gs.reply.lifecycle() == muon::v1::LIFECYCLE_STATE_ACQUIRING);
+    EXPECT_TRUE(gs.reply.authority().kind() == muon::v1::AUTHORITY_KIND_AUTONOMOUS);
 
     const auto ov = rpc.call<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
-        "station", "GetOverview", qreq, ropts);
+        "instrument", "GetOverview", qreq, ropts);
     EXPECT_TRUE(ov.status.ok);
-    EXPECT_TRUE(ov.reply.instrument().authority().principal() == "inst-m0-01");
+    EXPECT_TRUE(ov.reply.instrument().identity().instance_id() == "inst-m0-01");
   }
 
   // SAFE_STANDBY -> Safety Interlocked + SafeFault + HV->SafeStandby + DAQ Stopped (LV untouched).
@@ -1801,7 +1796,7 @@ void RunM0SafetyPreemptAndLeaseRedactionTest() {
     sreq.set_issued_by("m0_test");
     sreq.set_reason("safe_standby_e2e");
     const auto sres = rpc.call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
-        "station", "SafetyPreempt", sreq, ropts);
+        "instrument", "SafetyPreempt", sreq, ropts);
     EXPECT_TRUE(sres.status.ok && sres.reply.accepted());
     const auto st = coord.SnapshotStatus();
     EXPECT_TRUE(st.safety == SafetySupervisorState::kInterlocked);
@@ -1828,7 +1823,7 @@ void RunM0SafetyPreemptAndLeaseRedactionTest() {
     areq.set_issued_by("m0_test");
     areq.set_reason("abort_e2e");
     const auto ares = rpc.call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
-        "station", "SafetyPreempt", areq, ropts);
+        "instrument", "SafetyPreempt", areq, ropts);
     EXPECT_TRUE(ares.status.ok && ares.reply.accepted());
     EXPECT_TRUE(coord.SnapshotStatus().safety == SafetySupervisorState::kSafeShutdown);
   }
@@ -1840,14 +1835,24 @@ void RunM0SafetyPreemptAndLeaseRedactionTest() {
       },
       2000));
 
-  // SafetyAck clears latch -> Normal / Idle.
+  // Two-step ADR-023 recovery: SafetyAck clears safety interlock while retaining Fault,
+  // then FaultReset clears Fault -> Idle.
   {
     muon::v1::SafetyAckRequest ack;
     ack.set_issued_by("m0_test");
     ack.set_reason("cleared");
     const auto r = rpc.call<muon::v1::SafetyAckRequest, muon::v1::CommandResponse>(
-        "station", "SafetyAck", ack, ropts);
+        "instrument", "SafetyAck", ack, ropts);
     EXPECT_TRUE(r.status.ok && r.reply.accepted());
+    const auto st_ack = coord.SnapshotStatus();
+    EXPECT_TRUE(st_ack.safety == SafetySupervisorState::kNormal);
+    EXPECT_TRUE(st_ack.lifecycle == CampaignLifecycleState::kSafeFault);
+
+    muon::v1::FaultResetRequest fr;
+    fr.set_reason("cleared_reset");
+    const auto rf = rpc.call<muon::v1::FaultResetRequest, muon::v1::CommandResponse>(
+        "instrument", "FaultReset", fr, ropts);
+    EXPECT_TRUE(rf.status.ok && rf.reply.accepted());
     const auto st = coord.SnapshotStatus();
     EXPECT_TRUE(st.safety == SafetySupervisorState::kNormal);
     EXPECT_TRUE(st.lifecycle == CampaignLifecycleState::kIdle);
@@ -2009,9 +2014,9 @@ void RunCoordinatorV1GoldenTraceParityTest() {
   }
   const auto fin = coord.SnapshotStatus();
   const auto& ef = golden.at("expected_final");
-  EXPECT_TRUE(std::string(CampaignStateMachine::ToString(fin.safety)) ==
+  EXPECT_TRUE(std::string(ToString(fin.safety)) ==
               ef.at("safety").get<std::string>());
-  EXPECT_TRUE(std::string(CampaignStateMachine::ToString(fin.lifecycle)) ==
+  EXPECT_TRUE(std::string(ToString(fin.lifecycle)) ==
               ef.at("lifecycle").get<std::string>());
   EXPECT_TRUE(fin.baselines_completed == ef.at("baselines_completed").get<std::uint64_t>());
   EXPECT_TRUE(fin.canaries_passed == ef.at("canaries_passed").get<std::uint64_t>());

@@ -29,6 +29,12 @@ bool IsInprocEndpoint(std::string_view ep) noexcept {
 }
 
 bool IsServiceOrCoreCaller(const muon::bb::RpcContext& rctx) noexcept {
+  if (rctx.auth_source.rfind("gateway", 0U) == 0U || rctx.auth_source == "tcp_unverified") {
+    return false;
+  }
+  if (!muon::bb::IsLocalKernelPeer(rctx)) {
+    return false;
+  }
   return rctx.role == "service" || rctx.caller == "muon_instrument_core" ||
          rctx.caller == "muon_stationd" || rctx.principal == "instrument_core" ||
          rctx.principal == "coordinator" || rctx.principal == "service";
@@ -538,14 +544,16 @@ class BackboneRegimeServer final : public IRegimeServer {
               case muon::v1::LEASE_ACTION_GET:
               case muon::v1::LEASE_ACTION_UNSPECIFIED:
                 return fill_ok("lease status", false);
-              case muon::v1::LEASE_ACTION_ACQUIRE:
-                if (lease_active_ && req.token() != lease_.token() &&
-                    (!req.token().empty() || owner != lease_.holder())) {
+              case muon::v1::LEASE_ACTION_ACQUIRE: {
+                const bool valid_existing =
+                    lease_active_ && !req.token().empty() && !lease_.token().empty() &&
+                    muon::bb::ConstantTimeTokenEquals(req.token(), lease_.token());
+                if (lease_active_ && !valid_existing) {
                   return fail_with(423, "LEASE_LOCKED_BY_OTHER",
                                    "regime lease held by '" + lease_.holder() + "'");
                 }
                 if (!lease_active_) {
-                  lease_.set_token("regime-lease-" + std::to_string(++lease_seq_));
+                  lease_.set_token(muon::bb::GenerateCsprngToken("regime-lease-"));
                 }
                 lease_.set_holder(owner);
                 lease_.set_acquired_mono_ns(now_ns);
@@ -553,11 +561,13 @@ class BackboneRegimeServer final : public IRegimeServer {
                 lease_.set_manual_override(req.manual_override());
                 lease_active_ = true;
                 return fill_ok("lease acquired", true);
+              }
               case muon::v1::LEASE_ACTION_RENEW:
                 if (!lease_active_) {
                   return fail_with(400, "LEASE_NOT_ACTIVE", "no active regime lease");
                 }
-                if (req.token() != lease_.token()) {
+                if (req.token().empty() || lease_.token().empty() ||
+                    !muon::bb::ConstantTimeTokenEquals(req.token(), lease_.token())) {
                   return fail_with(423, "LEASE_LOCKED_BY_OTHER",
                                    "regime lease token mismatch");
                 }
@@ -567,7 +577,8 @@ class BackboneRegimeServer final : public IRegimeServer {
                 if (!lease_active_) {
                   return fill_ok("no active lease", false);
                 }
-                if (req.token() != lease_.token()) {
+                if (req.token().empty() || lease_.token().empty() ||
+                    !muon::bb::ConstantTimeTokenEquals(req.token(), lease_.token())) {
                   return fail_with(423, "LEASE_LOCKED_BY_OTHER",
                                    "regime lease token mismatch");
                 }
@@ -590,7 +601,7 @@ class BackboneRegimeServer final : public IRegimeServer {
                 const std::string eff_owner =
                     is_bg ? ("break_glass:" + muon::bb::ResolvePeerUsername(rctx.peer_uid))
                           : owner;
-                lease_.set_token("regime-lease-" + std::to_string(++lease_seq_));
+                lease_.set_token(muon::bb::GenerateCsprngToken("regime-lease-"));
                 lease_.set_holder(eff_owner);
                 lease_.set_acquired_mono_ns(now_ns);
                 lease_.set_expires_mono_ns(now_ns + ttl_ns);
@@ -610,7 +621,6 @@ class BackboneRegimeServer final : public IRegimeServer {
   std::mutex life_mu_;
   std::mutex lease_mu_;
   bool lease_active_{false};
-  std::uint64_t lease_seq_{0};
   muon::v1::ControlLease lease_{};
   std::atomic<bool> running_{false};
   std::unique_ptr<muon::bb::BackboneContext> owned_ctx_;

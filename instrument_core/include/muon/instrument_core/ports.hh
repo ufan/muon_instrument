@@ -50,11 +50,31 @@ struct DaqPortConfigureParams {
   std::uint64_t threshold_epoch_id{0};
 };
 
+struct DaqPortRunManifest {
+  bool ok{false};
+  std::string error{};
+  std::string run_id{};
+  std::string run_dir{};
+  std::string campaign_id{};
+  std::string run_type{};
+  std::uint64_t threshold_epoch_id{0};
+};
+
 class IDaqPort {
  public:
   virtual ~IDaqPort() = default;
 
   virtual DaqPortStatus GetStatus() = 0;
+  virtual DaqPortRunManifest GetCurrentRun() {
+    const auto st = GetStatus();
+    DaqPortRunManifest m{};
+    m.ok = st.ok && !st.current_run_id.empty();
+    m.error = st.error;
+    m.run_id = st.current_run_id;
+    m.run_dir = st.current_run_dir;
+    m.run_type = st.current_run_type;
+    return m;
+  }
   virtual DomainLeaseInfo AcquireLease(const std::string& holder,
                                        std::uint32_t ttl_seconds,
                                        const std::string& existing_token) = 0;
@@ -202,15 +222,55 @@ struct StationHealthObservation {
   std::string alignment_recalib_reason{};
   bool break_glass_detected{false};
   std::string break_glass_detail{};
+  bool any_active_break_glass_lease{false};
 
   std::vector<muon::v1::DomainSnapshot> domain_snapshots{};
   std::vector<muon::v1::DomainSummary> domain_summaries{};
+};
+
+struct DqmHotChannel {
+  std::uint8_t adm{0};
+  std::uint8_t chip{0};
+  std::uint8_t ch{0};
+  int layer{-1};
+  char axis{'?'};
+  int strip{-1};
+  double occupancy{0.0};
+  double hold_seconds{0.0};
+};
+
+struct DqmPortStatus {
+  bool ok{false};
+  std::string error{};
+  std::string health{"unknown"};
+  std::string regime_label{"quiet"};
+  std::string muon_intrinsic_noise_level{"quiet"};
+  std::string regime_source{"self"};
+  std::uint64_t frames{0};
+  std::uint64_t valid_frames{0};
+  std::uint64_t triggers{0};
+  std::uint64_t crc_errors{0};
+  std::uint64_t dropped_chunks{0};
+  double trigger_rate_1s_hz{0.0};
+  double trigger_rate_10s_hz{0.0};
+  std::uint64_t coherent_burst_count{0};
+  std::string live_qc_usability_status{};
+  std::vector<DqmHotChannel> hot_strips{};
+};
+
+class IDqmPort {
+ public:
+  virtual ~IDqmPort() = default;
+  virtual DqmPortStatus GetStatus() = 0;
 };
 
 struct CalibBaselineRequest {
   std::string input_path{};
   std::string out_csv{};
   std::string out_meta{};
+  std::string channel_map_path{};
+  std::string conditions_db_dir{};
+  std::string contracts_dir{};
   std::string regime_label{"quiet"};
   std::string campaign_id{};
   std::string snapshot_id{};
@@ -225,15 +285,23 @@ struct CalibBaselineResult {
   std::string sha256{};
   std::uint64_t frames_processed{0};
   std::uint32_t channels_fitted{0};
+  double median_mean_adc{0.0};
+  double median_sigma_adc{0.0};
+  bool pedestal_iov_published{false};
 };
 
 struct CalibThresholdRequest {
   std::string pedestal_csv{};
   std::string pedestal_meta{};
+  std::string campaign_config_path{};
   std::string out_csv{};
   std::string out_meta{};
   std::string daq_th_csv{};
+  std::string channel_map_path{};
+  std::string conditions_db_dir{};
+  std::string contracts_dir{};
   std::string snapshot_id{};
+  std::vector<DqmHotChannel> hot_mask_overlay{};
 };
 
 struct CalibThresholdResult {
@@ -247,11 +315,39 @@ struct CalibThresholdResult {
   bool plane_budget_ok{true};
 };
 
+struct CalibThresholdEpochState {
+  std::string campaign_id{};
+  std::uint64_t threshold_epoch_id{0};
+  std::string hardware_threshold_policy{"frozen"};
+  std::string active_threshold_file{};
+  std::string active_threshold_sha256{};
+  std::string lkg_threshold_file{};
+  std::string lkg_threshold_sha256{};
+  std::string last_baseline_run_id{};
+  std::string last_baseline_sha256{};
+  bool has_baseline_stats{false};
+  double median_mean_adc{0.0};
+  double median_sigma_adc{0.0};
+  std::int64_t observed_utc_ns{0};
+};
+
 class ICalibrationPort {
  public:
   virtual ~ICalibrationPort() = default;
   virtual CalibBaselineResult ExtractBaseline(const CalibBaselineRequest& req) = 0;
   virtual CalibThresholdResult BuildThresholds(const CalibThresholdRequest& req) = 0;
+  virtual bool RecordThresholdEpoch(const CalibThresholdEpochState& /*state*/,
+                                    const std::string& /*run_id*/,
+                                    std::string& /*error_out*/) {
+    return true;
+  }
+  virtual bool LoadLatestThresholdEpoch(const std::string& /*campaign_id*/,
+                                        CalibThresholdEpochState& /*out*/,
+                                        bool& found_out,
+                                        std::string& /*error_out*/) const {
+    found_out = false;
+    return true;
+  }
 };
 
 }  // namespace muon::instrument_core

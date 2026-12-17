@@ -85,6 +85,7 @@ class MockDaqPort final : public IDaqPort {
   std::vector<std::string> call_log;
   std::atomic<int> transition_reads_remaining{0};
   std::string target_after_transition{"configured"};
+  std::string current_run_dir{};
 
   DaqPortStatus GetStatus() override {
     std::lock_guard<std::mutex> lk(mu);
@@ -101,7 +102,16 @@ class MockDaqPort final : public IDaqPort {
     st.health = "ok";
     st.valid_frames = 120;
     st.current_run_id = (state == "running") ? "run-mock-01" : "";
+    st.current_run_dir = current_run_dir;
     return st;
+  }
+
+  DaqPortRunManifest GetCurrentRun() override {
+    std::lock_guard<std::mutex> lk(mu);
+    DaqPortRunManifest m{};
+    m.run_id = "run-mock-01";
+    m.run_dir = current_run_dir;
+    return m;
   }
 
   DomainLeaseInfo AcquireLease(const std::string& holder,
@@ -258,6 +268,78 @@ class MockDomainPort final : public IDomainPort {
   std::vector<muon::v1::DomainCommandRequest::CommandCase> executed_cases;
 };
 
+class MockDqmPort final : public IDqmPort {
+ public:
+  std::mutex mu;
+  bool ok{true};
+  double trigger_rate_1s_hz{12.0};
+  double trigger_rate_10s_hz{12.0};
+  std::uint64_t frames{200};
+  std::string health{"ok"};
+  std::string qc_status{"PASS"};
+
+  DqmPortStatus GetStatus() override {
+    std::lock_guard<std::mutex> lk(mu);
+    DqmPortStatus out{};
+    out.ok = ok;
+    out.health = health;
+    out.frames = frames;
+    out.valid_frames = frames;
+    out.trigger_rate_1s_hz = trigger_rate_1s_hz;
+    out.trigger_rate_10s_hz = trigger_rate_10s_hz;
+    out.live_qc_usability_status = qc_status;
+    return out;
+  }
+};
+
+class MockCalibrationPort final : public ICalibrationPort {
+ public:
+  std::mutex mu;
+  int build_count{0};
+  CalibThresholdEpochState last_recorded{};
+
+  CalibBaselineResult ExtractBaseline(const CalibBaselineRequest& req) override {
+    if (!req.out_csv.empty()) WriteFileText(req.out_csv, "ch,mean,sigma\n0,100,1.2\n");
+    if (!req.out_meta.empty()) WriteFileText(req.out_meta, "{\"ok\":true}\n");
+    CalibBaselineResult r{};
+    r.ok = true;
+    r.out_csv = req.out_csv;
+    r.out_meta = req.out_meta;
+    r.sha256 = "ped-sha-" + std::to_string(build_count + 1);
+    r.frames_processed = 100;
+    r.channels_fitted = 64;
+    r.median_mean_adc = 100.0 + static_cast<double>(build_count) * 55.0;
+    r.median_sigma_adc = 1.2 + static_cast<double>(build_count) * 0.5;
+    return r;
+  }
+
+  CalibThresholdResult BuildThresholds(const CalibThresholdRequest& req) override {
+    std::lock_guard<std::mutex> lk(mu);
+    ++build_count;
+    if (!req.out_csv.empty()) WriteFileText(req.out_csv, "ch,thr\n0,105\n");
+    if (!req.out_meta.empty()) WriteFileText(req.out_meta, "{\"ok\":true}\n");
+    if (!req.daq_th_csv.empty()) {
+      WriteFileText(req.daq_th_csv, "ch,thr\n0," + std::to_string(100 + build_count) + "\n");
+    }
+    CalibThresholdResult r{};
+    r.ok = true;
+    r.out_csv = req.out_csv;
+    r.out_meta = req.out_meta;
+    r.daq_th_csv = req.daq_th_csv;
+    r.sha256 = "candsha" + std::string(6, '0' + static_cast<char>(build_count % 10));
+    r.plane_budget_ok = true;
+    return r;
+  }
+
+  bool RecordThresholdEpoch(const CalibThresholdEpochState& st,
+                            const std::string&,
+                            std::string&) override {
+    std::lock_guard<std::mutex> lk(mu);
+    last_recorded = st;
+    return true;
+  }
+};
+
 // Test 1: 4-region ControlStatechart + multi-reason Paused + Operator/Maintenance TTL auto-revert.
 void TestControlStatechartRegionsAndTtl() {
   ControlStatechart sc;
@@ -338,6 +420,7 @@ void TestGuardEvaluatorCatalogAndTransitionalBusy() {
   // Transitional DAQ states ("initializing", "configuring", "starting", "stopping") reject
   // mutating lifecycle/domain RPCs with ERROR_CODE_BUSY_RETRYABLE.
   EXPECT_TRUE(sc.BeginPreparing("cosmic_run", "prep"));
+  EXPECT_TRUE(sc.EnterAcquiring("acquire", "daq_started", nullptr));
   auto op = sc.RequestAuthority(muon::v1::AUTHORITY_KIND_OPERATOR, "op", "operator", 30U, {},
                                 false, "check");
   EXPECT_TRUE(op.ok);
@@ -1068,20 +1151,27 @@ void TestStationHostCoordinatorRole() {
   std::cout << "  [PASS] Test 10: StationHost StationRole::kCoordinator + GetCapabilities over inproc://\n";
 }
 
-// Test 11: Startup/SyncObservedLifecycle journal entries + SetDeploymentProfile/StartRecipe override preservation.
+// Test 11: Startup/StartRecipe journal entries + SetDeploymentProfile/StartRecipe override preservation.
 void TestStartupOverridesPreservedAndInitialJournal() {
   ScopedTempDir tmp("muon_ic_m3_t11");
 
-  // Case A: Start() + SyncObservedLifecycle() immediately populate SQLite WAL journal.
+  // Case A: Start() + StartRecipe() + OnStationObservation() populate SQLite WAL journal.
   {
+    auto daq = std::make_shared<MockDaqPort>();
+    daq->state = "configured";
+
     InstrumentCoreOptions opts{};
     opts.work_dir = (tmp.path / "sync_journal").string();
     opts.journal_db_path = (tmp.path / "sync_journal.db").string();
     opts.active_deployment_profile = "field_tbm";
     opts.default_recipe_id = "continuous_campaign";
+    opts.startup_baseline_override = true;
+    opts.startup_baseline_value = false;
     opts.require_lease_for_domains = false;
+    InstrumentCorePorts ports{};
+    ports.daq = daq;
 
-    InstrumentCore core(opts);
+    InstrumentCore core(opts, ports);
     std::string err;
     EXPECT_TRUE(core.Start(err));
 
@@ -1091,9 +1181,16 @@ void TestStartupOverridesPreservedAndInitialJournal() {
     EXPECT_TRUE(j1.entries_size() >= 1);
     EXPECT_TRUE(j1.entries(0).verb() == "core_started");
 
-    core.SyncObservedLifecycle(muon::v1::LIFECYCLE_STATE_ACQUIRING, "continuous_campaign",
-                               "running_physics", "coordinator_phase", "live_cosmic", {},
-                               "adopted_running_daq");
+    muon::v1::StartRecipeRequest sreq;
+    sreq.set_recipe_id("continuous_campaign");
+    sreq.set_reason("journal_test");
+    EXPECT_TRUE(core.StartRecipe(sreq, "op1", "operator").ok);
+    EXPECT_TRUE(WaitUntil([&]() {
+      return core.GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_ACQUIRING;
+    }, 3000));
+    StationHealthObservation obs{};
+    obs.hazards.clear();
+    core.OnStationObservation(obs);
     const auto j2 = core.QueryJournal(q1);
     EXPECT_TRUE(j2.entries_size() >= 2);
     core.Shutdown();
@@ -1260,7 +1357,20 @@ void TestM35OptionCAndSplitBrainRegressions() {
       }
     }
 
-    // Re-acquire OPERATOR with ttl=1s, PauseRecipe, then let TTL expire ->
+    // Peer operator takeover WITHOUT active token MUST be rejected (no peer stealing)!
+    {
+      muon::v1::RequestAuthorityRequest steal_req;
+      steal_req.set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
+      steal_req.set_principal("op2_stealer");
+      steal_req.set_ttl_seconds(30U);
+      steal_req.set_preempt_existing(true);
+      steal_req.set_reason("attempted peer steal");
+      const auto s_rej = core.RequestAuthority(steal_req, "operator", true);
+      EXPECT_TRUE(!s_rej.ok && s_rej.status_code == 409);
+      EXPECT_TRUE(core.GetStatus().authority().principal() == "op1");
+    }
+
+    // Re-acquire/renew OPERATOR WITH active token & ttl=1s, PauseRecipe, then let TTL expire ->
     // MUST auto-revert to AUTONOMOUS, auto-clear PAUSE_REASON_OPERATOR, and restart DAQ!
     {
       muon::v1::RequestAuthorityRequest short_req;
@@ -1268,6 +1378,7 @@ void TestM35OptionCAndSplitBrainRegressions() {
       short_req.set_principal("op1");
       short_req.set_ttl_seconds(1U);
       short_req.set_preempt_existing(true);
+      short_req.set_authority_token(ares.authority_token);
       short_req.set_reason("short ttl pause");
       const auto s_auth = core.RequestAuthority(short_req, "operator", true);
       EXPECT_TRUE(s_auth.ok);
@@ -1449,6 +1560,7 @@ void TestM4BreakGlassFaultAndLeaseRecovery() {
     StationHealthObservation bg_obs{};
     bg_obs.break_glass_detected = true;
     bg_obs.break_glass_detail = "break_glass:yong";
+    bg_obs.any_active_break_glass_lease = true;
     core.OnStationObservation(bg_obs);
 
     const auto st1 = core.GetStatus();
@@ -1457,9 +1569,15 @@ void TestM4BreakGlassFaultAndLeaseRecovery() {
     EXPECT_TRUE(!st1.fault().requires_safety_ack());
     EXPECT_TRUE(st1.fault().requires_fault_reset());
 
-    // FaultReset clears FAULT_CAUSE_BREAK_GLASS -> IDLE AND force-reclaims HV lease!
+    // FaultReset MUST reject (409) while an active break_glass:* domain lease still exists!
     muon::v1::FaultResetRequest fr;
     fr.set_reason("post_break_glass_recovery");
+    EXPECT_TRUE(!core.FaultReset(fr, "eng-recover", "engineer").ok);
+
+    // Clear active break-glass domain lease marker -> FaultReset succeeds -> IDLE + reclaim HV!
+    bg_obs.any_active_break_glass_lease = false;
+    bg_obs.break_glass_detected = false;
+    core.OnStationObservation(bg_obs);
     const auto fres = core.FaultReset(fr, "eng-recover", "engineer");
     EXPECT_TRUE(fres.ok);
     EXPECT_TRUE(fres.status.lifecycle() == muon::v1::LIFECYCLE_STATE_IDLE);
@@ -1531,7 +1649,322 @@ void TestM4BreakGlassFaultAndLeaseRecovery() {
     host.Stop();
   }
 
-  std::cout << "  [PASS] Test 13: Break-glass Fault(BREAK_GLASS) latch/FaultReset reclaim & Gateway anti-impersonation\n";
+    std::cout << "  [PASS] Test 13: Break-glass Fault(BREAK_GLASS) latch/FaultReset reclaim & Gateway anti-impersonation\n";
+}
+
+// Test 14: Step 2 regressions — external DAQ stop/fault reconciliation, bypass-expiry hazard
+// re-evaluation, and real canary_verify promote + LKG rollback inside InstrumentCore.
+void TestM4Step2ConsolidationRegressions() {
+  ScopedTempDir tmp("muon_ic_m4_s2");
+
+  // 1) Closed-loop ACQUIRING reconciliation on external DAQ stop & fault, plus bypass-expiry re-eval.
+  {
+    auto daq = std::make_shared<MockDaqPort>();
+    daq->state = "configured";
+    auto hv = std::make_shared<MockDomainPort>("hv");
+
+    InstrumentCoreOptions opts{};
+    opts.work_dir = (tmp.path / "recon_work").string();
+    opts.journal_db_path = (tmp.path / "recon.db").string();
+    opts.active_deployment_profile = "field_tbm";
+    opts.startup_baseline_override = true;
+    opts.startup_baseline_value = false;
+    opts.adopt_if_running_override = true;
+    opts.adopt_if_running_value = false;
+    opts.require_lease_for_domains = false;
+    opts.poll_interval_ms = 40U;
+    InstrumentCorePorts ports{};
+    ports.daq = daq;
+    ports.hv = hv;
+
+    InstrumentCore core(opts, ports);
+    std::string err;
+    EXPECT_TRUE(core.Start(err));
+
+    muon::v1::StartRecipeRequest sreq;
+    sreq.set_recipe_id("continuous_campaign");
+    EXPECT_TRUE(core.StartRecipe(sreq, "op1", "operator").ok);
+    EXPECT_TRUE(WaitUntil([&]() {
+      return core.GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_ACQUIRING;
+    }, 3000));
+
+    // Wait for ScheduleTick to observe DAQ running so acq_saw_daq_running latches, then stop externally.
+    std::this_thread::sleep_for(std::chrono::milliseconds(140));
+    core.OnStationObservation(StationHealthObservation{});
+
+    {
+      std::lock_guard<std::mutex> lk(daq->mu);
+      daq->state = "configured";
+    }
+    EXPECT_TRUE(WaitUntil([&]() {
+      return core.GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_IDLE;
+    }, 3000));
+
+    // Restart and simulate external DAQ fault -> Fault(FAULT_CAUSE_DOMAIN_FAULT).
+    EXPECT_TRUE(core.StartRecipe(sreq, "op1", "operator").ok);
+    EXPECT_TRUE(WaitUntil([&]() {
+      return core.GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_ACQUIRING;
+    }, 3000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(140));
+    {
+      std::lock_guard<std::mutex> lk(daq->mu);
+      daq->state = "fault";
+    }
+    EXPECT_TRUE(WaitUntil([&]() {
+      const auto st = core.GetStatus();
+      return st.lifecycle() == muon::v1::LIFECYCLE_STATE_FAULT &&
+             st.fault().cause() == muon::v1::FAULT_CAUSE_DOMAIN_FAULT;
+    }, 3000));
+    muon::v1::FaultResetRequest fr;
+    fr.set_reason("clear_ext_daq_fault");
+    EXPECT_TRUE(core.FaultReset(fr, "eng", "engineer").ok);
+
+    // Bypass expiry MUST re-evaluate cached hazards immediately without needing another observation!
+    muon::v1::RequestAuthorityRequest areq;
+    areq.set_kind(muon::v1::AUTHORITY_KIND_MAINTENANCE);
+    areq.set_principal("eng1");
+    areq.set_ttl_seconds(30U);
+    areq.add_scopes("hv");
+    const auto mauth = core.RequestAuthority(areq, "engineer", true);
+    EXPECT_TRUE(mauth.ok);
+
+    muon::v1::SetBypassRequest breq;
+    breq.set_enable(true);
+    breq.set_ttl_seconds(1U);
+    breq.add_scopes("vibration_internal_acute_shock");
+    breq.set_reason("maint_drill");
+    breq.set_lease_token(mauth.authority_token);
+    breq.set_issued_by("eng1");
+    muon::v1::ErrorCode bec = muon::v1::ERROR_CODE_UNSPECIFIED;
+    int bcode = 0;
+    EXPECT_TRUE(core.SetBypass(breq, "eng1", &bec, &bcode, "engineer").ok());
+
+    StationHealthObservation shock_obs{};
+    shock_obs.hazards.push_back(
+        {"vibration_internal_acute_shock", "Severe TBM shock", false, true});
+    core.OnStationObservation(shock_obs);
+    EXPECT_TRUE(core.GetStatus().safety() == muon::v1::SAFETY_STATE_BYPASSED);
+
+    // Do NOT resend shock_obs: bypass TTL expiry alone must trip INTERLOCKED via cached hazards!
+    EXPECT_TRUE(WaitUntil([&]() {
+      return core.GetStatus().safety() == muon::v1::SAFETY_STATE_INTERLOCKED;
+    }, 2500));
+    core.Shutdown();
+  }
+
+  // 2) Real canary_verify PASS promotes immutable LKG epoch, and second FAIL triggers ROLLING_BACK!
+  {
+    auto daq = std::make_shared<MockDaqPort>();
+    daq->state = "configured";
+    daq->current_run_dir = (tmp.path / "canary_daq_run").string();
+    fs::create_directories(daq->current_run_dir);
+    auto dqm = std::make_shared<MockDqmPort>();
+    dqm->trigger_rate_1s_hz = 12.0;
+    dqm->frames = 250;
+    auto calib = std::make_shared<MockCalibrationPort>();
+
+    InstrumentCoreOptions opts{};
+    opts.work_dir = (tmp.path / "canary_work").string();
+    opts.journal_db_path = (tmp.path / "canary.db").string();
+    opts.active_deployment_profile = "field_tbm";
+    opts.startup_baseline_override = true;
+    opts.startup_baseline_value = true;
+    opts.require_lease_for_domains = false;
+    opts.poll_interval_ms = 40U;
+    opts.baseline_duration_s = 1U;
+    opts.canary_duration_s = 1U;
+    opts.canary_poll_step_ms = 50U;
+    opts.canary_min_rate_hz = 2.0;
+    opts.canary_max_rate_hz = 50.0;
+    opts.hardware_threshold_policy = "auto_drift";
+    opts.rethreshold_policy = "auto_rethreshold";
+    InstrumentCorePorts ports{};
+    ports.daq = daq;
+    ports.dqm = dqm;
+    ports.calib = calib;
+
+    InstrumentCore core(opts, ports);
+    std::string err;
+    EXPECT_TRUE(core.Start(err));
+
+    muon::v1::StartRecipeRequest sreq;
+    sreq.set_recipe_id("continuous_campaign");
+    EXPECT_TRUE(core.StartRecipe(sreq, "op1", "operator").ok);
+    EXPECT_TRUE(WaitUntil([&]() {
+      return core.GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_ACQUIRING;
+    }, 6000));
+    const auto telem1 = core.GetCalibrationTelemetry();
+    EXPECT_TRUE(telem1.canaries_passed >= 1U);
+    EXPECT_TRUE(!telem1.lkg_threshold_sha256.empty());
+    const std::string promoted_sha = telem1.lkg_threshold_sha256;
+
+    // Now set DQM trigger rate outside allowed canary bounds -> recalibrate fails canary & rolls back LKG!
+    {
+      std::lock_guard<std::mutex> lk(dqm->mu);
+      dqm->trigger_rate_1s_hz = 0.05;
+    }
+    EXPECT_TRUE(core.TriggerOnDemandCalibration(
+        "full", std::nullopt, std::nullopt, "op1", "recal canary rollback test").ok);
+    EXPECT_TRUE(WaitUntil([&]() {
+      const auto t = core.GetCalibrationTelemetry();
+      return t.rollbacks_executed >= 1U &&
+             core.GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_ACQUIRING;
+    }, 8000));
+    EXPECT_TRUE(core.GetCalibrationTelemetry().lkg_threshold_sha256 == promoted_sha);
+    core.Shutdown();
+  }
+
+  std::cout << "  [PASS] Test 14: Step 2 closed-loop reconciliation, bypass re-eval & canary LKG rollback\n";
+}
+
+// Test 15: M4 Audit hardening regressions (fail-closed role checks, missing DQM canary fail,
+// external DAQ "connected" idle stop reconciliation, and PAUSED on-demand calibration reject).
+void TestM4AuditHardeningRegressions() {
+  // 15a. Fail-closed role checks on GuardEvaluator + InstrumentCore RPCs
+  {
+    ScopedTempDir tmp("muon_ic_m4_audit_roles");
+    auto daq = std::make_shared<MockDaqPort>();
+    daq->state = "configured";
+    auto dqm = std::make_shared<MockDqmPort>();
+    auto calib = std::make_shared<MockCalibrationPort>();
+    InstrumentCoreOptions opts{};
+    opts.work_dir = (tmp.path / "work").string();
+    opts.journal_db_path = (tmp.path / "journal.db").string();
+    opts.active_deployment_profile = "field_tbm";
+    opts.startup_baseline_override = true;
+    opts.startup_baseline_value = false;
+    opts.require_lease_for_domains = false;
+    opts.poll_interval_ms = 40U;
+    InstrumentCorePorts ports{};
+    ports.daq = daq;
+    ports.dqm = dqm;
+    ports.calib = calib;
+
+    InstrumentCore core(opts, ports);
+    std::string err;
+    EXPECT_TRUE(core.Start(err));
+
+    muon::v1::SetBypassRequest breq;
+    breq.set_enable(true);
+    breq.set_ttl_seconds(30U);
+    breq.set_reason("bad role");
+    breq.add_scopes("vibration");
+    for (const char* bad_role : {"", "monitor_ro", "operator"}) {
+      muon::v1::ErrorCode ec = muon::v1::ERROR_CODE_UNSPECIFIED;
+      int http = 0;
+      const auto res = core.SetBypass(breq, "actor", &ec, &http, bad_role);
+      EXPECT_TRUE(!res.ok() && http == 403 && ec == muon::v1::ERROR_CODE_PERMISSION_DENIED);
+    }
+
+    muon::v1::SignOffQcRequest qreq;
+    qreq.set_run_id("run1");
+    qreq.set_decision("SCIENCE_READY");
+    EXPECT_TRUE(!core.SignOffQc(qreq, "actor", "").ok());
+    EXPECT_TRUE(!core.SignOffQc(qreq, "actor", "operator").ok());
+
+    muon::v1::RequestAuthorityRequest mreq;
+    mreq.set_kind(muon::v1::AUTHORITY_KIND_MAINTENANCE);
+    mreq.set_principal("op_escalate");
+    mreq.add_scopes("hv");
+    EXPECT_TRUE(core.RequestAuthority(mreq, "operator", false).status_code == 403);
+    EXPECT_TRUE(core.RequestAuthority(mreq, "", false).status_code == 403);
+
+    muon::v1::SafetyCommandRequest sreq;
+    sreq.set_verb(muon::v1::SAFETY_PREEMPTION_SAFE_STANDBY);
+    EXPECT_TRUE(core.SafetyPreempt(sreq, "ro", "monitor_ro").status_code == 403);
+    EXPECT_TRUE(core.SafetyPreempt(sreq, "empty", "").status_code == 403);
+
+    // 15b. External DAQ "connected" (DAQ_STATE_IDLE) reconciles ACQUIRING -> IDLE cleanly,
+    // and TriggerOnDemandCalibration rejects PAUSED.
+    muon::v1::RequestAuthorityRequest op_req;
+    op_req.set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
+    op_req.set_principal("op1");
+    op_req.set_ttl_seconds(60U);
+    const auto op = core.RequestAuthority(op_req, "operator", true);
+    EXPECT_TRUE(op.ok);
+
+    muon::v1::StartRecipeRequest start_req;
+    start_req.set_recipe_id("continuous_campaign");
+    start_req.set_authority_token(op.authority_token);
+    EXPECT_TRUE(core.StartRecipe(start_req, "op1", "operator").ok);
+    EXPECT_TRUE(WaitUntil([&]() {
+      return core.GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_ACQUIRING;
+    }, 4000));
+
+    muon::v1::PauseRecipeRequest preq;
+    preq.set_authority_token(op.authority_token);
+    EXPECT_TRUE(core.PauseRecipe(preq, "op1", "operator").ok);
+    EXPECT_TRUE(core.GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_PAUSED);
+    EXPECT_TRUE(core.TriggerOnDemandCalibration("full", std::nullopt, std::nullopt, "op1", "bad")
+                    .status_code == 409);
+
+    muon::v1::ResumeRecipeRequest rreq;
+    rreq.set_authority_token(op.authority_token);
+    EXPECT_TRUE(core.ResumeRecipe(rreq, "op1", "operator").ok);
+    EXPECT_TRUE(WaitUntil([&]() {
+      return core.GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_ACQUIRING;
+    }, 3000));
+
+    {
+      std::lock_guard<std::mutex> lk(daq->mu);
+      daq->state = "connected";
+    }
+    EXPECT_TRUE(WaitUntil([&]() {
+      return core.GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_IDLE;
+    }, 4000));
+
+    core.Shutdown();
+  }
+
+  // 15c. Unreachable DQM must FAIL canary rate verification instead of promoting candidate to LKG.
+  {
+    ScopedTempDir tmp("muon_ic_m4_audit_dqm_missing");
+    auto daq = std::make_shared<MockDaqPort>();
+    daq->state = "configured";
+    daq->current_run_dir = (tmp.path / "canary_daq_run").string();
+    fs::create_directories(daq->current_run_dir);
+    auto dqm = std::make_shared<MockDqmPort>();
+    auto calib = std::make_shared<MockCalibrationPort>();
+    dqm->ok = false;  // DQM offline/unreachable during startup canary!
+
+    InstrumentCoreOptions opts{};
+    opts.work_dir = (tmp.path / "work").string();
+    opts.journal_db_path = (tmp.path / "journal.db").string();
+    opts.active_deployment_profile = "field_tbm";
+    opts.startup_baseline_override = true;
+    opts.startup_baseline_value = true;
+    opts.require_lease_for_domains = false;
+    opts.poll_interval_ms = 40U;
+    opts.baseline_duration_s = 1U;
+    opts.canary_duration_s = 1U;
+    opts.canary_poll_step_ms = 50U;
+    opts.canary_min_rate_hz = 2.0;
+    opts.canary_max_rate_hz = 50.0;
+    opts.hardware_threshold_policy = "auto_drift";
+    opts.rethreshold_policy = "auto_rethreshold";
+    InstrumentCorePorts ports{};
+    ports.daq = daq;
+    ports.dqm = dqm;
+    ports.calib = calib;
+
+    InstrumentCore core(opts, ports);
+    std::string err;
+    EXPECT_TRUE(core.Start(err));
+
+    muon::v1::StartRecipeRequest sreq;
+    sreq.set_recipe_id("continuous_campaign");
+    EXPECT_TRUE(core.StartRecipe(sreq, "op1", "operator").ok);
+    EXPECT_TRUE(WaitUntil([&]() {
+      const auto t = core.GetCalibrationTelemetry();
+      return t.canaries_failed >= 1U &&
+             core.GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_FAULT;
+    }, 8000));
+    EXPECT_TRUE(core.GetCalibrationTelemetry().canaries_passed == 0U);
+    EXPECT_TRUE(core.GetCalibrationTelemetry().lkg_threshold_sha256.empty());
+    core.Shutdown();
+  }
+
+  std::cout << "  [PASS] Test 15: M4 audit hardening (roles, PAUSED calib, connected stop, missing DQM canary)\n";
 }
 
 }  // namespace
@@ -1551,6 +1984,8 @@ int main() {
   TestStartupOverridesPreservedAndInitialJournal();
   TestM35OptionCAndSplitBrainRegressions();
   TestM4BreakGlassFaultAndLeaseRecovery();
-  std::cout << "instrument.instrument_core_m3_test PASS (13/13)\n";
+  TestM4Step2ConsolidationRegressions();
+  TestM4AuditHardeningRegressions();
+  std::cout << "instrument.instrument_core_m3_test PASS (15/15)\n";
   return 0;
 }

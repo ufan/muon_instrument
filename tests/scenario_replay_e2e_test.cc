@@ -324,8 +324,8 @@ presence = "optional"
         "scenario_replay", "GetStatus", greq, ropts);
     assert(sres.status.ok && sres.reply.sensor_frames() == frozen_frames);
 
-    const auto cst = rpc.call<muon::v1::GetStatusRequest, muon::v1::CoordinatorStatus>(
-        "station", "GetStatus", greq, ropts);
+    const auto cst = rpc.call<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
+        "instrument", "GetStatus", greq, ropts);
     assert(cst.status.ok);
     assert(cst.reply.degraded_domains().empty());
 

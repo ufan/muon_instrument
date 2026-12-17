@@ -190,4 +190,32 @@ struct CoreEventNotification {
   bool emit_legacy_cloud_event{true};
 };
 
+/// Live calibration/canary/feedback telemetry owned and exposed by InstrumentCore.
+struct CoreCalibrationTelemetry {
+  std::uint64_t threshold_epoch_id{0};
+  std::string hardware_threshold_policy{"frozen"};
+  std::string active_threshold_file{};
+  std::string active_threshold_sha256{};
+  std::string lkg_threshold_file{};
+  std::string lkg_threshold_sha256{};
+  std::string last_baseline_run_id{};
+  std::string last_baseline_sha256{};
+  std::string last_error{};
+  std::uint64_t baselines_completed{0};
+  std::uint64_t baselines_deferred_excavating{0};
+  std::uint64_t canaries_passed{0};
+  std::uint64_t canaries_failed{0};
+  std::uint64_t rollbacks_executed{0};
+  std::uint64_t safety_preemptions_executed{0};
+  std::uint64_t hot_strips_masked_runtime{0};
+  bool feedback_blanked{false};
+  double feedback_ewma_rate_hz{0.0};
+  double feedback_cusum_pos{0.0};
+  double feedback_cusum_neg{0.0};
+  bool feedback_slow_drift_flagged{false};
+  std::uint64_t feedback_blank_epochs{0};
+  double latest_trigger_rate_1s_hz{0.0};
+  double latest_trigger_rate_10s_hz{0.0};
+};
+
 }  // namespace muon::instrument_core

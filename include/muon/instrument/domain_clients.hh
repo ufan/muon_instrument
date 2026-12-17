@@ -6,8 +6,8 @@
 #include <vector>
 
 #include "muon/instrument/campaign_config.hh"
-#include "muon/instrument/campaign_state_machine.hh"
 #include "muon/instrument/conditions_bridge.hh"
+#include "muon/instrument/instrument_types.hh"
 
 namespace muon::bb {
 class BackboneContext;

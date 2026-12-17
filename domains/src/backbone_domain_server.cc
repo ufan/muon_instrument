@@ -132,7 +132,13 @@ bool IsInprocEndpoint(std::string_view ep) noexcept {
 }
 
 bool IsServiceOrCoreCaller(const muon::bb::RpcContext* rctx) noexcept {
-  if (rctx == nullptr) return true;
+  if (rctx == nullptr) return false;
+  if (rctx->auth_source.rfind("gateway", 0U) == 0U || rctx->auth_source == "tcp_unverified") {
+    return false;
+  }
+  if (!muon::bb::IsLocalKernelPeer(*rctx)) {
+    return false;
+  }
   return rctx->role == "service" || rctx->caller == "muon_instrument_core" ||
          rctx->caller == "muon_stationd" || rctx->principal == "instrument_core" ||
          rctx->principal == "coordinator" || rctx->principal == "service";

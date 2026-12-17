@@ -549,21 +549,22 @@ bool ProjectStateBusMessage(const std::string& station_id,
     return true;
   }
 
-  if (t == "coordinator/status") {
-    muon::v1::CoordinatorStatus coord;
-    if (!check_parse(coord.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
-                     "CoordinatorStatus")) {
+  if (t == "instrument/status") {
+    muon::v1::InstrumentStatus inst;
+    if (!check_parse(inst.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
+                     "InstrumentStatus")) {
       return false;
     }
-    TelemetryPoint pt = MakeBasePoint(station_id, "coordinator", coord.identity().instance_id(),
-                                      "muon_coordinator", ingested_at_utc_ns);
-    ApplyProtoTimestamp(coord.observed_at(), ingested_at_utc_ns, pt);
-    pt.fields["health"] = HealthLabel(coord.health());
-    pt.fields["safety_state"] = coord.safety_state();
-    pt.fields["lifecycle_state"] = coord.lifecycle_state();
-    pt.fields["context_state"] = coord.context_state();
-    pt.fields["threshold_epoch_id"] = static_cast<std::int64_t>(coord.threshold_epoch_id());
-    pt.fields["geometry_epoch_id"] = static_cast<std::int64_t>(coord.geometry_epoch_id());
+    TelemetryPoint pt = MakeBasePoint(station_id, "instrument", inst.identity().instance_id(),
+                                      "muon_instrument", ingested_at_utc_ns);
+    ApplyProtoTimestamp(inst.observed_at(), ingested_at_utc_ns, pt);
+    pt.fields["health"] = HealthLabel(inst.health());
+    pt.fields["safety_state"] = muon::v1::SafetyState_Name(inst.safety());
+    pt.fields["lifecycle_state"] = muon::v1::LifecycleState_Name(inst.lifecycle());
+    pt.fields["authority_kind"] = muon::v1::AuthorityKind_Name(inst.authority().kind());
+    pt.fields["context_state"] = inst.context().regime_label();
+    pt.fields["threshold_epoch_id"] = static_cast<std::int64_t>(inst.threshold_epoch_id());
+    pt.fields["geometry_epoch_id"] = static_cast<std::int64_t>(inst.geometry_epoch_id());
     out_points.push_back(std::move(pt));
     return true;
   }

@@ -107,7 +107,6 @@ class LeaseManager {
   mutable std::string owner_;
   mutable std::string lease_id_;
   mutable Clock::time_point expires_at_{};
-  std::uint64_t next_seq_{0};
 };
 
 struct MaintenanceBypassSnapshot {

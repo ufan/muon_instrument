@@ -1,6 +1,7 @@
 #include "muon/instrument_core/recipe_components.hh"
 
 #include <algorithm>
+#include <cctype>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -13,6 +14,7 @@
 #pragma GCC diagnostic ignored "-Wshadow"
 #endif
 #include <jsoncons/json.hpp>
+#include <nlohmann/json.hpp>
 #include <toml.hpp>
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
@@ -90,22 +92,500 @@ void AddDiag(std::vector<muon::component::Diagnostic>& out,
   out.push_back(std::move(d));
 }
 
-class SimplePolicyPlugin final : public IPolicyPlugin {
+using EvalFn = PolicyEvalDecision (*)(const PolicyEvalContext&);
+using ExecFn = RecipeStepExecResult (*)(RecipeStepExecContext&);
+
+PolicyEvalDecision EvalMicrophonicsBackoff(const PolicyEvalContext& ctx) {
+  PolicyEvalDecision d{};
+  if (ctx.snapshot.authority != muon::v1::AUTHORITY_KIND_AUTONOMOUS) return d;
+  const bool pause_mode =
+      (ctx.microphonics_policy == "standby_vibration_backoff");
+  const bool has_station_obs = (ctx.observation.observed_utc_ns > 0);
+  const bool noisy =
+      (ctx.observation.context_noise_level == "extreme") ||
+      (ctx.observation.context_regime_label == "dqm_coherent_burst") ||
+      (pause_mode && (ctx.observation.context_noise_level == "elevated_coherent" ||
+                      (!has_station_obs && ctx.dqm.regime_label == "excavating")));
+  if (pause_mode && noisy) {
+    d.request_pause_microphonics = true;
+    d.reason = "microphonics_backoff";
+  } else if (ctx.observation.context_noise_level == "quiet" &&
+             (has_station_obs || ctx.dqm.regime_label != "excavating") &&
+             ctx.observation.context_regime_label != "dqm_coherent_burst") {
+    d.request_resume_microphonics = true;
+    d.reason = "noise_quiet";
+  }
+  return d;
+}
+
+PolicyEvalDecision EvalMotionPause(const PolicyEvalContext& ctx) {
+  PolicyEvalDecision d{};
+  if (ctx.snapshot.authority != muon::v1::AUTHORITY_KIND_AUTONOMOUS) return d;
+  const bool moving =
+      (ctx.observation.context_motion_state == "moving" ||
+       ctx.observation.context_motion_state == "vibration_moving");
+  const bool pause_enabled =
+      (ctx.motion_policy == "pause_runs_while_moving" ||
+       ctx.motion_policy == "split_run_on_move");
+  if (pause_enabled && moving) {
+    d.request_pause_motion = true;
+    d.reason = "motion_pause_policy";
+  } else if (!moving) {
+    d.request_resume_motion = true;
+    d.reason = "motion_settled";
+  }
+  return d;
+}
+
+PolicyEvalDecision EvalEmiRunaway(const PolicyEvalContext& ctx) {
+  PolicyEvalDecision d{};
+  if (ctx.snapshot.authority != muon::v1::AUTHORITY_KIND_AUTONOMOUS) return d;
+  const bool quiet = (ctx.observation.context_noise_level == "quiet" &&
+                      ctx.dqm.regime_label != "excavating");
+  if (quiet && ctx.fast_runaway_alert) {
+    d.request_emi_backoff = true;
+    d.reason = "emi_runaway_detected";
+  }
+  return d;
+}
+
+PolicyEvalDecision EvalBaselineCadence(const PolicyEvalContext& ctx) {
+  PolicyEvalDecision d{};
+  if (ctx.baseline_interval_seconds == 0U || !ctx.has_lkg_threshold) return d;
+  if (ctx.time_since_last_baseline_s < static_cast<double>(ctx.baseline_interval_seconds)) {
+    return d;
+  }
+  const bool quiet = (ctx.observation.context_noise_level == "quiet" &&
+                      ctx.dqm.regime_label != "excavating");
+  if (!quiet &&
+      ctx.deferred_excavating_s < static_cast<double>(ctx.baseline_max_deferral_seconds)) {
+    d.defer_recalibration = true;
+    d.reason = "baseline_deferred_excavating";
+    return d;
+  }
+  d.request_recalibration = true;
+  d.reason = quiet ? "scheduled_baseline_due" : "baseline_max_deferral_reached";
+  return d;
+}
+
+PolicyEvalDecision EvalDriftRecal(const PolicyEvalContext& ctx) {
+  PolicyEvalDecision d{};
+  const bool quiet = (ctx.observation.context_noise_level == "quiet" &&
+                      ctx.dqm.regime_label != "excavating");
+  if (!quiet || !ctx.slow_drift_flagged || !ctx.allow_slow_drift_recal) return d;
+  if (ctx.time_since_slow_drift_recal_s >= static_cast<double>(ctx.baseline_cooldown_seconds)) {
+    d.request_recalibration = true;
+    d.reason = "slow_rate_drift_recalibration";
+  }
+  return d;
+}
+
+PolicyEvalDecision EvalHotStripOverlay(const PolicyEvalContext& ctx) {
+  PolicyEvalDecision d{};
+  const bool quiet = (ctx.observation.context_noise_level == "quiet" &&
+                      ctx.dqm.regime_label != "excavating");
+  const bool adaptive_hw =
+      (ctx.hardware_threshold_policy == "adaptive_bounded" ||
+       ctx.hardware_threshold_policy == "drift_trend" ||
+       ctx.hardware_threshold_policy == "rate_stabilized");
+  if (!quiet || ctx.hot_strip_policy != "bounded_mask_overlay" || !adaptive_hw) {
+    return d;
+  }
+  for (const auto& hs : ctx.dqm.hot_strips) {
+    const bool already = std::any_of(
+        ctx.existing_hot_mask.begin(), ctx.existing_hot_mask.end(), [&](const DqmHotChannel& e) {
+          return e.adm == hs.adm && e.chip == hs.chip && e.ch == hs.ch;
+        });
+    if (!already) d.new_hot_strips.push_back(hs);
+  }
+  if (!d.new_hot_strips.empty()) {
+    d.request_recalibration = true;
+    d.reason = "hot_strip_overlay_updated";
+  }
+  return d;
+}
+
+PolicyEvalDecision EvalAlignmentStaging(const PolicyEvalContext& ctx) {
+  PolicyEvalDecision d{};
+  const bool quiet = (ctx.observation.context_noise_level == "quiet" &&
+                      ctx.dqm.regime_label != "excavating");
+  if (ctx.canary_frames == 0U && ctx.canary_elapsed_s >= 0.5) {
+    d.canary_no_frames = true;
+  }
+  const bool too_high = quiet && (ctx.canary_rate_1s_hz > ctx.rate_abs_max_hz);
+  const bool too_low = (ctx.canary_rate_1s_hz < ctx.rate_abs_min_hz);
+  if (too_high || too_low) {
+    d.canary_rate_violation = true;
+  }
+  return d;
+}
+
+nlohmann::json ParseParamsJson(std::string_view s) {
+  if (s.empty()) return nlohmann::json::object();
+  try {
+    auto j = nlohmann::json::parse(s);
+    if (j.is_object()) return j;
+  } catch (...) {
+  }
+  return nlohmann::json::object();
+}
+
+RecipeStepExecResult ExecConditionCheck(RecipeStepExecContext& ctx) {
+  const auto p = ParseParamsJson(ctx.params_json);
+  const auto s = ctx.host->Snapshot();
+  if (p.value("require_safety_normal", true) &&
+      (s.safety == muon::v1::SAFETY_STATE_INTERLOCKED ||
+       s.safety == muon::v1::SAFETY_STATE_SAFE_SHUTDOWN)) {
+    (void)ctx.host->LatchFault(muon::v1::FAULT_CAUSE_RECIPE_FAILURE,
+                               "Condition check failed: safety interlocked", true);
+    return {false, true, false, "Safety interlocked"};
+  }
+  return {true, false, false, {}};
+}
+
+RecipeStepExecResult ExecDelayWait(RecipeStepExecContext& ctx) {
+  const auto p = ParseParamsJson(ctx.params_json);
+  const double d_s = p.value("duration_s", 1.0);
+  if (!ctx.host->SleepInterruptible(d_s)) {
+    return {false, false, true, "Interrupted"};
+  }
+  return {true, false, false, {}};
+}
+
+RecipeStepExecResult ExecPedestalCalib(RecipeStepExecContext& ctx) {
+  const auto p = ParseParamsJson(ctx.params_json);
+  const bool skip_if_off = p.value("skip_if_startup_disabled", true);
+  if (skip_if_off && !ctx.startup_baseline) {
+    return {true, false, false, {}};
+  }
+  if (ctx.adopt_if_running && !ctx.startup_baseline && ctx.host->DaqPort() != nullptr) {
+    const auto st = ctx.host->DaqPort()->GetStatus();
+    if (st.ok && st.state == "running") {
+      return {true, false, false, {}};
+    }
+  }
+  bool promoted_directly = false;
+  std::string err;
+  if (!ctx.host->RunPedestalCycle(ctx.step.step_id, ctx.params_json, promoted_directly, err)) {
+    if (ctx.host->ShouldAbort()) return {false, false, true, err};
+    (void)ctx.host->LatchFault(muon::v1::FAULT_CAUSE_RECIPE_FAILURE, err, false);
+    return {false, true, false, err};
+  }
+  if (ctx.host->ShouldAbort()) return {false, false, true, "Aborted"};
+  return {true, false, false, {}};
+}
+
+RecipeStepExecResult ExecCanaryVerify(RecipeStepExecContext& ctx) {
+  const auto p = ParseParamsJson(ctx.params_json);
+  const bool skip_if_off = p.value("skip_if_startup_disabled", true);
+  if (skip_if_off && !ctx.startup_baseline) {
+    return {true, false, false, {}};
+  }
+  bool rolled_back = false;
+  std::string err;
+  if (!ctx.host->RunCanaryAndPromoteOrRollback(ctx.step.step_id, ctx.params_json, rolled_back,
+                                               err)) {
+    if (ctx.host->ShouldAbort()) return {false, false, true, err};
+    return {false, true, false, err};
+  }
+  return {true, false, false, {}};
+}
+
+RecipeStepExecResult ExecDaqStart(RecipeStepExecContext& ctx) {
+  const auto p = ParseParamsJson(ctx.params_json);
+  const bool eff_adopt = ctx.adopt_if_running || p.value("adopt_if_running", false);
+  IDaqPort* daq = ctx.host->DaqPort();
+  if (!daq) {
+    (void)ctx.host->EnterAcquiring(ctx.step.step_id, "Acquisition active");
+    return {true, false, false, {}};
+  }
+  ctx.host->SetDaqSwitching(true);
+  struct SwitchingGuard {
+    IRecipeRuntimeHost* h;
+    ~SwitchingGuard() { h->SetDaqSwitching(false); }
+  } sg{ctx.host};
+
+  std::string settled;
+  (void)ctx.host->WaitDaqSettled(
+      static_cast<std::uint32_t>(p.value("settle_timeout_s", 15.0) * 1000.0), &settled);
+  const auto cur = daq->GetStatus();
+  if (eff_adopt && cur.ok && cur.state == "running") {
+    ctx.host->SetCoreOwnsActiveDaqRun(false);
+    (void)ctx.host->AdoptCurrentRunIdIfRunning();
+    (void)ctx.host->EnterAcquiring(ctx.step.step_id, "Adopted active live DAQ cosmic run");
+    return {true, false, false, {}};
+  }
+  // If canary_verify just started cosmic physics cleanly, enter Acquiring without restarting DAQ.
+  if (ctx.host->CoreOwnsActiveDaqRun() && cur.ok && cur.state == "running") {
+    (void)ctx.host->EnterAcquiring(ctx.step.step_id, "Acquisition active");
+    return {true, false, false, {}};
+  }
+  std::string err;
+  const std::string rt = p.value("run_type", std::string{"cosmic"});
+  if (!ctx.host->StartPhysicsWithLkgOrCandidate(rt, err)) {
+    (void)ctx.host->LatchFault(muon::v1::FAULT_CAUSE_RECIPE_FAILURE, err, false);
+    return {false, true, false, err};
+  }
+  (void)ctx.host->EnterAcquiring(ctx.step.step_id, "Started DAQ acquisition");
+  return {true, false, false, {}};
+}
+
+RecipeStepExecResult ExecDaqAcquire(RecipeStepExecContext& ctx) {
+  (void)ctx.host->EnterAcquiring(ctx.step.step_id, "Supervising acquisition");
+  const auto p = ParseParamsJson(ctx.params_json);
+  const bool cont = p.value("continuous", ctx.recipe.continuous);
+  if (!cont) {
+    const double dur = p.value("duration_s", 10.0);
+    if (!ctx.host->SleepInterruptible(dur)) {
+      return {false, false, true, "Interrupted"};
+    }
+    return {true, false, false, {}};
+  }
+
+  ctx.host->SetStepProgressNote(1.0, "Continuous acquisition active");
+  while (!ctx.host->ShouldAbort()) {
+    const auto st = ctx.host->Snapshot();
+    if (st.lifecycle == muon::v1::LIFECYCLE_STATE_IDLE ||
+        st.lifecycle == muon::v1::LIFECYCLE_STATE_FAULT) {
+      return {true, false, true, {}};
+    }
+
+    const auto pctx = ctx.host->BuildPolicyEvalContext();
+    if (st.authority == muon::v1::AUTHORITY_KIND_AUTONOMOUS) {
+      const auto mpol = ctx.host->EvaluatePolicy("motion_pause", pctx);
+      const bool has_motion_pause =
+          std::find(st.pause_reasons.begin(), st.pause_reasons.end(),
+                    muon::v1::PAUSE_REASON_MOTION) != st.pause_reasons.end();
+      if (mpol.request_pause_motion && !has_motion_pause) {
+        ctx.host->SetDaqSwitching(true);
+        if (ctx.host->CoreOwnsActiveDaqRun()) {
+          ctx.host->SetPausedOwnedDaqRun(true);
+          ctx.host->StopDaqOwnedRun(3000U);
+        }
+        (void)ctx.host->AddPauseReason(muon::v1::PAUSE_REASON_MOTION, "motion_pause_policy");
+        ctx.host->SetDaqSwitching(false);
+      } else if (mpol.request_resume_motion && has_motion_pause) {
+        ctx.host->SetDaqSwitching(true);
+        if (ctx.host->RemovePauseReason(muon::v1::PAUSE_REASON_MOTION, "motion_settled")) {
+          std::string rerr;
+          (void)ctx.host->RestartPausedOwnedDaqRun(rerr);
+        }
+        ctx.host->SetDaqSwitching(false);
+      }
+
+      const auto bpol = ctx.host->EvaluatePolicy("microphonics_backoff", pctx);
+      const bool has_micro_pause =
+          std::find(st.pause_reasons.begin(), st.pause_reasons.end(),
+                    muon::v1::PAUSE_REASON_MICROPHONICS) != st.pause_reasons.end();
+      if (bpol.request_pause_microphonics && !has_micro_pause) {
+        ctx.host->SetDaqSwitching(true);
+        if (ctx.host->CoreOwnsActiveDaqRun()) {
+          ctx.host->SetPausedOwnedDaqRun(true);
+          ctx.host->StopDaqOwnedRun(3000U);
+        }
+        if (ctx.host->AddPauseReason(muon::v1::PAUSE_REASON_MICROPHONICS,
+                                     "microphonics_backoff_policy")) {
+          ctx.host->EmitLegacyEvent("muon.instrument.excavating_backoff", "warning",
+                                    "Paused DAQ during TBM EXCAVATING microphonics");
+        }
+        ctx.host->SetDaqSwitching(false);
+      } else if (bpol.request_resume_microphonics && has_micro_pause) {
+        ctx.host->SetDaqSwitching(true);
+        if (ctx.host->RemovePauseReason(muon::v1::PAUSE_REASON_MICROPHONICS, "noise_quiet")) {
+          std::string rerr;
+          if (ctx.host->RestartPausedOwnedDaqRun(rerr)) {
+            ctx.host->EmitLegacyEvent("muon.instrument.excavating_resumed", "info",
+                                      "Regime returned to QUIET; resumed physics run");
+          }
+        }
+        ctx.host->SetDaqSwitching(false);
+      }
+
+      // Run recalibration, drift/periodic/on-demand baseline & canary only while active in ACQUIRING.
+      if (ctx.host->Snapshot().lifecycle == muon::v1::LIFECYCLE_STATE_ACQUIRING) {
+        auto run_recalib = [&](const std::string& ped_step, const std::string& ped_params,
+                               const std::string& canary_step, RecipeStepExecResult& out_res) -> bool {
+          bool promoted_direct = false;
+          bool rolled = false;
+          std::string cerr;
+          if (!ctx.host->RunPedestalCycle(ped_step, ped_params, promoted_direct, cerr)) {
+            if (ctx.host->ShouldAbort()) {
+              out_res = {false, false, true, {}};
+              return false;
+            }
+            std::string rec_err;
+            if (!ctx.host->StartPhysicsWithLkgOrCandidate("cosmic", rec_err) && rec_err.empty()) {
+              rec_err = cerr;
+            }
+            out_res = {false, true, false, cerr.empty() ? rec_err : cerr};
+            return false;
+          }
+          if (!promoted_direct &&
+              !ctx.host->RunCanaryAndPromoteOrRollback(canary_step, "{}", rolled, cerr)) {
+            if (ctx.host->ShouldAbort()) {
+              out_res = {false, false, true, {}};
+              return false;
+            }
+            out_res = {false, true, false, cerr};
+            return false;
+          }
+          return true;
+        };
+
+        // Check on-demand calibration trigger first (operator/API RequestRunCalibration).
+        double req_ksig = 0.0;
+        std::uint32_t req_dur = 0U;
+        if (ctx.host->ConsumeOnDemandCalibration(req_ksig, req_dur)) {
+          std::string pjson = R"({"skip_if_startup_disabled":false)";
+          if (req_dur > 0U) {
+            pjson += ",\"duration_s\":" + std::to_string(req_dur);
+          }
+          pjson += "}";
+          RecipeStepExecResult fail_res{};
+          if (!run_recalib("on_demand_pedestal", pjson, "on_demand_canary", fail_res)) {
+            return fail_res;
+          }
+          continue;
+        }
+
+        const auto ep = ctx.host->EvaluatePolicy("emi_runaway", pctx);
+        if (ep.request_emi_backoff) {
+          ctx.host->SetDaqSwitching(true);
+          if (ctx.host->CoreOwnsActiveDaqRun()) {
+            ctx.host->SetPausedOwnedDaqRun(true);
+            ctx.host->StopDaqOwnedRun(3000U);
+          }
+          ctx.host->RecordEmiBackoffEntered();
+          (void)ctx.host->AddPauseReason(muon::v1::PAUSE_REASON_EMI_RUNAWAY, ep.reason);
+          ctx.host->EmitLegacyEvent("muon.instrument.emi_backoff_entered", "critical",
+                                    "Sustained runaway trigger rate in QUIET; entering EMI backoff");
+          ctx.host->SetDaqSwitching(false);
+          (void)ctx.host->SleepInterruptible(ctx.host->EmiCooldownSeconds());
+          if (ctx.host->ShouldAbort()) return {false, false, true, {}};
+          (void)ctx.host->RemovePauseReason(muon::v1::PAUSE_REASON_EMI_RUNAWAY, "emi_backoff_elapsed");
+          RecipeStepExecResult fail_res{};
+          if (!run_recalib("emi_recal", R"({"skip_if_startup_disabled":false})", "emi_canary", fail_res)) {
+            return fail_res;
+          }
+          continue;
+        }
+
+        const auto hsp = ctx.host->EvaluatePolicy("hot_strip_overlay", pctx);
+        if (hsp.request_recalibration) {
+          ctx.host->ApplyHotStripOverlay(hsp.new_hot_strips);
+          RecipeStepExecResult fail_res{};
+          if (!run_recalib("hot_strip_recal", R"({"skip_if_startup_disabled":false})", "hot_strip_canary", fail_res)) {
+            return fail_res;
+          }
+          continue;
+        }
+
+        const auto dp = ctx.host->EvaluatePolicy("drift_recal", pctx);
+        const auto bp = ctx.host->EvaluatePolicy("baseline_cadence", pctx);
+        if (bp.defer_recalibration) {
+          ctx.host->NoteBaselineDeferredExcavating();
+        }
+        if (dp.request_recalibration || bp.request_recalibration) {
+          if (dp.request_recalibration) ctx.host->MarkSlowDriftRecalTriggered();
+          RecipeStepExecResult fail_res{};
+          if (!run_recalib("periodic_pedestal", R"({"skip_if_startup_disabled":false})", "periodic_canary", fail_res)) {
+            return fail_res;
+          }
+          continue;
+        }
+      }
+    }
+
+    const double step_s =
+        std::max(0.02, static_cast<double>(ctx.host->PollIntervalMs()) / 1000.0);
+    (void)ctx.host->SleepInterruptible(step_s);
+  }
+  return {true, false, true, {}};
+}
+
+RecipeStepExecResult ExecDaqStop(RecipeStepExecContext& ctx) {
+  const auto p = ParseParamsJson(ctx.params_json);
+  ctx.host->SetDaqSwitching(true);
+  ctx.host->StopDaqOwnedRun(
+      static_cast<std::uint32_t>(p.value("settle_timeout_s", 15.0) * 1000.0));
+  ctx.host->SetDaqSwitching(false);
+  return {true, false, false, {}};
+}
+
+RecipeStepExecResult ExecHvRampTo(RecipeStepExecContext& ctx) {
+  const auto p = ParseParamsJson(ctx.params_json);
+  if (auto* hv = ctx.host->ResolveDomainPort("hv");
+      hv != nullptr && ctx.host->IsDomainEnabled("hv")) {
+    muon::v1::DomainCommandRequest dcmd;
+    dcmd.set_instance_id("hv");
+    dcmd.set_reason("recipe:" + ctx.step.step_id);
+    auto* hc = dcmd.mutable_hv_set_channel();
+    hc->set_channel_id("all");
+    hc->set_enable(true);
+    hc->set_setpoint_v(p.value("voltage_v", 850.0));
+    const auto r = hv->ExecuteDomainCommand(dcmd, ctx.host->DomainLeaseToken("hv"));
+    if (!r.ok) return {false, false, false, r.message};
+  }
+  return {true, false, false, {}};
+}
+
+RecipeStepExecResult ExecLvSet(RecipeStepExecContext& ctx) {
+  const auto p = ParseParamsJson(ctx.params_json);
+  if (auto* lv = ctx.host->ResolveDomainPort("lv");
+      lv != nullptr && ctx.host->IsDomainEnabled("lv")) {
+    muon::v1::DomainCommandRequest dcmd;
+    dcmd.set_instance_id("lv");
+    dcmd.set_reason("recipe:" + ctx.step.step_id);
+    auto* lc = dcmd.mutable_lv_set_rail();
+    lc->set_rail_id(p.value("rail", std::string{"all"}));
+    lc->set_enable(p.value("enable", true));
+    const auto r = lv->ExecuteDomainCommand(dcmd, ctx.host->DomainLeaseToken("lv"));
+    if (!r.ok) return {false, false, false, r.message};
+  }
+  return {true, false, false, {}};
+}
+
+RecipeStepExecResult ExecGasFlow(RecipeStepExecContext& ctx) {
+  const auto p = ParseParamsJson(ctx.params_json);
+  if (auto* gas = ctx.host->ResolveDomainPort("gas");
+      gas != nullptr && ctx.host->IsDomainEnabled("gas")) {
+    muon::v1::DomainCommandRequest dcmd;
+    dcmd.set_instance_id("gas");
+    dcmd.set_reason("recipe:" + ctx.step.step_id);
+    auto* gc = dcmd.mutable_gas_set_flow();
+    gc->set_flow_set_sccm(p.value("flow_sccm", 40.0));
+    const auto r = gas->ExecuteDomainCommand(dcmd, ctx.host->DomainLeaseToken("gas"));
+    if (!r.ok) return {false, false, false, r.message};
+  }
+  return {true, false, false, {}};
+}
+
+class BuiltinPolicyPlugin final : public IPolicyPlugin {
  public:
-  explicit SimplePolicyPlugin(muon::component::ComponentMeta meta) : meta_(std::move(meta)) {}
+  BuiltinPolicyPlugin(muon::component::ComponentMeta meta, EvalFn fn)
+      : meta_(std::move(meta)), fn_(fn) {}
   muon::component::ComponentMeta Describe() const override { return meta_; }
+  PolicyEvalDecision Evaluate(const PolicyEvalContext& ctx) const override {
+    return fn_ ? fn_(ctx) : PolicyEvalDecision{};
+  }
 
  private:
   muon::component::ComponentMeta meta_;
+  EvalFn fn_{nullptr};
 };
 
-class SimpleRecipeStep final : public IRecipeStep {
+class BuiltinRecipeStep final : public IRecipeStep {
  public:
-  explicit SimpleRecipeStep(muon::component::ComponentMeta meta) : meta_(std::move(meta)) {}
+  BuiltinRecipeStep(muon::component::ComponentMeta meta, ExecFn fn)
+      : meta_(std::move(meta)), fn_(fn) {}
   muon::component::ComponentMeta Describe() const override { return meta_; }
+  RecipeStepExecResult Execute(RecipeStepExecContext& ctx) override {
+    return fn_ ? fn_(ctx) : RecipeStepExecResult{};
+  }
 
  private:
   muon::component::ComponentMeta meta_;
+  ExecFn fn_{nullptr};
 };
 
 void RegisterPolicy(muon::component::ComponentRegistry<IPolicyPlugin>& reg,
@@ -113,7 +593,8 @@ void RegisterPolicy(muon::component::ComponentRegistry<IPolicyPlugin>& reg,
                     const char* display_name,
                     const char* desc,
                     const char* schema_json,
-                    const char* defaults_json) {
+                    const char* defaults_json,
+                    EvalFn eval_fn) {
   muon::component::ComponentMeta m{};
   m.kind = muon::component::ComponentKind::kPolicyPlugin;
   m.type_id = type_id;
@@ -123,7 +604,7 @@ void RegisterPolicy(muon::component::ComponentRegistry<IPolicyPlugin>& reg,
   m.abi_version = muon::component::kMuonPluginAbiVersion;
   m.param_schema.json_schema = schema_json;
   m.param_schema.defaults_json = defaults_json;
-  reg.Register(m, [m]() { return std::make_unique<SimplePolicyPlugin>(m); });
+  reg.Register(m, [m, eval_fn]() { return std::make_unique<BuiltinPolicyPlugin>(m, eval_fn); });
 }
 
 void RegisterStep(muon::component::ComponentRegistry<IRecipeStep>& reg,
@@ -131,7 +612,8 @@ void RegisterStep(muon::component::ComponentRegistry<IRecipeStep>& reg,
                   const char* display_name,
                   const char* desc,
                   const char* schema_json,
-                  const char* defaults_json) {
+                  const char* defaults_json,
+                  ExecFn exec_fn) {
   muon::component::ComponentMeta m{};
   m.kind = muon::component::ComponentKind::kRecipeStep;
   m.type_id = type_id;
@@ -141,7 +623,7 @@ void RegisterStep(muon::component::ComponentRegistry<IRecipeStep>& reg,
   m.abi_version = muon::component::kMuonPluginAbiVersion;
   m.param_schema.json_schema = schema_json;
   m.param_schema.defaults_json = defaults_json;
-  reg.Register(m, [m]() { return std::make_unique<SimpleRecipeStep>(m); });
+  reg.Register(m, [m, exec_fn]() { return std::make_unique<BuiltinRecipeStep>(m, exec_fn); });
 }
 
 std::vector<muon::v1::ProductProfile> ParseProductList(const toml::array* arr) {
@@ -189,37 +671,44 @@ void RegisterBuiltinRecipeComponents() {
         pol, "microphonics_backoff", "Microphonics Backoff",
         "Pause or attenuate acquisition during coherent acoustic microphonics bursts",
         R"({"type":"object","additionalProperties":false,"properties":{"enabled":{"type":"boolean"},"coherent_burst_threshold":{"type":"integer","minimum":1},"backoff_seconds":{"type":"number","minimum":1,"maximum":3600},"defer_baseline":{"type":"boolean"}}})",
-        R"({"enabled":true,"coherent_burst_threshold":1,"backoff_seconds":30,"defer_baseline":true})");
+        R"({"enabled":true,"coherent_burst_threshold":1,"backoff_seconds":30,"defer_baseline":true})",
+        &EvalMicrophonicsBackoff);
     RegisterPolicy(
         pol, "motion_pause", "Motion Pause",
         "Pause DAQ while platform motion or vibration shock relocation is active",
         R"({"type":"object","additionalProperties":false,"properties":{"enabled":{"type":"boolean"},"pause_on_excavating":{"type":"boolean"},"pause_on_moving":{"type":"boolean"},"resume_dwell_seconds":{"type":"number","minimum":0,"maximum":600}}})",
-        R"({"enabled":true,"pause_on_excavating":true,"pause_on_moving":true,"resume_dwell_seconds":2.0})");
+        R"({"enabled":true,"pause_on_excavating":true,"pause_on_moving":true,"resume_dwell_seconds":2.0})",
+        &EvalMotionPause);
     RegisterPolicy(
         pol, "emi_runaway", "EMI Runaway Mitigation",
         "Enter EMI backoff and recalibrate when sustained trigger runaway occurs in quiet conditions",
         R"({"type":"object","additionalProperties":false,"properties":{"enabled":{"type":"boolean"},"rate_high_hz":{"type":"number","minimum":1,"maximum":1000000},"runaway_sustain_seconds":{"type":"number","minimum":1,"maximum":600},"backoff_seconds":{"type":"number","minimum":1,"maximum":3600}}})",
-        R"({"enabled":true,"rate_high_hz":2500.0,"runaway_sustain_seconds":10.0,"backoff_seconds":60.0})");
+        R"({"enabled":true,"rate_high_hz":2500.0,"runaway_sustain_seconds":10.0,"backoff_seconds":60.0})",
+        &EvalEmiRunaway);
     RegisterPolicy(
         pol, "baseline_cadence", "Baseline Cadence",
         "Schedule periodic 0x0F pedestal baselines and canary validation cycles",
         R"({"type":"object","additionalProperties":false,"properties":{"enabled":{"type":"boolean"},"cadence_seconds":{"type":"number","minimum":10,"maximum":604800},"startup_baseline":{"type":"boolean"},"defer_during_excavating":{"type":"boolean"}}})",
-        R"({"enabled":true,"cadence_seconds":14400,"startup_baseline":true,"defer_during_excavating":true})");
+        R"({"enabled":true,"cadence_seconds":14400,"startup_baseline":true,"defer_during_excavating":true})",
+        &EvalBaselineCadence);
     RegisterPolicy(
         pol, "drift_recal", "Drift Recalibration",
         "Two-horizon EWMA/CUSUM slow trigger-rate drift monitor triggering baseline recalibration",
         R"({"type":"object","additionalProperties":false,"properties":{"enabled":{"type":"boolean"},"ewma_alpha":{"type":"number","minimum":0.001,"maximum":1.0},"cusum_h":{"type":"number","minimum":0.5,"maximum":100.0},"recal_on_drift":{"type":"boolean"}}})",
-        R"({"enabled":true,"ewma_alpha":0.05,"cusum_h":6.0,"recal_on_drift":false})");
+        R"({"enabled":true,"ewma_alpha":0.05,"cusum_h":6.0,"recal_on_drift":false})",
+        &EvalDriftRecal);
     RegisterPolicy(
         pol, "hot_strip_overlay", "Hot Strip Overlay",
         "Detect sustained hot strips from DQM occupancy and stage threshold mask overlay",
         R"({"type":"object","additionalProperties":false,"properties":{"enabled":{"type":"boolean"},"max_occupancy":{"type":"number","minimum":0.0001,"maximum":1.0},"auto_recalib":{"type":"boolean"}}})",
-        R"({"enabled":true,"max_occupancy":0.25,"auto_recalib":true})");
+        R"({"enabled":true,"max_occupancy":0.25,"auto_recalib":true})",
+        &EvalHotStripOverlay);
     RegisterPolicy(
         pol, "alignment_staging", "Alignment Staging & Canary Rollback",
         "Stage alignment calibration and verify canary rate bands with LKG rollback",
         R"({"type":"object","additionalProperties":false,"properties":{"enabled":{"type":"boolean"},"canary_duration_seconds":{"type":"number","minimum":1,"maximum":3600},"auto_promote_lkg":{"type":"boolean"}}})",
-        R"({"enabled":true,"canary_duration_seconds":10.0,"auto_promote_lkg":true})");
+        R"({"enabled":true,"canary_duration_seconds":10.0,"auto_promote_lkg":true})",
+        &EvalAlignmentStaging);
 
     auto& step = RecipeStepRegistry();
     // 10 Recipe step types (M3.7)
@@ -227,52 +716,62 @@ void RegisterBuiltinRecipeComponents() {
         step, "hv_ramp_to", "HV Ramp To Setpoint",
         "Ramp HV channels to nominal preset or voltage setpoint and verify settling",
         R"({"type":"object","additionalProperties":false,"properties":{"preset":{"type":"string"},"voltage_v":{"type":"number","minimum":0,"maximum":1200},"settle_timeout_s":{"type":"number","minimum":1,"maximum":600},"skip_if_at_target":{"type":"boolean"},"optional":{"type":"boolean"}}})",
-        R"({"preset":"nominal","settle_timeout_s":60,"skip_if_at_target":true})");
+        R"({"preset":"nominal","settle_timeout_s":60,"skip_if_at_target":true})",
+        &ExecHvRampTo);
     RegisterStep(
         step, "lv_set", "LV Rail Control",
         "Enable or disable detector low-voltage power rails",
         R"({"type":"object","additionalProperties":false,"properties":{"rail":{"type":"string","minLength":1},"enable":{"type":"boolean"},"settle_s":{"type":"number","minimum":0,"maximum":120},"optional":{"type":"boolean"}},"required":["rail","enable"]})",
-        R"({"rail":"all","enable":true,"settle_s":2.0})");
+        R"({"rail":"all","enable":true,"settle_s":2.0})",
+        &ExecLvSet);
     RegisterStep(
         step, "gas_flow", "Gas Flow Control",
         "Configure working gas MFC flow setpoint and mode with 3s lead/lag protection",
         R"({"type":"object","additionalProperties":false,"properties":{"mode":{"type":"string","enum":["closed","continuous","purge","auto_cycle"]},"flow_sccm":{"type":"number","minimum":0,"maximum":1000},"optional":{"type":"boolean"}},"required":["mode"]})",
-        R"({"mode":"continuous","flow_sccm":40.0})");
+        R"({"mode":"continuous","flow_sccm":40.0})",
+        &ExecGasFlow);
     RegisterStep(
         step, "pedestal_calib", "Pedestal Calibration (0x0F)",
         "Execute 0x0F baseline run, extract pedestal fits, and synthesize trigger thresholds",
         R"({"type":"object","additionalProperties":false,"properties":{"duration_s":{"type":"number","minimum":1,"maximum":600},"skip_if_startup_disabled":{"type":"boolean"},"update_lkg":{"type":"boolean"}}})",
-        R"({"duration_s":12,"skip_if_startup_disabled":true,"update_lkg":false})");
+        R"({"duration_s":12,"skip_if_startup_disabled":true,"update_lkg":false})",
+        &ExecPedestalCalib);
     RegisterStep(
         step, "daq_start", "Start DAQ Acquisition",
         "Configure and start DAQ (adopting compatible live cosmic run when adopt_if_running=true)",
         R"({"type":"object","additionalProperties":false,"properties":{"work_mode":{"type":"string","enum":["cosmic","baseline","0x0b","0x0f"]},"run_type":{"type":"string"},"adopt_if_running":{"type":"boolean"},"settle_timeout_s":{"type":"number","minimum":1,"maximum":120}}})",
-        R"({"work_mode":"cosmic","run_type":"cosmic","adopt_if_running":false,"settle_timeout_s":15})");
+        R"({"work_mode":"cosmic","run_type":"cosmic","adopt_if_running":false,"settle_timeout_s":15})",
+        &ExecDaqStart);
     RegisterStep(
         step, "daq_acquire", "Acquire Physics / Campaign Data",
         "Supervise continuous or timed acquisition under active policies and hazards",
         R"({"type":"object","additionalProperties":false,"properties":{"continuous":{"type":"boolean"},"duration_s":{"type":"number","minimum":1,"maximum":864000}}})",
-        R"({"continuous":true})");
+        R"({"continuous":true})",
+        &ExecDaqAcquire);
     RegisterStep(
         step, "daq_stop", "Stop DAQ Run",
         "Stop active DAQ acquisition cleanly and wait for stopping->idle settling",
         R"({"type":"object","additionalProperties":false,"properties":{"settle_timeout_s":{"type":"number","minimum":1,"maximum":120}}})",
-        R"({"settle_timeout_s":15})");
+        R"({"settle_timeout_s":15})",
+        &ExecDaqStop);
     RegisterStep(
         step, "canary_verify", "Canary Threshold Verification",
         "Verify candidate trigger thresholds in 0x0B physics mode with LKG rollback guard",
         R"({"type":"object","additionalProperties":false,"properties":{"duration_s":{"type":"number","minimum":1,"maximum":600},"min_rate_hz":{"type":"number","minimum":0,"maximum":1000000},"max_rate_hz":{"type":"number","minimum":0.1,"maximum":1000000},"rollback_on_fail":{"type":"boolean"}}})",
-        R"({"duration_s":10,"min_rate_hz":5.0,"max_rate_hz":2500.0,"rollback_on_fail":true})");
+        R"({"duration_s":10,"min_rate_hz":5.0,"max_rate_hz":2500.0,"rollback_on_fail":true})",
+        &ExecCanaryVerify);
     RegisterStep(
         step, "delay_wait", "Monotonic Settle Wait",
         "Wait a bounded monotonic duration cancellable on Stop/SafetyPreempt",
         R"({"type":"object","additionalProperties":false,"properties":{"duration_s":{"type":"number","minimum":0.1,"maximum":86400}},"required":["duration_s"]})",
-        R"({"duration_s":5.0})");
+        R"({"duration_s":5.0})",
+        &ExecDelayWait);
     RegisterStep(
         step, "condition_check", "Precondition Check",
         "Verify station safety, domain readiness, and QC preconditions before advancing",
         R"({"type":"object","additionalProperties":false,"properties":{"require_safety_normal":{"type":"boolean"},"require_hv_on":{"type":"boolean"},"require_gas_flow":{"type":"boolean"}}})",
-        R"({"require_safety_normal":true,"require_hv_on":false,"require_gas_flow":false})");
+        R"({"require_safety_normal":true,"require_hv_on":false,"require_gas_flow":false})",
+        &ExecConditionCheck);
   });
 }
 
@@ -526,7 +1025,6 @@ cadence_seconds = 14400
 id = "pedestal"
 type = "pedestal_calib"
 [steps.params]
-duration_s = 12
 skip_if_startup_disabled = true
 
 [[steps]]
@@ -534,9 +1032,6 @@ id = "canary"
 type = "canary_verify"
 on_failure = "rollback"
 [steps.params]
-duration_s = 10
-min_rate_hz = 5.0
-max_rate_hz = 2500.0
 rollback_on_fail = true
 
 [[steps]]

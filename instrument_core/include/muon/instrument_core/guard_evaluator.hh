@@ -25,11 +25,13 @@ struct GuardEvaluationContext {
   std::string hazard_summary{};
   bool domain_equipped{true};
   bool domain_command_is_read_only{false};
+  bool domain_command_has_lease_verb{false};
+  bool any_break_glass_lease{false};
   std::string alarm_id{};
   bool alarm_exists{true};
   std::string qc_decision{};
   bool is_local_ipc{false};
-  std::string caller_role{};
+  std::string caller_role{"operator"};
   std::string caller_principal{};
   muon::v1::AuthorityKind requested_authority{muon::v1::AUTHORITY_KIND_UNSPECIFIED};
   bool preempt_existing{false};

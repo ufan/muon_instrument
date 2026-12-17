@@ -1,11 +1,18 @@
 #include "muon/instrument_core/control_statechart.hh"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cerrno>
 #include <mutex>
+#include <random>
 #include <set>
 #include <sstream>
 #include <utility>
+
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
 
 #define HFSM2_ENABLE_TRANSITION_HISTORY
 #ifdef HFSM2_ENABLE_STRUCTURE_REPORT
@@ -32,6 +39,9 @@ using namespace hfsm2;
 struct FsmContext {
   StatechartSnapshot snapshot{};
   std::set<muon::v1::PauseReason> pause_set{};
+  muon::v1::LifecycleState paused_from{muon::v1::LIFECYCLE_STATE_ACQUIRING};
+  std::uint32_t failed_token_attempts{0};
+  std::chrono::steady_clock::time_point throttle_until{};
 };
 
 using Config = hfsm2::Config::ContextT<FsmContext&>;
@@ -70,6 +80,7 @@ struct EvLcAcquire {
 struct EvLcPause {};
 struct EvLcResume {};
 struct EvLcIdle {};
+struct EvLcResetFault {};
 struct EvLcFault {
   muon::v1::FaultCause cause{muon::v1::FAULT_CAUSE_DOMAIN_FAULT};
   std::string detail{};
@@ -81,6 +92,10 @@ struct EvSfDegraded {};
 struct EvSfBypassed {};
 struct EvSfInterlocked {
   bool hard_shutdown{false};
+};
+struct EvSfAckReset {
+  bool degraded{false};
+  bool bypassed{false};
 };
 
 struct EvCtxNoise {
@@ -211,93 +226,274 @@ struct AuthExternal : AuthBase {};
 struct AuthBreakGlass : AuthBase {};
 
 // ---------------- Region 2: Lifecycle ----------------
-struct LcBase : FSM::State {
-  using FSM::State::react;
+// ---------------- Region 2: Lifecycle (Strict Per-State HFSM2 Edges) ----------------
+namespace lc_detail {
 
+inline void ApplyPrepare(FsmContext& ctx, const EvLcPrepare& ev) {
+  ctx.pause_set.clear();
+  ctx.snapshot.pause_reasons.clear();
+  ctx.paused_from = muon::v1::LIFECYCLE_STATE_PREPARING;
+  ctx.snapshot.lifecycle = muon::v1::LIFECYCLE_STATE_PREPARING;
+  ctx.snapshot.current_recipe_id = ev.recipe_id;
+  ctx.snapshot.current_step_id.clear();
+}
+
+inline void ApplyCalibrate(FsmContext& ctx, const EvLcCalibrate& ev) {
+  ctx.paused_from = muon::v1::LIFECYCLE_STATE_CALIBRATING;
+  ctx.snapshot.lifecycle = muon::v1::LIFECYCLE_STATE_CALIBRATING;
+  ctx.snapshot.current_step_id = ev.step_id;
+}
+
+inline void ApplyVerify(FsmContext& ctx, const EvLcVerify& ev) {
+  ctx.paused_from = muon::v1::LIFECYCLE_STATE_VERIFYING;
+  ctx.snapshot.lifecycle = muon::v1::LIFECYCLE_STATE_VERIFYING;
+  ctx.snapshot.current_step_id = ev.step_id;
+}
+
+inline void ApplyRollback(FsmContext& ctx, const EvLcRollback& ev) {
+  ctx.paused_from = muon::v1::LIFECYCLE_STATE_ROLLING_BACK;
+  ctx.snapshot.lifecycle = muon::v1::LIFECYCLE_STATE_ROLLING_BACK;
+  ctx.snapshot.current_step_id = ev.step_id;
+}
+
+inline void ApplyAcquire(FsmContext& ctx, const EvLcAcquire& ev) {
+  ctx.pause_set.clear();
+  ctx.snapshot.pause_reasons.clear();
+  ctx.paused_from = muon::v1::LIFECYCLE_STATE_ACQUIRING;
+  ctx.snapshot.lifecycle = muon::v1::LIFECYCLE_STATE_ACQUIRING;
+  if (!ev.step_id.empty()) {
+    ctx.snapshot.current_step_id = ev.step_id;
+  }
+}
+
+inline void ApplyPause(FsmContext& ctx) {
+  if (ctx.snapshot.lifecycle != muon::v1::LIFECYCLE_STATE_PAUSED) {
+    ctx.paused_from = ctx.snapshot.lifecycle;
+  }
+  ctx.snapshot.lifecycle = muon::v1::LIFECYCLE_STATE_PAUSED;
+}
+
+inline void ApplyIdle(FsmContext& ctx) {
+  ctx.pause_set.clear();
+  ctx.snapshot.pause_reasons.clear();
+  ctx.paused_from = muon::v1::LIFECYCLE_STATE_ACQUIRING;
+  ctx.snapshot.fault = {};
+  ctx.snapshot.current_recipe_id.clear();
+  ctx.snapshot.current_step_id.clear();
+  ctx.snapshot.lifecycle = muon::v1::LIFECYCLE_STATE_IDLE;
+}
+
+inline void ApplyFault(FsmContext& ctx, const EvLcFault& ev) {
+  ctx.pause_set.clear();
+  ctx.snapshot.pause_reasons.clear();
+  ctx.paused_from = muon::v1::LIFECYCLE_STATE_ACQUIRING;
+  ctx.snapshot.lifecycle = muon::v1::LIFECYCLE_STATE_FAULT;
+  ctx.snapshot.fault.latched = true;
+  ctx.snapshot.fault.cause = ev.cause;
+  ctx.snapshot.fault.detail = ev.detail;
+  ctx.snapshot.fault.latched_utc_ns = NowUtcNs();
+  if (ev.requires_safety_ack) {
+    ctx.snapshot.fault.requires_safety_ack = true;
+  }
+  ctx.snapshot.fault.requires_fault_reset = true;
+}
+
+}  // namespace lc_detail
+
+struct LcIdle : FSM::State {
+  using FSM::State::react;
   void react(const EvLcPrepare& ev, EventControl& control) {
-    auto& ctx = control.context();
-    ctx.pause_set.clear();
-    ctx.snapshot.pause_reasons.clear();
-    ctx.snapshot.lifecycle = muon::v1::LIFECYCLE_STATE_PREPARING;
-    ctx.snapshot.current_recipe_id = ev.recipe_id;
-    ctx.snapshot.current_step_id.clear();
+    lc_detail::ApplyPrepare(control.context(), ev);
     control.changeTo<LcPreparing>();
   }
-  void react(const EvLcCalibrate& ev, EventControl& control) {
-    auto& ctx = control.context();
-    ctx.snapshot.lifecycle = muon::v1::LIFECYCLE_STATE_CALIBRATING;
-    ctx.snapshot.current_step_id = ev.step_id;
-    control.changeTo<LcCalibrating>();
-  }
-  void react(const EvLcVerify& ev, EventControl& control) {
-    auto& ctx = control.context();
-    ctx.snapshot.lifecycle = muon::v1::LIFECYCLE_STATE_VERIFYING;
-    ctx.snapshot.current_step_id = ev.step_id;
-    control.changeTo<LcVerifying>();
-  }
-  void react(const EvLcRollback& ev, EventControl& control) {
-    auto& ctx = control.context();
-    ctx.snapshot.lifecycle = muon::v1::LIFECYCLE_STATE_ROLLING_BACK;
-    ctx.snapshot.current_step_id = ev.step_id;
-    control.changeTo<LcRollingBack>();
-  }
   void react(const EvLcAcquire& ev, EventControl& control) {
-    auto& ctx = control.context();
-    ctx.pause_set.clear();
-    ctx.snapshot.pause_reasons.clear();
-    ctx.snapshot.lifecycle = muon::v1::LIFECYCLE_STATE_ACQUIRING;
-    ctx.snapshot.current_step_id = ev.step_id;
+    lc_detail::ApplyAcquire(control.context(), ev);
     control.changeTo<LcAcquiring>();
   }
-  void react(const EvLcPause&, EventControl& control) {
-    control.context().snapshot.lifecycle = muon::v1::LIFECYCLE_STATE_PAUSED;
-    control.changeTo<LcPaused>();
-  }
-  void react(const EvLcResume&, EventControl& control) {
-    auto& ctx = control.context();
-    if (ctx.pause_set.empty()) {
-      ctx.snapshot.lifecycle = muon::v1::LIFECYCLE_STATE_ACQUIRING;
-      control.changeTo<LcAcquiring>();
-    }
-  }
-  void react(const EvLcIdle&, EventControl& control) {
-    auto& ctx = control.context();
-    ctx.pause_set.clear();
-    ctx.snapshot.pause_reasons.clear();
-    ctx.snapshot.fault = {};
-    ctx.snapshot.current_recipe_id.clear();
-    ctx.snapshot.current_step_id.clear();
-    ctx.snapshot.lifecycle = muon::v1::LIFECYCLE_STATE_IDLE;
-    control.changeTo<LcIdle>();
-  }
   void react(const EvLcFault& ev, EventControl& control) {
-    auto& ctx = control.context();
-    ctx.pause_set.clear();
-    ctx.snapshot.pause_reasons.clear();
-    ctx.snapshot.lifecycle = muon::v1::LIFECYCLE_STATE_FAULT;
-    ctx.snapshot.fault.latched = true;
-    ctx.snapshot.fault.cause = ev.cause;
-    ctx.snapshot.fault.detail = ev.detail;
-    ctx.snapshot.fault.latched_utc_ns = NowUtcNs();
-    if (ev.requires_safety_ack) {
-      ctx.snapshot.fault.requires_safety_ack = true;
-    }
-    ctx.snapshot.fault.requires_fault_reset = true;
+    lc_detail::ApplyFault(control.context(), ev);
     control.changeTo<LcFault>();
   }
 };
 
-struct LcIdle : LcBase {};
-struct LcPreparing : LcBase {};
-struct LcCalibrating : LcBase {};
-struct LcVerifying : LcBase {};
-struct LcRollingBack : LcBase {};
-struct LcAcquiring : LcBase {};
-struct LcPaused : LcBase {};
-struct LcFault : LcBase {};
+struct LcPreparing : FSM::State {
+  using FSM::State::react;
+  void react(const EvLcCalibrate& ev, EventControl& control) {
+    lc_detail::ApplyCalibrate(control.context(), ev);
+    control.changeTo<LcCalibrating>();
+  }
+  void react(const EvLcVerify& ev, EventControl& control) {
+    lc_detail::ApplyVerify(control.context(), ev);
+    control.changeTo<LcVerifying>();
+  }
+  void react(const EvLcAcquire& ev, EventControl& control) {
+    lc_detail::ApplyAcquire(control.context(), ev);
+    control.changeTo<LcAcquiring>();
+  }
+  void react(const EvLcPause&, EventControl& control) {
+    lc_detail::ApplyPause(control.context());
+    control.changeTo<LcPaused>();
+  }
+  void react(const EvLcIdle&, EventControl& control) {
+    lc_detail::ApplyIdle(control.context());
+    control.changeTo<LcIdle>();
+  }
+  void react(const EvLcFault& ev, EventControl& control) {
+    lc_detail::ApplyFault(control.context(), ev);
+    control.changeTo<LcFault>();
+  }
+};
+
+struct LcCalibrating : FSM::State {
+  using FSM::State::react;
+  void react(const EvLcVerify& ev, EventControl& control) {
+    lc_detail::ApplyVerify(control.context(), ev);
+    control.changeTo<LcVerifying>();
+  }
+  void react(const EvLcAcquire& ev, EventControl& control) {
+    lc_detail::ApplyAcquire(control.context(), ev);
+    control.changeTo<LcAcquiring>();
+  }
+  void react(const EvLcPause&, EventControl& control) {
+    lc_detail::ApplyPause(control.context());
+    control.changeTo<LcPaused>();
+  }
+  void react(const EvLcIdle&, EventControl& control) {
+    lc_detail::ApplyIdle(control.context());
+    control.changeTo<LcIdle>();
+  }
+  void react(const EvLcFault& ev, EventControl& control) {
+    lc_detail::ApplyFault(control.context(), ev);
+    control.changeTo<LcFault>();
+  }
+};
+
+struct LcVerifying : FSM::State {
+  using FSM::State::react;
+  void react(const EvLcAcquire& ev, EventControl& control) {
+    lc_detail::ApplyAcquire(control.context(), ev);
+    control.changeTo<LcAcquiring>();
+  }
+  void react(const EvLcRollback& ev, EventControl& control) {
+    lc_detail::ApplyRollback(control.context(), ev);
+    control.changeTo<LcRollingBack>();
+  }
+  void react(const EvLcPause&, EventControl& control) {
+    lc_detail::ApplyPause(control.context());
+    control.changeTo<LcPaused>();
+  }
+  void react(const EvLcIdle&, EventControl& control) {
+    lc_detail::ApplyIdle(control.context());
+    control.changeTo<LcIdle>();
+  }
+  void react(const EvLcFault& ev, EventControl& control) {
+    lc_detail::ApplyFault(control.context(), ev);
+    control.changeTo<LcFault>();
+  }
+};
+
+struct LcRollingBack : FSM::State {
+  using FSM::State::react;
+  void react(const EvLcAcquire& ev, EventControl& control) {
+    lc_detail::ApplyAcquire(control.context(), ev);
+    control.changeTo<LcAcquiring>();
+  }
+  void react(const EvLcPause&, EventControl& control) {
+    lc_detail::ApplyPause(control.context());
+    control.changeTo<LcPaused>();
+  }
+  void react(const EvLcIdle&, EventControl& control) {
+    lc_detail::ApplyIdle(control.context());
+    control.changeTo<LcIdle>();
+  }
+  void react(const EvLcFault& ev, EventControl& control) {
+    lc_detail::ApplyFault(control.context(), ev);
+    control.changeTo<LcFault>();
+  }
+};
+
+struct LcAcquiring : FSM::State {
+  using FSM::State::react;
+  void react(const EvLcCalibrate& ev, EventControl& control) {
+    lc_detail::ApplyCalibrate(control.context(), ev);
+    control.changeTo<LcCalibrating>();
+  }
+  void react(const EvLcVerify& ev, EventControl& control) {
+    lc_detail::ApplyVerify(control.context(), ev);
+    control.changeTo<LcVerifying>();
+  }
+  void react(const EvLcPause&, EventControl& control) {
+    lc_detail::ApplyPause(control.context());
+    control.changeTo<LcPaused>();
+  }
+  void react(const EvLcIdle&, EventControl& control) {
+    lc_detail::ApplyIdle(control.context());
+    control.changeTo<LcIdle>();
+  }
+  void react(const EvLcFault& ev, EventControl& control) {
+    lc_detail::ApplyFault(control.context(), ev);
+    control.changeTo<LcFault>();
+  }
+};
+
+struct LcPaused : FSM::State {
+  using FSM::State::react;
+  void react(const EvLcResume&, EventControl& control) {
+    auto& ctx = control.context();
+    if (!ctx.pause_set.empty()) {
+      return;
+    }
+    switch (ctx.paused_from) {
+      case muon::v1::LIFECYCLE_STATE_PREPARING:
+        ctx.snapshot.lifecycle = muon::v1::LIFECYCLE_STATE_PREPARING;
+        control.changeTo<LcPreparing>();
+        break;
+      case muon::v1::LIFECYCLE_STATE_CALIBRATING:
+        ctx.snapshot.lifecycle = muon::v1::LIFECYCLE_STATE_CALIBRATING;
+        control.changeTo<LcCalibrating>();
+        break;
+      case muon::v1::LIFECYCLE_STATE_VERIFYING:
+        ctx.snapshot.lifecycle = muon::v1::LIFECYCLE_STATE_VERIFYING;
+        control.changeTo<LcVerifying>();
+        break;
+      case muon::v1::LIFECYCLE_STATE_ROLLING_BACK:
+        ctx.snapshot.lifecycle = muon::v1::LIFECYCLE_STATE_ROLLING_BACK;
+        control.changeTo<LcRollingBack>();
+        break;
+      case muon::v1::LIFECYCLE_STATE_ACQUIRING:
+      default:
+        ctx.snapshot.lifecycle = muon::v1::LIFECYCLE_STATE_ACQUIRING;
+        control.changeTo<LcAcquiring>();
+        break;
+    }
+  }
+  void react(const EvLcIdle&, EventControl& control) {
+    lc_detail::ApplyIdle(control.context());
+    control.changeTo<LcIdle>();
+  }
+  void react(const EvLcFault& ev, EventControl& control) {
+    lc_detail::ApplyFault(control.context(), ev);
+    control.changeTo<LcFault>();
+  }
+};
+
+struct LcFault : FSM::State {
+  using FSM::State::react;
+  void react(const EvLcResetFault&, EventControl& control) {
+    lc_detail::ApplyIdle(control.context());
+    control.changeTo<LcIdle>();
+  }
+  void react(const EvLcFault& ev, EventControl& control) {
+    auto& ctx = control.context();
+    if (ev.requires_safety_ack) {
+      ctx.snapshot.fault.requires_safety_ack = true;
+    }
+    ctx.snapshot.fault.requires_fault_reset = true;
+  }
+};
 
 // ---------------- Region 3: Safety ----------------
-struct SfBase : FSM::State {
+struct SfNonLatchedBase : FSM::State {
   using FSM::State::react;
 
   void react(const EvSfNormal&, EventControl& control) {
@@ -317,8 +513,7 @@ struct SfBase : FSM::State {
     control.changeTo<SfBypassed>();
   }
   void react(const EvSfInterlocked& ev, EventControl& control) {
-    if (ev.hard_shutdown ||
-        control.context().snapshot.safety == muon::v1::SAFETY_STATE_SAFE_SHUTDOWN) {
+    if (ev.hard_shutdown) {
       control.context().snapshot.safety = muon::v1::SAFETY_STATE_SAFE_SHUTDOWN;
       control.changeTo<SfSafeShutdown>();
     } else {
@@ -328,11 +523,55 @@ struct SfBase : FSM::State {
   }
 };
 
-struct SfNormal : SfBase {};
-struct SfDegraded : SfBase {};
-struct SfBypassed : SfBase {};
-struct SfInterlocked : SfBase {};
-struct SfSafeShutdown : SfBase {};
+struct SfNormal : SfNonLatchedBase {};
+struct SfDegraded : SfNonLatchedBase {};
+struct SfBypassed : SfNonLatchedBase {};
+
+struct SfInterlocked : FSM::State {
+  using FSM::State::react;
+
+  void react(const EvSfInterlocked& ev, EventControl& control) {
+    if (ev.hard_shutdown) {
+      control.context().snapshot.safety = muon::v1::SAFETY_STATE_SAFE_SHUTDOWN;
+      control.changeTo<SfSafeShutdown>();
+    }
+  }
+  void react(const EvSfAckReset& ev, EventControl& control) {
+    auto& snap = control.context().snapshot;
+    snap.safety_reason.clear();
+    snap.fault.requires_safety_ack = false;
+    if (ev.bypassed) {
+      snap.safety = muon::v1::SAFETY_STATE_BYPASSED;
+      control.changeTo<SfBypassed>();
+    } else if (ev.degraded) {
+      snap.safety = muon::v1::SAFETY_STATE_DEGRADED;
+      control.changeTo<SfDegraded>();
+    } else {
+      snap.safety = muon::v1::SAFETY_STATE_NORMAL;
+      control.changeTo<SfNormal>();
+    }
+  }
+};
+
+struct SfSafeShutdown : FSM::State {
+  using FSM::State::react;
+
+  void react(const EvSfAckReset& ev, EventControl& control) {
+    auto& snap = control.context().snapshot;
+    snap.safety_reason.clear();
+    snap.fault.requires_safety_ack = false;
+    if (ev.bypassed) {
+      snap.safety = muon::v1::SAFETY_STATE_BYPASSED;
+      control.changeTo<SfBypassed>();
+    } else if (ev.degraded) {
+      snap.safety = muon::v1::SAFETY_STATE_DEGRADED;
+      control.changeTo<SfDegraded>();
+    } else {
+      snap.safety = muon::v1::SAFETY_STATE_NORMAL;
+      control.changeTo<SfNormal>();
+    }
+  }
+};
 
 // ---------------- Region 4: Context ----------------
 struct CtxNoiseBase : FSM::State {
@@ -371,20 +610,39 @@ struct CtxMotionBase : FSM::State {
 struct CtxStationary : CtxMotionBase {};
 struct CtxMoving : CtxMotionBase {};
 
-std::atomic<std::uint64_t> g_token_seq{0};
-
-std::string MakeAuthorityToken(muon::v1::AuthorityKind kind, const std::string& principal) {
-  const std::uint64_t seq = ++g_token_seq;
-  std::ostringstream oss;
-  oss << "auth-" << static_cast<int>(kind) << "-" << seq << "-";
-  for (char c : principal) {
-    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
-      oss << c;
-    } else {
-      oss << '_';
+std::string MakeAuthorityToken() {
+  std::array<std::uint8_t, 16> bytes{};
+  bool filled = false;
+#if defined(__linux__)
+  std::size_t off = 0;
+  while (off < bytes.size()) {
+    const ssize_t n = ::getrandom(bytes.data() + off, bytes.size() - off, 0);
+    if (n > 0) {
+      off += static_cast<std::size_t>(n);
+    } else if (errno != EINTR) {
+      break;
     }
   }
-  return oss.str();
+  filled = (off == bytes.size());
+#endif
+  if (!filled) {
+    std::random_device rd;
+    for (std::size_t i = 0; i < bytes.size(); i += 4U) {
+      const std::uint32_t w = rd();
+      bytes[i] = static_cast<std::uint8_t>(w & 0xFFU);
+      bytes[i + 1U] = static_cast<std::uint8_t>((w >> 8U) & 0xFFU);
+      bytes[i + 2U] = static_cast<std::uint8_t>((w >> 16U) & 0xFFU);
+      bytes[i + 3U] = static_cast<std::uint8_t>((w >> 24U) & 0xFFU);
+    }
+  }
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out = "auth-";
+  out.reserve(5U + bytes.size() * 2U);
+  for (std::uint8_t b : bytes) {
+    out.push_back(kHex[(b >> 4U) & 0x0FU]);
+    out.push_back(kHex[b & 0x0FU]);
+  }
+  return out;
 }
 
 void SyncPauseReasonsLocked(FsmContext& ctx) {
@@ -484,6 +742,18 @@ StatechartSnapshot ControlStatechart::Snapshot() const {
   return snap;
 }
 
+bool ControlStatechart::ConstantTimeTokenEquals(std::string_view a,
+                                                std::string_view b) noexcept {
+  const std::size_t max_len = std::max(a.size(), b.size());
+  volatile unsigned char diff = static_cast<unsigned char>(a.size() ^ b.size());
+  for (std::size_t i = 0; i < max_len; ++i) {
+    const unsigned char ca = (i < a.size()) ? static_cast<unsigned char>(a[i]) : 0U;
+    const unsigned char cb = (i < b.size()) ? static_cast<unsigned char>(b[i]) : 0U;
+    diff = static_cast<unsigned char>(diff | (ca ^ cb));
+  }
+  return diff == 0U;
+}
+
 ControlActionOutcome ControlStatechart::RequestAuthority(
     muon::v1::AuthorityKind target_kind,
     const std::string& principal,
@@ -491,7 +761,8 @@ ControlActionOutcome ControlStatechart::RequestAuthority(
     std::uint32_t ttl_seconds,
     const std::vector<std::string>& scopes,
     bool preempt_existing,
-    const std::string& reason) {
+    const std::string& reason,
+    const std::string& presented_token) {
   std::lock_guard<std::mutex> lk(impl_->mu);
   ControlActionOutcome out{};
 
@@ -504,8 +775,20 @@ ControlActionOutcome ControlStatechart::RequestAuthority(
     return out;
   }
 
+  const auto now = std::chrono::steady_clock::now();
+  if (impl_->ctx.throttle_until != std::chrono::steady_clock::time_point{} &&
+      now < impl_->ctx.throttle_until) {
+    out.ok = false;
+    out.status_code = 429;
+    out.error_code = "RATE_LIMITED";
+    out.code = muon::v1::ERROR_CODE_RATE_LIMITED;
+    out.message = "Too many invalid authority token attempts; retry shortly";
+    return out;
+  }
+
   const auto cur_kind = impl_->ctx.snapshot.authority;
   const std::string& cur_principal = impl_->ctx.snapshot.authority_detail.principal;
+  const std::string& held_token = impl_->ctx.snapshot.authority_detail.authority_token;
   const std::string eff_principal = principal.empty() ? "operator" : principal;
 
   if (cur_kind == muon::v1::AUTHORITY_KIND_BREAK_GLASS &&
@@ -519,19 +802,61 @@ ControlActionOutcome ControlStatechart::RequestAuthority(
     return out;
   }
 
+  const bool token_match =
+      !held_token.empty() && !presented_token.empty() &&
+      ConstantTimeTokenEquals(presented_token, held_token);
+  auto is_engineer_role = [](std::string_view r) -> bool {
+    std::string low;
+    low.reserve(r.size());
+    for (char c : r) {
+      low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    return low == "engineer" || low == "role_kind_engineer" || low == "maintenance" ||
+           low == "admin" || low == "break_glass" || low == "role_kind_break_glass" ||
+           low == "service" || low == "role_kind_service" || low == "internal" ||
+           low == "system";
+  };
+  if (target_kind == muon::v1::AUTHORITY_KIND_MAINTENANCE && !is_engineer_role(role)) {
+    out.ok = false;
+    out.status_code = 403;
+    out.error_code = "PERMISSION_DENIED";
+    out.code = muon::v1::ERROR_CODE_PERMISSION_DENIED;
+    out.message = "MAINTENANCE authority requires ROLE_KIND_ENGINEER (caller role='" +
+                  role + "')";
+    return out;
+  }
+  const bool maint_escalation =
+      (target_kind == muon::v1::AUTHORITY_KIND_MAINTENANCE &&
+       cur_kind == muon::v1::AUTHORITY_KIND_OPERATOR && preempt_existing);
+
+  if (cur_kind != muon::v1::AUTHORITY_KIND_AUTONOMOUS &&
+      target_kind != muon::v1::AUTHORITY_KIND_BREAK_GLASS &&
+      !token_match && !maint_escalation) {
+    if (!presented_token.empty()) {
+      ++impl_->ctx.failed_token_attempts;
+      if (impl_->ctx.failed_token_attempts >= 5U) {
+        impl_->ctx.throttle_until = now + std::chrono::seconds(5);
+      }
+    }
+    out.ok = false;
+    out.status_code = 409;
+    out.error_code = "AUTHORITY_CONFLICT";
+    out.code = muon::v1::ERROR_CODE_AUTHORITY_CONFLICT;
+    out.message = "Control authority already held by '" + cur_principal + "' (" +
+                  ToString(cur_kind) +
+                  "); active authority_token or Maintenance escalation required";
+    return out;
+  }
+  if (token_match || target_kind == muon::v1::AUTHORITY_KIND_BREAK_GLASS || maint_escalation) {
+    impl_->ctx.failed_token_attempts = 0U;
+    impl_->ctx.throttle_until = {};
+  }
+
   if (target_kind == muon::v1::AUTHORITY_KIND_AUTONOMOUS) {
     if (cur_kind == muon::v1::AUTHORITY_KIND_AUTONOMOUS) {
       out.ok = true;
       out.status_code = 200;
       out.message = "Already under AUTONOMOUS authority";
-      return out;
-    }
-    if (!preempt_existing && cur_principal != eff_principal && !cur_principal.empty()) {
-      out.ok = false;
-      out.status_code = 409;
-      out.error_code = "AUTHORITY_CONFLICT";
-      out.code = muon::v1::ERROR_CODE_AUTHORITY_CONFLICT;
-      out.message = "Explicit authority currently held by '" + cur_principal + "'";
       return out;
     }
     muon::v1::TransitionRecord tr;
@@ -546,24 +871,11 @@ ControlActionOutcome ControlStatechart::RequestAuthority(
     return out;
   }
 
-  // Requesting OPERATOR | MAINTENANCE | EXTERNAL | BREAK_GLASS
-  if (cur_kind != muon::v1::AUTHORITY_KIND_AUTONOMOUS &&
-      cur_principal != eff_principal &&
-      target_kind != muon::v1::AUTHORITY_KIND_BREAK_GLASS &&
-      !preempt_existing) {
-    out.ok = false;
-    out.status_code = 409;
-    out.error_code = "AUTHORITY_CONFLICT";
-    out.code = muon::v1::ERROR_CODE_AUTHORITY_CONFLICT;
-    out.message = "Control authority already held by '" + cur_principal + "' (" +
-                  ToString(cur_kind) + ")";
-    return out;
-  }
-
-  const std::string tok = (cur_kind == target_kind && cur_principal == eff_principal &&
-                           !impl_->ctx.snapshot.authority_detail.authority_token.empty())
-                              ? impl_->ctx.snapshot.authority_detail.authority_token
-                              : MakeAuthorityToken(target_kind, eff_principal);
+  // Same-kind renewal with valid token preserves the existing grant token; self-upgrade or
+  // fresh acquisition mints a new 128-bit CSPRNG token.
+  const std::string tok = (cur_kind == target_kind && token_match)
+                              ? held_token
+                              : MakeAuthorityToken();
 
   EvAuthExplicit ev{};
   ev.kind = target_kind;
@@ -593,6 +905,17 @@ ControlActionOutcome ControlStatechart::ReleaseAuthority(
   std::lock_guard<std::mutex> lk(impl_->mu);
   ControlActionOutcome out{};
 
+  const auto now = std::chrono::steady_clock::now();
+  if (impl_->ctx.throttle_until != std::chrono::steady_clock::time_point{} &&
+      now < impl_->ctx.throttle_until) {
+    out.ok = false;
+    out.status_code = 429;
+    out.error_code = "RATE_LIMITED";
+    out.code = muon::v1::ERROR_CODE_RATE_LIMITED;
+    out.message = "Too many invalid authority token attempts; retry shortly";
+    return out;
+  }
+
   if (impl_->ctx.snapshot.authority == muon::v1::AUTHORITY_KIND_AUTONOMOUS) {
     out.ok = false;
     out.status_code = 409;
@@ -603,7 +926,11 @@ ControlActionOutcome ControlStatechart::ReleaseAuthority(
   }
 
   const std::string& held_token = impl_->ctx.snapshot.authority_detail.authority_token;
-  if (!held_token.empty() && token != held_token) {
+  if (held_token.empty() || token.empty() || !ConstantTimeTokenEquals(token, held_token)) {
+    ++impl_->ctx.failed_token_attempts;
+    if (impl_->ctx.failed_token_attempts >= 5U) {
+      impl_->ctx.throttle_until = now + std::chrono::seconds(5);
+    }
     out.ok = false;
     out.status_code = 403;
     out.error_code = "AUTHORITY_TOKEN_MISMATCH";
@@ -611,6 +938,8 @@ ControlActionOutcome ControlStatechart::ReleaseAuthority(
     out.message = "Authority token required or does not match current holder";
     return out;
   }
+  impl_->ctx.failed_token_attempts = 0U;
+  impl_->ctx.throttle_until = {};
 
   const bool was_break_glass =
       break_glass_recovery ||
@@ -675,7 +1004,11 @@ bool ControlStatechart::EnterCalibrating(const std::string& step_id,
                                          const std::string& reason,
                                          muon::v1::TransitionRecord* out_transition) {
   std::lock_guard<std::mutex> lk(impl_->mu);
-  if (impl_->ctx.snapshot.lifecycle == muon::v1::LIFECYCLE_STATE_FAULT) return false;
+  if (impl_->ctx.snapshot.safety == muon::v1::SAFETY_STATE_INTERLOCKED ||
+      impl_->ctx.snapshot.safety == muon::v1::SAFETY_STATE_SAFE_SHUTDOWN ||
+      impl_->ctx.snapshot.lifecycle == muon::v1::LIFECYCLE_STATE_FAULT) {
+    return false;
+  }
   return impl_->DispatchTransitionLocked(
       EvLcCalibrate{step_id}, impl_->ctx.snapshot.authority_detail.principal, "enter_calibrating",
       reason, out_transition);
@@ -685,7 +1018,11 @@ bool ControlStatechart::EnterVerifying(const std::string& step_id,
                                        const std::string& reason,
                                        muon::v1::TransitionRecord* out_transition) {
   std::lock_guard<std::mutex> lk(impl_->mu);
-  if (impl_->ctx.snapshot.lifecycle == muon::v1::LIFECYCLE_STATE_FAULT) return false;
+  if (impl_->ctx.snapshot.safety == muon::v1::SAFETY_STATE_INTERLOCKED ||
+      impl_->ctx.snapshot.safety == muon::v1::SAFETY_STATE_SAFE_SHUTDOWN ||
+      impl_->ctx.snapshot.lifecycle == muon::v1::LIFECYCLE_STATE_FAULT) {
+    return false;
+  }
   return impl_->DispatchTransitionLocked(
       EvLcVerify{step_id}, impl_->ctx.snapshot.authority_detail.principal, "enter_verifying",
       reason, out_transition);
@@ -695,7 +1032,11 @@ bool ControlStatechart::EnterRollingBack(const std::string& step_id,
                                          const std::string& reason,
                                          muon::v1::TransitionRecord* out_transition) {
   std::lock_guard<std::mutex> lk(impl_->mu);
-  if (impl_->ctx.snapshot.lifecycle == muon::v1::LIFECYCLE_STATE_FAULT) return false;
+  if (impl_->ctx.snapshot.safety == muon::v1::SAFETY_STATE_INTERLOCKED ||
+      impl_->ctx.snapshot.safety == muon::v1::SAFETY_STATE_SAFE_SHUTDOWN ||
+      impl_->ctx.snapshot.lifecycle == muon::v1::LIFECYCLE_STATE_FAULT) {
+    return false;
+  }
   return impl_->DispatchTransitionLocked(
       EvLcRollback{step_id}, impl_->ctx.snapshot.authority_detail.principal, "enter_rolling_back",
       reason, out_transition);
@@ -705,7 +1046,11 @@ bool ControlStatechart::EnterAcquiring(const std::string& step_id,
                                        const std::string& reason,
                                        muon::v1::TransitionRecord* out_transition) {
   std::lock_guard<std::mutex> lk(impl_->mu);
-  if (impl_->ctx.snapshot.lifecycle == muon::v1::LIFECYCLE_STATE_FAULT) return false;
+  if (impl_->ctx.snapshot.safety == muon::v1::SAFETY_STATE_INTERLOCKED ||
+      impl_->ctx.snapshot.safety == muon::v1::SAFETY_STATE_SAFE_SHUTDOWN ||
+      impl_->ctx.snapshot.lifecycle == muon::v1::LIFECYCLE_STATE_FAULT) {
+    return false;
+  }
   return impl_->DispatchTransitionLocked(
       EvLcAcquire{step_id}, impl_->ctx.snapshot.authority_detail.principal, "enter_acquiring",
       reason, out_transition);
@@ -875,12 +1220,9 @@ ControlActionOutcome ControlStatechart::AcknowledgeSafety(
   s.active_hazards.clear();
   muon::v1::TransitionRecord tr;
   const bool next_degraded = !s.degraded_domains.empty();
-  bool changed = false;
-  if (next_degraded) {
-    changed = impl_->DispatchTransitionLocked(EvSfDegraded{}, actor, "safety_ack", reason, &tr);
-  } else {
-    changed = impl_->DispatchTransitionLocked(EvSfNormal{}, actor, "safety_ack", reason, &tr);
-  }
+  const bool next_bypassed = s.bypass.active && !s.bypass.scopes.empty();
+  const bool changed = impl_->DispatchTransitionLocked(
+      EvSfAckReset{next_degraded, next_bypassed}, actor, "safety_ack", reason, &tr);
   s.fault.requires_safety_ack = false;
   out.ok = true;
   out.status_code = 200;
@@ -933,7 +1275,7 @@ ControlActionOutcome ControlStatechart::ResetFault(
   }
 
   muon::v1::TransitionRecord tr;
-  if (impl_->DispatchTransitionLocked(EvLcIdle{}, actor, "fault_reset", reason, &tr)) {
+  if (impl_->DispatchTransitionLocked(EvLcResetFault{}, actor, "fault_reset", reason, &tr)) {
     out.has_transition = true;
     out.transition = std::move(tr);
   }

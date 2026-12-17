@@ -1626,7 +1626,7 @@ class SubprocessCalibrationRunner final : public ICalibrationRunner {
         "--out-csv",
         req.out_csv,
         "--regime",
-        std::string(CampaignStateMachine::ToString(req.regime)),
+        std::string(ToString(req.regime)),
     };
     if (!req.out_meta.empty()) {
       args.push_back("--out-meta");

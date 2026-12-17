@@ -474,13 +474,11 @@ add_library(muon_instrument_core SHARED
   src/station_topology.cc
   src/station_poller.cc
   src/safety_supervisor_service.cc
-  src/campaign_state_machine.cc
   src/feedback_controller.cc
   src/extrinsics_synthesizer.cc
   src/conditions_bridge.cc
   src/instrument_coordinator.cc
   src/instrument_coordinator_bridge.cc
-  src/instrument_coordinator_calibration.cc
 )
 add_library(Muon::InstrumentCore ALIAS muon_instrument_core)
 set_target_properties(muon_instrument_core PROPERTIES

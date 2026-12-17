@@ -258,7 +258,7 @@ void TestZeroIoThreadInprocStationd() {
   auto* ctx = host.backbone_context();
   EXPECT_TRUE(ctx != nullptr);
 
-  // Subscribe on inproc:// StateBus for coordinator/status + station/overview + domains/hv/status!
+  // Subscribe on inproc:// StateBus for station/overview + domains/hv/status!
   std::atomic<int> overview_msgs{0};
   std::atomic<int> hv_msgs{0};
   muon::bb::StateSubscriber sub(*ctx, host.state_endpoint());
@@ -297,10 +297,11 @@ void TestZeroIoThreadInprocStationd() {
 
   // Start campaign over inproc:// RPC!
   {
-    muon::v1::CampaignControlRequest req;
-    req.set_issued_by("stationd_inproc_test");
-    const auto res = rpc.call<muon::v1::CampaignControlRequest, muon::v1::CommandResponse>(
-        "station", "StartCampaign", req, ropts);
+    muon::v1::StartRecipeRequest req;
+    req.set_recipe_id("continuous_campaign");
+    req.set_reason("stationd_inproc_test");
+    const auto res = rpc.call<muon::v1::StartRecipeRequest, muon::v1::CommandResponse>(
+        "instrument", "StartRecipe", req, ropts);
     EXPECT_TRUE(res.status.ok && res.reply.accepted());
   }
   if (!WaitUntil(
@@ -312,7 +313,7 @@ void TestZeroIoThreadInprocStationd() {
           20000)) {
     const auto st = host.coordinator()->SnapshotStatus();
     std::cerr << "Timed out waiting for kRunningPhysics (lifecycle="
-              << CampaignStateMachine::ToString(st.lifecycle) << ", last_error=" << st.last_error
+              << ToString(st.lifecycle) << ", last_error=" << st.last_error
               << ")\n";
   }
   EXPECT_TRUE(host.coordinator()->SnapshotStatus().lifecycle ==
@@ -463,7 +464,7 @@ void TestZeroIoThreadInprocStationd() {
         ack.set_reason("inproc_cleared");
         ack.set_issued_by("stationd_inproc_test");
         const auto r = rpc.call<muon::v1::SafetyAckRequest, muon::v1::CommandResponse>(
-            "station", "SafetyAck", ack, ropts);
+            "instrument", "SafetyAck", ack, ropts);
         if (r.status.ok && r.reply.accepted()) {
           return true;
         }

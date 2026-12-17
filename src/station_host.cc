@@ -1,5 +1,7 @@
 #include "muon/instrument/station_host.hh"
 
+#include <sys/stat.h>
+
 #include <asio/io_context.hpp>
 #include <asio/steady_timer.hpp>
 
@@ -203,8 +205,9 @@ struct StationHost::Impl {
               ? muon::v1::AUTHORITY_KIND_OPERATOR
               : muon::v1::AUTHORITY_KIND_AUTONOMOUS);
       is->mutable_authority()->set_principal(
-          s.lease_held ? s.instance_id
-                       : (s.mode == "manual" ? std::string{"manual"} : std::string{}));
+          (s.mode == "manual" || s.lifecycle == CampaignLifecycleState::kManualHold)
+              ? std::string{"manual"}
+              : std::string{"autonomous"});
       is->mutable_maintenance_bypass()->set_active(s.maintenance_bypass_active);
       is->mutable_maintenance_bypass()->set_reason(s.maintenance_bypass_reason);
       is->mutable_maintenance_bypass()->set_issued_by(s.maintenance_bypass_operator_id);
@@ -730,10 +733,13 @@ bool StationHost::Start(std::string& error_out) {
 
   try {
     auto& c = impl_->cfg;
+    if (!c.ipc_dir.empty()) {
+      std::filesystem::create_directories(c.ipc_dir);
+      ::chmod(c.ipc_dir.c_str(), 0700);
+    }
     if (!c.rpc_endpoint.empty()) {
       impl_->rpc_ep = c.rpc_endpoint;
     } else if (!c.ipc_dir.empty()) {
-      std::filesystem::create_directories(c.ipc_dir);
       impl_->rpc_ep = "ipc://" + c.ipc_dir + "/station_rpc.ipc";
     } else {
       impl_->rpc_ep = "inproc://muon/station/" + c.instance_id + "/rpc";
@@ -742,7 +748,6 @@ bool StationHost::Start(std::string& error_out) {
     if (!c.state_endpoint.empty()) {
       impl_->state_ep = c.state_endpoint;
     } else if (!c.ipc_dir.empty()) {
-      std::filesystem::create_directories(c.ipc_dir);
       impl_->state_ep = "ipc://" + c.ipc_dir + "/station_state.ipc";
     } else {
       impl_->state_ep = "inproc://muon/station/" + c.instance_id + "/state";
@@ -1093,48 +1098,6 @@ bool StationHost::Start(std::string& error_out) {
       return p ? p->RequestSafetyBypass(r)
                : ControlActionResult{false, 503, "STARTING", "coordinator starting", {}};
     };
-    icb.run_calibration = [safe_coord](const CalibrationRunParams& r) {
-      auto* p = safe_coord();
-      return p ? p->RequestRunCalibration(r)
-               : ControlActionResult{false, 503, "STARTING", "coordinator starting", {}};
-    };
-    icb.pause_recipe = [safe_coord](muon::v1::PauseReason rk, const std::string& reason) {
-      auto* p = safe_coord();
-      return p ? p->RequestPauseFromV2(rk, reason)
-               : ControlActionResult{false, 503, "STARTING", "coordinator starting", {}};
-    };
-    icb.resume_recipe = [safe_coord](const std::string& reason) {
-      auto* p = safe_coord();
-      return p ? p->RequestResumeFromV2(reason)
-               : ControlActionResult{false, 503, "STARTING", "coordinator starting", {}};
-    };
-    icb.fault_reset = [safe_coord](const std::string& reason) {
-      auto* p = safe_coord();
-      return p ? p->RequestFaultResetFromV2(reason)
-               : ControlActionResult{false, 503, "STARTING", "coordinator starting", {}};
-    };
-    icb.sync_authority = [safe_coord](bool manual, std::uint32_t ttl_s, const std::string& reason) {
-      if (auto* p = safe_coord()) {
-        p->SyncManualModeFromCore(manual, ttl_s, reason);
-      }
-    };
-    icb.sync_safety_preempt_only =
-        [safe_coord](const std::string& verb, const std::string& issued_by,
-                     const std::string& reason) {
-          if (auto* p = safe_coord()) {
-            p->SyncSafetyPreemptFromV2(verb, issued_by, reason);
-          }
-        };
-    icb.sync_safety_ack_only = [safe_coord](const std::string& reason) {
-      if (auto* p = safe_coord()) {
-        p->SyncSafetyAckOnlyFromV2(reason);
-      }
-    };
-    icb.sync_safety_bypass_only = [safe_coord](const SafetyBypassRequest& r) {
-      if (auto* p = safe_coord()) {
-        p->SyncSafetyBypassOnlyFromV2(r);
-      }
-    };
     icb.get_openmetrics = [safe_coord]() {
       auto* p = safe_coord();
       return p ? p->RenderOpenMetrics() : std::string{};
@@ -1330,6 +1293,30 @@ bool StationHost::Start(std::string& error_out) {
                                                  "Station domain proxy not ready"),
                       {}};
             }
+            std::string bg_deny;
+            const bool is_bg = (rctx.auth_source == "local_break_glass");
+            if (is_bg && !muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx, &bg_deny)) {
+              return {muon::bb::RpcStatus::Error(
+                          403, "BREAK_GLASS_LOCAL_ONLY",
+                          !bg_deny.empty()
+                              ? bg_deny
+                              : "BREAK_GLASS requires an authorized local ipc:// peer"),
+                      {}};
+            }
+            if (rctx.method == "ManageLease") {
+              muon::v1::ManageLeaseRequest lreq;
+              if (lreq.ParseFromArray(req_bytes.data(), static_cast<int>(req_bytes.size())) &&
+                  lreq.action() == muon::v1::LEASE_ACTION_FORCE_RECLAIM &&
+                  !muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx, &bg_deny)) {
+                return {muon::bb::RpcStatus::Error(
+                            403,
+                            is_bg ? "BREAK_GLASS_LOCAL_ONLY" : "FORCE_RECLAIM_FORBIDDEN",
+                            !bg_deny.empty()
+                                ? bg_deny
+                                : "FORCE_RECLAIM is restricted to authorized local SO_PEERCRED break-glass"),
+                        {}};
+              }
+            }
             muon::bb::RpcCallOptions opts{};
             opts.timeout = std::chrono::milliseconds(3000);
             opts.request_id = rctx.request_id;
@@ -1340,6 +1327,17 @@ bool StationHost::Start(std::string& error_out) {
             opts.auth_source = rctx.auth_source;
             opts.peer_uid = rctx.peer_uid;
             opts.peer_gid = rctx.peer_gid;
+            // External fallback must never impersonate internal InstrumentCore service headers.
+            auto is_internal_claim = [](std::string_view v) noexcept {
+              return v == "service" || v == "ROLE_KIND_SERVICE" ||
+                     v == "muon_instrument_core" || v == "muon_stationd" ||
+                     v == "instrument_core" || v == "coordinator";
+            };
+            if (!is_bg) {
+              if (is_internal_claim(opts.role)) opts.role.clear();
+              if (is_internal_claim(opts.caller)) opts.caller.clear();
+              if (is_internal_claim(opts.principal)) opts.principal.clear();
+            }
             return proxy->call_raw(rctx.service, rctx.method, req_bytes, opts);
           });
     }

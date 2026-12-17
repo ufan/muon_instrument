@@ -24,7 +24,6 @@ def main() -> int:
 
     expected_services = {
         "instrument",
-        "station",
         "regime",
         "hv",
         "lv",
@@ -44,7 +43,6 @@ def main() -> int:
         "instrument/status",
         "instrument/journal",
         "station/capabilities",
-        "coordinator/status",
         "station/overview",
         "station/context",
         "regime/status",
@@ -99,7 +97,6 @@ def main() -> int:
             "CapabilityDescriptor",
             "ActionCatalogSpec",
             "ListActionsResponse",
-            "CoordinatorStatus",
             "StationOverview",
             "ScenarioReplayStatus",
             "RegimeStatus",

@@ -1,6 +1,5 @@
 #include "muon/instrument/instrument_coordinator.hh"
 
-#include <dirent.h>
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -9,7 +8,6 @@
 #include <sstream>
 #include <utility>
 
-#include <asio/dispatch.hpp>
 #include <asio/post.hpp>
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -29,13 +27,9 @@ namespace {
 using Json = nlohmann::json;
 
 bool EnsureDir(const std::string& dir) {
-  if (dir.empty()) {
-    return false;
-  }
+  if (dir.empty()) return false;
   struct stat st {};
-  if (::stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
-    return true;
-  }
+  if (::stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) return true;
   std::string current;
   for (std::size_t i = 0; i < dir.size(); ++i) {
     current.push_back(dir[i]);
@@ -44,23 +38,6 @@ bool EnsureDir(const std::string& dir) {
     }
   }
   return ::stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
-}
-
-std::uint64_t ScanMaxCycleSeqInDir(const std::string& work_dir) noexcept {
-  std::uint64_t max_seq = 0U;
-  DIR* d = ::opendir(work_dir.c_str());
-  if (d == nullptr) return 0U;
-  struct dirent* ent = nullptr;
-  while ((ent = ::readdir(d)) != nullptr) {
-    if (std::strncmp(ent->d_name, "cycle_", 6) != 0) continue;
-    char* end = nullptr;
-    const unsigned long long val = std::strtoull(ent->d_name + 6, &end, 10);
-    if (end != ent->d_name + 6 && *end == '\0') {
-      max_seq = std::max(max_seq, static_cast<std::uint64_t>(val));
-    }
-  }
-  ::closedir(d);
-  return max_seq;
 }
 
 std::string JoinStrings(const std::vector<std::string>& v, const char* sep) {
@@ -131,6 +108,20 @@ class DaqPortAdapter final : public muon::instrument_core::IDaqPort {
     out.current_run_id = st.run_id;
     out.current_run_dir = st.run_dir;
     out.current_run_type = st.run_type;
+    return out;
+  }
+
+  muon::instrument_core::DaqPortRunManifest GetCurrentRun() override {
+    muon::instrument_core::DaqPortRunManifest out{};
+    if (!client_) return out;
+    const auto rm = client_->GetCurrentRun();
+    out.ok = rm.ok;
+    out.error = rm.error;
+    out.run_id = rm.run_id;
+    out.run_dir = rm.run_dir;
+    out.campaign_id = rm.campaign_id;
+    out.run_type = rm.run_type;
+    out.threshold_epoch_id = rm.threshold_epoch_id;
     return out;
   }
 
@@ -227,6 +218,41 @@ class DaqPortAdapter final : public muon::instrument_core::IDaqPort {
   IDaqServiceClient* client_;
 };
 
+class DqmPortAdapter final : public muon::instrument_core::IDqmPort {
+ public:
+  explicit DqmPortAdapter(IDqmServiceClient* client) : client_(client) {}
+
+  muon::instrument_core::DqmPortStatus GetStatus() override {
+    muon::instrument_core::DqmPortStatus out{};
+    if (!client_) return out;
+    const auto d = client_->GetStatus();
+    out.ok = d.ok;
+    out.error = d.error;
+    out.health = d.health;
+    out.regime_label = (d.regime == AcousticRegime::kExcavating) ? "excavating" : "quiet";
+    out.muon_intrinsic_noise_level = d.muon_intrinsic_noise_level;
+    out.regime_source = d.regime_source;
+    out.frames = d.frames;
+    out.valid_frames = d.valid_frames;
+    out.triggers = d.triggers;
+    out.crc_errors = d.crc_errors;
+    out.dropped_chunks = d.dropped_chunks;
+    out.trigger_rate_1s_hz = d.trigger_rate_1s_hz;
+    out.trigger_rate_10s_hz = d.trigger_rate_10s_hz;
+    out.coherent_burst_count = d.coherent_burst_count;
+    out.live_qc_usability_status = d.live_qc_usability_status;
+    out.hot_strips.reserve(d.hot_strips.size());
+    for (const auto& h : d.hot_strips) {
+      out.hot_strips.push_back(muon::instrument_core::DqmHotChannel{
+          h.adm, h.chip, h.ch, h.layer, h.axis, h.strip, h.occupancy, h.hold_seconds});
+    }
+    return out;
+  }
+
+ private:
+  IDqmServiceClient* client_;
+};
+
 class GenericDomainPortAdapter final : public muon::instrument_core::IDomainPort {
  public:
   GenericDomainPortAdapter(std::string domain,
@@ -279,12 +305,12 @@ class GenericDomainPortAdapter final : public muon::instrument_core::IDomainPort
       if (req.has_hv_ramp_all_off()) {
         const auto& c = req.hv_ramp_all_off();
         return ToCoreDomResult(hv_->RampAllOff(c.reason(), lease_token,
-                                              c.issued_by().empty() ? actor : c.issued_by()));
+                                               c.issued_by().empty() ? actor : c.issued_by()));
       }
       if (req.has_hv_clear_trip()) {
         const auto& c = req.hv_clear_trip();
         return ToCoreDomResult(hv_->ClearTrip(c.channel_id(), c.reason(), lease_token,
-                                             c.issued_by().empty() ? actor : c.issued_by()));
+                                              c.issued_by().empty() ? actor : c.issued_by()));
       }
       if (req.has_generic()) {
         return ToCoreDomResult(hv_->GenericCommand(req.generic().command(),
@@ -294,12 +320,12 @@ class GenericDomainPortAdapter final : public muon::instrument_core::IDomainPort
       if (req.has_lv_set_rail()) {
         const auto& c = req.lv_set_rail();
         return ToCoreDomResult(lv_->SetRail(c.rail_id(), c.enable(), lease_token,
-                                           c.issued_by().empty() ? actor : c.issued_by()));
+                                            c.issued_by().empty() ? actor : c.issued_by()));
       }
       if (req.has_lv_all_off()) {
         const auto& c = req.lv_all_off();
         return ToCoreDomResult(lv_->AllOff(c.reason(), lease_token,
-                                          c.issued_by().empty() ? actor : c.issued_by()));
+                                           c.issued_by().empty() ? actor : c.issued_by()));
       }
       if (req.has_generic()) {
         return ToCoreDomResult(lv_->GenericCommand(req.generic().command(),
@@ -309,13 +335,13 @@ class GenericDomainPortAdapter final : public muon::instrument_core::IDomainPort
       if (req.has_gas_set_flow()) {
         const auto& c = req.gas_set_flow();
         return ToCoreDomResult(gas_->SetFlow(c.flow_set_sccm(), c.has_purge() && c.purge(),
-                                            lease_token,
-                                            c.issued_by().empty() ? actor : c.issued_by()));
+                                             lease_token,
+                                             c.issued_by().empty() ? actor : c.issued_by()));
       }
       if (req.has_gas_stop_flow()) {
         const auto& c = req.gas_stop_flow();
         return ToCoreDomResult(gas_->StopFlow(c.reason(), lease_token,
-                                             c.issued_by().empty() ? actor : c.issued_by()));
+                                              c.issued_by().empty() ? actor : c.issued_by()));
       }
       if (req.has_gas_command()) {
         const auto& c = req.gas_command();
@@ -376,7 +402,11 @@ class GenericDomainPortAdapter final : public muon::instrument_core::IDomainPort
       const std::string& reason) override {
     const bool abort = (verb == muon::v1::SAFETY_PREEMPTION_ABORT);
     if (hv_) return ToCoreSafetyResult(abort ? hv_->Abort(reason) : hv_->SafeStandby(reason));
-    if (lv_) return ToCoreSafetyResult(abort ? lv_->Abort(reason) : lv_->SafeStandby(reason));
+    if (lv_) {
+      return abort ? ToCoreSafetyResult(lv_->SafeStandby(reason))
+                   : muon::instrument_core::DomainPortCommandResult{
+                         true, false, 200, "", "", "", "", ""};
+    }
     if (gas_) return ToCoreSafetyResult(abort ? gas_->Abort(reason) : gas_->SafeStandby(reason));
     return {true, false, 200, "", "", "", "", ""};
   }
@@ -404,7 +434,8 @@ class GenericDomainPortAdapter final : public muon::instrument_core::IDomainPort
 
 class CalibPortAdapter final : public muon::instrument_core::ICalibrationPort {
  public:
-  explicit CalibPortAdapter(ICalibrationRunner* r) : runner_(r) {}
+  CalibPortAdapter(ICalibrationRunner* r, ConditionsBridge* bridge)
+      : runner_(r), bridge_(bridge) {}
 
   muon::instrument_core::CalibBaselineResult ExtractBaseline(
       const muon::instrument_core::CalibBaselineRequest& req) override {
@@ -414,6 +445,13 @@ class CalibPortAdapter final : public muon::instrument_core::ICalibrationPort {
     r.input_path = req.input_path;
     r.out_csv = req.out_csv;
     r.out_meta = req.out_meta;
+    r.channel_map_path = req.channel_map_path;
+    r.conditions_db_dir = req.conditions_db_dir;
+    r.contracts_dir = req.contracts_dir;
+    r.regime = (req.regime_label == "excavating" || req.regime_label == "EXCAVATING" ||
+                req.regime_label == "dqm_coherent_burst")
+                   ? AcousticRegime::kExcavating
+                   : AcousticRegime::kQuiet;
     r.campaign_id = req.campaign_id;
     r.snapshot_id = req.snapshot_id;
     r.valid_from_utc_ns = req.valid_from_utc_ns;
@@ -425,6 +463,9 @@ class CalibPortAdapter final : public muon::instrument_core::ICalibrationPort {
     out.sha256 = res.sha256;
     out.frames_processed = res.frames_processed;
     out.channels_fitted = res.channels_fitted;
+    out.median_mean_adc = res.median_mean_adc;
+    out.median_sigma_adc = res.median_sigma_adc;
+    out.pedestal_iov_published = res.pedestal_iov_published;
     return out;
   }
 
@@ -435,10 +476,18 @@ class CalibPortAdapter final : public muon::instrument_core::ICalibrationPort {
     BuildThresholdsRequest r{};
     r.pedestal_csv = req.pedestal_csv;
     r.pedestal_meta = req.pedestal_meta;
+    r.campaign_config_path = req.campaign_config_path;
     r.out_csv = req.out_csv;
     r.out_meta = req.out_meta;
     r.daq_th_csv = req.daq_th_csv;
+    r.channel_map_path = req.channel_map_path;
+    r.conditions_db_dir = req.conditions_db_dir;
+    r.contracts_dir = req.contracts_dir;
     r.snapshot_id = req.snapshot_id;
+    r.hot_mask_overlay.reserve(req.hot_mask_overlay.size());
+    for (const auto& h : req.hot_mask_overlay) {
+      r.hot_mask_overlay.push_back(ChannelAddress{h.adm, h.chip, h.ch});
+    }
     const auto res = runner_->BuildThresholds(r);
     out.ok = res.ok;
     out.error = res.error;
@@ -451,9 +500,128 @@ class CalibPortAdapter final : public muon::instrument_core::ICalibrationPort {
     return out;
   }
 
+  bool RecordThresholdEpoch(const muon::instrument_core::CalibThresholdEpochState& state,
+                            const std::string& run_id,
+                            std::string& error_out) override {
+    if (!bridge_ || !bridge_->IsOpen()) return true;
+    ThresholdEpochRecord rec{};
+    rec.campaign_id = state.campaign_id;
+    rec.threshold_epoch_id = state.threshold_epoch_id;
+    rec.hardware_threshold_policy = state.hardware_threshold_policy;
+    rec.active_threshold_file = state.active_threshold_file;
+    rec.active_threshold_sha256 = state.active_threshold_sha256;
+    rec.lkg_threshold_file = state.lkg_threshold_file;
+    rec.lkg_threshold_sha256 = state.lkg_threshold_sha256;
+    rec.last_baseline_run_id = state.last_baseline_run_id;
+    rec.last_baseline_sha256 = state.last_baseline_sha256;
+    rec.has_baseline_stats = state.has_baseline_stats;
+    rec.median_mean_adc = state.median_mean_adc;
+    rec.median_sigma_adc = state.median_sigma_adc;
+    rec.observed_utc_ns = state.observed_utc_ns;
+    std::string sha;
+    return bridge_->RecordThresholdEpoch(rec, run_id, sha, error_out);
+  }
+
+  bool LoadLatestThresholdEpoch(const std::string& campaign_id,
+                                muon::instrument_core::CalibThresholdEpochState& out,
+                                bool& found_out,
+                                std::string& error_out) const override {
+    found_out = false;
+    if (!bridge_ || !bridge_->IsOpen()) return true;
+    std::optional<ThresholdEpochRecord> opt;
+    if (!bridge_->LoadLatestThresholdEpoch(campaign_id, opt, error_out)) {
+      return false;
+    }
+    if (!opt.has_value()) return true;
+    found_out = true;
+    out.campaign_id = opt->campaign_id;
+    out.threshold_epoch_id = opt->threshold_epoch_id;
+    out.hardware_threshold_policy = opt->hardware_threshold_policy;
+    out.active_threshold_file = opt->active_threshold_file;
+    out.active_threshold_sha256 = opt->active_threshold_sha256;
+    out.lkg_threshold_file = opt->lkg_threshold_file;
+    out.lkg_threshold_sha256 = opt->lkg_threshold_sha256;
+    out.last_baseline_run_id = opt->last_baseline_run_id;
+    out.last_baseline_sha256 = opt->last_baseline_sha256;
+    out.has_baseline_stats = opt->has_baseline_stats;
+    out.median_mean_adc = opt->median_mean_adc;
+    out.median_sigma_adc = opt->median_sigma_adc;
+    out.observed_utc_ns = opt->observed_utc_ns;
+    return true;
+  }
+
  private:
   ICalibrationRunner* runner_;
+  ConditionsBridge* bridge_;
 };
+
+SafetySupervisorState MapProtoSafety(muon::v1::SafetyState s) noexcept {
+  switch (s) {
+    case muon::v1::SAFETY_STATE_DEGRADED:
+      return SafetySupervisorState::kDegraded;
+    case muon::v1::SAFETY_STATE_INTERLOCKED:
+      return SafetySupervisorState::kInterlocked;
+    case muon::v1::SAFETY_STATE_SAFE_SHUTDOWN:
+      return SafetySupervisorState::kSafeShutdown;
+    default:
+      return SafetySupervisorState::kNormal;
+  }
+}
+
+CampaignLifecycleState MapProtoLifecycle(const muon::v1::InstrumentStatus& st) noexcept {
+  switch (st.lifecycle()) {
+    case muon::v1::LIFECYCLE_STATE_FAULT:
+      return CampaignLifecycleState::kSafeFault;
+    case muon::v1::LIFECYCLE_STATE_PREPARING:
+      return CampaignLifecycleState::kBootstrap;
+    case muon::v1::LIFECYCLE_STATE_CALIBRATING:
+      return CampaignLifecycleState::kCalibrating;
+    case muon::v1::LIFECYCLE_STATE_VERIFYING:
+      return CampaignLifecycleState::kCanaryVerify;
+    case muon::v1::LIFECYCLE_STATE_ROLLING_BACK:
+      return CampaignLifecycleState::kRollbackPending;
+    case muon::v1::LIFECYCLE_STATE_ACQUIRING:
+      return CampaignLifecycleState::kRunningPhysics;
+    case muon::v1::LIFECYCLE_STATE_PAUSED: {
+      for (int i = 0; i < st.pause_reasons_size(); ++i) {
+        const auto pr = st.pause_reasons(i);
+        if (pr == muon::v1::PAUSE_REASON_EMI_RUNAWAY) {
+          return CampaignLifecycleState::kEmiBackoff;
+        }
+        if (pr == muon::v1::PAUSE_REASON_MOTION) {
+          return CampaignLifecycleState::kPausedMoving;
+        }
+        if (pr == muon::v1::PAUSE_REASON_MICROPHONICS) {
+          return CampaignLifecycleState::kPausedExcavating;
+        }
+      }
+      return CampaignLifecycleState::kManualHold;
+    }
+    case muon::v1::LIFECYCLE_STATE_IDLE:
+    default:
+      if (st.authority().kind() != muon::v1::AUTHORITY_KIND_AUTONOMOUS &&
+          st.authority().kind() != muon::v1::AUTHORITY_KIND_UNSPECIFIED) {
+        return CampaignLifecycleState::kManualHold;
+      }
+      return CampaignLifecycleState::kIdle;
+  }
+}
+
+ContextNoiseLevel MapProtoNoise(muon::v1::NoiseLevel n) noexcept {
+  switch (n) {
+    case muon::v1::NOISE_LEVEL_ELEVATED_COHERENT:
+      return ContextNoiseLevel::kElevatedCoherent;
+    case muon::v1::NOISE_LEVEL_EXTREME:
+      return ContextNoiseLevel::kExtreme;
+    default:
+      return ContextNoiseLevel::kQuiet;
+  }
+}
+
+ContextMotionState MapProtoMotion(muon::v1::MotionState m) noexcept {
+  return (m == muon::v1::MOTION_STATE_MOVING) ? ContextMotionState::kMoving
+                                              : ContextMotionState::kStationary;
+}
 
 }  // namespace
 
@@ -467,10 +635,6 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
                                              StationDomainClients domain_clients)
     : io_ctx_(io_ctx),
       strand_(asio::make_strand(io_ctx)),
-      tick_timer_(strand_),
-      lease_timer_(strand_),
-      manual_revert_timer_(strand_),
-      bypass_timer_(strand_),
       options_(std::move(options)),
       config_(std::move(config)),
       daq_client_(std::move(daq_client)),
@@ -478,48 +642,19 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
       calib_runner_(std::move(calib_runner)),
       domains_(std::move(domain_clients)),
       server_(server),
-      feedback_(config_.feedback_control, config_.rate_bands),
       extrinsics_synth_(options_.topology.site) {
   EnsureDir(options_.work_dir);
-  cycle_seq_ = ScanMaxCycleSeqInDir(options_.work_dir);
   if (!options_.conditions_db_dir.empty()) {
     std::string cb_err;
     if (conditions_bridge_.Open(options_.conditions_db_dir, cb_err)) {
-      // ADR-018 P1-9: restore persisted threshold_epoch_id & LKG across coordinator restarts.
-      std::optional<ThresholdEpochRecord> restored;
-      std::string load_err;
       std::uint64_t restored_geom_epoch = 1U;
+      std::string load_err;
       if (conditions_bridge_.LoadLatestDetectorAlignmentEpoch(restored_geom_epoch, load_err)) {
         geometry_epoch_id_ = std::max<std::uint64_t>(1U, restored_geom_epoch);
       }
-      if (conditions_bridge_.LoadLatestThresholdEpoch(options_.campaign_id, restored, load_err) &&
-          restored.has_value() && restored->threshold_epoch_id > 0U &&
-          !restored->lkg_threshold_file.empty()) {
-        threshold_epoch_id_ = restored->threshold_epoch_id;
-        cycle_seq_ = std::max(cycle_seq_, threshold_epoch_id_);
-        lkg_threshold_file_ = restored->lkg_threshold_file;
-        lkg_threshold_sha256_ = restored->lkg_threshold_sha256;
-        active_threshold_file_ = restored->active_threshold_file.empty()
-                                     ? restored->lkg_threshold_file
-                                     : restored->active_threshold_file;
-        active_threshold_sha256_ = restored->active_threshold_sha256.empty()
-                                       ? restored->lkg_threshold_sha256
-                                       : restored->active_threshold_sha256;
-        nominal_threshold_file_ = lkg_threshold_file_;
-        nominal_threshold_sha256_ = lkg_threshold_sha256_;
-        last_baseline_run_id_ = restored->last_baseline_run_id;
-        last_baseline_sha256_ = restored->last_baseline_sha256;
-        if (restored->has_baseline_stats) {
-          prev_baseline_median_mean_ = restored->median_mean_adc;
-          prev_baseline_median_sigma_ = restored->median_sigma_adc;
-          has_prev_baseline_stats_ = true;
-        }
-      }
     }
   }
-  RefreshSnapshot();
-  // ADR-018 P0-2: every domain/DQM/context endpoint is polled on its own thread; the strand only
-  // consumes freshness-evaluated StationSnapshot copies and never blocks on domain HTTP.
+
   poller_ = std::make_unique<StationPoller>(options_.topology, dqm_client_.get(), domains_);
   if (options_.replay_clock_frozen_fn) {
     poller_->SetReplayClockFrozenFn(options_.replay_clock_frozen_fn);
@@ -531,19 +666,55 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
   copts.identity.campaign_id = options_.campaign_id;
   copts.work_dir = options_.work_dir;
   copts.journal_db_path = options_.journal_db_path;
+  copts.daq_output_dir = options_.daq_output_dir;
+  copts.channel_map_path = options_.channel_map_path;
+  copts.conditions_db_dir = options_.conditions_db_dir;
+  copts.contracts_dir = options_.contracts_dir;
+  copts.campaign_config_resolved_json = SerializeCampaignConfigToJson(config_);
   copts.active_deployment_profile =
       options_.deployment_profile.empty() ? std::string{"field_tbm"} : options_.deployment_profile;
-  copts.default_recipe_id = options_.active_recipe;
+  copts.default_recipe_id = options_.active_recipe.empty()
+                                ? std::string{"continuous_campaign"}
+                                : options_.active_recipe;
   copts.require_lease_for_domains = options_.require_lease_for_domains;
-  copts.startup_baseline_override = options_.has_startup_baseline_override;
-  copts.startup_baseline_value = options_.startup_baseline_override;
+  copts.startup_baseline_override = true;
+  copts.startup_baseline_value = options_.has_startup_baseline_override
+                                     ? options_.startup_baseline_override
+                                     : config_.baseline_schedule.startup_baseline;
   copts.adopt_if_running_override = options_.adopt_if_running;
   copts.adopt_if_running_value = options_.adopt_if_running;
   copts.domain_lease_ttl_seconds = config_.control_lease.lease_ttl_seconds;
   copts.poll_interval_ms = options_.poll_interval_ms;
+  copts.baseline_duration_s = config_.baseline_schedule.duration_seconds;
+  copts.baseline_interval_seconds = config_.baseline_schedule.interval_seconds;
+  copts.baseline_cooldown_seconds = config_.baseline_schedule.cooldown_seconds;
+  copts.baseline_max_deferral_seconds = config_.baseline_schedule.max_deferral_seconds;
+  copts.baseline_poll_step_ms = options_.baseline_poll_step_ms;
+  copts.canary_duration_s = config_.rate_bands.canary_duration_seconds;
+  copts.canary_poll_step_ms = options_.canary_poll_step_ms;
+  copts.canary_min_rate_hz = config_.rate_bands.abs_min_hz;
+  copts.canary_max_rate_hz = config_.rate_bands.abs_max_hz;
+  copts.rate_runaway_hz = config_.rate_bands.runaway_hz;
+  copts.rate_runaway_hold_seconds = config_.rate_bands.runaway_hold_seconds;
+  copts.trigger_fired_strips = config_.trigger.fired_strips;
+  copts.trigger_layers = config_.trigger.trigger_layers;
+  copts.drift_deadband_mean_adc = config_.thresholds.drift_deadband_mean_adc;
+  copts.drift_deadband_sigma_ratio = config_.thresholds.drift_deadband_sigma_ratio;
+  copts.hardware_threshold_policy = ToString(config_.hardware_threshold_policy);
+  copts.rethreshold_policy = ToString(config_.rethreshold_policy);
+  copts.hot_strip_policy = ToString(config_.hot_strip_policy);
+  copts.motion_policy = ToString(config_.motion_policy);
+  copts.microphonics_policy = ToString(config_.microphonics.policy);
+  copts.fast_feedback_window_seconds = config_.feedback_control.fast_window_seconds;
+  copts.feedback_slow_ewma_alpha = config_.feedback_control.slow_ewma_alpha;
+  copts.feedback_cusum_slack_k = config_.feedback_control.cusum_slack_k;
+  copts.feedback_cusum_threshold_h = config_.feedback_control.cusum_threshold_h;
+  copts.feedback_hysteresis_clear_ratio = config_.feedback_control.hysteresis_clear_ratio;
+  copts.feedback_settling_blank_seconds = config_.feedback_control.settling_blank_seconds;
 
   muon::instrument_core::InstrumentCorePorts cports{};
   if (daq_client_) cports.daq = std::make_shared<DaqPortAdapter>(daq_client_.get());
+  if (dqm_client_) cports.dqm = std::make_shared<DqmPortAdapter>(dqm_client_.get());
   if (domains_.hv) {
     cports.hv = std::make_shared<GenericDomainPortAdapter>(
         "hv", domains_.hv.get(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
@@ -584,95 +755,183 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
     cports.regime = std::make_shared<GenericDomainPortAdapter>(
         "regime", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, domains_.context.get());
   }
-  if (calib_runner_) cports.calib = std::make_shared<CalibPortAdapter>(calib_runner_.get());
+  if (calib_runner_ || conditions_bridge_.IsOpen()) {
+    cports.calib = std::make_shared<CalibPortAdapter>(calib_runner_.get(), &conditions_bridge_);
+  }
   cports.external_components_provider = options_.external_components_provider;
 
   core_ = std::make_unique<muon::instrument_core::InstrumentCore>(std::move(copts),
                                                                     std::move(cports));
-  core_->SetAuthorityExpiryObserver([this]() {
-    asio::post(strand_, [this]() {
-      if (shutting_down_) return;
-      v2_manual_authority_ = false;
-      CancelManualAutoRevert();
-      if (fsm_.lifecycle() == CampaignLifecycleState::kManualHold && !fsm_.is_safety_tripped()) {
-        const auto rec = fsm_.Handle(CampaignEvent::kResumeAutonomous);
-        if (rec.accepted) {
-          EmitEvent("muon.instrument.manual_auto_reverted", "warning",
-                    "Manual hold auto-revert timer expired; resuming autonomous mode");
-        }
-      }
-      if (operator_paused_) {
-        operator_paused_ = false;
-        if (paused_owned_coordinator_daq_ && !fsm_.is_safety_tripped()) {
-          paused_owned_coordinator_daq_ = false;
-          std::string err;
-          const std::string th_file =
-              !active_threshold_file_.empty() ? active_threshold_file_ : lkg_threshold_file_;
-          const std::string th_sha =
-              !active_threshold_sha256_.empty() ? active_threshold_sha256_ : lkg_threshold_sha256_;
-          if (!StartPhysicsWithThreshold(th_file, th_sha, "cosmic", err)) {
-            last_error_ = err;
-          }
-        }
-      }
-      if (fsm_.is_autonomous()) {
-        ScheduleTick(std::chrono::milliseconds(10));
-      }
-      RefreshSnapshot();
-    });
+  core_->SetLegacyEventObserver([this](const muon::instrument_core::CoreEventNotification& n) {
+    if (!shutting_down_.load(std::memory_order_acquire)) {
+      EmitEvent(n.legacy_event_type, n.severity, n.message, n.data_json);
+    }
   });
+  core_->SetStatusObserver([this](const muon::v1::InstrumentStatus&) {
+    if (!shutting_down_.load(std::memory_order_acquire)) {
+      RefreshSnapshot();
+    }
+  });
+  core_->SetAuthorityExpiryObserver([this]() {
+    {
+      std::lock_guard<std::mutex> lk(coord_auth_mu_);
+      coord_authority_token_.clear();
+    }
+    if (!shutting_down_.load(std::memory_order_acquire)) {
+      RefreshSnapshot();
+    }
+  });
+
   std::string jerr;
   (void)core_->Start(jerr);
+  if (geometry_epoch_id_ > 1U) {
+    core_->SetGeometryEpoch(geometry_epoch_id_);
+  }
   RefreshSnapshot();
+
   if (poller_->has_any_source()) {
     poller_->Start([this](const StationSnapshot& snap) { BridgeCycle(snap); });
   }
 }
 
-InstrumentCoordinator::~InstrumentCoordinator() {
-  if (poller_) {
-    poller_->Stop();
-  }
-  if (core_) {
-    core_->Shutdown();
-  }
-  JoinCalibWorker();
-  try {
-    tick_timer_.cancel();
-    lease_timer_.cancel();
-    manual_revert_timer_.cancel();
-    bypass_timer_.cancel();
-  } catch (...) {
-  }
-}
-
-void InstrumentCoordinator::JoinCalibWorker() {
-  if (calib_worker_.joinable() && calib_worker_.get_id() != std::this_thread::get_id()) {
-    calib_worker_.join();
-  }
-}
+InstrumentCoordinator::~InstrumentCoordinator() { Shutdown(); }
 
 void InstrumentCoordinator::AttachServer(IInstrumentServer* server) noexcept {
   server_ = server;
+  if (server_ != nullptr && core_) {
+    server_->AttachCore(core_.get());
+  }
+}
+
+InstrumentStatusSnapshot InstrumentCoordinator::BuildSnapshotFromCore() const {
+  InstrumentStatusSnapshot out{};
+  out.instance_id = options_.instance_id;
+  out.machine_id = options_.topology.machine_id;
+  out.campaign_id = options_.campaign_id;
+
+  if (!core_) return out;
+  const auto st = core_->GetStatus();
+  const auto tel = core_->GetCalibrationTelemetry();
+  const auto fsm_snap = core_->SnapshotStatechart();
+
+  out.safety = MapProtoSafety(st.safety());
+  out.lifecycle = MapProtoLifecycle(st);
+  out.noise_level = MapProtoNoise(st.context().noise_level());
+  out.motion_state = MapProtoMotion(st.context().motion_state());
+  out.regime = (out.noise_level == ContextNoiseLevel::kQuiet) ? AcousticRegime::kQuiet
+                                                               : AcousticRegime::kExcavating;
+  out.regime_label = st.context().regime_label();
+  out.context_disagreement = st.context().disagreement_active();
+
+  if (st.authority().kind() != muon::v1::AUTHORITY_KIND_AUTONOMOUS &&
+      st.authority().kind() != muon::v1::AUTHORITY_KIND_UNSPECIFIED) {
+    out.mode = "manual";
+  } else if (st.lifecycle() == muon::v1::LIFECYCLE_STATE_FAULT) {
+    out.mode = "fault";
+  } else {
+    out.mode = "autonomous";
+  }
+
+  switch (st.health()) {
+    case muon::v1::HEALTH_FAULT:
+      out.health = "fault";
+      break;
+    case muon::v1::HEALTH_DEGRADED:
+      out.health = "degraded";
+      break;
+    default:
+      out.health = "ok";
+      break;
+  }
+
+  const std::string daq_tok = core_->CurrentDomainLeaseToken("daq");
+  out.lease_held = !daq_tok.empty() &&
+                   fsm_snap.lifecycle != muon::v1::LIFECYCLE_STATE_FAULT;
+  out.lease_id = daq_tok;
+  out.manual_auto_revert_armed = st.authority().auto_revert_enabled();
+  out.manual_auto_revert_remaining_s =
+      static_cast<double>(st.authority().remaining_ttl_seconds());
+
+  out.maintenance_bypass_active = st.maintenance_bypass().active();
+  out.maintenance_bypass_remaining_s = st.maintenance_bypass().remaining_seconds();
+  out.maintenance_bypass_reason = st.maintenance_bypass().reason();
+  out.maintenance_bypass_operator_id = st.maintenance_bypass().issued_by();
+  for (int i = 0; i < st.maintenance_bypass().scopes_size(); ++i) {
+    out.maintenance_bypass_scope.push_back(st.maintenance_bypass().scopes(i));
+  }
+  out.safety_reason = !fsm_snap.active_hazards.empty()
+                          ? fsm_snap.active_hazards.front().key
+                          : (!fsm_snap.safety_reason.empty() ? fsm_snap.safety_reason
+                                                             : st.fault().detail());
+
+  out.hardware_threshold_policy = config_.hardware_threshold_policy;
+  out.threshold_epoch_id = st.threshold_epoch_id();
+  out.geometry_epoch_id = st.geometry_epoch_id();
+  out.current_run_id = st.current_run_id();
+  out.active_threshold_sha256 = tel.active_threshold_sha256;
+  out.active_threshold_file = tel.active_threshold_file;
+  out.lkg_threshold_sha256 = tel.lkg_threshold_sha256;
+  out.lkg_threshold_file = tel.lkg_threshold_file;
+  out.last_baseline_run_id = tel.last_baseline_run_id;
+  out.last_baseline_sha256 = tel.last_baseline_sha256;
+  out.last_error = tel.last_error;
+
+  out.feedback_blanked = tel.feedback_blanked;
+  out.feedback_ewma_rate_hz = tel.feedback_ewma_rate_hz;
+  out.feedback_cusum_pos = tel.feedback_cusum_pos;
+  out.feedback_cusum_neg = tel.feedback_cusum_neg;
+  out.feedback_slow_drift_flagged = tel.feedback_slow_drift_flagged;
+  out.feedback_blank_epochs = tel.feedback_blank_epochs;
+
+  out.gas_gain_iovs_written = conditions_bridge_.gas_gain_iovs_written();
+  out.attitude_iovs_written = conditions_bridge_.attitude_iovs_written();
+  out.extrinsics_iovs_written = conditions_bridge_.extrinsics_iovs_written();
+  out.context_iovs_written = conditions_bridge_.context_iovs_written();
+
+  out.baselines_completed = tel.baselines_completed;
+  out.baselines_deferred_excavating = tel.baselines_deferred_excavating;
+  out.canaries_passed = tel.canaries_passed;
+  out.canaries_failed = tel.canaries_failed;
+  out.rollbacks_executed = tel.rollbacks_executed;
+  out.safety_preemptions_executed = tel.safety_preemptions_executed;
+  out.hot_strips_masked_runtime = tel.hot_strips_masked_runtime;
+  out.transitions_total = fsm_snap.transition_count;
+  out.latest_trigger_rate_1s_hz = tel.latest_trigger_rate_1s_hz;
+  out.latest_trigger_rate_10s_hz = tel.latest_trigger_rate_10s_hz;
+
+  struct PendingEvent {
+    std::string type;
+    std::string severity;
+    std::string message;
+    std::string data_json;
+  };
+  std::vector<PendingEvent> pending_events;
+
+  {
+    std::lock_guard<std::mutex> wlk(world_mu_);
+    out.domains = world_domains_;
+    out.domains.degraded_detail = degraded_detail_;
+    out.context_origin_tier = context_origin_tier_;
+    if (out.regime_label.empty()) out.regime_label = regime_label_;
+    out.alignment_recalib_needed = alignment_recalib_needed_;
+    out.alignment_recalib_reason = alignment_recalib_reason_;
+  }
+  return out;
+}
+
+void InstrumentCoordinator::RefreshSnapshot() {
+  auto snap = BuildSnapshotFromCore();
+  {
+    std::lock_guard<std::mutex> lk(snapshot_mu_);
+    snapshot_ = std::move(snap);
+  }
+  if (server_ != nullptr) {
+    server_->PublishCurrentState();
+  }
 }
 
 InstrumentStatusSnapshot InstrumentCoordinator::SnapshotStatus() const {
-  std::lock_guard<std::mutex> lk(snapshot_mu_);
-  auto snap = snapshot_;
-  const auto now = std::chrono::steady_clock::now();
-  if (snap.manual_auto_revert_armed) {
-    snap.manual_auto_revert_remaining_s =
-        (snapshot_manual_revert_deadline_ > now)
-            ? std::chrono::duration<double>(snapshot_manual_revert_deadline_ - now).count()
-            : 0.0;
-  }
-  if (snap.maintenance_bypass_active) {
-    snap.maintenance_bypass_remaining_s =
-        (snapshot_bypass_deadline_ > now)
-            ? std::chrono::duration<double>(snapshot_bypass_deadline_ - now).count()
-            : 0.0;
-  }
-  return snap;
+  return BuildSnapshotFromCore();
 }
 
 std::string InstrumentCoordinator::RenderOpenMetrics() const {
@@ -680,11 +939,9 @@ std::string InstrumentCoordinator::RenderOpenMetrics() const {
   std::ostringstream oss;
   oss << "# TYPE muon_instrument_state_info info\n"
       << "muon_instrument_state_info{instance_id=\"" << st.instance_id << "\",safety=\""
-      << CampaignStateMachine::ToString(st.safety) << "\",lifecycle=\""
-      << CampaignStateMachine::ToString(st.lifecycle) << "\",regime=\""
-      << CampaignStateMachine::ToString(st.regime) << "\",noise_level=\""
-      << CampaignStateMachine::ToString(st.noise_level) << "\",motion_state=\""
-      << CampaignStateMachine::ToString(st.motion_state) << "\",mode=\"" << st.mode
+      << ToString(st.safety) << "\",lifecycle=\"" << ToString(st.lifecycle) << "\",regime=\""
+      << ToString(st.regime) << "\",noise_level=\"" << ToString(st.noise_level)
+      << "\",motion_state=\"" << ToString(st.motion_state) << "\",mode=\"" << st.mode
       << "\",health=\"" << st.health << "\"} 1\n"
       << "# TYPE muon_instrument_lease_held gauge\n"
       << "muon_instrument_lease_held " << (st.lease_held ? 1 : 0) << "\n"
@@ -728,342 +985,355 @@ std::string InstrumentCoordinator::RenderOpenMetrics() const {
 }
 
 ControlActionResult InstrumentCoordinator::RequestStartCampaign() {
-  std::promise<ControlActionResult> prom;
-  auto fut = prom.get_future();
-  asio::post(strand_, [this, &prom]() {
-    ControlActionResult res{};
-    if (shutting_down_) {
-      res.ok = false;
-      res.status_code = 409;
-      res.error_code = "SHUTTING_DOWN";
-      res.detail = "Coordinator is shutting down.";
-      res.snapshot = SnapshotStatus();
-      prom.set_value(std::move(res));
-      return;
-    }
-    if (fsm_.is_safety_tripped()) {
-      res.ok = false;
-      res.status_code = 409;
-      res.error_code = "SAFETY_INTERLOCKED";
-      res.detail = "Cannot start autonomous campaign while SafetySupervisor is interlocked (" +
-                   safety_reason_ + "). Acknowledge safety after clearing hazard.";
-      res.snapshot = SnapshotStatus();
-      prom.set_value(std::move(res));
-      return;
-    }
-    CancelManualAutoRevert();
-    if (fsm_.is_autonomous()) {
-      res.ok = true;
-      res.status_code = 200;
-      res.snapshot = SnapshotStatus();
-      prom.set_value(std::move(res));
-      return;
-    }
-    const auto rec = fsm_.Handle(CampaignEvent::kStartAutonomous);
-    if (!rec.accepted) {
-      res.ok = false;
-      res.status_code = 409;
-      res.error_code = "INVALID_STATE_TRANSITION";
-      res.detail = "Cannot start autonomous campaign from current state.";
-      res.snapshot = SnapshotStatus();
-      prom.set_value(std::move(res));
-      return;
-    }
-    last_error_.clear();
-    RefreshSnapshot();
-    EmitEvent("muon.instrument.campaign_started", "info", rec.summary);
-    ScheduleTick(std::chrono::milliseconds(10));
+  ControlActionResult res{};
+  if (shutting_down_.load(std::memory_order_acquire) || !core_) {
+    res.ok = false;
+    res.status_code = 409;
+    res.error_code = "SHUTTING_DOWN";
+    res.detail = "Coordinator is shutting down.";
+    res.snapshot = SnapshotStatus();
+    return res;
+  }
+  const auto cur = core_->GetStatus();
+  if (cur.lifecycle() != muon::v1::LIFECYCLE_STATE_IDLE &&
+      cur.lifecycle() != muon::v1::LIFECYCLE_STATE_FAULT) {
     res.ok = true;
     res.status_code = 200;
     res.snapshot = SnapshotStatus();
-    prom.set_value(std::move(res));
-  });
-  return fut.get();
+    return res;
+  }
+  muon::v1::StartRecipeRequest sreq;
+  sreq.set_recipe_id(options_.active_recipe.empty() ? std::string{"continuous_campaign"}
+                                                    : options_.active_recipe);
+  sreq.set_reason("coordinator_start");
+  {
+    std::lock_guard<std::mutex> lk(coord_auth_mu_);
+    if (!coord_authority_token_.empty()) sreq.set_authority_token(coord_authority_token_);
+  }
+  const auto o = core_->StartRecipe(sreq, "coordinator", "operator");
+  RefreshSnapshot();
+  res.ok = o.ok;
+  res.status_code = o.status_code;
+  res.error_code = o.error_code;
+  res.detail = o.message;
+  res.snapshot = SnapshotStatus();
+  return res;
 }
 
 ControlActionResult InstrumentCoordinator::RequestStopCampaign() {
-  std::promise<ControlActionResult> prom;
-  auto fut = prom.get_future();
-  asio::post(strand_, [this, &prom]() {
-    ControlActionResult res{};
-    operator_paused_ = false;
-    paused_owned_coordinator_daq_ = false;
-    CancelManualAutoRevert();
-    tick_timer_.cancel();
-    lease_timer_.cancel();
-    const auto rec = fsm_.Handle(CampaignEvent::kStopCampaign);
-    HandleTeardownFromTransition(rec);
-    StopDaqIfRunning();
-    current_run_id_.clear();
-    {
-      std::lock_guard<std::mutex> blk(bridge_mu_);
-      bridge_run_id_.clear();
-    }
-    ReleaseLeaseIfHeld();
-    RefreshSnapshot();
-    EmitEvent("muon.instrument.campaign_stopped", "info",
-              rec.accepted ? rec.summary : "Campaign already idle");
+  ControlActionResult res{};
+  if (!core_) return res;
+  muon::v1::StopRecipeRequest sreq;
+  sreq.set_reason("coordinator_stop");
+  const auto st = core_->GetStatus();
+  if (st.lifecycle() == muon::v1::LIFECYCLE_STATE_IDLE) {
     res.ok = true;
     res.status_code = 200;
     res.snapshot = SnapshotStatus();
-    prom.set_value(std::move(res));
-  });
-  return fut.get();
+    return res;
+  }
+  // Ensure explicit authority when stopping an AUTONOMOUS recipe cleanly via C++ API.
+  std::string temp_tok;
+  if (st.authority().kind() == muon::v1::AUTHORITY_KIND_AUTONOMOUS) {
+    muon::v1::RequestAuthorityRequest areq;
+    areq.set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
+    areq.set_principal("coordinator");
+    areq.set_reason("stop_campaign");
+    const auto a = core_->RequestAuthority(areq, "operator", true);
+    temp_tok = a.authority_token;
+    sreq.set_authority_token(temp_tok);
+  } else {
+    std::lock_guard<std::mutex> lk(coord_auth_mu_);
+    sreq.set_authority_token(coord_authority_token_);
+  }
+  const auto o = core_->StopRecipe(sreq, "coordinator", "operator");
+  if (!temp_tok.empty()) {
+    muon::v1::ReleaseAuthorityRequest rel;
+    rel.set_authority_token(temp_tok);
+    rel.set_reason("stop_campaign_complete");
+    (void)core_->ReleaseAuthority(rel, "coordinator", "operator");
+  }
+  RefreshSnapshot();
+  EmitEvent("muon.instrument.campaign_stopped", "info", o.message);
+  res.ok = o.ok;
+  res.status_code = o.status_code;
+  res.error_code = o.error_code;
+  res.detail = o.message;
+  res.snapshot = SnapshotStatus();
+  return res;
 }
 
 ControlActionResult InstrumentCoordinator::RequestSetMode(const ModeChangeRequest& req) {
-  std::promise<ControlActionResult> prom;
-  auto fut = prom.get_future();
-  asio::post(strand_, [this, req, &prom]() {
-    ControlActionResult res{};
-    if (req.mode != "autonomous" && req.mode != "manual") {
-      res.ok = false;
-      res.status_code = 400;
-      res.error_code = "INVALID_MODE";
-      res.detail = "Mode must be 'autonomous' or 'manual'.";
-      res.snapshot = SnapshotStatus();
-      prom.set_value(std::move(res));
-      return;
-    }
-
-    if (req.mode == "manual") {
-      tick_timer_.cancel();
-      const auto rec = fsm_.Handle(CampaignEvent::kEnterManualHold);
-      HandleTeardownFromTransition(rec);
-      // v2 Operator authority retains held DAQ/domain leases rather than releasing them (ADR-025).
-
-      std::uint32_t revert_s = 0;
-      if (req.has_auto_revert_override) {
-        revert_s = req.auto_revert_seconds;
-      } else if (config_.control_lease.manual_auto_revert_enabled) {
-        revert_s = config_.control_lease.manual_auto_revert_seconds;
-      }
-      if (core_) {
-        CancelManualAutoRevert();
-        muon::v1::RequestAuthorityRequest areq;
-        areq.set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
-        areq.set_principal("operator");
-        areq.set_ttl_seconds(revert_s);
-        areq.set_preempt_existing(true);
-        areq.set_reason(req.reason);
-        (void)core_->RequestAuthority(areq, "operator", true);
-        v2_manual_authority_ = true;
-      } else if (revert_s > 0U) {
-        ArmManualAutoRevert(revert_s);
-      } else {
-        CancelManualAutoRevert();
-      }
-      RefreshSnapshot();
-      EmitEvent("muon.instrument.mode_changed",
-                "info",
-                "Switched to operator authority; DAQ/domain leases retained (SafetySupervisor remains active)",
-                Json{{"mode", "manual"},
-                     {"reason", req.reason},
-                     {"auto_revert_seconds", revert_s}}
-                    .dump());
-      res.ok = true;
-      res.status_code = 200;
-      res.snapshot = SnapshotStatus();
-      prom.set_value(std::move(res));
-      return;
-    }
-
-    // mode == "autonomous"
-    if (fsm_.is_safety_tripped()) {
-      res.ok = false;
-      res.status_code = 409;
-      res.error_code = "SAFETY_INTERLOCKED";
-      res.detail = "Cannot resume autonomous mode while SafetySupervisor is interlocked (" +
-                   safety_reason_ + ").";
-      res.snapshot = SnapshotStatus();
-      prom.set_value(std::move(res));
-      return;
-    }
-    CancelManualAutoRevert();
-    if (!fsm_.is_autonomous()) {
-      const auto rec = fsm_.Handle(CampaignEvent::kResumeAutonomous);
-      if (!rec.accepted) {
-        res.ok = false;
-        res.status_code = 409;
-        res.error_code = "INVALID_STATE_TRANSITION";
-        res.detail = "Cannot resume autonomous mode from current state.";
-        res.snapshot = SnapshotStatus();
-        prom.set_value(std::move(res));
-        return;
-      }
-      last_error_.clear();
-      v2_manual_authority_ = false;
-      if (core_) {
-        muon::v1::ReleaseAuthorityRequest rel;
-        rel.set_authority_token(core_->SnapshotStatechart().authority_detail.authority_token);
-        rel.set_reason(req.reason);
-        (void)core_->ReleaseAuthority(rel, "operator");
-      }
-      RefreshSnapshot();
-      EmitEvent("muon.instrument.mode_changed",
-                "info",
-                "Resumed autonomous mode",
-                Json{{"mode", "autonomous"}, {"reason", req.reason}}.dump());
-      ScheduleTick(std::chrono::milliseconds(10));
-    }
-    res.ok = true;
-    res.status_code = 200;
+  ControlActionResult res{};
+  if (!core_) return res;
+  if (req.mode != "autonomous" && req.mode != "manual") {
+    res.ok = false;
+    res.status_code = 400;
+    res.error_code = "INVALID_MODE";
+    res.detail = "Mode must be 'autonomous' or 'manual'.";
     res.snapshot = SnapshotStatus();
-    prom.set_value(std::move(res));
-  });
-  return fut.get();
+    return res;
+  }
+  if (req.mode == "manual") {
+    std::uint32_t revert_s = 0U;
+    if (req.has_auto_revert_override) {
+      revert_s = req.auto_revert_seconds;
+    } else if (config_.control_lease.manual_auto_revert_enabled) {
+      revert_s = config_.control_lease.manual_auto_revert_seconds;
+    }
+    muon::v1::RequestAuthorityRequest areq;
+    areq.set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
+    areq.set_principal("operator");
+    areq.set_ttl_seconds(revert_s);
+    areq.set_reason(req.reason);
+    {
+      std::lock_guard<std::mutex> lk(coord_auth_mu_);
+      if (!coord_authority_token_.empty()) areq.set_authority_token(coord_authority_token_);
+    }
+    const auto o = core_->RequestAuthority(areq, "operator", true);
+    if (o.ok) {
+      {
+        std::lock_guard<std::mutex> lk(coord_auth_mu_);
+        coord_authority_token_ = o.authority_token;
+      }
+      const auto lc = core_->GetStatus().lifecycle();
+      if (lc == muon::v1::LIFECYCLE_STATE_PREPARING ||
+          lc == muon::v1::LIFECYCLE_STATE_CALIBRATING ||
+          lc == muon::v1::LIFECYCLE_STATE_VERIFYING ||
+          lc == muon::v1::LIFECYCLE_STATE_ROLLING_BACK ||
+          lc == muon::v1::LIFECYCLE_STATE_ACQUIRING) {
+        muon::v1::PauseRecipeRequest preq;
+        preq.set_authority_token(o.authority_token);
+        preq.set_reason(req.reason.empty() ? "manual_mode" : req.reason);
+        (void)core_->PauseRecipe(preq, "operator", "operator");
+      }
+    }
+    RefreshSnapshot();
+    EmitEvent("muon.instrument.mode_changed", "info",
+              "Switched to operator authority; DAQ/domain leases retained",
+              Json{{"mode", "manual"}, {"reason", req.reason},
+                   {"auto_revert_seconds", revert_s}}.dump());
+    res.ok = o.ok;
+    res.status_code = o.status_code;
+    res.error_code = o.error_code;
+    res.detail = o.message;
+    res.snapshot = SnapshotStatus();
+    return res;
+  }
+
+  const auto st = core_->GetStatus();
+  if (st.safety() == muon::v1::SAFETY_STATE_INTERLOCKED ||
+      st.safety() == muon::v1::SAFETY_STATE_SAFE_SHUTDOWN) {
+    res.ok = false;
+    res.status_code = 409;
+    res.error_code = "SAFETY_INTERLOCKED";
+    res.detail = "Cannot resume autonomous mode while SafetySupervisor is interlocked.";
+    res.snapshot = SnapshotStatus();
+    return res;
+  }
+  if (st.authority().kind() != muon::v1::AUTHORITY_KIND_AUTONOMOUS) {
+    muon::v1::ReleaseAuthorityRequest rel;
+    {
+      std::lock_guard<std::mutex> lk(coord_auth_mu_);
+      rel.set_authority_token(coord_authority_token_);
+    }
+    rel.set_reason(req.reason);
+    const auto o = core_->ReleaseAuthority(rel, "operator", "operator");
+    if (o.ok) {
+      std::lock_guard<std::mutex> lk(coord_auth_mu_);
+      coord_authority_token_.clear();
+    }
+    RefreshSnapshot();
+    EmitEvent("muon.instrument.mode_changed", "info", "Resumed autonomous mode",
+              Json{{"mode", "autonomous"}, {"reason", req.reason}}.dump());
+    res.ok = o.ok;
+    res.status_code = o.status_code;
+    res.error_code = o.error_code;
+    res.detail = o.message;
+    res.snapshot = SnapshotStatus();
+    return res;
+  }
+  res.ok = true;
+  res.status_code = 200;
+  res.snapshot = SnapshotStatus();
+  return res;
 }
 
 ControlActionResult InstrumentCoordinator::RequestSafetyPreempt(const std::string& verb,
                                                                 const std::string& issued_by,
                                                                 const std::string& reason) {
-  std::promise<ControlActionResult> prom;
-  auto fut = prom.get_future();
-  asio::post(strand_, [this, verb, issued_by, reason, &prom]() {
-    ControlActionResult res{};
-    bool hard_shutdown = false;
-    if (verb == "abort" || verb == "SAFETY_PREEMPTION_ABORT") {
-      hard_shutdown = true;
-    } else if (verb.empty() || verb == "safe_standby" || verb == "SAFETY_PREEMPTION_SAFE_STANDBY") {
-      hard_shutdown = false;
-    } else {
-      res.ok = false;
-      res.status_code = 400;
-      res.error_code = "INVALID_SAFETY_VERB";
-      res.detail = "Safety verb must be safe_standby or abort.";
-      res.snapshot = SnapshotStatus();
-      prom.set_value(std::move(res));
-      return;
-    }
-
-    CancelManualAutoRevert();
-    tick_timer_.cancel();
-    lease_timer_.cancel();
-    // Force explicit operator safety preemption to dispatch downward HV/LV/DAQ cutoffs
-    // even if a previous interlock with the same reason was already latched.
-    safety_reason_.clear();
-    const std::string actor = issued_by.empty() ? std::string{"operator"} : issued_by;
-    const std::string detail =
-        reason.empty() ? ("issued_by=" + actor) : ("issued_by=" + actor + "; " + reason);
-    TriggerSafetyPreemption(hard_shutdown ? "operator_abort" : "operator_safe_standby",
-                            hard_shutdown, detail);
-    ReleaseLeaseIfHeld();
-    RefreshSnapshot();
-
-    res.ok = true;
-    res.status_code = 200;
-    res.detail = hard_shutdown ? "Emergency abort preemption executed"
-                               : "Safe standby preemption executed";
+  ControlActionResult res{};
+  if (!core_) return res;
+  muon::v1::SafetyCommandRequest scmd;
+  if (verb == "abort" || verb == "SAFETY_PREEMPTION_ABORT") {
+    scmd.set_verb(muon::v1::SAFETY_PREEMPTION_ABORT);
+  } else if (verb.empty() || verb == "safe_standby" || verb == "SAFETY_PREEMPTION_SAFE_STANDBY") {
+    scmd.set_verb(muon::v1::SAFETY_PREEMPTION_SAFE_STANDBY);
+  } else {
+    res.ok = false;
+    res.status_code = 400;
+    res.error_code = "INVALID_SAFETY_VERB";
+    res.detail = "Safety verb must be safe_standby or abort.";
     res.snapshot = SnapshotStatus();
-    prom.set_value(std::move(res));
-  });
-  return fut.get();
+    return res;
+  }
+  scmd.set_reason(reason);
+  const auto o =
+      core_->SafetyPreempt(scmd, issued_by.empty() ? "operator" : issued_by, "operator");
+  RefreshSnapshot();
+  res.ok = o.ok;
+  res.status_code = o.status_code;
+  res.error_code = o.error_code;
+  res.detail = o.message;
+  res.snapshot = SnapshotStatus();
+  return res;
 }
 
 ControlActionResult InstrumentCoordinator::RequestSafetyAck(const SafetyAckRequest& req) {
-  std::promise<ControlActionResult> prom;
-  auto fut = prom.get_future();
-  asio::post(strand_, [this, req, &prom]() {
-    ControlActionResult res{};
-    // Non-blocking: reads the poller's latest freshness-evaluated snapshot (no domain HTTP here).
-    const auto assessment = AssessHazards(poller_ ? poller_->Snapshot() : StationSnapshot{});
-    const auto effective = SelectEffectiveHazard(assessment);
-    if (effective.has_value()) {
-      res.ok = false;
-      res.status_code = 409;
-      res.error_code = "HAZARD_STILL_ACTIVE";
-      res.detail = "Cannot clear safety interlock; hazard still present: " + effective->key +
-                   (effective->detail.empty() ? "" : " (" + effective->detail + ")");
-      RefreshSnapshot();
-      res.snapshot = SnapshotStatus();
-      prom.set_value(std::move(res));
-      return;
-    }
-
-    if (domains_.vibration_internal) {
-      auto* vi = domains_.vibration_internal.get();
-      const std::string reason = req.reason.empty() ? "operator_ack" : req.reason;
-      DispatchDomainCommand([vi, reason]() { (void)vi->AckShock(reason); });
-    }
-    const auto rec = fsm_.Handle(CampaignEvent::kSafetyAckReset);
-    safety_reason_.clear();
-    last_error_.clear();
-    if (core_) {
-      // 1-release v1 compat shim chains two-step SafetyAck -> FaultReset inside core.
-      muon::v1::SafetyAckRequest sa;
-      sa.set_reason(req.reason);
-      (void)core_->SafetyAck(sa, "operator");
-      muon::v1::FaultResetRequest fr;
-      fr.set_reason(req.reason);
-      (void)core_->FaultReset(fr, "operator");
-    }
+  ControlActionResult res{};
+  if (!core_) return res;
+  // Refresh core's hazard view immediately from the latest poller snapshot before SafetyAck.
+  if (poller_) {
+    std::promise<void> sync_prom;
+    auto sync_fut = sync_prom.get_future();
+    asio::post(strand_, [this, &sync_prom]() {
+      OnStationSnapshot(poller_->Snapshot());
+      sync_prom.set_value();
+    });
+    sync_fut.get();
+  }
+  muon::v1::SafetyAckRequest sa;
+  sa.set_reason(req.reason);
+  const auto o = core_->SafetyAck(sa, "operator", "operator");
+  if (!o.ok) {
     RefreshSnapshot();
-    EmitEvent("muon.instrument.safety_acknowledged",
-              "info",
-              rec.accepted ? rec.summary : "Safety already normal",
-              Json{{"reason", req.reason}}.dump());
-    res.ok = true;
-    res.status_code = 200;
+    res.ok = false;
+    res.status_code = o.status_code;
+    res.error_code = (o.code == muon::v1::ERROR_CODE_HAZARD_ACTIVE)
+                         ? std::string("HAZARD_STILL_ACTIVE")
+                         : o.error_code;
+    res.detail = o.message;
     res.snapshot = SnapshotStatus();
-    prom.set_value(std::move(res));
-  });
-  return fut.get();
+    return res;
+  }
+  // C++ compat convenience: clear FAULT -> IDLE cleanly when acknowledged via RequestSafetyAck.
+  if (core_->GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_FAULT) {
+    muon::v1::FaultResetRequest fr;
+    {
+      std::lock_guard<std::mutex> lk(coord_auth_mu_);
+      if (!coord_authority_token_.empty()) fr.set_authority_token(coord_authority_token_);
+    }
+    fr.set_reason(req.reason.empty() ? "safety_ack_reset" : req.reason);
+    (void)core_->FaultReset(fr, "operator", "operator");
+  }
+  RefreshSnapshot();
+  res.ok = true;
+  res.status_code = 200;
+  res.detail = o.message;
+  res.snapshot = SnapshotStatus();
+  return res;
 }
 
 ControlActionResult InstrumentCoordinator::RequestSafetyBypass(const SafetyBypassRequest& req) {
-  std::promise<ControlActionResult> prom;
-  auto fut = prom.get_future();
-  asio::post(strand_, [this, req, &prom]() {
-    ControlActionResult res{};
-    const auto val = SafetySupervisorService::ValidateBypassRequest(req);
-    if (!val.ok) {
-      res.ok = false;
-      res.status_code = 400;
-      res.error_code = val.error_code;
-      res.detail = val.detail;
-      res.snapshot = SnapshotStatus();
-      prom.set_value(std::move(res));
-      return;
-    }
+  ControlActionResult res{};
+  if (!core_) return res;
+  const auto val = SafetySupervisorService::ValidateBypassRequest(req);
+  if (!val.ok) {
+    res.ok = false;
+    res.status_code = 400;
+    res.error_code = val.error_code;
+    res.detail = val.detail;
+    res.snapshot = SnapshotStatus();
+    return res;
+  }
 
-    if (req.ttl_seconds == 0U) {
-      CancelMaintenanceBypass();
-      if (poller_) {
-        const auto a = AssessHazards(poller_->Snapshot());
-        const auto eff = SelectEffectiveHazard(a);
-        if (eff.has_value()) {
-          TriggerSafetyPreemption(eff->key, eff->hard_shutdown, eff->detail);
-        }
+  // Acquire temporary MAINTENANCE authority (preserving prior authority after SetBypass).
+  const auto prev_auth = core_->SnapshotStatechart().authority_detail;
+  std::string saved_tok;
+  {
+    std::lock_guard<std::mutex> lk(coord_auth_mu_);
+    saved_tok = coord_authority_token_;
+  }
+
+  std::string maint_tok;
+  bool acquired_maint = false;
+  if (prev_auth.kind != muon::v1::AUTHORITY_KIND_MAINTENANCE) {
+    muon::v1::RequestAuthorityRequest mreq;
+    mreq.set_kind(muon::v1::AUTHORITY_KIND_MAINTENANCE);
+    mreq.set_principal(req.operator_id);
+    mreq.set_ttl_seconds(std::max<std::uint32_t>(30U, req.ttl_seconds));
+    mreq.set_preempt_existing(true);
+    mreq.set_reason("safety_bypass");
+    for (const auto& sc : req.scope) mreq.add_scopes(sc);
+    const auto a = core_->RequestAuthority(mreq, "engineer", true);
+    if (!a.ok) {
+      res.ok = false;
+      res.status_code = a.status_code;
+      res.error_code = a.error_code;
+      res.detail = a.message;
+      res.snapshot = SnapshotStatus();
+      return res;
+    }
+    maint_tok = a.authority_token;
+    acquired_maint = true;
+  } else {
+    maint_tok = saved_tok;
+  }
+
+  muon::v1::SetBypassRequest breq;
+  breq.set_enable(req.ttl_seconds > 0U);
+  breq.set_ttl_seconds(req.ttl_seconds);
+  breq.set_reason(req.reason);
+  breq.set_issued_by(req.operator_id);
+  breq.set_lease_token(maint_tok);
+  for (const auto& sc : req.scope) breq.add_scopes(sc);
+
+  muon::v1::ErrorCode ec = muon::v1::ERROR_CODE_UNSPECIFIED;
+  int http_st = 200;
+  const auto rep = core_->SetBypass(breq, req.operator_id, &ec, &http_st, "engineer");
+
+  if (acquired_maint && !maint_tok.empty()) {
+    if (prev_auth.kind == muon::v1::AUTHORITY_KIND_OPERATOR) {
+      muon::v1::ReleaseAuthorityRequest rel;
+      rel.set_authority_token(maint_tok);
+      rel.set_reason("restore_operator");
+      (void)core_->ReleaseAuthority(rel, "engineer", "engineer");
+      muon::v1::RequestAuthorityRequest oreq;
+      oreq.set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
+      oreq.set_principal(prev_auth.principal.empty() ? "operator" : prev_auth.principal);
+      oreq.set_ttl_seconds(prev_auth.ttl_seconds);
+      oreq.set_reason("restore_operator_after_bypass");
+      const auto ra = core_->RequestAuthority(oreq, "operator", true);
+      if (ra.ok) {
+        std::lock_guard<std::mutex> lk(coord_auth_mu_);
+        coord_authority_token_ = ra.authority_token;
       }
     } else {
-      ArmMaintenanceBypass(req.ttl_seconds, req.reason, req.operator_id, req.scope);
-      const std::uint32_t ttl = req.ttl_seconds;
-      const std::string audited_reason =
-          req.operator_id + (req.reason.empty() ? "" : (": " + req.reason));
-      const bool allow_pose_tare = SafetySupervisorService::ScopeContains(req.scope, "pose_tare");
-      const bool allow_domain_ops =
-          SafetySupervisorService::ScopeContains(req.scope, "maintenance_domain_ops");
-      auto* lv = allow_domain_ops ? domains_.lv.get() : nullptr;
-      auto* hv = allow_domain_ops ? domains_.hv.get() : nullptr;
-      auto* gas = allow_domain_ops ? domains_.gas.get() : nullptr;
-      auto* pose = allow_pose_tare ? domains_.pose.get() : nullptr;
-      if (lv || hv || gas || pose) {
-        DispatchDomainCommand([lv, hv, gas, pose, ttl, audited_reason]() {
-          if (lv) (void)lv->SetMaintenanceBypass(ttl, audited_reason);
-          if (hv) (void)hv->SetMaintenanceBypass(ttl, audited_reason);
-          if (gas) (void)gas->SetMaintenanceBypass(ttl, audited_reason);
-          if (pose) (void)pose->SetMaintenanceBypass(ttl, audited_reason);
-        });
-      }
+      muon::v1::ReleaseAuthorityRequest rel;
+      rel.set_authority_token(maint_tok);
+      rel.set_reason("bypass_complete");
+      (void)core_->ReleaseAuthority(rel, "engineer", "engineer");
     }
+  }
 
-    RefreshSnapshot();
-    res.ok = true;
-    res.status_code = 200;
-    res.snapshot = SnapshotStatus();
-    prom.set_value(std::move(res));
-  });
-  return fut.get();
+  // If clearing bypass and hazards exist in poller snapshot, re-evaluate now.
+  if (req.ttl_seconds == 0U && poller_) {
+    std::promise<void> sync_prom;
+    auto sync_fut = sync_prom.get_future();
+    asio::post(strand_, [this, &sync_prom]() {
+      OnStationSnapshot(poller_->Snapshot());
+      sync_prom.set_value();
+    });
+    sync_fut.get();
+  }
+
+  RefreshSnapshot();
+  res.ok = rep.ok();
+  res.status_code = rep.ok() ? 200 : http_st;
+  res.error_code = rep.error_code();
+  res.detail = rep.message();
+  res.snapshot = SnapshotStatus();
+  return res;
 }
 
 ControlActionResult InstrumentCoordinator::RequestRunCalibration(const CalibrationRunParams& req) {
@@ -1075,55 +1345,44 @@ ControlActionResult InstrumentCoordinator::RequestRunCalibration(const Calibrati
       AlignmentCalibRequest areq{};
       std::uint64_t base_geom_epoch{1};
     };
+    PrepOutcome po{};
+    const auto st = core_ ? core_->GetStatus() : muon::v1::InstrumentStatus{};
+    if (shutting_down_.load(std::memory_order_acquire) || !core_) {
+      po.early = {false, 409, "SHUTTING_DOWN", "Coordinator is shutting down.", SnapshotStatus()};
+      return po.early;
+    }
+    if (st.safety() == muon::v1::SAFETY_STATE_INTERLOCKED ||
+        st.safety() == muon::v1::SAFETY_STATE_SAFE_SHUTDOWN) {
+      po.early = {false, 409, "SAFETY_INTERLOCKED",
+                  "Cannot run calibration while SafetySupervisor is interlocked.",
+                  SnapshotStatus()};
+      return po.early;
+    }
+    if (st.authority().kind() != muon::v1::AUTHORITY_KIND_AUTONOMOUS) {
+      po.early = {false, 409, "INVALID_STATE_TRANSITION",
+                  "Cannot trigger calibration outside autonomous campaign mode.",
+                  SnapshotStatus()};
+      return po.early;
+    }
     std::promise<PrepOutcome> prep_prom;
     auto prep_fut = prep_prom.get_future();
-    asio::post(strand_, [this, req, &prep_prom]() {
-      PrepOutcome po{};
-      if (shutting_down_) {
-        po.early.ok = false;
-        po.early.status_code = 409;
-        po.early.error_code = "SHUTTING_DOWN";
-        po.early.detail = "Coordinator is shutting down.";
-        po.early.snapshot = SnapshotStatus();
-        prep_prom.set_value(std::move(po));
-        return;
-      }
-      if (fsm_.is_safety_tripped()) {
-        po.early.ok = false;
-        po.early.status_code = 409;
-        po.early.error_code = "SAFETY_INTERLOCKED";
-        po.early.detail = "Cannot run calibration while SafetySupervisor is interlocked (" +
-                          safety_reason_ + ").";
-        po.early.snapshot = SnapshotStatus();
-        prep_prom.set_value(std::move(po));
-        return;
-      }
-      if (!fsm_.is_autonomous()) {
-        po.early.ok = false;
-        po.early.status_code = 409;
-        po.early.error_code = "INVALID_STATE_TRANSITION";
-        po.early.detail = "Cannot trigger calibration outside autonomous campaign mode.";
-        po.early.snapshot = SnapshotStatus();
-        prep_prom.set_value(std::move(po));
-        return;
-      }
+    asio::post(strand_, [this, &po, &prep_prom]() {
       po.proceed = true;
       po.base_geom_epoch = geometry_epoch_id_;
       po.areq.input_path = options_.daq_output_dir;
       po.areq.conditions_db_dir = options_.conditions_db_dir;
       po.areq.contracts_dir = options_.contracts_dir;
-      po.areq.trigger_reason = alignment_recalib_needed_ && !alignment_recalib_reason_.empty()
-                                   ? alignment_recalib_reason_
-                                   : std::string("manual_calibration");
+      {
+        std::lock_guard<std::mutex> wlk(world_mu_);
+        po.areq.trigger_reason = alignment_recalib_needed_ && !alignment_recalib_reason_.empty()
+                                     ? alignment_recalib_reason_
+                                     : std::string("manual_calibration");
+      }
       po.areq.publish_conditions = true;
       prep_prom.set_value(std::move(po));
     });
     auto prep = prep_fut.get();
-    if (!prep.proceed) {
-      return prep.early;
-    }
 
-    // Execute alignment subprocess/runner OFF-STRAND so SafetySupervisor never blocks!
     AlignmentCalibResult ares{};
     if (calib_runner_) {
       ares = calib_runner_->RunAlignment(prep.areq);
@@ -1132,23 +1391,21 @@ ControlActionResult InstrumentCoordinator::RequestRunCalibration(const Calibrati
       ares.shadow_canary_passed = true;
       ares.geometry_epoch_id = prep.base_geom_epoch + 1U;
     }
+    if (!ares.ok) {
+      return {false, 500, "ALIGNMENT_CALIBRATION_FAILED",
+              ares.error.empty() ? "Alignment calibration failed" : ares.error, SnapshotStatus()};
+    }
 
     std::promise<ControlActionResult> fin_prom;
     auto fin_fut = fin_prom.get_future();
     asio::post(strand_, [this, ares = std::move(ares), &fin_prom]() {
-      ControlActionResult res{};
-      if (!ares.ok) {
-        res.ok = false;
-        res.status_code = 500;
-        res.error_code = "ALIGNMENT_CALIBRATION_FAILED";
-        res.detail = ares.error.empty() ? "Alignment calibration failed" : ares.error;
-        res.snapshot = SnapshotStatus();
-        fin_prom.set_value(std::move(res));
-        return;
-      }
       geometry_epoch_id_ = std::max(geometry_epoch_id_, ares.geometry_epoch_id);
-      alignment_recalib_needed_ = false;
-      alignment_recalib_reason_.clear();
+      if (core_) core_->SetGeometryEpoch(geometry_epoch_id_);
+      {
+        std::lock_guard<std::mutex> wlk(world_mu_);
+        alignment_recalib_needed_ = false;
+        alignment_recalib_reason_.clear();
+      }
       RefreshSnapshot();
       EmitEvent("muon.instrument.alignment_calibrated", "info",
                 "Detector alignment calibration completed (geometry_epoch_id=" +
@@ -1157,358 +1414,49 @@ ControlActionResult InstrumentCoordinator::RequestRunCalibration(const Calibrati
                      {"shadow_canary_passed", ares.shadow_canary_passed},
                      {"published", ares.published}}
                     .dump());
-      res.ok = true;
-      res.status_code = 200;
-      res.snapshot = SnapshotStatus();
-      fin_prom.set_value(std::move(res));
+      fin_prom.set_value({true, 200, "", "", SnapshotStatus()});
     });
     return fin_fut.get();
   }
 
-  std::promise<ControlActionResult> prom;
-  auto fut = prom.get_future();
-  asio::post(strand_, [this, req, kind, &prom]() {
-    ControlActionResult res{};
-    if (shutting_down_) {
-      res.ok = false;
-      res.status_code = 409;
-      res.error_code = "SHUTTING_DOWN";
-      res.detail = "Coordinator is shutting down.";
-      res.snapshot = SnapshotStatus();
-      prom.set_value(std::move(res));
-      return;
-    }
-    if (fsm_.is_safety_tripped()) {
-      res.ok = false;
-      res.status_code = 409;
-      res.error_code = "SAFETY_INTERLOCKED";
-      res.detail = "Cannot run calibration while SafetySupervisor is interlocked (" +
-                   safety_reason_ + ").";
-      res.snapshot = SnapshotStatus();
-      prom.set_value(std::move(res));
-      return;
-    }
-    if (!fsm_.is_autonomous()) {
-      res.ok = false;
-      res.status_code = 409;
-      res.error_code = "INVALID_STATE_TRANSITION";
-      res.detail = "Cannot trigger calibration outside autonomous campaign mode.";
-      res.snapshot = SnapshotStatus();
-      prom.set_value(std::move(res));
-      return;
-    }
-    if (req.has_k_sigma && std::isfinite(req.k_sigma) && req.k_sigma > 0.0) {
-      config_.thresholds.k_sigma = req.k_sigma;
-    }
-    if (req.has_duration_s && req.duration_s > 0U) {
-      config_.baseline_schedule.duration_seconds = req.duration_s;
-    }
-    if (fsm_.lifecycle() == CampaignLifecycleState::kCalibrating ||
-        fsm_.lifecycle() == CampaignLifecycleState::kBootstrap) {
-      EmitEvent("muon.instrument.calibration_requested",
-                "info",
-                "Calibration cycle already in progress (" + kind + ")");
-      res.ok = true;
-      res.status_code = 200;
-      res.snapshot = SnapshotStatus();
-      prom.set_value(std::move(res));
-      return;
-    }
-    if (fsm_.lifecycle() == CampaignLifecycleState::kRunningPhysics) {
-      StopDaqIfRunning();
-      calib_capture_running_ = false;
-      const auto rec = fsm_.Handle(CampaignEvent::kCalibrationDue);
-      if (!rec.accepted) {
-        res.ok = false;
-        res.status_code = 409;
-        res.error_code = "INVALID_STATE_TRANSITION";
-        res.detail = "Failed to enter calibrating state";
-        res.snapshot = SnapshotStatus();
-        prom.set_value(std::move(res));
-        return;
-      }
-      RefreshSnapshot();
-      EmitEvent("muon.instrument.calibration_requested",
-                "info",
-                "Operator triggered on-demand calibration (" + kind + ")");
-      ScheduleTick(std::chrono::milliseconds(10));
-      res.ok = true;
-      res.status_code = 200;
-      res.snapshot = SnapshotStatus();
-      prom.set_value(std::move(res));
-      return;
-    }
-
+  ControlActionResult res{};
+  if (!core_ || shutting_down_.load(std::memory_order_acquire)) {
     res.ok = false;
     res.status_code = 409;
-    res.error_code = "INVALID_STATE_TRANSITION";
-    res.detail = "Cannot trigger calibration from lifecycle state " +
-                 std::string(CampaignStateMachine::ToString(fsm_.lifecycle()));
+    res.error_code = "SHUTTING_DOWN";
+    res.detail = "Coordinator is shutting down.";
     res.snapshot = SnapshotStatus();
-    prom.set_value(std::move(res));
-  });
-  return fut.get();
-}
-
-ControlActionResult InstrumentCoordinator::RequestPauseFromV2(
-    muon::v1::PauseReason reason_kind,
-    const std::string& reason) {
-  std::promise<ControlActionResult> prom;
-  auto fut = prom.get_future();
-  asio::post(strand_, [this, reason_kind, reason, &prom]() {
-    ControlActionResult res{};
-    if (fsm_.lifecycle() == CampaignLifecycleState::kIdle ||
-        fsm_.lifecycle() == CampaignLifecycleState::kSafeFault) {
-      res.ok = true;
-      res.status_code = 200;
-      res.snapshot = SnapshotStatus();
-      prom.set_value(std::move(res));
-      return;
-    }
-    if (reason_kind == muon::v1::PAUSE_REASON_MOTION) {
-      (void)fsm_.Handle(CampaignEvent::kEnterMovingBackoff);
-    } else if (reason_kind == muon::v1::PAUSE_REASON_EMI_RUNAWAY) {
-      (void)fsm_.Handle(CampaignEvent::kEmiRunawayDetected);
-    } else if (reason_kind == muon::v1::PAUSE_REASON_MICROPHONICS) {
-      (void)fsm_.Handle(CampaignEvent::kEnterExcavatingBackoff);
-    } else {
-      operator_paused_ = true;
-      tick_timer_.cancel();
-    }
-    if (core_owns_active_daq_run_) {
-      paused_owned_coordinator_daq_ = true;
-      StopDaqIfRunning();
-    }
-    RefreshSnapshot();
-    res.ok = true;
-    res.status_code = 200;
-    res.detail = reason;
-    res.snapshot = SnapshotStatus();
-    prom.set_value(std::move(res));
-  });
-  return fut.get();
-}
-
-ControlActionResult InstrumentCoordinator::RequestResumeFromV2(const std::string& reason) {
-  std::promise<ControlActionResult> prom;
-  auto fut = prom.get_future();
-  asio::post(strand_, [this, reason, &prom]() {
-    ControlActionResult res{};
-    operator_paused_ = false;
-    if (fsm_.lifecycle() == CampaignLifecycleState::kPausedMoving) {
-      (void)fsm_.Handle(CampaignEvent::kExitMovingBackoff);
-    } else if (fsm_.lifecycle() == CampaignLifecycleState::kPausedExcavating) {
-      (void)fsm_.Handle(CampaignEvent::kExitExcavatingBackoff);
-    }
-    if (paused_owned_coordinator_daq_ && !fsm_.is_safety_tripped()) {
-      paused_owned_coordinator_daq_ = false;
-      std::string err;
-      const std::string th_file =
-          !active_threshold_file_.empty() ? active_threshold_file_ : lkg_threshold_file_;
-      const std::string th_sha =
-          !active_threshold_sha256_.empty() ? active_threshold_sha256_ : lkg_threshold_sha256_;
-      if (!StartPhysicsWithThreshold(th_file, th_sha, "cosmic", err)) {
-        last_error_ = err;
-        (void)fsm_.Handle(CampaignEvent::kFatalFault);
-        RefreshSnapshot();
-        res.ok = false;
-        res.status_code = 409;
-        res.error_code = "DAQ_RESUME_FAILED";
-        res.detail = err;
-        res.snapshot = SnapshotStatus();
-        prom.set_value(std::move(res));
-        return;
-      }
-    }
-    RefreshSnapshot();
-    if (fsm_.is_autonomous()) {
-      ScheduleTick(std::chrono::milliseconds(10));
-    }
-    res.ok = true;
-    res.status_code = 200;
-    res.detail = reason;
-    res.snapshot = SnapshotStatus();
-    prom.set_value(std::move(res));
-  });
-  return fut.get();
-}
-
-ControlActionResult InstrumentCoordinator::RequestFaultResetFromV2(const std::string& reason) {
-  std::promise<ControlActionResult> prom;
-  auto fut = prom.get_future();
-  asio::post(strand_, [this, reason, &prom]() {
-    ControlActionResult res{};
-    operator_paused_ = false;
-    paused_owned_coordinator_daq_ = false;
-    if (fsm_.lifecycle() == CampaignLifecycleState::kSafeFault) {
-      (void)fsm_.Handle(CampaignEvent::kResetFromFault);
-      safety_reason_.clear();
-      last_error_.clear();
-    }
-    RefreshSnapshot();
-    res.ok = true;
-    res.status_code = 200;
-    res.detail = reason;
-    res.snapshot = SnapshotStatus();
-    prom.set_value(std::move(res));
-  });
-  return fut.get();
-}
-
-void InstrumentCoordinator::SyncManualModeFromCore(bool manual,
-                                                   std::uint32_t /*ttl_seconds*/,
-                                                   const std::string&) {
-  std::promise<void> prom;
-  auto fut = prom.get_future();
-  asio::post(strand_, [this, manual, &prom]() {
-    // Under v2 (ADR-023 / ADR-025), Authority is orthogonal to Lifecycle:
-    // acquiring/releasing Operator or Maintenance authority NEVER transitions Idle -> Bootstrap
-    // or tears down an active cosmic campaign; InstrumentCore::TickAuthorityTtl owns TTL expiry.
-    CancelManualAutoRevert();
-    v2_manual_authority_ = manual;
-    if (!manual) {
-      if (fsm_.lifecycle() == CampaignLifecycleState::kManualHold && !fsm_.is_safety_tripped()) {
-        (void)fsm_.Handle(CampaignEvent::kStopCampaign);
-      }
-      if (operator_paused_) {
-        operator_paused_ = false;
-        if (paused_owned_coordinator_daq_ && !fsm_.is_safety_tripped()) {
-          paused_owned_coordinator_daq_ = false;
-          std::string err;
-          const std::string th_file =
-              !active_threshold_file_.empty() ? active_threshold_file_ : lkg_threshold_file_;
-          const std::string th_sha =
-              !active_threshold_sha256_.empty() ? active_threshold_sha256_ : lkg_threshold_sha256_;
-          if (!StartPhysicsWithThreshold(th_file, th_sha, "cosmic", err)) {
-            last_error_ = err;
-          }
-        }
-      }
-      if (fsm_.is_autonomous()) {
-        ScheduleTick(std::chrono::milliseconds(10));
-      }
-    }
-    RefreshSnapshot();
-    prom.set_value();
-  });
-  fut.get();
-}
-
-void InstrumentCoordinator::SyncSafetyPreemptFromV2(const std::string& verb,
-                                                    const std::string& issued_by,
-                                                    const std::string& reason) {
-  std::promise<void> prom;
-  auto fut = prom.get_future();
-  asio::post(strand_, [this, verb, issued_by, reason, &prom]() {
-    const bool hard_shutdown = (verb == "abort" || verb == "SAFETY_PREEMPTION_ABORT");
-    operator_paused_ = false;
-    paused_owned_coordinator_daq_ = false;
-    core_owns_active_daq_run_ = false;
-    CancelManualAutoRevert();
-    tick_timer_.cancel();
-    lease_timer_.cancel();
-    ++safety_preemptions_executed_;
-    safety_reason_ = hard_shutdown ? "operator_abort" : "operator_safe_standby";
-    const std::string actor = issued_by.empty() ? std::string{"operator"} : issued_by;
-    last_error_ = "Safety preemption: " + safety_reason_ + " (issued_by=" + actor +
-                  (reason.empty() ? "" : "; " + reason) + ")";
-    ++calib_job_gen_;
-    calib_job_inflight_ = false;
-    calib_capture_running_ = false;
-    canary_running_ = false;
-    (void)fsm_.Handle(hard_shutdown ? CampaignEvent::kSafetyShutdown
-                                    : CampaignEvent::kSafetyInterlock);
-    (void)fsm_.Handle(CampaignEvent::kFatalFault);
-    std::lock_guard<std::mutex> lk(snapshot_mu_);
-    RefreshSnapshotLocked();
-    prom.set_value();
-  });
-  fut.get();
-}
-
-void InstrumentCoordinator::SyncSafetyAckOnlyFromV2(const std::string&) {
-  std::promise<void> prom;
-  auto fut = prom.get_future();
-  asio::post(strand_, [this, &prom]() {
-    (void)fsm_.Handle(CampaignEvent::kSafetyClearOnly);
-    safety_reason_.clear();
-    std::lock_guard<std::mutex> lk(snapshot_mu_);
-    RefreshSnapshotLocked();
-    prom.set_value();
-  });
-  fut.get();
-}
-
-void InstrumentCoordinator::SyncSafetyBypassOnlyFromV2(const SafetyBypassRequest& req) {
-  std::promise<void> prom;
-  auto fut = prom.get_future();
-  asio::post(strand_, [this, req, &prom]() {
-    if (req.ttl_seconds == 0U) {
-      CancelMaintenanceBypass();
-    } else {
-      ArmMaintenanceBypass(req.ttl_seconds, req.reason, req.operator_id, req.scope);
-    }
-    std::lock_guard<std::mutex> lk(snapshot_mu_);
-    RefreshSnapshotLocked();
-    prom.set_value();
-  });
-  fut.get();
+    return res;
+  }
+  const auto o = core_->TriggerOnDemandCalibration(
+      kind,
+      req.has_k_sigma ? std::optional<double>(req.k_sigma) : std::nullopt,
+      req.has_duration_s ? std::optional<std::uint32_t>(req.duration_s) : std::nullopt,
+      "operator");
+  RefreshSnapshot();
+  res.ok = o.ok;
+  res.status_code = o.status_code;
+  res.error_code = o.error_code;
+  res.detail = o.message;
+  res.snapshot = SnapshotStatus();
+  return res;
 }
 
 void InstrumentCoordinator::Shutdown() {
-  // Join poll/aggregator threads first (outside the strand) so no new snapshots are posted.
+  if (shutting_down_.exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
+  if (server_ != nullptr) {
+    server_->AttachCore(nullptr);
+  }
   if (poller_) {
     poller_->WaitDispatchIdle(std::chrono::milliseconds(3000));
     poller_->Stop();
   }
-  auto do_teardown = [this]() {
-    shutting_down_ = true;
-    ++calib_job_gen_;
-    calib_job_inflight_ = false;
-    operator_paused_ = false;
-    paused_owned_coordinator_daq_ = false;
-    CancelManualAutoRevert();
-    CancelMaintenanceBypass();
-    tick_timer_.cancel();
-    lease_timer_.cancel();
-    if (core_owns_active_daq_run_) {
-      const auto rec = fsm_.Handle(CampaignEvent::kStopCampaign);
-      HandleTeardownFromTransition(rec);
-      StopDaqIfRunning();
-    }
-    ReleaseLeaseIfHeld();
-    conditions_bridge_.Close();
-    RefreshSnapshot();
-  };
-  if (io_ctx_.stopped()) {
-    do_teardown();
-  } else {
-    std::promise<void> prom;
-    auto fut = prom.get_future();
-    asio::post(strand_, [&do_teardown, &prom]() {
-      do_teardown();
-      prom.set_value();
-    });
-    fut.get();
-  }
-  // Join any in-flight off-strand calibration worker outside the strand (no deadlock).
-  JoinCalibWorker();
+  conditions_bridge_.Close();
   if (core_) {
     core_->Shutdown();
   }
-}
-
-void InstrumentCoordinator::ScheduleTick(std::chrono::milliseconds delay) {
-  if (shutting_down_) {
-    return;
-  }
-  tick_timer_.expires_after(delay);
-  tick_timer_.async_wait([this](const asio::error_code& ec) {
-    if (ec || shutting_down_) {
-      return;
-    }
-    OnTick();
-  });
 }
 
 void InstrumentCoordinator::DispatchDomainCommand(std::function<void()> fn) {
@@ -1523,200 +1471,181 @@ HazardAssessment InstrumentCoordinator::AssessHazards(const StationSnapshot& sna
   return SafetySupervisorService::AssessHazards(snap);
 }
 
-bool InstrumentCoordinator::IsHazardBypassed(const ActiveHazard& h) const noexcept {
-  return SafetySupervisorService::IsHazardBypassed(h, maintenance_bypass_active_,
-                                                   maintenance_bypass_scope_);
-}
-
-std::optional<ActiveHazard> InstrumentCoordinator::SelectEffectiveHazard(
-    const HazardAssessment& assessment) const {
-  return SafetySupervisorService::SelectEffectiveHazard(assessment, maintenance_bypass_active_,
-                                                        maintenance_bypass_scope_);
-}
-
 void InstrumentCoordinator::OnStationSnapshot(const StationSnapshot& snap) {
-  if (shutting_down_) {
-    return;
-  }
-  latest_snapshot_ = snap;
+  if (shutting_down_.load(std::memory_order_acquire)) return;
 
-  // 1. World-state blackboard (online == fresh).
-  world_domains_.lv_online = snap.lv.configured && snap.lv.fresh;
-  world_domains_.hv_online = snap.hv.configured && snap.hv.fresh;
-  world_domains_.gas_online = snap.gas.configured && snap.gas.fresh;
-  world_domains_.env_internal_online = snap.env_internal.configured && snap.env_internal.fresh;
-  world_domains_.env_external_online = snap.env_external.configured && snap.env_external.fresh;
-  world_domains_.vibration_internal_online =
-      snap.vibration_internal.configured && snap.vibration_internal.fresh;
-  world_domains_.vibration_external_online =
-      snap.vibration_external.configured && snap.vibration_external.fresh;
-  world_domains_.pose_online = snap.pose.configured && snap.pose.fresh;
-  world_domains_.regimed_online = snap.context.configured && snap.context.fresh;
+  muon::instrument_core::StationHealthObservation obs{};
+  obs.observed_utc_ns = snap.taken_utc_ns;
+  obs.cycle = snap.cycle;
+  obs.dispatch_domain_safety = true;
 
-  if (world_domains_.hv_online) {
-    double mean_mesh = 0.0;
-    int n_mesh = 0;
-    bool ramping = false;
-    bool tripped = false;
-    for (const auto& ch : snap.hv.value.channels) {
-      if (ch.role != "drift") {
-        mean_mesh += ch.voltage_v;
-        ++n_mesh;
-      }
-      ramping = ramping || ch.state == "ramping_up" || ch.state == "ramping_down";
-      tripped = tripped || ch.tripped || ch.state == "tripped";
-    }
-    world_domains_.mean_mesh_voltage_v = (n_mesh > 0) ? mean_mesh / n_mesh : 0.0;
-    world_domains_.hv_ramping = ramping;
-    world_domains_.hv_tripped = tripped;
-  } else {
-    world_domains_.hv_ramping = false;
-  }
-  if (world_domains_.gas_online) {
-    world_domains_.box_pressure_kpa = snap.gas.value.box_pressure_kpa;
-    world_domains_.gas_flow_in_sccm = snap.gas.value.flow_in_sccm;
-  }
-  if (world_domains_.env_internal_online) {
-    world_domains_.box_temp_c = snap.env_internal.value.temperature_c;
-    world_domains_.box_humidity_rh = snap.env_internal.value.humidity_rh;
-  }
-  if (world_domains_.env_external_online) {
-    world_domains_.ambient_temp_c = snap.env_external.value.temperature_c;
-  }
-  if (world_domains_.vibration_internal_online) {
-    world_domains_.vib_internal_vel_mm_s = snap.vibration_internal.value.vel_norm_mm_s;
-    world_domains_.vib_shock_detected = snap.vibration_internal.value.shock_detected;
-    if (world_domains_.vib_shock_detected && !prev_vib_shock_detected_ &&
-        config_.alignment_policy != AlignmentPolicy::kManualOnly) {
-      alignment_recalib_needed_ = true;
-      alignment_recalib_reason_ = "post_shock_settled";
-      EmitEvent("muon.instrument.alignment_recalibration_needed", "warning",
-                "Mechanical shock detected; alignment verification staged (" +
-                    std::string(ToString(config_.alignment_policy)) + ")",
-                Json{{"trigger_reason", "post_shock_settled"},
-                     {"alignment_policy", ToString(config_.alignment_policy)},
-                     {"geometry_epoch_id", geometry_epoch_id_}}
-                    .dump());
-    }
-    prev_vib_shock_detected_ = world_domains_.vib_shock_detected;
-  }
-  if (world_domains_.vibration_external_online) {
-    world_domains_.vib_external_vel_mm_s = snap.vibration_external.value.vel_norm_mm_s;
-  }
-  world_domains_.vib_transmissibility =
-      (world_domains_.vibration_internal_online && world_domains_.vibration_external_online &&
-       world_domains_.vib_external_vel_mm_s > 0.01)
-          ? world_domains_.vib_internal_vel_mm_s / world_domains_.vib_external_vel_mm_s
-          : 0.0;
-  if (world_domains_.pose_online) {
-    world_domains_.pose_roll_deg = snap.pose.value.roll_deg;
-    world_domains_.pose_pitch_deg = snap.pose.value.pitch_deg;
-    world_domains_.pose_yaw_deg = snap.pose.value.yaw_deg;
-    world_domains_.pose_tilt_shifted = snap.pose.value.tilt_shifted;
-    if (world_domains_.pose_tilt_shifted && !prev_pose_tilt_shifted_ &&
-        config_.alignment_policy != AlignmentPolicy::kManualOnly) {
-      alignment_recalib_needed_ = true;
-      alignment_recalib_reason_ = "pose_shift_settled";
-      EmitEvent("muon.instrument.alignment_recalibration_needed", "warning",
-                "Pose tilt shift detected; alignment verification staged (" +
-                    std::string(ToString(config_.alignment_policy)) + ")",
-                Json{{"trigger_reason", "pose_shift_settled"},
-                     {"alignment_policy", ToString(config_.alignment_policy)},
-                     {"geometry_epoch_id", geometry_epoch_id_}}
-                    .dump());
-    }
-    prev_pose_tilt_shifted_ = world_domains_.pose_tilt_shifted;
-  }
-  if (snap.dqm.configured && snap.dqm.fresh) {
-    const bool dqm_recalib = (snap.dqm.value.live_qc_usability_status == "RECALIBRATION_NEEDED");
-    if (dqm_recalib && !prev_dqm_recalib_needed_ &&
-        config_.alignment_policy != AlignmentPolicy::kManualOnly) {
-      alignment_recalib_needed_ = true;
-      if (alignment_recalib_reason_.empty()) {
-        alignment_recalib_reason_ = "qc_recalibration_needed";
-      }
-      EmitEvent("muon.instrument.alignment_recalibration_needed", "warning",
-                "Live Muon::Qc reported RECALIBRATION_NEEDED; alignment verification staged (" +
-                    std::string(ToString(config_.alignment_policy)) + ")",
-                Json{{"trigger_reason", alignment_recalib_reason_},
-                     {"usability_status", snap.dqm.value.live_qc_usability_status},
-                     {"alignment_policy", ToString(config_.alignment_policy)},
-                     {"geometry_epoch_id", geometry_epoch_id_}}
-                    .dump());
-    }
-    prev_dqm_recalib_needed_ = dqm_recalib;
-  }
+  struct PendingEvent {
+    std::string type;
+    std::string severity;
+    std::string message;
+    std::string data_json;
+  };
+  std::vector<PendingEvent> pending_events;
 
-  // 2. Orthogonal OperationalContext sync from fresh muon_regimed state.
-  if (world_domains_.regimed_online) {
-    const auto& ctx = snap.context.value;
-    regime_label_ = ctx.regime_label;
-    context_origin_tier_ = ctx.origin_tier;
-    context_disagreement_ = ctx.disagreement_active;
-    if (ctx.has_ring_no) {
-      world_domains_.has_ring_no = true;
-      world_domains_.ring_no = ctx.ring_no;
-    }
-    if (ctx.noise_level != fsm_.noise_level()) {
-      CampaignEvent nev = CampaignEvent::kNoiseQuiet;
-      if (ctx.noise_level == ContextNoiseLevel::kElevatedCoherent) {
-        nev = CampaignEvent::kNoiseElevatedCoherent;
-      } else if (ctx.noise_level == ContextNoiseLevel::kExtreme) {
-        nev = CampaignEvent::kNoiseExtreme;
+  {
+    std::lock_guard<std::mutex> wlk(world_mu_);
+    world_domains_.lv_online = snap.lv.configured && snap.lv.fresh;
+    world_domains_.hv_online = snap.hv.configured && snap.hv.fresh;
+    world_domains_.gas_online = snap.gas.configured && snap.gas.fresh;
+    world_domains_.env_internal_online = snap.env_internal.configured && snap.env_internal.fresh;
+    world_domains_.env_external_online = snap.env_external.configured && snap.env_external.fresh;
+    world_domains_.vibration_internal_online =
+        snap.vibration_internal.configured && snap.vibration_internal.fresh;
+    world_domains_.vibration_external_online =
+        snap.vibration_external.configured && snap.vibration_external.fresh;
+    world_domains_.pose_online = snap.pose.configured && snap.pose.fresh;
+    world_domains_.regimed_online = snap.context.configured && snap.context.fresh;
+
+    if (world_domains_.hv_online) {
+      double mean_mesh = 0.0;
+      int n_mesh = 0;
+      bool ramping = false;
+      bool tripped = false;
+      for (const auto& ch : snap.hv.value.channels) {
+        if (ch.role != "drift") {
+          mean_mesh += ch.voltage_v;
+          ++n_mesh;
+        }
+        ramping = ramping || ch.state == "ramping_up" || ch.state == "ramping_down";
+        tripped = tripped || ch.tripped || ch.state == "tripped";
       }
-      const auto rec = fsm_.Handle(nev);
-      if (rec.accepted) {
-        EmitEvent("muon.instrument.regime_changed",
-                  ctx.noise_level == ContextNoiseLevel::kQuiet ? "info" : "warning",
-                  "Operational context noise switched to " +
-                      std::string(CampaignStateMachine::ToString(ctx.noise_level)),
-                  Json{{"noise_level", std::string(CampaignStateMachine::ToString(ctx.noise_level))},
-                       {"regime_label", ctx.regime_label},
-                       {"origin_tier", ctx.origin_tier}}
-                      .dump());
+      world_domains_.mean_mesh_voltage_v = (n_mesh > 0) ? mean_mesh / n_mesh : 0.0;
+      world_domains_.hv_ramping = ramping;
+      world_domains_.hv_tripped = tripped;
+    } else {
+      world_domains_.hv_ramping = false;
+    }
+    if (world_domains_.gas_online) {
+      world_domains_.box_pressure_kpa = snap.gas.value.box_pressure_kpa;
+      world_domains_.gas_flow_in_sccm = snap.gas.value.flow_in_sccm;
+    }
+    if (world_domains_.env_internal_online) {
+      world_domains_.box_temp_c = snap.env_internal.value.temperature_c;
+      world_domains_.box_humidity_rh = snap.env_internal.value.humidity_rh;
+    }
+    if (world_domains_.env_external_online) {
+      world_domains_.ambient_temp_c = snap.env_external.value.temperature_c;
+    }
+    if (world_domains_.vibration_internal_online) {
+      world_domains_.vib_internal_vel_mm_s = snap.vibration_internal.value.vel_norm_mm_s;
+      world_domains_.vib_shock_detected = snap.vibration_internal.value.shock_detected;
+      if (world_domains_.vib_shock_detected && !prev_vib_shock_detected_ &&
+          config_.alignment_policy != AlignmentPolicy::kManualOnly) {
+        alignment_recalib_needed_ = true;
+        alignment_recalib_reason_ = "post_shock_settled";
+        pending_events.push_back({"muon.instrument.alignment_recalibration_needed", "warning",
+                                  "Mechanical shock detected; alignment verification staged", {}});
+      }
+      prev_vib_shock_detected_ = world_domains_.vib_shock_detected;
+    }
+    if (world_domains_.vibration_external_online) {
+      world_domains_.vib_external_vel_mm_s = snap.vibration_external.value.vel_norm_mm_s;
+    }
+    world_domains_.vib_transmissibility =
+        (world_domains_.vibration_internal_online && world_domains_.vibration_external_online &&
+         world_domains_.vib_external_vel_mm_s > 0.01)
+            ? world_domains_.vib_internal_vel_mm_s / world_domains_.vib_external_vel_mm_s
+            : 0.0;
+    if (world_domains_.pose_online) {
+      world_domains_.pose_roll_deg = snap.pose.value.roll_deg;
+      world_domains_.pose_pitch_deg = snap.pose.value.pitch_deg;
+      world_domains_.pose_yaw_deg = snap.pose.value.yaw_deg;
+      world_domains_.pose_tilt_shifted = snap.pose.value.tilt_shifted;
+      if (world_domains_.pose_tilt_shifted && !prev_pose_tilt_shifted_ &&
+          config_.alignment_policy != AlignmentPolicy::kManualOnly) {
+        alignment_recalib_needed_ = true;
+        alignment_recalib_reason_ = "pose_shift_settled";
+        pending_events.push_back({"muon.instrument.alignment_recalibration_needed", "warning",
+                                  "Pose tilt shift detected; alignment verification staged", {}});
+      }
+      prev_pose_tilt_shifted_ = world_domains_.pose_tilt_shifted;
+    }
+    if (snap.dqm.configured && snap.dqm.fresh) {
+      latest_rate_1s_hz_ = snap.dqm.value.trigger_rate_1s_hz;
+      latest_rate_10s_hz_ = snap.dqm.value.trigger_rate_10s_hz;
+      const bool dqm_recalib = (snap.dqm.value.live_qc_usability_status == "RECALIBRATION_NEEDED");
+      if (dqm_recalib && !prev_dqm_recalib_needed_ &&
+          config_.alignment_policy != AlignmentPolicy::kManualOnly) {
+        alignment_recalib_needed_ = true;
+        if (alignment_recalib_reason_.empty()) alignment_recalib_reason_ = "qc_recalibration_needed";
+        pending_events.push_back(
+            {"muon.instrument.alignment_recalibration_needed", "warning",
+             "Live Muon::Qc reported RECALIBRATION_NEEDED; alignment verification staged", {}});
+      }
+      prev_dqm_recalib_needed_ = dqm_recalib;
+    }
+
+    if (world_domains_.regimed_online) {
+      const auto& ctx = snap.context.value;
+      regime_label_ = ctx.regime_label;
+      context_origin_tier_ = ctx.origin_tier;
+      context_disagreement_ = ctx.disagreement_active;
+      if (ctx.has_ring_no) {
+        world_domains_.has_ring_no = true;
+        world_domains_.ring_no = ctx.ring_no;
+      }
+      if (ctx.noise_level != last_noise_level_) {
+        last_noise_level_ = ctx.noise_level;
+        pending_events.push_back(
+            {"muon.instrument.regime_changed",
+             ctx.noise_level == ContextNoiseLevel::kQuiet ? "info" : "warning",
+             "Operational context noise switched to " + std::string(ToString(ctx.noise_level)),
+             Json{{"noise_level", std::string(ToString(ctx.noise_level))},
+                  {"regime_label", ctx.regime_label},
+                  {"origin_tier", ctx.origin_tier}}
+                 .dump()});
         if (conditions_bridge_.IsOpen()) {
           ContextIntervalBridgeRecord irec{};
           irec.campaign_id = options_.campaign_id;
           irec.revision = 1;
-          irec.noise_level = std::string(CampaignStateMachine::ToString(ctx.noise_level));
-          irec.motion_state = std::string(CampaignStateMachine::ToString(ctx.motion_state));
+          irec.noise_level = std::string(ToString(ctx.noise_level));
+          irec.motion_state = std::string(ToString(ctx.motion_state));
           irec.regime_label = ctx.regime_label;
           irec.confidence = ctx.confidence;
           irec.origin_tier = ctx.origin_tier;
           irec.start_utc_ns = (ctx.observed_utc_ns > 0) ? ctx.observed_utc_ns : snap.taken_utc_ns;
-          std::string sha, err;
-          std::string run_id;
+          std::string sha, err, run_id;
           {
-            std::lock_guard<std::mutex> lk(bridge_mu_);
+            std::lock_guard<std::mutex> blk(bridge_mu_);
             run_id = bridge_run_id_;
           }
           (void)conditions_bridge_.RecordContextInterval(irec, run_id, sha, err);
         }
       }
+      last_motion_state_ = ctx.motion_state;
+    } else if (snap.dqm.configured && snap.dqm.fresh) {
+      context_origin_tier_ = "muon_intrinsic";
+      regime_label_ =
+          (snap.dqm.value.regime == AcousticRegime::kExcavating) ? "dqm_coherent_burst" : "quiet";
+      const auto derived_noise =
+          (snap.dqm.value.regime == AcousticRegime::kExcavating) ? ContextNoiseLevel::kExtreme
+                                                                 : ContextNoiseLevel::kQuiet;
+      if (derived_noise != last_noise_level_) {
+        last_noise_level_ = derived_noise;
+        pending_events.push_back(
+            {"muon.instrument.regime_changed",
+             derived_noise == ContextNoiseLevel::kQuiet ? "info" : "warning",
+             derived_noise == ContextNoiseLevel::kExtreme
+                 ? "Acoustic regime switched to EXCAVATING (DQM intrinsic fallback)"
+                 : "Acoustic regime returned to QUIET",
+             {}});
+      }
     }
-    if (ctx.motion_state != fsm_.motion_state()) {
-      (void)fsm_.Handle(ctx.motion_state == ContextMotionState::kMoving
-                            ? CampaignEvent::kMotionMoving
-                            : CampaignEvent::kMotionStationary);
-    }
-  }
 
-  // 3. Hazard + staleness supervision (ADR-018 P0-4: non-bypassable hazards always preempt).
-  const auto a = AssessHazards(snap);
-  degraded_detail_ = JoinStrings(a.degraded, ", ");
-  const auto eff = SelectEffectiveHazard(a);
-  if (core_) {
-    muon::instrument_core::StationHealthObservation obs{};
-    obs.observed_utc_ns = snap.taken_utc_ns;
-    obs.cycle = snap.cycle;
-    obs.dispatch_domain_safety = false;
+    const auto a = AssessHazards(snap);
+    degraded_detail_ = JoinStrings(a.degraded, ", ");
     for (const auto& h : a.hazards) {
       obs.hazards.push_back(muon::instrument_core::ActiveHazardInfo{
           h.key, h.detail, h.hard_shutdown, h.bypassable});
     }
     obs.degraded_domains = a.degraded;
-    obs.context_noise_level = std::string(CampaignStateMachine::ToString(fsm_.noise_level()));
-    obs.context_motion_state = std::string(CampaignStateMachine::ToString(fsm_.motion_state()));
+    obs.context_noise_level = std::string(ToString(last_noise_level_));
+    obs.context_motion_state = std::string(ToString(last_motion_state_));
     obs.context_regime_label = regime_label_;
     obs.context_origin_tier = context_origin_tier_;
     obs.regime_authoritative = world_domains_.regimed_online;
@@ -1727,219 +1656,22 @@ void InstrumentCoordinator::OnStationSnapshot(const StationSnapshot& snap) {
     obs.hv_tripped = world_domains_.hv_tripped;
     obs.alignment_recalib_needed = alignment_recalib_needed_;
     obs.alignment_recalib_reason = alignment_recalib_reason_;
+  }
+
+  for (const auto& pe : pending_events) {
+    EmitEvent(pe.type, pe.severity, pe.message, pe.data_json);
+  }
+  if (core_) {
     core_->OnStationObservation(obs);
   }
-  if (eff.has_value()) {
-    TriggerSafetyPreemption(eff->key, eff->hard_shutdown, eff->detail);
-  } else if (!fsm_.is_safety_tripped()) {
-    if (!a.degraded.empty() && fsm_.safety() == SafetySupervisorState::kNormal) {
-      const auto rec = fsm_.Handle(CampaignEvent::kSafetyDegrade);
-      if (rec.accepted) {
-        EmitEvent("muon.instrument.safety_degraded", "warning",
-                  "Optional station domain(s) stale or unreachable: " + degraded_detail_,
-                  Json{{"degraded", a.degraded}}.dump());
-      }
-    } else if (a.degraded.empty() && fsm_.safety() == SafetySupervisorState::kDegraded) {
-      const auto rec = fsm_.Handle(CampaignEvent::kSafetyNormal);
-      if (rec.accepted) {
-        EmitEvent("muon.instrument.safety_recovered", "info",
-                  "All configured station domains fresh again");
-      }
-    }
-  }
   RefreshSnapshot();
-}
-
-void InstrumentCoordinator::TriggerSafetyPreemption(const std::string& reason,
-                                                    bool hard_shutdown,
-                                                    const std::string& detail) {
-  const bool already_tripped = fsm_.is_safety_tripped() && (safety_reason_ == reason);
-  safety_reason_ = reason;
-  last_error_ = "Safety preemption: " + reason + (detail.empty() ? "" : " (" + detail + ")");
-
-  const auto rec =
-      fsm_.Handle(hard_shutdown ? CampaignEvent::kSafetyShutdown : CampaignEvent::kSafetyInterlock);
-
-  // ALWAYS dispatch downward HV/LV safety cutoffs FIRST (non-blocking via poller command queue)
-  // before any DAQ HTTP teardown so a slow/hung muon_daqd can NEVER delay HV safing!
-  if (!already_tripped) {
-    ++safety_preemptions_executed_;
-    auto* hv = domains_.hv.get();
-    auto* lv = domains_.lv.get();
-    DispatchDomainCommand([hv, lv, reason, hard_shutdown]() {
-      if (hv) {
-        if (hard_shutdown) {
-          (void)hv->Abort(reason);
-        } else {
-          (void)hv->SafeStandby(reason);
-        }
-      }
-      if (hard_shutdown && lv) {
-        (void)lv->SafeStandby(reason);
-      }
-    });
-  }
-
-  HandleTeardownFromTransition(rec);
-
-  if (!already_tripped) {
-    if (rec.active_exits_triggered == 0U) {
-      StopDaqIfRunning();
-    }
-    if (core_) {
-      muon::v1::SafetyCommandRequest scmd;
-      scmd.set_verb(hard_shutdown ? muon::v1::SAFETY_PREEMPTION_ABORT
-                                  : muon::v1::SAFETY_PREEMPTION_SAFE_STANDBY);
-      scmd.set_issued_by("safety_supervisor");
-      scmd.set_reason(detail.empty() ? reason : detail);
-      // Update core statechart + journal without duplicate domain RPCs.
-      muon::instrument_core::StationHealthObservation obs{};
-      obs.dispatch_domain_safety = false;
-      obs.hazards.push_back(muon::instrument_core::ActiveHazardInfo{reason, detail, hard_shutdown, false});
-      core_->OnStationObservation(obs);
-    }
-    EmitEvent("muon.instrument.safety_preempted",
-              "critical",
-              "SafetySupervisor preempted station (" + reason + ")",
-              Json{{"reason", reason},
-                   {"detail", detail},
-                   {"hard_shutdown", hard_shutdown},
-                   {"safety_state", std::string(CampaignStateMachine::ToString(fsm_.safety()))},
-                   {"lifecycle", std::string(CampaignStateMachine::ToString(fsm_.lifecycle()))}}
-                  .dump());
-  }
-}
-
-void InstrumentCoordinator::ScheduleLeaseRenew() {
-  if (shutting_down_ || !lease_held_) {
-    return;
-  }
-  const std::uint32_t ttl_s = std::max<std::uint32_t>(10U, config_.control_lease.lease_ttl_seconds);
-  const auto renew_period = std::chrono::seconds(std::max<std::uint32_t>(3U, ttl_s / 3U));
-  lease_timer_.expires_after(renew_period);
-  lease_timer_.async_wait([this](const asio::error_code& ec) {
-    if (ec || shutting_down_ || !lease_held_) {
-      return;
-    }
-    OnLeaseRenew();
-  });
-}
-
-void InstrumentCoordinator::OnLeaseRenew() {
-  if (!daq_client_ || !lease_held_) {
-    return;
-  }
-  const auto res = daq_client_->RenewLease(
-      lease_id_, static_cast<double>(config_.control_lease.lease_ttl_seconds));
-  if (!res.ok) {
-    const auto acq = daq_client_->AcquireLease(
-        options_.instance_id, static_cast<double>(config_.control_lease.lease_ttl_seconds),
-        lease_id_);
-    if (acq.ok) {
-      lease_id_ = acq.lease_id;
-      lease_held_ = true;
-    } else if (acq.locked_by_other) {
-      lease_held_ = false;
-      lease_id_.clear();
-      last_error_ = "DAQ control lease preempted: " + acq.error;
-      EmitEvent("muon.instrument.lease_lost", "critical", last_error_);
-      const auto rec = fsm_.Handle(CampaignEvent::kFatalFault);
-      HandleTeardownFromTransition(rec);
-      RefreshSnapshot();
-      return;
-    }
-  }
-  ScheduleLeaseRenew();
-}
-
-void InstrumentCoordinator::ArmManualAutoRevert(std::uint32_t seconds) {
-  manual_auto_revert_armed_ = true;
-  manual_revert_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
-  manual_revert_timer_.expires_after(std::chrono::seconds(seconds));
-  manual_revert_timer_.async_wait([this](const asio::error_code& ec) {
-    if (ec || shutting_down_) {
-      return;
-    }
-    manual_auto_revert_armed_ = false;
-    if (fsm_.lifecycle() == CampaignLifecycleState::kManualHold && !fsm_.is_safety_tripped()) {
-      const auto rec = fsm_.Handle(CampaignEvent::kResumeAutonomous);
-      if (rec.accepted) {
-        if (core_) {
-          muon::v1::ReleaseAuthorityRequest rel;
-          rel.set_authority_token(core_->SnapshotStatechart().authority_detail.authority_token);
-          rel.set_reason("manual_auto_revert");
-          (void)core_->ReleaseAuthority(rel, "auto_revert");
-        }
-        RefreshSnapshot();
-        EmitEvent("muon.instrument.manual_auto_reverted",
-                  "warning",
-                  "Manual hold auto-revert timer expired; resuming autonomous mode");
-        ScheduleTick(std::chrono::milliseconds(10));
-      }
-    }
-  });
-}
-
-void InstrumentCoordinator::CancelManualAutoRevert() {
-  manual_auto_revert_armed_ = false;
-  manual_revert_timer_.cancel();
-}
-
-void InstrumentCoordinator::ArmMaintenanceBypass(std::uint32_t ttl_seconds,
-                                                 const std::string& reason,
-                                                 const std::string& operator_id,
-                                                 const std::vector<std::string>& scope) {
-  maintenance_bypass_active_ = true;
-  maintenance_bypass_reason_ = reason;
-  maintenance_bypass_operator_id_ = operator_id;
-  maintenance_bypass_scope_ = scope;
-  bypass_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(ttl_seconds);
-  bypass_timer_.expires_after(std::chrono::seconds(ttl_seconds));
-  EmitEvent("muon.instrument.maintenance_bypass_armed",
-            "warning",
-            "Armed scoped TTL maintenance bypass by " + operator_id,
-            Json{{"ttl_seconds", ttl_seconds},
-                 {"reason", reason},
-                 {"operator_id", operator_id},
-                 {"scope", scope}}
-                .dump());
-  bypass_timer_.async_wait([this](const asio::error_code& ec) {
-    if (ec || shutting_down_) {
-      return;
-    }
-    maintenance_bypass_active_ = false;
-    maintenance_bypass_reason_.clear();
-    maintenance_bypass_operator_id_.clear();
-    maintenance_bypass_scope_.clear();
-    EmitEvent("muon.instrument.maintenance_bypass_expired",
-              "warning",
-              "Maintenance bypass TTL expired; re-evaluating station safety");
-    if (poller_) {
-      const auto a = AssessHazards(poller_->Snapshot());
-      const auto eff = SelectEffectiveHazard(a);
-      if (eff.has_value()) {
-        TriggerSafetyPreemption(eff->key, eff->hard_shutdown, eff->detail);
-      }
-    }
-    RefreshSnapshot();
-  });
-}
-
-void InstrumentCoordinator::CancelMaintenanceBypass() {
-  maintenance_bypass_active_ = false;
-  maintenance_bypass_reason_.clear();
-  maintenance_bypass_operator_id_.clear();
-  maintenance_bypass_scope_.clear();
-  bypass_timer_.cancel();
 }
 
 void InstrumentCoordinator::EmitEvent(const std::string& type,
                                       const std::string& severity,
                                       const std::string& message,
                                       const std::string& data_json) {
-  if (!server_) {
-    return;
-  }
+  if (!server_) return;
   InstrumentCloudEvent ev{};
   ev.seq = ++event_seq_;
   ev.id = "inst-evt-" + std::to_string(ev.seq);
@@ -1949,160 +1681,6 @@ void InstrumentCoordinator::EmitEvent(const std::string& type,
   ev.message = message;
   ev.data_json = data_json;
   server_->PublishEvent(ev);
-}
-
-void InstrumentCoordinator::RefreshSnapshotLocked() {
-  snapshot_.instance_id = options_.instance_id;
-  snapshot_.machine_id = options_.topology.machine_id;
-  snapshot_.campaign_id = options_.campaign_id;
-  snapshot_.safety = fsm_.safety();
-  snapshot_.lifecycle = fsm_.lifecycle();
-  snapshot_.regime = fsm_.regime();
-  snapshot_.noise_level = fsm_.noise_level();
-  snapshot_.motion_state = fsm_.motion_state();
-  snapshot_.regime_label = regime_label_;
-  snapshot_.context_origin_tier = context_origin_tier_;
-  snapshot_.context_disagreement = context_disagreement_;
-
-  if (v2_manual_authority_ || fsm_.lifecycle() == CampaignLifecycleState::kManualHold) {
-    snapshot_.mode = "manual";
-  } else if (fsm_.is_autonomous()) {
-    snapshot_.mode = "autonomous";
-  } else if (fsm_.lifecycle() == CampaignLifecycleState::kSafeFault) {
-    snapshot_.mode = "fault";
-  } else {
-    snapshot_.mode = "idle";
-  }
-
-  if (fsm_.is_safety_tripped() || fsm_.lifecycle() == CampaignLifecycleState::kSafeFault) {
-    snapshot_.health = "fault";
-  } else if (fsm_.safety() == SafetySupervisorState::kDegraded || operator_paused_ ||
-             fsm_.lifecycle() == CampaignLifecycleState::kEmiBackoff ||
-             fsm_.lifecycle() == CampaignLifecycleState::kRollbackPending ||
-             fsm_.lifecycle() == CampaignLifecycleState::kPausedExcavating ||
-             fsm_.lifecycle() == CampaignLifecycleState::kPausedMoving) {
-    snapshot_.health = "degraded";
-  } else {
-    snapshot_.health = "ok";
-  }
-
-  snapshot_.lease_held = lease_held_;
-  snapshot_.lease_id = lease_id_;
-  snapshot_.manual_auto_revert_armed = manual_auto_revert_armed_;
-  snapshot_manual_revert_deadline_ = manual_revert_deadline_;
-  snapshot_.maintenance_bypass_active = maintenance_bypass_active_;
-  snapshot_bypass_deadline_ = bypass_deadline_;
-  snapshot_.maintenance_bypass_reason = maintenance_bypass_reason_;
-  snapshot_.maintenance_bypass_operator_id = maintenance_bypass_operator_id_;
-  snapshot_.maintenance_bypass_scope = maintenance_bypass_scope_;
-  snapshot_.safety_reason = safety_reason_;
-
-  snapshot_.hardware_threshold_policy = config_.hardware_threshold_policy;
-  snapshot_.threshold_epoch_id = threshold_epoch_id_;
-  snapshot_.geometry_epoch_id = geometry_epoch_id_;
-  snapshot_.current_run_id = current_run_id_;
-  snapshot_.alignment_recalib_needed = alignment_recalib_needed_;
-  snapshot_.alignment_recalib_reason = alignment_recalib_reason_;
-  snapshot_.active_threshold_sha256 = active_threshold_sha256_;
-  snapshot_.active_threshold_file = active_threshold_file_;
-  snapshot_.lkg_threshold_sha256 = lkg_threshold_sha256_;
-  snapshot_.lkg_threshold_file = lkg_threshold_file_;
-  snapshot_.last_baseline_run_id = last_baseline_run_id_;
-  snapshot_.last_baseline_sha256 = last_baseline_sha256_;
-  snapshot_.last_error = last_error_;
-
-  snapshot_.feedback_blanked = latest_feedback_.blanking_active;
-  snapshot_.feedback_ewma_rate_hz = latest_feedback_.slow_ewma_rate_hz;
-  snapshot_.feedback_cusum_pos = latest_feedback_.cusum_pos;
-  snapshot_.feedback_cusum_neg = latest_feedback_.cusum_neg;
-  snapshot_.feedback_slow_drift_flagged = latest_feedback_.slow_drift_flagged;
-  snapshot_.feedback_blank_epochs = feedback_.blank_epochs_triggered();
-
-  snapshot_.gas_gain_iovs_written = conditions_bridge_.gas_gain_iovs_written();
-  snapshot_.attitude_iovs_written = conditions_bridge_.attitude_iovs_written();
-  snapshot_.extrinsics_iovs_written = conditions_bridge_.extrinsics_iovs_written();
-  snapshot_.context_iovs_written = conditions_bridge_.context_iovs_written();
-
-  snapshot_.baselines_completed = baselines_completed_;
-  snapshot_.baselines_deferred_excavating = baselines_deferred_excavating_;
-  snapshot_.canaries_passed = canaries_passed_;
-  snapshot_.canaries_failed = canaries_failed_;
-  snapshot_.rollbacks_executed = rollbacks_executed_;
-  snapshot_.safety_preemptions_executed = safety_preemptions_executed_;
-  snapshot_.hot_strips_masked_runtime = runtime_hot_mask_.size();
-  snapshot_.transitions_total = fsm_.transition_count();
-  snapshot_.latest_trigger_rate_1s_hz = latest_rate_1s_hz_;
-  snapshot_.latest_trigger_rate_10s_hz = latest_rate_10s_hz_;
-  snapshot_.domains = world_domains_;
-  snapshot_.domains.degraded_detail = degraded_detail_;
-}
-
-void InstrumentCoordinator::RefreshSnapshot() {
-  {
-    std::lock_guard<std::mutex> lk(snapshot_mu_);
-    RefreshSnapshotLocked();
-  }
-  if (core_) {
-    core_->SyncEpochAndRunMetadata(threshold_epoch_id_, geometry_epoch_id_, current_run_id_);
-    const bool skip_lc_sync =
-        (fsm_.lifecycle() == CampaignLifecycleState::kManualHold) ||
-        (fsm_.lifecycle() == CampaignLifecycleState::kIdle && core_->has_active_core_recipe());
-    if (!skip_lc_sync) {
-      muon::v1::LifecycleState v2_lc = muon::v1::LIFECYCLE_STATE_IDLE;
-      std::vector<muon::v1::PauseReason> preasons;
-      switch (fsm_.lifecycle()) {
-        case CampaignLifecycleState::kIdle:
-          v2_lc = muon::v1::LIFECYCLE_STATE_IDLE;
-          break;
-        case CampaignLifecycleState::kBootstrap:
-          v2_lc = muon::v1::LIFECYCLE_STATE_PREPARING;
-          break;
-        case CampaignLifecycleState::kCalibrating:
-          v2_lc = muon::v1::LIFECYCLE_STATE_CALIBRATING;
-          break;
-        case CampaignLifecycleState::kCanaryVerify:
-          v2_lc = muon::v1::LIFECYCLE_STATE_VERIFYING;
-          break;
-        case CampaignLifecycleState::kRollbackPending:
-          v2_lc = muon::v1::LIFECYCLE_STATE_ROLLING_BACK;
-          break;
-        case CampaignLifecycleState::kRunningPhysics:
-          v2_lc = muon::v1::LIFECYCLE_STATE_ACQUIRING;
-          break;
-        case CampaignLifecycleState::kPausedExcavating:
-          v2_lc = muon::v1::LIFECYCLE_STATE_PAUSED;
-          preasons.push_back(muon::v1::PAUSE_REASON_MICROPHONICS);
-          break;
-        case CampaignLifecycleState::kPausedMoving:
-          v2_lc = muon::v1::LIFECYCLE_STATE_PAUSED;
-          preasons.push_back(muon::v1::PAUSE_REASON_MOTION);
-          break;
-        case CampaignLifecycleState::kEmiBackoff:
-          v2_lc = muon::v1::LIFECYCLE_STATE_PAUSED;
-          preasons.push_back(muon::v1::PAUSE_REASON_EMI_RUNAWAY);
-          break;
-        case CampaignLifecycleState::kManualHold:
-          break;
-        case CampaignLifecycleState::kSafeFault:
-          v2_lc = muon::v1::LIFECYCLE_STATE_FAULT;
-          break;
-      }
-      if (operator_paused_ && v2_lc != muon::v1::LIFECYCLE_STATE_IDLE &&
-          v2_lc != muon::v1::LIFECYCLE_STATE_FAULT) {
-        v2_lc = muon::v1::LIFECYCLE_STATE_PAUSED;
-        preasons.push_back(muon::v1::PAUSE_REASON_OPERATOR);
-      }
-      core_->SyncObservedLifecycle(
-          v2_lc,
-          options_.active_recipe.empty() ? std::string{"continuous_campaign"}
-                                         : options_.active_recipe,
-          std::string(CampaignStateMachine::ToString(fsm_.lifecycle())),
-          "coordinator_phase", current_run_id_, preasons, last_error_);
-    }
-  }
-  if (server_ != nullptr) {
-    server_->PublishCurrentState();
-  }
 }
 
 }  // namespace muon::instrument

@@ -168,7 +168,7 @@ int main() {
   }
 
   std::string rpc_out;
-  EXPECT_TRUE(rt.CallRpcJson("station", "GetOverview", "{}", rpc_out, &err));
+  EXPECT_TRUE(rt.CallRpcJson("instrument", "GetOverview", "{}", rpc_out, &err));
   EXPECT_TRUE(Json::parse(rpc_out)["instrument"]["identity"]["instance_id"] ==
               "desktop-case2-bench");
 

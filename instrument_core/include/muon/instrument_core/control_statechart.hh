@@ -90,7 +90,8 @@ class ControlStatechart {
       std::uint32_t ttl_seconds,
       const std::vector<std::string>& scopes,
       bool preempt_existing,
-      const std::string& reason);
+      const std::string& reason,
+      const std::string& presented_token = {});
 
   [[nodiscard]] ControlActionOutcome ReleaseAuthority(
       const std::string& token,
@@ -171,6 +172,9 @@ class ControlStatechart {
   [[nodiscard]] static const char* ToString(muon::v1::AuthorityKind a) noexcept;
   [[nodiscard]] static const char* ToString(muon::v1::PauseReason p) noexcept;
   [[nodiscard]] static const char* ToString(muon::v1::FaultCause f) noexcept;
+
+  [[nodiscard]] static bool ConstantTimeTokenEquals(std::string_view a,
+                                                    std::string_view b) noexcept;
 
  private:
   struct Impl;

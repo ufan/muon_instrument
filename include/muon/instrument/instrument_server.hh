@@ -7,7 +7,7 @@
 #include <vector>
 
 #include "muon/instrument/campaign_config.hh"
-#include "muon/instrument/campaign_state_machine.hh"
+#include "muon/instrument/instrument_types.hh"
 #include "muon/instrument_core/instrument_core.hh"
 
 namespace muon::instrument {
@@ -199,17 +199,6 @@ struct InstrumentServerCallbacks {
   std::function<ControlActionResult(const ModeChangeRequest&)> set_mode;
   std::function<ControlActionResult(const SafetyAckRequest&)> safety_ack;
   std::function<ControlActionResult(const SafetyBypassRequest&)> safety_bypass;
-  std::function<ControlActionResult(const CalibrationRunParams&)> run_calibration;
-  std::function<ControlActionResult(muon::v1::PauseReason, const std::string&)> pause_recipe;
-  std::function<ControlActionResult(const std::string&)> resume_recipe;
-  std::function<ControlActionResult(const std::string&)> fault_reset;
-  std::function<void(bool, std::uint32_t, const std::string&)> sync_authority;
-  std::function<void(const std::string& verb,
-                     const std::string& issued_by,
-                     const std::string& reason)>
-      sync_safety_preempt_only;
-  std::function<void(const std::string& reason)> sync_safety_ack_only;
-  std::function<void(const SafetyBypassRequest&)> sync_safety_bypass_only;
   std::function<std::string()> get_openmetrics;
   std::function<ControlActionResult(const std::string& verb,
                                     const std::string& issued_by,

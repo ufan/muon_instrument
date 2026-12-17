@@ -24,19 +24,6 @@ rpc_services:
       - AckAlarm
       - QueryJournal
       - SignOffQc
-  station:
-    methods:
-      - GetStatus
-      - GetOverview
-      - StartCampaign
-      - StopCampaign
-      - SetMode
-      - SafetyAck
-      - SafetyBypass
-      - AcquireLease
-      - ManageLease
-      - SafetyPreempt
-      - SafetyCommand
   regime:
     methods:
       - GetStatus
@@ -66,7 +53,6 @@ state_topics:
   instrument/status: muon.v1.InstrumentStatus
   instrument/journal: muon.v1.JournalEntry
   station/capabilities: muon.v1.CapabilityDescriptor
-  coordinator/status: muon.v1.CoordinatorStatus
   station/overview: muon.v1.StationOverview
   station/context: muon.v1.ContextState
   regime/status: muon.v1.RegimeStatus

@@ -29,6 +29,20 @@ bool IsInprocEndpoint(std::string_view ep) noexcept {
   return ep.rfind("inproc://", 0U) == 0U;
 }
 
+std::string ResolveRpcCallerRole(const muon::bb::RpcContext& rctx,
+                                 std::string_view server_endpoint) {
+  if (!rctx.role.empty()) {
+    return rctx.role;
+  }
+  if (rctx.auth_source.rfind("gateway", 0U) == 0U) {
+    return "monitor_ro";
+  }
+  if (IsInprocEndpoint(server_endpoint) || muon::bb::IsLocalKernelPeer(rctx)) {
+    return "engineer";
+  }
+  return "monitor_ro";
+}
+
 std::uint64_t NowUtcNs() noexcept {
   return static_cast<std::uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -134,8 +148,9 @@ muon::v1::InstrumentStatus SnapshotToInstrumentStatusProto(const InstrumentStatu
                      ? muon::v1::AUTHORITY_KIND_OPERATOR
                      : muon::v1::AUTHORITY_KIND_AUTONOMOUS);
   auth->set_principal(
-      s.lease_held ? s.instance_id
-                   : (s.mode == "manual" ? std::string{"manual"} : std::string{}));
+      (s.mode == "manual" || s.lifecycle == CampaignLifecycleState::kManualHold)
+          ? std::string{"manual"}
+          : std::string{"autonomous"});
   auth->set_auto_revert_enabled(s.manual_auto_revert_armed);
   auth->set_remaining_ttl_seconds(
       s.manual_auto_revert_remaining_s > 0.0
@@ -146,8 +161,8 @@ muon::v1::InstrumentStatus SnapshotToInstrumentStatusProto(const InstrumentStatu
   ctx->set_regime_label(
       !s.regime_label.empty()
           ? s.regime_label
-          : (std::string(CampaignStateMachine::ToString(s.noise_level)) + ":" +
-             std::string(CampaignStateMachine::ToString(s.motion_state))));
+          : (std::string(ToString(s.noise_level)) + ":" +
+             std::string(ToString(s.motion_state))));
 
   if (s.lifecycle == CampaignLifecycleState::kManualHold) {
     out.add_pause_reasons(muon::v1::PAUSE_REASON_OPERATOR);
@@ -199,7 +214,7 @@ muon::v1::InstrumentStatus SnapshotToInstrumentStatusProto(const InstrumentStatu
     rec->set_recipe_id(s.lifecycle == CampaignLifecycleState::kCalibrating
                            ? "pedestal_calibration"
                            : "continuous_campaign");
-    rec->set_current_step_id(std::string(CampaignStateMachine::ToString(s.lifecycle)));
+    rec->set_current_step_id(std::string(ToString(s.lifecycle)));
     rec->set_current_step_type("legacy_coordinator_phase");
   }
   auto* prof = out.mutable_profile();
@@ -230,10 +245,6 @@ muon::v1::ScenarioReplayStatus ToScenarioReplayProto(const ScenarioReplaySnapsho
   out.set_tbm_events(s.tbm_events);
   out.set_last_error(s.last_error);
   return out;
-}
-
-muon::v1::CoordinatorStatus SnapshotToCoordinatorProto(const InstrumentStatusSnapshot& s) {
-  return CoordinatorStatusFromInstrumentStatus(SnapshotToInstrumentStatusProto(s));
 }
 
 muon::v1::StationOverview BuildDefaultOverview(const InstrumentStatusSnapshot& s) {
@@ -268,14 +279,14 @@ void FillControlReply(const std::string& req_id,
                       muon::v1::CommandResponse& rep) {
   rep.set_request_id(req_id);
   rep.set_accepted(r.ok);
-  rep.set_state(std::string(CampaignStateMachine::ToString(r.snapshot.lifecycle)));
+  rep.set_state(std::string(ToString(r.snapshot.lifecycle)));
   rep.set_health(ToProtoHealth(r.snapshot.health));
   rep.set_error_code(r.error_code);
   rep.set_message(r.detail);
   const Json summary = {
       {"mode", r.snapshot.mode},
-      {"safety", CampaignStateMachine::ToString(r.snapshot.safety)},
-      {"lifecycle", CampaignStateMachine::ToString(r.snapshot.lifecycle)},
+      {"safety", ToString(r.snapshot.safety)},
+      {"lifecycle", ToString(r.snapshot.lifecycle)},
       {"lease_held", r.snapshot.lease_held},
       {"holder",
        r.snapshot.lease_held
@@ -470,8 +481,6 @@ class BackboneInstrumentServer final : public IInstrumentServer {
     const auto inst_proto =
         core != nullptr ? core->GetStatus() : SnapshotToInstrumentStatusProto(snap);
     state_pub_->publish_proto("instrument/status", inst_proto);
-    state_pub_->publish_proto("coordinator/status",
-                              CoordinatorStatusFromInstrumentStatus(inst_proto));
 
     if (core != nullptr) {
       const auto caps = core->GetCapabilities();
@@ -649,12 +658,8 @@ class BackboneInstrumentServer final : public IInstrumentServer {
                 }
                 eff_req.set_principal(rctx.principal);
               }
-              const auto o = core->RequestAuthority(eff_req, rctx.role, local_ipc);
-              if (o.ok && cb_.sync_authority) {
-                const bool is_manual =
-                    (o.status.authority().kind() != muon::v1::AUTHORITY_KIND_AUTONOMOUS);
-                cb_.sync_authority(is_manual, req.ttl_seconds(), req.reason());
-              }
+              const std::string role = ResolveRpcCallerRole(rctx, cfg_.rpc_endpoint);
+              const auto o = core->RequestAuthority(eff_req, role, local_ipc);
               PublishCurrentState();
               rep.set_granted(o.ok);
               rep.set_code(o.code);
@@ -692,10 +697,8 @@ class BackboneInstrumentServer final : public IInstrumentServer {
                  muon::v1::ReleaseAuthorityResponse& rep) {
             if (auto* core = core_.load(std::memory_order_acquire)) {
               const std::string actor = !rctx.principal.empty() ? rctx.principal : rctx.caller;
-              const auto o = core->ReleaseAuthority(req, actor, rctx.role);
-              if (o.ok && cb_.sync_authority) {
-                cb_.sync_authority(false, 0U, req.reason());
-              }
+              const std::string role = ResolveRpcCallerRole(rctx, cfg_.rpc_endpoint);
+              const auto o = core->ReleaseAuthority(req, actor, role);
               PublishCurrentState();
               rep.set_released(o.ok);
               rep.set_code(o.code);
@@ -732,39 +735,8 @@ class BackboneInstrumentServer final : public IInstrumentServer {
               if (sreq.recipe_id() == "pedestal_calibration") {
                 sreq.set_recipe_id("pedestal");
               }
-              const std::string eff_rid =
-                  sreq.recipe_id().empty() ? core->active_recipe_id() : sreq.recipe_id();
-              if (eff_rid == "continuous_campaign" && cb_.start_campaign) {
-                auto val = core->ValidateStartRecipe(sreq, rctx.role);
-                if (!val.ok) {
-                  FillCommandReplyFromOutcome(rid, val, rep);
-                  return RpcStatusFromOutcome(val, rid);
-                }
-                const auto cr = cb_.start_campaign();
-                if (!cr.ok) {
-                  muon::instrument_core::ControlActionOutcome fail{};
-                  fail.ok = false;
-                  fail.status_code = cr.status_code;
-                  fail.error_code = cr.error_code;
-                  fail.code = (cr.error_code == "SAFETY_INTERLOCKED")
-                                  ? muon::v1::ERROR_CODE_SAFETY_INTERLOCKED
-                                  : muon::v1::ERROR_CODE_WRONG_LIFECYCLE_STATE;
-                  fail.message = cr.detail;
-                  fail.status = core->GetStatus();
-                  FillCommandReplyFromOutcome(rid, fail, rep);
-                  return RpcStatusFromOutcome(fail, rid);
-                }
-                core->RecordExternalStartRecipe("continuous_campaign", actor, sreq.reason());
-                muon::instrument_core::ControlActionOutcome ok_out{};
-                ok_out.ok = true;
-                ok_out.status_code = 200;
-                ok_out.message = "Started recipe 'continuous_campaign'";
-                ok_out.status = core->GetStatus();
-                PublishCurrentState();
-                FillCommandReplyFromOutcome(rid, ok_out, rep);
-                return muon::bb::RpcStatus::Ok();
-              }
-              const auto o = core->StartRecipe(sreq, actor, rctx.role);
+              const std::string role = ResolveRpcCallerRole(rctx, cfg_.rpc_endpoint);
+              const auto o = core->StartRecipe(sreq, actor, role);
               PublishCurrentState();
               FillCommandReplyFromOutcome(rid, o, rep);
               return RpcStatusFromOutcome(o, rid);
@@ -793,10 +765,8 @@ class BackboneInstrumentServer final : public IInstrumentServer {
             const std::string rid = rctx.request_id;
             if (auto* core = core_.load(std::memory_order_acquire)) {
               const std::string actor = !rctx.principal.empty() ? rctx.principal : rctx.caller;
-              const auto o = core->StopRecipe(req, actor, rctx.role);
-              if (o.ok && cb_.stop_campaign) {
-                (void)cb_.stop_campaign();
-              }
+              const std::string role = ResolveRpcCallerRole(rctx, cfg_.rpc_endpoint);
+              const auto o = core->StopRecipe(req, actor, role);
               PublishCurrentState();
               FillCommandReplyFromOutcome(rid, o, rep);
               return RpcStatusFromOutcome(o, rid);
@@ -821,14 +791,8 @@ class BackboneInstrumentServer final : public IInstrumentServer {
               return MakeRpcError(500, "NO_CORE", "InstrumentCore not attached", rid);
             }
             const std::string actor = !rctx.principal.empty() ? rctx.principal : rctx.caller;
-            const bool core_recipe_active = core->has_active_core_recipe();
-            const auto o = core->PauseRecipe(req, actor, rctx.role);
-            if (o.ok && !core_recipe_active && cb_.pause_recipe) {
-              const auto rk = req.reason_kind() != muon::v1::PAUSE_REASON_UNSPECIFIED
-                                  ? req.reason_kind()
-                                  : muon::v1::PAUSE_REASON_OPERATOR;
-              (void)cb_.pause_recipe(rk, req.reason());
-            }
+            const std::string role = ResolveRpcCallerRole(rctx, cfg_.rpc_endpoint);
+            const auto o = core->PauseRecipe(req, actor, role);
             PublishCurrentState();
             FillCommandReplyFromOutcome(rid, o, rep);
             return RpcStatusFromOutcome(o, rid);
@@ -845,19 +809,8 @@ class BackboneInstrumentServer final : public IInstrumentServer {
               return MakeRpcError(500, "NO_CORE", "InstrumentCore not attached", rid);
             }
             const std::string actor = !rctx.principal.empty() ? rctx.principal : rctx.caller;
-            const bool core_recipe_active = core->has_active_core_recipe();
-            auto o = core->ResumeRecipe(req, actor, rctx.role);
-            if (o.ok && !core_recipe_active && cb_.resume_recipe) {
-              const auto cr = cb_.resume_recipe(req.reason());
-              if (!cr.ok) {
-                o.ok = false;
-                o.status_code = cr.status_code >= 400 ? cr.status_code : 409;
-                o.error_code = cr.error_code;
-                o.code = muon::v1::ERROR_CODE_FAULT_LATCHED;
-                o.message = cr.detail;
-              }
-              o.status = core->GetStatus();
-            }
+            const std::string role = ResolveRpcCallerRole(rctx, cfg_.rpc_endpoint);
+            const auto o = core->ResumeRecipe(req, actor, role);
             PublishCurrentState();
             FillCommandReplyFromOutcome(rid, o, rep);
             return RpcStatusFromOutcome(o, rid);
@@ -898,13 +851,8 @@ class BackboneInstrumentServer final : public IInstrumentServer {
                  muon::v1::CommandResponse& rep) {
             if (auto* core = core_.load(std::memory_order_acquire)) {
               const std::string actor = !rctx.principal.empty() ? rctx.principal : rctx.caller;
-              const auto o = core->SafetyPreempt(req, actor, rctx.role);
-              if (o.ok && cb_.sync_safety_preempt_only) {
-                const std::string verb =
-                    (req.verb() == muon::v1::SAFETY_PREEMPTION_ABORT) ? "abort" : "safe_standby";
-                cb_.sync_safety_preempt_only(verb, !req.issued_by().empty() ? req.issued_by() : actor,
-                                             req.reason());
-              }
+              const std::string role = ResolveRpcCallerRole(rctx, cfg_.rpc_endpoint);
+              const auto o = core->SafetyPreempt(req, actor, role);
               PublishCurrentState();
               FillCommandReplyFromOutcome(rctx.request_id, o, rep);
               return RpcStatusFromOutcome(o, rctx.request_id);
@@ -928,10 +876,8 @@ class BackboneInstrumentServer final : public IInstrumentServer {
                  muon::v1::CommandResponse& rep) {
             if (auto* core = core_.load(std::memory_order_acquire)) {
               const std::string actor = !rctx.principal.empty() ? rctx.principal : rctx.caller;
-              const auto o = core->SafetyAck(req, actor, rctx.role);
-              if (o.ok && cb_.sync_safety_ack_only) {
-                cb_.sync_safety_ack_only(req.reason());
-              }
+              const std::string role = ResolveRpcCallerRole(rctx, cfg_.rpc_endpoint);
+              const auto o = core->SafetyAck(req, actor, role);
               PublishCurrentState();
               FillCommandReplyFromOutcome(rctx.request_id, o, rep);
               return RpcStatusFromOutcome(o, rctx.request_id);
@@ -958,10 +904,8 @@ class BackboneInstrumentServer final : public IInstrumentServer {
               return MakeRpcError(500, "NO_CORE", "InstrumentCore not attached", rctx.request_id);
             }
             const std::string actor = !rctx.principal.empty() ? rctx.principal : rctx.caller;
-            const auto o = core->FaultReset(req, actor, rctx.role);
-            if (o.ok && cb_.fault_reset) {
-              (void)cb_.fault_reset(req.reason());
-            }
+            const std::string role = ResolveRpcCallerRole(rctx, cfg_.rpc_endpoint);
+            const auto o = core->FaultReset(req, actor, role);
             PublishCurrentState();
             FillCommandReplyFromOutcome(rctx.request_id, o, rep);
             return RpcStatusFromOutcome(o, rctx.request_id);
@@ -974,19 +918,10 @@ class BackboneInstrumentServer final : public IInstrumentServer {
                  muon::v1::SetBypassResponse& rep) {
             if (auto* core = core_.load(std::memory_order_acquire)) {
               const std::string actor = !rctx.principal.empty() ? rctx.principal : rctx.caller;
+              const std::string role = ResolveRpcCallerRole(rctx, cfg_.rpc_endpoint);
               muon::v1::ErrorCode ec = muon::v1::ERROR_CODE_UNSPECIFIED;
               int http_st = 200;
-              rep = core->SetBypass(req, actor, &ec, &http_st, rctx.role);
-              if (rep.ok() && cb_.sync_safety_bypass_only) {
-                SafetyBypassRequest breq{};
-                breq.ttl_seconds = req.enable() ? req.ttl_seconds() : 0U;
-                breq.reason = req.reason();
-                breq.operator_id = !req.issued_by().empty() ? req.issued_by() : actor;
-                for (const auto& sc : req.scopes()) {
-                  breq.scope.push_back(sc);
-                }
-                cb_.sync_safety_bypass_only(breq);
-              }
+              rep = core->SetBypass(req, actor, &ec, &http_st, role);
               PublishCurrentState();
               if (!rep.ok()) {
                 auto st = muon::bb::RpcStatus::FromErrorCode(ec, rep.message());
@@ -1024,7 +959,8 @@ class BackboneInstrumentServer final : public IInstrumentServer {
               return MakeRpcError(500, "NO_CORE", "InstrumentCore not attached", rctx.request_id);
             }
             const std::string actor = !rctx.principal.empty() ? rctx.principal : rctx.caller;
-            const auto o = core->DomainCommand(req, actor, rctx.role);
+            const std::string role = ResolveRpcCallerRole(rctx, cfg_.rpc_endpoint);
+            const auto o = core->DomainCommand(req, actor, role);
             PublishCurrentState();
             FillCommandReplyFromOutcome(rctx.request_id, o, rep);
             return RpcStatusFromOutcome(o, rctx.request_id);
@@ -1040,7 +976,8 @@ class BackboneInstrumentServer final : public IInstrumentServer {
               return MakeRpcError(500, "NO_CORE", "InstrumentCore not attached", rctx.request_id);
             }
             const std::string actor = !rctx.principal.empty() ? rctx.principal : rctx.caller;
-            rep = core->AckAlarm(req, actor, rctx.role);
+            const std::string role = ResolveRpcCallerRole(rctx, cfg_.rpc_endpoint);
+            rep = core->AckAlarm(req, actor, role);
             PublishCurrentState();
             if (!rep.ok()) {
               auto st = muon::bb::RpcStatus::FromErrorCode(rep.code(), rep.message());
@@ -1070,7 +1007,8 @@ class BackboneInstrumentServer final : public IInstrumentServer {
               return MakeRpcError(500, "NO_CORE", "InstrumentCore not attached", rctx.request_id);
             }
             const std::string actor = !rctx.principal.empty() ? rctx.principal : rctx.caller;
-            rep = core->SignOffQc(req, actor, rctx.role);
+            const std::string role = ResolveRpcCallerRole(rctx, cfg_.rpc_endpoint);
+            rep = core->SignOffQc(req, actor, role);
             PublishCurrentState();
             if (!rep.ok()) {
               auto st = muon::bb::RpcStatus::FromErrorCode(rep.code(), rep.message());
@@ -1079,256 +1017,6 @@ class BackboneInstrumentServer final : public IInstrumentServer {
             }
             return muon::bb::RpcStatus::Ok();
           });
-    }
-
-    // 1-release backward-compatibility shim for deprecated StationService.
-    const std::vector<const char*> services = {
-        "station",
-        "StationService",
-        "muon.v1.StationService",
-    };
-
-    for (const char* svc : services) {
-      ep.register_handler<muon::v1::GetStatusRequest, muon::v1::CoordinatorStatus>(
-          svc, "GetStatus",
-          [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
-                 muon::v1::CoordinatorStatus& rep) {
-            if (auto* core = core_.load(std::memory_order_acquire)) {
-              rep = CoordinatorStatusFromInstrumentStatus(core->GetStatus());
-              return muon::bb::RpcStatus::Ok();
-            }
-            if (!cb_.get_status) {
-              return MakeRpcError(500, "NO_CALLBACK", "get_status missing");
-            }
-            rep = SnapshotToCoordinatorProto(cb_.get_status());
-            return muon::bb::RpcStatus::Ok();
-          });
-
-      ep.register_handler<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
-          svc, "GetOverview",
-          [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
-                 muon::v1::StationOverview& rep) {
-            if (!cb_.get_status) {
-              return MakeRpcError(500, "NO_CALLBACK", "get_status missing");
-            }
-            if (cb_.fill_overview_proto_bytes) {
-              const std::string bytes = cb_.fill_overview_proto_bytes();
-              if (!bytes.empty() && rep.ParseFromString(bytes)) {
-                return muon::bb::RpcStatus::Ok();
-              }
-            }
-            rep = BuildDefaultOverview(cb_.get_status());
-            return muon::bb::RpcStatus::Ok();
-          });
-
-      ep.register_handler<muon::v1::CampaignControlRequest, muon::v1::CommandResponse>(
-          svc, "StartCampaign",
-          [this](const muon::bb::RpcContext& rctx,
-                 const muon::v1::CampaignControlRequest&,
-                 muon::v1::CommandResponse& rep) {
-            const std::string rid = rctx.request_id;
-            if (!cb_.start_campaign) {
-              return MakeRpcError(500, "NO_CALLBACK", "start_campaign missing", rid);
-            }
-            const auto r = cb_.start_campaign();
-            PublishCurrentState();
-            FillControlReply(rid, r, rep);
-            return StatusFromControlAction(r, rid);
-          });
-
-      ep.register_handler<muon::v1::CampaignControlRequest, muon::v1::CommandResponse>(
-          svc, "StopCampaign",
-          [this](const muon::bb::RpcContext& rctx,
-                 const muon::v1::CampaignControlRequest&,
-                 muon::v1::CommandResponse& rep) {
-            const std::string rid = rctx.request_id;
-            if (!cb_.stop_campaign) {
-              return MakeRpcError(500, "NO_CALLBACK", "stop_campaign missing", rid);
-            }
-            const auto r = cb_.stop_campaign();
-            PublishCurrentState();
-            FillControlReply(rid, r, rep);
-            return StatusFromControlAction(r, rid);
-          });
-
-      ep.register_handler<muon::v1::CalibrationRunRequest, muon::v1::CommandResponse>(
-          svc, "RunCalibration",
-          [this](const muon::bb::RpcContext& rctx,
-                 const muon::v1::CalibrationRunRequest& req,
-                 muon::v1::CommandResponse& rep) {
-            const std::string rid = rctx.request_id;
-            if (!cb_.run_calibration) {
-              return MakeRpcError(501, "NOT_IMPLEMENTED", "run_calibration callback missing", rid);
-            }
-            CalibrationRunParams params{};
-            if (req.has_kind() && !req.kind().empty()) {
-              params.kind = req.kind();
-            }
-            if (req.has_k_sigma()) {
-              params.has_k_sigma = true;
-              params.k_sigma = req.k_sigma();
-            }
-            if (req.has_duration_s()) {
-              params.has_duration_s = true;
-              params.duration_s = req.duration_s();
-            }
-            const auto r = cb_.run_calibration(params);
-            PublishCurrentState();
-            FillControlReply(rid, r, rep);
-            return StatusFromControlAction(r, rid);
-          });
-
-      ep.register_handler<muon::v1::SetCoordinatorModeRequest, muon::v1::CommandResponse>(
-          svc, "SetMode",
-          [this](const muon::bb::RpcContext& rctx,
-                 const muon::v1::SetCoordinatorModeRequest& req,
-                 muon::v1::CommandResponse& rep) {
-            const std::string rid = rctx.request_id;
-            if (!cb_.set_mode) {
-              return MakeRpcError(500, "NO_CALLBACK", "set_mode missing", rid);
-            }
-            ModeChangeRequest mreq{};
-            mreq.mode = req.mode();
-            if (req.has_reason()) {
-              mreq.reason = req.reason();
-            }
-            const auto r = cb_.set_mode(mreq);
-            PublishCurrentState();
-            FillControlReply(rid, r, rep);
-            return StatusFromControlAction(r, rid);
-          });
-
-      ep.register_handler<muon::v1::SafetyAckRequest, muon::v1::CommandResponse>(
-          svc, "SafetyAck",
-          [this](const muon::bb::RpcContext& rctx,
-                 const muon::v1::SafetyAckRequest& req,
-                 muon::v1::CommandResponse& rep) {
-            const std::string rid = rctx.request_id;
-            if (!cb_.safety_ack) {
-              return MakeRpcError(500, "NO_CALLBACK", "safety_ack missing", rid);
-            }
-            muon::instrument::SafetyAckRequest sreq{};
-            sreq.reason = req.has_reason() && !req.reason().empty() ? req.reason()
-                                                                    : std::string{"operator_ack"};
-            const auto r = cb_.safety_ack(sreq);
-            PublishCurrentState();
-            FillControlReply(rid, r, rep);
-            return StatusFromControlAction(r, rid);
-          });
-
-      ep.register_handler<muon::v1::SetBypassRequest, muon::v1::CommandResponse>(
-          svc, "SafetyBypass",
-          [this](const muon::bb::RpcContext& rctx,
-                 const muon::v1::SetBypassRequest& req,
-                 muon::v1::CommandResponse& rep) {
-            const std::string rid = rctx.request_id;
-            if (!cb_.safety_bypass) {
-              return MakeRpcError(500, "NO_CALLBACK", "safety_bypass missing", rid);
-            }
-            SafetyBypassRequest breq{};
-            breq.ttl_seconds = req.enable() ? req.ttl_seconds() : 0U;
-            breq.reason = req.reason();
-            breq.operator_id = !req.issued_by().empty() ? req.issued_by() : rctx.caller;
-            const auto r = cb_.safety_bypass(breq);
-            PublishCurrentState();
-            FillControlReply(rid, r, rep);
-            return StatusFromControlAction(r, rid);
-          });
-
-      ep.register_handler<muon::v1::AcquireLeaseRequest, muon::v1::CommandResponse>(
-          svc, "AcquireLease",
-          [this](const muon::bb::RpcContext& rctx, const muon::v1::AcquireLeaseRequest& req,
-                 muon::v1::CommandResponse& rep) {
-            if (!cb_.set_mode) {
-              return MakeRpcError(500, "NO_CALLBACK", "set_mode missing", rctx.request_id);
-            }
-            ModeChangeRequest mreq{};
-            mreq.mode = req.manual_override() ? "manual" : "autonomous";
-            mreq.reason = "AcquireLease by " + req.holder();
-            if (req.ttl_seconds() > 0U && req.manual_override()) {
-              mreq.has_auto_revert_override = true;
-              mreq.auto_revert_seconds = req.ttl_seconds();
-            }
-            const auto r = cb_.set_mode(mreq);
-            PublishCurrentState();
-            FillControlReply(rctx.request_id, r, rep);
-            return StatusFromControlAction(r, rctx.request_id);
-          });
-
-      ep.register_handler<muon::v1::ManageLeaseRequest, muon::v1::CommandResponse>(
-          svc, "ManageLease",
-          [this](const muon::bb::RpcContext& rctx, const muon::v1::ManageLeaseRequest& req,
-                 muon::v1::CommandResponse& rep) {
-            const std::string rid = rctx.request_id;
-            if (!cb_.get_status) {
-              return MakeRpcError(500, "NO_CALLBACK", "get_status missing", rid);
-            }
-            const auto cur = cb_.get_status();
-            const bool action_get = (req.action() == muon::v1::LEASE_ACTION_GET ||
-                                     req.action() == muon::v1::LEASE_ACTION_UNSPECIFIED);
-            if (action_get) {
-              ControlActionResult ok{};
-              ok.ok = true;
-              ok.status_code = 200;
-              ok.snapshot = cur;
-              FillControlReply(rid, ok, rep);
-              return muon::bb::RpcStatus::Ok();
-            }
-            if (!cb_.set_mode) {
-              return MakeRpcError(500, "NO_CALLBACK", "set_mode missing", rid);
-            }
-            if ((req.action() == muon::v1::LEASE_ACTION_RENEW ||
-                 req.action() == muon::v1::LEASE_ACTION_RELEASE) &&
-                !req.token().empty() && cur.lease_held && !cur.lease_id.empty() &&
-                req.token() != cur.lease_id) {
-              ControlActionResult conflict{};
-              conflict.ok = false;
-              conflict.status_code = 409;
-              conflict.error_code = "LEASE_CONFLICT";
-              conflict.detail = "Lease token mismatch for action";
-              conflict.snapshot = cur;
-              FillControlReply(rid, conflict, rep);
-              return StatusFromControlAction(conflict, rid);
-            }
-            ModeChangeRequest mreq{};
-            if (req.action() == muon::v1::LEASE_ACTION_RELEASE) {
-              mreq.mode = "autonomous";
-            } else {
-              mreq.mode = req.manual_override() ? "manual" : "autonomous";
-            }
-            const std::string holder = !req.holder().empty() ? req.holder() : rctx.caller;
-            mreq.reason = !req.reason().empty()
-                              ? req.reason()
-                              : (std::string(muon::v1::LeaseAction_Name(req.action())) + " by " +
-                                 holder);
-            if (req.ttl_seconds() > 0U && mreq.mode == "manual") {
-              mreq.has_auto_revert_override = true;
-              mreq.auto_revert_seconds = req.ttl_seconds();
-            }
-            const auto r = cb_.set_mode(mreq);
-            PublishCurrentState();
-            FillControlReply(rid, r, rep);
-            return StatusFromControlAction(r, rid);
-          });
-
-      auto handle_safety = [this](const muon::bb::RpcContext& rctx,
-                                  const muon::v1::SafetyCommandRequest& req,
-                                  muon::v1::CommandResponse& rep) {
-        const std::string verb =
-            (req.verb() == muon::v1::SAFETY_PREEMPTION_ABORT) ? "abort" : "safe_standby";
-        if (!cb_.safety_preempt) {
-          return MakeRpcError(500, "NO_CALLBACK", "safety_preempt callback missing",
-                              rctx.request_id);
-        }
-        const auto r = cb_.safety_preempt(verb, req.issued_by(), req.reason());
-        PublishCurrentState();
-        FillControlReply(rctx.request_id, r, rep);
-        return StatusFromControlAction(r, rctx.request_id);
-      };
-      ep.register_handler<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
-          svc, "SafetyPreempt", handle_safety);
-      ep.register_handler<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
-          svc, "SafetyCommand", handle_safety);
     }
 
     for (const char* sr_svc :

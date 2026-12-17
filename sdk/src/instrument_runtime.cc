@@ -905,7 +905,7 @@ bool InstrumentRuntime::Start(std::string& error_out) {
     muon::config_service::RegisterConfigServiceRpcHandlers(*impl_->shared_rpc_ep,
                                                            *impl_->config_service);
 
-    // 5. Register in-process DaqService & StationService handlers on shared_rpc_ep.
+    // 5. Register in-process DaqService & InstrumentControlService handlers on shared_rpc_ep.
     for (const char* daq_svc : {"daq", "muon.v1.DaqService"}) {
       impl_->shared_rpc_ep->register_handler<muon::v1::GetStatusRequest, muon::v1::DaqStatus>(
           daq_svc, "GetStatus",
@@ -1049,7 +1049,7 @@ bool InstrumentRuntime::Start(std::string& error_out) {
           [this](const muon::bb::RpcContext&, const muon::v1::StartRecipeRequest& req,
                  muon::v1::CommandResponse& rep) {
             std::string err;
-            if (req.recipe_id() == "pedestal_calibration") {
+            if (req.recipe_id() == "pedestal_calibration" || req.recipe_id() == "pedestal") {
               const bool ok = RunPedestal(350U, &err);
               rep.set_accepted(ok);
               rep.set_state(ok ? "CALIBRATION_COMPLETE" : "FAULT");
@@ -1083,63 +1083,11 @@ bool InstrumentRuntime::Start(std::string& error_out) {
                                          const std::string&) -> muon::bb::RawRpcResponse {
               auto st = muon::bb::RpcStatus::FromErrorCode(
                   muon::v1::ERROR_CODE_NOT_IMPLEMENTED,
-                  m + " lands in M3 InstrumentCore");
+                  m + " lands in M6 InstrumentCore-backed InstrumentRuntime (task 3.1)");
               st.request_id = rctx.request_id;
               return {std::move(st), {}};
             });
       }
-    }
-
-    for (const char* st_svc : {"station", "StationService", "muon.v1.StationService"}) {
-      impl_->shared_rpc_ep
-          ->register_handler<muon::v1::GetStatusRequest, muon::v1::CoordinatorStatus>(
-              st_svc, "GetStatus",
-              [fill_inst_status](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
-                                 muon::v1::CoordinatorStatus& rep) {
-                muon::v1::InstrumentStatus is;
-                fill_inst_status(is);
-                rep = muon::instrument::CoordinatorStatusFromInstrumentStatus(is);
-                return muon::bb::RpcStatus::Ok();
-              });
-      impl_->shared_rpc_ep->register_handler<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
-          st_svc, "GetOverview",
-          [this, fill_inst_status](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
-                                   muon::v1::StationOverview& ov) {
-            fill_inst_status(*ov.mutable_instrument());
-            muon::instrument::UpsertSnapshotDaq(ov, impl_->BuildDaqStatusProto());
-            if (impl_->cfg.enable_hv_controller) {
-              muon::instrument::UpsertSnapshotHv(ov, impl_->QueryHvStatusBestEffort());
-            }
-            return muon::bb::RpcStatus::Ok();
-          });
-      for (const char* sverb : {"SafetyPreempt", "SafetyCommand"}) {
-        impl_->shared_rpc_ep
-            ->register_handler<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
-                st_svc, sverb,
-                [this](const muon::bb::RpcContext&, const muon::v1::SafetyCommandRequest&,
-                       muon::v1::CommandResponse& rep) {
-                  (void)StopRun();
-                  (void)RampAllHvOff();
-                  rep.set_accepted(true);
-                  rep.set_state("SAFE_STANDBY");
-                  rep.set_message("Stopped active run and ramped HV to 0 V");
-                  return muon::bb::RpcStatus::Ok();
-                });
-      }
-      impl_->shared_rpc_ep
-          ->register_handler<muon::v1::CalibrationRunRequest, muon::v1::CommandResponse>(
-              st_svc, "RunCalibration",
-              [this](const muon::bb::RpcContext&, const muon::v1::CalibrationRunRequest& req,
-                     muon::v1::CommandResponse& rep) {
-                std::string err;
-                const std::uint32_t dur_ms =
-                    req.has_duration_s() && req.duration_s() > 0U ? req.duration_s() * 1000U : 350U;
-                const bool ok = RunPedestal(std::min<std::uint32_t>(dur_ms, 2000U), &err);
-                rep.set_accepted(ok);
-                rep.set_state(ok ? "CALIBRATION_COMPLETE" : "FAULT");
-                rep.set_message(ok ? "Pedestal calibration run complete" : err);
-                return muon::bb::RpcStatus::Ok();
-              });
     }
 
     // 6. Bind all `inproc://` publishers & RPC servers BEFORE starting subscribers / OnlinePipeApp!

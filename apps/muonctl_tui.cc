@@ -396,7 +396,7 @@ struct TuiRuntimeState {
   bool pose_online{false};
   bool lv_online{false};
   muon::v1::StationOverview overview{};
-  muon::v1::CoordinatorStatus coordinator{};
+  muon::v1::InstrumentStatus instrument{};
 
   bool daq_online{false};
   muon::v1::DaqStatus daq{};
@@ -421,6 +421,31 @@ struct TuiRuntimeState {
   std::map<std::string, LvcTopicRecord> lvc_topics{};
   std::string status_banner{"Ready (zero-HTTP direct ZMQ Backbone)"};
 };
+
+inline std::string ShortLifecycleLabel(muon::v1::LifecycleState s) {
+  switch (s) {
+    case muon::v1::LIFECYCLE_STATE_IDLE: return "idle";
+    case muon::v1::LIFECYCLE_STATE_PREPARING: return "preparing";
+    case muon::v1::LIFECYCLE_STATE_CALIBRATING: return "calibrating";
+    case muon::v1::LIFECYCLE_STATE_VERIFYING: return "verifying";
+    case muon::v1::LIFECYCLE_STATE_ROLLING_BACK: return "rolling_back";
+    case muon::v1::LIFECYCLE_STATE_ACQUIRING: return "acquiring";
+    case muon::v1::LIFECYCLE_STATE_PAUSED: return "paused";
+    case muon::v1::LIFECYCLE_STATE_FAULT: return "fault";
+    default: return "offline_standby";
+  }
+}
+
+inline std::string ShortSafetyLabel(muon::v1::SafetyState s) {
+  switch (s) {
+    case muon::v1::SAFETY_STATE_NORMAL: return "normal";
+    case muon::v1::SAFETY_STATE_DEGRADED: return "degraded";
+    case muon::v1::SAFETY_STATE_INTERLOCKED: return "interlocked";
+    case muon::v1::SAFETY_STATE_SAFE_SHUTDOWN: return "safe_shutdown";
+    case muon::v1::SAFETY_STATE_BYPASSED: return "bypass";
+    default: return "unknown";
+  }
+}
 
 std::string AcquisitionModeText(const TuiRuntimeState& st, bool ascii_mode, IsaSeverity& sev_out) {
   const bool replay_playing =
@@ -703,8 +728,6 @@ void PollSnapshotOnce(muon::bb::BackboneContext& ctx,
       lv_populated = (lv_s != nullptr &&
                       (lv_s->rails_size() > 0 ||
                        lv_s->health() != muon::v1::HEALTH_UNSPECIFIED));
-      const auto coord_compat =
-          muon::instrument::CoordinatorStatusFromInstrumentStatus(ov.reply.instrument());
       {
         std::lock_guard<std::mutex> lk(state.mu);
         state.station_online = true;
@@ -714,11 +737,10 @@ void PollSnapshotOnce(muon::bb::BackboneContext& ctx,
         state.pose_online = state.pose_online || pose_populated;
         state.lv_online = state.lv_online || lv_populated;
         state.overview = ov.reply;
-        state.coordinator = coord_compat;
+        state.instrument = ov.reply.instrument();
       }
       cache_proto_topic("station/overview", ov.reply);
       cache_proto_topic("instrument/status", ov.reply.instrument());
-      cache_proto_topic("coordinator/status", coord_compat);
     }
     const auto sr = cli.call<muon::v1::GetStatusRequest, muon::v1::ScenarioReplayStatus>(
         "scenario_replay", "GetStatus", greq, ropts);
@@ -1190,7 +1212,7 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
 
   TuiRuntimeState state{};
   // Seed canonical LVC topic directory so F6 is immediately browsable even before messages arrive.
-  for (const char* seed_topic : {"station/overview", "instrument/status", "coordinator/status",
+  for (const char* seed_topic : {"station/overview", "instrument/status",
                                  "daq/status", "pipeline/metrics", "domains/hv/status",
                                  "domains/gas/status", "domains/env/internal/status",
                                  "domains/pose/status"}) {
@@ -1366,7 +1388,7 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
       req.set_reason(kind == ActiveModalKind::kAbort ? "tui_operator_abort"
                                                      : "tui_operator_safe_standby");
       const auto res = cli.call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
-          "station", "SafetyPreempt", req, ropts);
+          "instrument", "SafetyPreempt", req, ropts);
       cli.stop();
       std::lock_guard<std::mutex> lk(state.mu);
       state.status_banner =
@@ -1532,7 +1554,7 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
     if (modal_kind == ActiveModalKind::kSafeStandby) {
       title = "CONFIRM SAFE STANDBY PREEMPTION";
       diff_line = "Transition: ACTIVE CAMPAIGN " + arrow + " SAFE_STANDBY (HV ramp 0 V, Gas safe)";
-      detail_line = "Lease-exempt downward safety command via StationService/SafetyPreempt.";
+      detail_line = "Lease-exempt downward safety command via InstrumentControlService/SafetyPreempt.";
     } else if (modal_kind == ActiveModalKind::kAbort) {
       title = "CONFIRM EMERGENCY ABORT PREEMPTION";
       diff_line = "Transition: ALL DOMAINS " + arrow + " IMMEDIATE ABORT / TRIP";
@@ -1650,26 +1672,28 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
     IsaSeverity acq_sev = IsaSeverity::kNominal;
     const std::string acq_mode = AcquisitionModeText(snap, ascii_mode, acq_sev);
     const std::string inst_id =
-        snap.station_online && !snap.coordinator.identity().instance_id().empty()
-            ? snap.coordinator.identity().instance_id()
+        snap.station_online && !snap.instrument.identity().instance_id().empty()
+            ? snap.instrument.identity().instance_id()
             : topo.topology.machine_id;
     const std::string lifecycle =
-        snap.station_online && !snap.coordinator.lifecycle_state().empty()
-            ? snap.coordinator.lifecycle_state()
+        snap.station_online && snap.instrument.lifecycle() != muon::v1::LIFECYCLE_STATE_UNSPECIFIED
+            ? ShortLifecycleLabel(snap.instrument.lifecycle())
             : "offline_standby";
     const std::string safety =
-        snap.station_online && !snap.coordinator.safety_state().empty()
-            ? snap.coordinator.safety_state()
+        snap.station_online && snap.instrument.safety() != muon::v1::SAFETY_STATE_UNSPECIFIED
+            ? ShortSafetyLabel(snap.instrument.safety())
             : "unknown";
     const std::string run_id =
-        !snap.coordinator.current_run_id().empty()
-            ? snap.coordinator.current_run_id()
+        !snap.instrument.current_run_id().empty()
+            ? snap.instrument.current_run_id()
             : (!snap.pipe.run_id().empty() ? snap.pipe.run_id()
                                            : (!snap.daq.run_id().empty() ? snap.daq.run_id() : "-"));
     const std::string lease_txt =
-        !snap.coordinator.lease().holder().empty()
-            ? (snap.coordinator.lease().holder() +
-               (snap.coordinator.lease().manual_override() ? " (manual)" : " (auto)"))
+        !snap.instrument.authority().principal().empty()
+            ? (snap.instrument.authority().principal() +
+               (snap.instrument.authority().kind() != muon::v1::AUTHORITY_KIND_AUTONOMOUS
+                    ? " (manual)"
+                    : " (auto)"))
             : "autonomous (unheld)";
     const auto* ov_reg_snap = muon::instrument::FindSnapshotRegime(snap.overview);
     const std::string regime_txt =
@@ -1704,8 +1728,8 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
                 ftxui::text("Run ID : " + PadOrTrim(run_id, 22)),
                 ftxui::text(" Lease    : " + PadOrTrim(lease_txt, 24)),
                 ftxui::text(" Regime: " + PadOrTrim(regime_txt, 22)),
-                ftxui::text(" Epoch: th=" + std::to_string(snap.coordinator.threshold_epoch_id()) +
-                            "/g=" + std::to_string(snap.coordinator.geometry_epoch_id())),
+                ftxui::text(" Epoch: th=" + std::to_string(snap.instrument.threshold_epoch_id()) +
+                            "/g=" + std::to_string(snap.instrument.geometry_epoch_id())),
             }),
             ftxui::separator(),
             ftxui::hbox({
@@ -2347,7 +2371,7 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
       snap.pose_online = state.pose_online;
       snap.lv_online = state.lv_online;
       snap.overview = state.overview;
-      snap.coordinator = state.coordinator;
+      snap.instrument = state.instrument;
       snap.daq_online = state.daq_online;
       snap.daq = state.daq;
       snap.replay_online = state.replay_online;
@@ -2369,8 +2393,8 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
     IsaSeverity acq_sev = IsaSeverity::kNominal;
     const std::string acq_mode = AcquisitionModeText(snap, ascii_mode, acq_sev);
     const std::string st_name =
-        snap.station_online && !snap.coordinator.identity().instance_id().empty()
-            ? snap.coordinator.identity().instance_id()
+        snap.station_online && !snap.instrument.identity().instance_id().empty()
+            ? snap.instrument.identity().instance_id()
             : topo.topology.machine_id;
 
     auto top_bar = ftxui::hbox({
@@ -2454,7 +2478,7 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
   for (const auto& ep : topo.StateEndpointsForWatch()) {
     if (!IsEndpointLikelyReachable(ep)) continue;
     auto sub = std::make_unique<muon::bb::StateSubscriber>(ctx, ep);
-    for (const char* pfx : {"coordinator/", "station/", "domains/", "regime/", "daq/",
+    for (const char* pfx : {"instrument/", "station/", "domains/", "regime/", "daq/",
                             "replay/", "pipeline/", "state/pipeline/", "scenario_replay/"}) {
       sub->subscribe(pfx);
     }
@@ -2475,14 +2499,13 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
           if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
             state.station_online = true;
             state.overview = m;
-            state.coordinator =
-                muon::instrument::CoordinatorStatusFromInstrumentStatus(m.instrument());
+            state.instrument = m.instrument();
           }
         } else if (topic == "instrument/status") {
           muon::v1::InstrumentStatus m;
           if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
             state.station_online = true;
-            state.coordinator = muon::instrument::CoordinatorStatusFromInstrumentStatus(m);
+            state.instrument = std::move(m);
           }
         } else if (topic == "daq/status") {
           muon::v1::DaqStatus m;

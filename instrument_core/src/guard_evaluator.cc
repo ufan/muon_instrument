@@ -207,8 +207,8 @@ struct GuardEvaluator::Impl {
     const auto& fsm = ctx.fsm;
     const auto& method = entry.rpc_method();
 
-    // 0. Enforce caller RoleKind lattice when caller_role is supplied, BEFORE safety_exempt!
-    if (check_request_fields && !ctx.caller_role.empty() &&
+    // 0. Enforce caller RoleKind lattice fail-closed when checking request fields, BEFORE safety_exempt!
+    if (check_request_fields &&
         spec.required_role() != muon::v1::ROLE_KIND_UNSPECIFIED &&
         spec.required_role() != muon::v1::ROLE_KIND_MONITOR_RO) {
       const auto actual_role = ParseRoleKind(ctx.caller_role);
@@ -274,9 +274,7 @@ struct GuardEvaluator::Impl {
         }
       } else if (gid == "lifecycle_acquiring") {
         if (fsm.lifecycle != muon::v1::LIFECYCLE_STATE_ACQUIRING &&
-            fsm.lifecycle != muon::v1::LIFECYCLE_STATE_CALIBRATING &&
-            fsm.lifecycle != muon::v1::LIFECYCLE_STATE_VERIFYING &&
-            fsm.lifecycle != muon::v1::LIFECYCLE_STATE_PREPARING) {
+            fsm.lifecycle != muon::v1::LIFECYCLE_STATE_PAUSED) {
           out.allowed = false;
           out.error_code = muon::v1::ERROR_CODE_WRONG_LIFECYCLE_STATE;
           out.http_status = 409;
@@ -324,6 +322,14 @@ struct GuardEvaluator::Impl {
           out.reason = "Physical hazard still active: " + ctx.hazard_summary;
           return out;
         }
+        if (check_request_fields && ctx.any_break_glass_lease) {
+          out.allowed = false;
+          out.error_code = muon::v1::ERROR_CODE_AUTHORITY_CONFLICT;
+          out.http_status = 409;
+          out.reason =
+              "Active break_glass domain lease must be released before FaultReset";
+          return out;
+        }
       } else if (gid == "authority_holder_check") {
         if (check_request_fields &&
             fsm.authority != muon::v1::AUTHORITY_KIND_AUTONOMOUS &&
@@ -331,7 +337,8 @@ struct GuardEvaluator::Impl {
           // Strict token check for mutating commands while an explicit operator/maintenance
           // session holds authority (empty token never bypasses held_token!).
           if (ctx.authority_token.empty() ||
-              ctx.authority_token != fsm.authority_detail.authority_token) {
+              !ControlStatechart::ConstantTimeTokenEquals(
+                  ctx.authority_token, fsm.authority_detail.authority_token)) {
             out.allowed = false;
             out.error_code = muon::v1::ERROR_CODE_AUTHORITY_REQUIRED;
             out.http_status = 403;
@@ -351,19 +358,24 @@ struct GuardEvaluator::Impl {
                 "BREAK_GLASS authority must be exited via ReleaseAuthority (latching recovery fault)";
             return out;
           }
-          const std::string eff_principal =
-              ctx.caller_principal.empty() ? std::string{"operator"} : ctx.caller_principal;
+          const std::string& held = fsm.authority_detail.authority_token;
+          const bool token_match =
+              !held.empty() && !ctx.authority_token.empty() &&
+              ControlStatechart::ConstantTimeTokenEquals(ctx.authority_token, held);
+          const bool maint_escalation =
+              (ctx.requested_authority == muon::v1::AUTHORITY_KIND_MAINTENANCE &&
+               fsm.authority == muon::v1::AUTHORITY_KIND_OPERATOR &&
+               ctx.preempt_existing);
           if (fsm.authority != muon::v1::AUTHORITY_KIND_AUTONOMOUS &&
-              !fsm.authority_detail.principal.empty() &&
-              fsm.authority_detail.principal != eff_principal &&
               ctx.requested_authority != muon::v1::AUTHORITY_KIND_BREAK_GLASS &&
-              !ctx.preempt_existing) {
+              !token_match && !maint_escalation) {
             out.allowed = false;
             out.error_code = muon::v1::ERROR_CODE_AUTHORITY_CONFLICT;
             out.http_status = 409;
             out.reason = "Control authority already held by '" +
                          fsm.authority_detail.principal + "' (" +
-                         ControlStatechart::ToString(fsm.authority) + ")";
+                         ControlStatechart::ToString(fsm.authority) +
+                         "); peer takeover requires active token or Maintenance escalation";
             return out;
           }
         }
@@ -385,8 +397,7 @@ struct GuardEvaluator::Impl {
                 "BREAK_GLASS authority is only permitted over local ipc:// peer sockets";
             return out;
           }
-          if (ctx.requested_authority == muon::v1::AUTHORITY_KIND_MAINTENANCE &&
-              !ctx.caller_role.empty()) {
+          if (ctx.requested_authority == muon::v1::AUTHORITY_KIND_MAINTENANCE) {
             const auto actual_role = ParseRoleKind(ctx.caller_role);
             if (!RoleSatisfies(actual_role, muon::v1::ROLE_KIND_ENGINEER)) {
               out.allowed = false;
@@ -502,6 +513,13 @@ struct GuardEvaluator::Impl {
         return out;
       }
     } else if (method == "DomainCommand" && check_request_fields) {
+      if (ctx.domain_command_has_lease_verb) {
+        out.allowed = false;
+        out.error_code = muon::v1::ERROR_CODE_PERMISSION_DENIED;
+        out.http_status = 403;
+        out.reason = "Lease management verbs are forbidden inside DomainCommand.generic";
+        return out;
+      }
       if (!ctx.domain_equipped) {
         out.allowed = false;
         out.error_code = muon::v1::ERROR_CODE_NOT_FOUND;

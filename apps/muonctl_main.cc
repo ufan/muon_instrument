@@ -113,14 +113,20 @@ std::string DecodeStatePayloadSummary(std::string_view topic, std::string_view p
   if (topic == "instrument/status") {
     muon::v1::InstrumentStatus m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
-  } else if (topic == "coordinator/status") {
-    muon::v1::CoordinatorStatus m;
+  } else if (topic == "instrument/journal") {
+    muon::v1::JournalEntry m;
+    if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
+  } else if (topic == "instrument/actions") {
+    muon::v1::ListActionsResponse m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
   } else if (topic == "station/capabilities") {
     muon::v1::CapabilityDescriptor m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
-  } else if (topic == "station/overview") {
+  } else if (topic == "station/overview" || topic == "instrument/overview") {
     muon::v1::StationOverview m;
+    if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
+  } else if (topic == "station/alarms" || topic == "instrument/alarms") {
+    muon::v1::AlarmRecord m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
   } else if (topic == "station/context") {
     muon::v1::ContextState m;
@@ -165,8 +171,14 @@ std::string DecodeStatePayloadSummary(std::string_view topic, std::string_view p
     muon::v1::PoseStatus m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
   }
-  return as_json ? Json{{"topic", std::string(topic)}, {"raw", std::string(payload)}}.dump()
-                 : ("[" + std::string(topic) + "] " + std::string(payload));
+  const bool printable_ascii = std::all_of(payload.begin(), payload.end(), [](unsigned char c) {
+    return (c >= 0x20U && c < 0x7FU) || c == '\n' || c == '\r' || c == '\t';
+  });
+  const std::string safe_raw = printable_ascii
+                                   ? std::string(payload)
+                                   : ("<binary bytes=" + std::to_string(payload.size()) + ">");
+  return as_json ? Json{{"topic", std::string(topic)}, {"raw", safe_raw}}.dump()
+                 : ("[" + std::string(topic) + "] " + safe_raw);
 }
 
 std::string ResolveBreakGlassReason(int argc, char** argv, std::string_view bg_opt) {
@@ -351,7 +363,7 @@ int main(int argc, char** argv) {
   app.add_option("--break-glass-journal", break_glass_journal_path,
                  "Override 0600 JSONL audit journal path for --break-glass");
 
-  auto* sc_status = app.add_subcommand("status", "Show coordinator/station status");
+  auto* sc_status = app.add_subcommand("status", "Show instrument status");
   auto* sc_overview = app.add_subcommand("overview", "Show full StationOverview");
   auto* sc_start = app.add_subcommand("start-campaign", "Start autonomous campaign");
   auto* sc_stop = app.add_subcommand("stop-campaign", "Stop autonomous campaign");
@@ -361,6 +373,7 @@ int main(int argc, char** argv) {
   std::uint32_t cal_duration_s = 0U;
   auto* sc_cal = app.add_subcommand("run-calibration", "Trigger on-demand baseline/threshold calibration");
   auto* opt_cal_kind = sc_cal->add_option("--kind", cal_kind, "baseline | thresholds | full | alignment");
+  (void)opt_cal_kind;
   auto* opt_cal_ksig = sc_cal->add_option("--k-sigma", cal_k_sigma, "Override threshold k_sigma");
   auto* opt_cal_dur = sc_cal->add_option("--duration-s", cal_duration_s, "Override baseline duration (s)");
 
@@ -370,21 +383,21 @@ int main(int argc, char** argv) {
   auto* sc_mode = app.add_subcommand("mode", "Switch autonomous <-> manual mode");
   sc_mode->add_option("target_mode", mode_val, "autonomous | manual | maintenance")->required();
   sc_mode->add_option("--reason", mode_reason, "Reason");
-  sc_mode->add_option("--auto-revert-s", mode_revert_s, "Optional auto-revert seconds (uses AcquireLease)");
+  sc_mode->add_option("--auto-revert-s", mode_revert_s, "Optional auto-revert seconds (uses RequestAuthority)");
 
   std::string lease_op = "status";
   std::string lease_holder = "muonctl";
   std::string lease_token;
   std::uint32_t lease_ttl = 60U;
   bool lease_manual = true;
-  std::string lease_target = "station";
-  auto* sc_lease = app.add_subcommand("lease", "Inspect or manage station/domain lease");
+  std::string lease_target = "instrument";
+  auto* sc_lease = app.add_subcommand("lease", "Inspect or manage instrument authority / domain lease");
   sc_lease->add_option("op", lease_op, "status | acquire | renew | release | reclaim");
-  sc_lease->add_option("--holder", lease_holder, "Lease holder");
-  sc_lease->add_option("--token", lease_token, "Lease token");
+  sc_lease->add_option("--holder", lease_holder, "Lease / authority holder");
+  sc_lease->add_option("--token", lease_token, "Lease / authority token");
   sc_lease->add_option("--ttl", lease_ttl, "Lease TTL seconds");
-  sc_lease->add_flag("--manual,!--auto", lease_manual, "Acquire manual override lease");
-  sc_lease->add_option("--target", lease_target, "Target service (station|daq|regime|hv|lv|gas|env|vibration|pose)");
+  sc_lease->add_flag("--manual,!--auto", lease_manual, "Acquire manual override authority");
+  sc_lease->add_option("--target", lease_target, "Target service (instrument|daq|regime|hv|lv|gas|env|vibration|pose)");
 
   std::string ack_reason = "operator_ack";
   auto* sc_ack = app.add_subcommand("safety-ack", "Acknowledge cleared safety interlock");
@@ -394,21 +407,21 @@ int main(int argc, char** argv) {
   std::string bp_reason = "maintenance";
   std::string bp_op = "operator";
   bool bp_cancel = false;
-  std::string bp_target = "station";
+  std::string bp_target = "instrument";
   auto* sc_bypass = app.add_subcommand("bypass", "Arm or cancel TTL maintenance bypass");
   sc_bypass->add_option("--ttl", bp_ttl, "Bypass TTL seconds (0 cancels)");
   sc_bypass->add_option("--reason", bp_reason, "Maintenance reason");
   sc_bypass->add_option("--operator", bp_op, "Operator ID");
   sc_bypass->add_flag("--cancel", bp_cancel, "Cancel active bypass");
-  sc_bypass->add_option("--target", bp_target, "Target service (station|daq|hv|lv|gas|env|vibration|pose)");
+  sc_bypass->add_option("--target", bp_target, "Target service (instrument|daq|hv|lv|gas|env|vibration|pose)");
 
   std::string sp_verb = "safe_standby";
-  std::string sp_target = "station";
+  std::string sp_target = "instrument";
   std::string sp_reason = "operator_safety_preempt";
   auto* sc_preempt =
       app.add_subcommand("safety-preempt", "Issue lease-exempt downward safety preemption");
   sc_preempt->add_option("verb", sp_verb, "safe_standby | abort")->required();
-  sc_preempt->add_option("--target", sp_target, "Target service (station|daq|hv|lv|gas)");
+  sc_preempt->add_option("--target", sp_target, "Target service (instrument|daq|hv|lv|gas)");
   sc_preempt->add_option("--reason", sp_reason, "Preemption reason");
 
   // ---- Tier-2 Maintenance (`muonctl maint`) & Tier-3 Safety (`muonctl safety`) ----
@@ -1095,7 +1108,7 @@ int main(int argc, char** argv) {
       if (break_glass && !bg_target.empty()) {
         WriteBreakGlassJournalEntry(break_glass_journal_path, bg_target, bg_verb, eff_bg_reason,
                                     res.reply.accepted(), res.reply.message());
-        if (bg_target != "station") {
+        if (bg_target != "instrument" && bg_target != "station") {
           NotifyStationBreakGlassIfReachable(ctx, station_rpc, timeout_ms, eff_bg_reason);
         }
       }
@@ -1120,8 +1133,8 @@ int main(int argc, char** argv) {
     muon::bb::RpcClient rpc(ctx, station_rpc);
     muon::v1::GetStatusRequest req;
     req.set_request_id("muonctl-status");
-    const auto res = rpc.call<muon::v1::GetStatusRequest, muon::v1::CoordinatorStatus>(
-        "station", "GetStatus", req, make_opts());
+    const auto res = rpc.call<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
+        "instrument", "GetStatus", req, make_opts());
     if (!res.status.ok) {
       PrintRpcFailure(res.status, as_json);
       exit_code = 1;
@@ -1129,12 +1142,13 @@ int main(int argc, char** argv) {
       std::cout << ProtoToJson(res.reply).dump(2) << "\n";
     } else {
       const auto& c = res.reply;
-      std::cout << "Station: instance=" << c.identity().instance_id()
+      std::cout << "Instrument: instance=" << c.identity().instance_id()
                 << " target=" << c.identity().target_id()
                 << " health=" << HealthName(c.health())
-                << " safety=" << c.safety_state()
-                << " lifecycle=" << c.lifecycle_state()
-                << " context=" << c.context_state()
+                << " safety=" << muon::v1::SafetyState_Name(c.safety())
+                << " lifecycle=" << muon::v1::LifecycleState_Name(c.lifecycle())
+                << " authority=" << muon::v1::AuthorityKind_Name(c.authority().kind())
+                << " context=" << c.context().regime_label()
                 << " run=" << (c.current_run_id().empty() ? "-" : c.current_run_id())
                 << " threshold_epoch=" << c.threshold_epoch_id()
                 << " bypass=" << (c.maintenance_bypass().active() ? "active" : "off")
@@ -1145,7 +1159,7 @@ int main(int argc, char** argv) {
     muon::v1::GetStatusRequest req;
     req.set_request_id("muonctl-overview");
     const auto res = rpc.call<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
-        "station", "GetOverview", req, make_opts());
+        "instrument", "GetOverview", req, make_opts());
     if (!res.status.ok) {
       PrintRpcFailure(res.status, as_json);
       exit_code = 1;
@@ -1171,58 +1185,155 @@ int main(int argc, char** argv) {
     }
   } else if (*sc_start) {
     muon::bb::RpcClient rpc(ctx, station_rpc);
-    muon::v1::CampaignControlRequest req;
-    req.set_issued_by("muonctl");
-    handle_cmd_res(rpc.call<muon::v1::CampaignControlRequest, muon::v1::CommandResponse>(
-        "station", "StartCampaign", req, make_opts()));
+    muon::v1::StartRecipeRequest req;
+    req.set_recipe_id("continuous_campaign");
+    req.set_reason("muonctl start-campaign");
+    handle_cmd_res(rpc.call<muon::v1::StartRecipeRequest, muon::v1::CommandResponse>(
+        "instrument", "StartRecipe", req, make_opts()));
   } else if (*sc_stop) {
     muon::bb::RpcClient rpc(ctx, station_rpc);
-    muon::v1::CampaignControlRequest req;
-    req.set_issued_by("muonctl");
-    handle_cmd_res(rpc.call<muon::v1::CampaignControlRequest, muon::v1::CommandResponse>(
-        "station", "StopCampaign", req, make_opts()));
+    muon::v1::StopRecipeRequest req;
+    req.set_reason("muonctl stop-campaign");
+    handle_cmd_res(rpc.call<muon::v1::StopRecipeRequest, muon::v1::CommandResponse>(
+        "instrument", "StopRecipe", req, make_opts()));
   } else if (*sc_cal) {
     muon::bb::RpcClient rpc(ctx, station_rpc);
-    muon::v1::CalibrationRunRequest req;
-    req.set_issued_by("muonctl");
-    if (opt_cal_kind->count() > 0) req.set_kind(cal_kind);
-    if (opt_cal_ksig->count() > 0) req.set_k_sigma(cal_k_sigma);
-    if (opt_cal_dur->count() > 0) req.set_duration_s(cal_duration_s);
-    handle_cmd_res(rpc.call<muon::v1::CalibrationRunRequest, muon::v1::CommandResponse>(
-        "station", "RunCalibration", req, make_opts()));
+    muon::v1::StartRecipeRequest req;
+    req.set_recipe_id(cal_kind == "alignment" ? "alignment" : "pedestal");
+    req.set_reason("muonctl run-calibration:" + cal_kind);
+    Json params = Json::object();
+    if (!cal_kind.empty()) params["kind"] = cal_kind;
+    if (opt_cal_ksig->count() > 0) params["k_sigma"] = cal_k_sigma;
+    if (opt_cal_dur->count() > 0) params["duration_s"] = cal_duration_s;
+    req.set_params_override_json(params.dump());
+    handle_cmd_res(rpc.call<muon::v1::StartRecipeRequest, muon::v1::CommandResponse>(
+        "instrument", "StartRecipe", req, make_opts()));
   } else if (*sc_mode) {
     muon::bb::RpcClient rpc(ctx, station_rpc);
-    if (mode_val == "manual" && mode_revert_s > 0U) {
-      muon::v1::AcquireLeaseRequest req;
-      req.set_holder("muonctl");
-      req.set_ttl_seconds(mode_revert_s);
-      req.set_manual_override(true);
-      handle_cmd_res(rpc.call<muon::v1::AcquireLeaseRequest, muon::v1::CommandResponse>(
-          "station", "AcquireLease", req, make_opts()));
-    } else {
-      muon::v1::SetCoordinatorModeRequest req;
-      req.set_mode(mode_val);
+    if (mode_val == "autonomous") {
+      muon::v1::ReleaseAuthorityRequest req;
+      req.set_authority_token(lease_token);
       req.set_reason(mode_reason);
-      req.set_issued_by("muonctl");
-      handle_cmd_res(rpc.call<muon::v1::SetCoordinatorModeRequest, muon::v1::CommandResponse>(
-          "station", "SetMode", req, make_opts()));
+      const auto res =
+          rpc.call<muon::v1::ReleaseAuthorityRequest, muon::v1::ReleaseAuthorityResponse>(
+              "instrument", "ReleaseAuthority", req, make_opts());
+      if (!res.status.ok) {
+        PrintRpcFailure(res.status, as_json);
+        exit_code = 1;
+      } else if (as_json) {
+        std::cout << ProtoToJson(res.reply).dump(2) << "\n";
+      } else {
+        std::cout << (res.reply.released() ? "RELEASED" : "REJECTED")
+                  << " authority=" << muon::v1::AuthorityKind_Name(res.reply.authority().kind())
+                  << "\n";
+      }
+      if (res.status.ok && !res.reply.released()) exit_code = 1;
+    } else {
+      muon::v1::RequestAuthorityRequest req;
+      req.set_kind(mode_val == "maintenance" ? muon::v1::AUTHORITY_KIND_MAINTENANCE
+                                             : muon::v1::AUTHORITY_KIND_OPERATOR);
+      req.set_principal(CurrentLocalUsername());
+      req.set_ttl_seconds(mode_revert_s > 0U ? mode_revert_s : 120U);
+      req.set_reason(mode_reason);
+      req.set_authority_token(lease_token);
+      auto ropts = make_opts();
+      if (mode_val == "maintenance" && !break_glass) ropts.role = "engineer";
+      const auto res =
+          rpc.call<muon::v1::RequestAuthorityRequest, muon::v1::RequestAuthorityResponse>(
+              "instrument", "RequestAuthority", req, ropts);
+      if (!res.status.ok) {
+        PrintRpcFailure(res.status, as_json);
+        exit_code = 1;
+      } else if (as_json) {
+        std::cout << ProtoToJson(res.reply).dump(2) << "\n";
+      } else {
+        std::cout << (res.reply.granted() ? "GRANTED" : "REJECTED")
+                  << " token=" << res.reply.authority_token()
+                  << " principal=" << res.reply.authority().principal() << "\n";
+      }
+      if (res.status.ok && !res.reply.granted()) exit_code = 1;
     }
   } else if (*sc_lease) {
-    const std::string target_ep = topo.RpcForService(lease_target);
+    const std::string eff_target =
+        (lease_target == "station" || lease_target == "coordinator") ? "instrument" : lease_target;
+    const std::string target_ep = (eff_target == "instrument") ? station_rpc : topo.RpcForService(eff_target);
     if (break_glass && RejectNonLocalBreakGlass(target_ep, as_json)) {
-      WriteBreakGlassJournalEntry(break_glass_journal_path, lease_target, "lease:" + lease_op,
+      WriteBreakGlassJournalEntry(break_glass_journal_path, eff_target, "lease:" + lease_op,
                                   eff_bg_reason, false, "non_local_endpoint");
       ctx.shutdown();
       return 1;
     }
     muon::bb::RpcClient rpc(ctx, target_ep);
-    if (lease_target == "station" && lease_op == "acquire") {
-      muon::v1::AcquireLeaseRequest req;
-      req.set_holder(lease_holder);
-      req.set_ttl_seconds(lease_ttl);
-      req.set_manual_override(lease_manual);
-      handle_cmd_res(rpc.call<muon::v1::AcquireLeaseRequest, muon::v1::CommandResponse>(
-          "station", "AcquireLease", req, make_opts()));
+    if (eff_target == "instrument") {
+      if (lease_op == "release") {
+        muon::v1::ReleaseAuthorityRequest req;
+        req.set_authority_token(lease_token);
+        req.set_reason(break_glass ? eff_bg_reason : "muonctl lease release");
+        const auto res =
+            rpc.call<muon::v1::ReleaseAuthorityRequest, muon::v1::ReleaseAuthorityResponse>(
+                "instrument", "ReleaseAuthority", req, make_opts());
+        if (!res.status.ok) {
+          PrintRpcFailure(res.status, as_json);
+          exit_code = 1;
+        } else if (as_json) {
+          std::cout << ProtoToJson(res.reply).dump(2) << "\n";
+        } else {
+          std::cout << (res.reply.released() ? "RELEASED" : "REJECTED") << "\n";
+        }
+        if (res.status.ok && !res.reply.released()) exit_code = 1;
+      } else if (lease_op == "acquire" || lease_op == "renew" || lease_op == "reclaim") {
+        muon::v1::RequestAuthorityRequest req;
+        if (break_glass || lease_op == "reclaim") {
+          req.set_kind(muon::v1::AUTHORITY_KIND_BREAK_GLASS);
+          req.set_preempt_existing(true);
+        } else {
+          req.set_kind(lease_manual ? muon::v1::AUTHORITY_KIND_OPERATOR
+                                    : muon::v1::AUTHORITY_KIND_AUTONOMOUS);
+        }
+        req.set_principal(lease_holder);
+        req.set_ttl_seconds(lease_ttl);
+        req.set_authority_token(lease_token);
+        req.set_reason(break_glass ? eff_bg_reason : ("muonctl lease " + lease_op));
+        const auto res =
+            rpc.call<muon::v1::RequestAuthorityRequest, muon::v1::RequestAuthorityResponse>(
+                "instrument", "RequestAuthority", req, make_opts());
+        if (!res.status.ok) {
+          if (break_glass) {
+            WriteBreakGlassJournalEntry(break_glass_journal_path, eff_target, "lease:" + lease_op,
+                                        eff_bg_reason, false, res.status.detail);
+          }
+          PrintRpcFailure(res.status, as_json);
+          exit_code = 1;
+        } else {
+          if (break_glass) {
+            WriteBreakGlassJournalEntry(break_glass_journal_path, eff_target, "lease:" + lease_op,
+                                        eff_bg_reason, res.reply.granted(), res.reply.message());
+          }
+          if (as_json) {
+            std::cout << ProtoToJson(res.reply).dump(2) << "\n";
+          } else {
+            std::cout << (res.reply.granted() ? "GRANTED" : "REJECTED")
+                      << " token=" << res.reply.authority_token()
+                      << " principal=" << res.reply.authority().principal() << "\n";
+          }
+          if (!res.reply.granted()) exit_code = 1;
+        }
+      } else {
+        muon::v1::GetStatusRequest req;
+        req.set_request_id("muonctl-lease-status");
+        const auto res = rpc.call<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
+            "instrument", "GetStatus", req, make_opts());
+        if (!res.status.ok) {
+          PrintRpcFailure(res.status, as_json);
+          exit_code = 1;
+        } else if (as_json) {
+          std::cout << ProtoToJson(res.reply.authority()).dump(2) << "\n";
+        } else {
+          std::cout << "authority=" << muon::v1::AuthorityKind_Name(res.reply.authority().kind())
+                    << " principal=" << res.reply.authority().principal()
+                    << " ttl_s=" << res.reply.authority().remaining_ttl_seconds() << "\n";
+        }
+      }
     } else {
       muon::v1::ManageLeaseRequest req;
       if (lease_op == "acquire") req.set_action(muon::v1::LEASE_ACTION_ACQUIRE);
@@ -1235,33 +1346,27 @@ int main(int argc, char** argv) {
       req.set_ttl_seconds(lease_ttl);
       req.set_manual_override(lease_manual);
       req.set_reason(break_glass ? eff_bg_reason : "muonctl");
-      if (lease_target == "station") {
-        handle_cmd_res(rpc.call<muon::v1::ManageLeaseRequest, muon::v1::CommandResponse>(
-            "station", "ManageLease", req, make_opts()),
-            lease_target, "lease:" + lease_op);
+      const auto res = rpc.call<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>(
+          eff_target, "ManageLease", req, make_opts());
+      if (!res.status.ok) {
+        if (break_glass) {
+          WriteBreakGlassJournalEntry(break_glass_journal_path, eff_target, "lease:" + lease_op,
+                                      eff_bg_reason, false, res.status.detail);
+        }
+        PrintRpcFailure(res.status, as_json);
+        exit_code = 1;
       } else {
-        const auto res = rpc.call<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>(
-            lease_target, "ManageLease", req, make_opts());
-        if (!res.status.ok) {
-          if (break_glass) {
-            WriteBreakGlassJournalEntry(break_glass_journal_path, lease_target, "lease:" + lease_op,
-                                        eff_bg_reason, false, res.status.detail);
-          }
-          PrintRpcFailure(res.status, as_json);
-          exit_code = 1;
+        if (break_glass && lease_op == "reclaim") {
+          WriteBreakGlassJournalEntry(break_glass_journal_path, eff_target, "lease:reclaim",
+                                      eff_bg_reason, res.reply.ok(), res.reply.lease().holder());
+          NotifyStationBreakGlassIfReachable(ctx, station_rpc, timeout_ms, eff_bg_reason);
+        }
+        if (as_json) {
+          std::cout << ProtoToJson(res.reply).dump(2) << "\n";
         } else {
-          if (break_glass && lease_op == "reclaim") {
-            WriteBreakGlassJournalEntry(break_glass_journal_path, lease_target, "lease:reclaim",
-                                        eff_bg_reason, res.reply.ok(), res.reply.lease().holder());
-            NotifyStationBreakGlassIfReachable(ctx, station_rpc, timeout_ms, eff_bg_reason);
-          }
-          if (as_json) {
-            std::cout << ProtoToJson(res.reply).dump(2) << "\n";
-          } else {
-            std::cout << (res.reply.ok() ? "OK" : "ERR")
-                      << " token=" << res.reply.lease().token()
-                      << " holder=" << res.reply.lease().holder() << "\n";
-          }
+          std::cout << (res.reply.ok() ? "OK" : "ERR")
+                    << " token=" << res.reply.lease().token()
+                    << " holder=" << res.reply.lease().holder() << "\n";
         }
       }
     }
@@ -1271,33 +1376,34 @@ int main(int argc, char** argv) {
     req.set_reason(ack_reason);
     req.set_issued_by("muonctl");
     handle_cmd_res(rpc.call<muon::v1::SafetyAckRequest, muon::v1::CommandResponse>(
-        "station", "SafetyAck", req, make_opts()));
+        "instrument", "SafetyAck", req, make_opts()));
   } else if (*sc_bypass) {
-    muon::bb::RpcClient rpc(ctx, topo.RpcForService(bp_target));
+    const std::string eff_bp_target =
+        (bp_target == "station" || bp_target == "coordinator") ? "instrument" : bp_target;
+    muon::bb::RpcClient rpc(
+        ctx, (eff_bp_target == "instrument") ? station_rpc : topo.RpcForService(eff_bp_target));
     muon::v1::SetBypassRequest req;
     req.set_enable(!bp_cancel && bp_ttl > 0U);
     req.set_ttl_seconds(bp_cancel ? 0U : bp_ttl);
     req.set_reason(bp_reason);
     req.set_issued_by(bp_op);
-    if (bp_target == "station") {
-      handle_cmd_res(rpc.call<muon::v1::SetBypassRequest, muon::v1::CommandResponse>(
-          "station", "SafetyBypass", req, make_opts()));
+    const auto res = rpc.call<muon::v1::SetBypassRequest, muon::v1::SetBypassResponse>(
+        eff_bp_target, "SetBypass", req, make_opts());
+    if (!res.status.ok) {
+      PrintRpcFailure(res.status, as_json);
+      exit_code = 1;
+    } else if (as_json) {
+      std::cout << ProtoToJson(res.reply).dump(2) << "\n";
     } else {
-      const auto res = rpc.call<muon::v1::SetBypassRequest, muon::v1::SetBypassResponse>(
-          bp_target, "SetBypass", req, make_opts());
-      if (!res.status.ok) {
-        PrintRpcFailure(res.status, as_json);
-        exit_code = 1;
-      } else if (as_json) {
-        std::cout << ProtoToJson(res.reply).dump(2) << "\n";
-      } else {
-        std::cout << (res.reply.ok() ? "OK" : "ERR")
-                  << " active=" << (res.reply.bypass().active() ? "true" : "false")
-                  << " remaining=" << res.reply.bypass().remaining_seconds() << "s\n";
-      }
+      std::cout << (res.reply.ok() ? "OK" : "ERR")
+                << " active=" << (res.reply.bypass().active() ? "true" : "false")
+                << " remaining=" << res.reply.bypass().remaining_seconds() << "s\n";
     }
   } else if (*sc_preempt) {
-    const std::string sp_ep = topo.RpcForService(sp_target);
+    const std::string eff_sp_target =
+        (sp_target == "station" || sp_target == "coordinator") ? "instrument" : sp_target;
+    const std::string sp_ep =
+        (eff_sp_target == "instrument") ? station_rpc : topo.RpcForService(eff_sp_target);
     if (break_glass && RejectNonLocalBreakGlass(sp_ep, as_json)) {
       ctx.shutdown();
       return 1;
@@ -1308,10 +1414,10 @@ int main(int argc, char** argv) {
                                     : muon::v1::SAFETY_PREEMPTION_SAFE_STANDBY);
     req.set_issued_by("muonctl");
     req.set_reason(sp_reason);
-    const std::string method = (sp_target == "station") ? "SafetyPreempt" : "SafetyCommand";
+    const std::string method = (eff_sp_target == "instrument") ? "SafetyPreempt" : "SafetyCommand";
     handle_cmd_res(rpc.call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
-        sp_target, method, req, make_opts()),
-        sp_target, sp_verb);
+        eff_sp_target, method, req, make_opts()),
+        eff_sp_target, sp_verb);
   } else if (*sc_maint) {
     if (break_glass && RejectNonLocalBreakGlass(station_rpc, as_json)) {
       ctx.shutdown();
@@ -1468,7 +1574,7 @@ int main(int argc, char** argv) {
       }
       if (!st_res.status.ok && dir_rep.empty()) exit_code = 1;
     } else {
-      handle_cmd_res(st_res, "station", *sc_safety_abort ? "safety:abort" : "safety:standby");
+      handle_cmd_res(st_res, "instrument", *sc_safety_abort ? "safety:abort" : "safety:standby");
     }
   } else if (*sc_domains || is_hv_status || is_lv_status || is_gas_status || is_env_status ||
              is_pose_status) {
@@ -1967,7 +2073,7 @@ int main(int argc, char** argv) {
       for (auto& ep : watch_eps) ep = muon::ctl::ExpandRuntimeDirUri(std::move(ep));
     }
     if (watch_prefixes.empty()) {
-      watch_prefixes = {"coordinator/", "station/", "domains/", "regime/",
+      watch_prefixes = {"instrument/", "station/", "domains/", "regime/",
                         "daq/",         "replay/",  "pipeline/", "state/pipeline/",
                         "scenario_replay/"};
     }

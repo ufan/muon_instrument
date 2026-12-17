@@ -60,7 +60,6 @@ void AppendUniqueEndpoint(std::vector<std::string>& vec, const std::string& ep) 
 
 std::vector<std::string> CanonicalAliasesForProtoService(std::string_view short_name) {
   if (short_name == "InstrumentControlService") return {"instrument"};
-  if (short_name == "StationService") return {"station"};
   if (short_name == "DaqService") return {"daq"};
   if (short_name == "ReplayService") return {"replay"};
   if (short_name == "ScenarioReplayService") return {"scenario_replay"};
@@ -89,10 +88,6 @@ std::string CanonicalServiceGroupKey(std::string_view svc) {
   if (low == "instrument" || low == "instrumentcontrolservice" ||
       low == "muon.v1.instrumentcontrolservice") {
     return "instrument";
-  }
-  if (low == "station" || low == "coordinator" ||
-      low == "stationservice" || low == "muon.v1.stationservice") {
-    return "station";
   }
   if (low == "scenario_replay" || low == "scenarioreplayservice" ||
       low == "muon.v1.scenarioreplayservice") {
@@ -381,7 +376,7 @@ bool ResolveMuonctlEndpoints(const MuonctlEndpointOverrides& ov,
                 const std::string grp = CanonicalServiceGroupKey(k.str());
                 resolved.service_rpc_map[std::string(k.str())] = exp;
                 resolved.service_rpc_map[grp] = exp;
-                if (grp == "station") {
+                if (grp == "instrument" || grp == "station") {
                   resolved.station_rpc = exp;
                   explicit_station_rpc_in_toml = true;
                 } else if (grp == "replay") {
@@ -637,7 +632,6 @@ struct DynamicRpcCatalog::Impl {
         {"instrument/status", "muon.v1.InstrumentStatus"},
         {"instrument/journal", "muon.v1.JournalEntry"},
         {"station/capabilities", "muon.v1.CapabilityDescriptor"},
-        {"coordinator/status", "muon.v1.CoordinatorStatus"},
         {"station/overview", "muon.v1.StationOverview"},
         {"station/context", "muon.v1.ContextState"},
         {"regime/status", "muon.v1.RegimeStatus"},

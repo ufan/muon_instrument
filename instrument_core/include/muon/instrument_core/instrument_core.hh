@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -33,14 +34,42 @@ struct InstrumentCoreOptions {
   std::uint32_t domain_lease_ttl_seconds{30U};
   std::uint32_t poll_interval_ms{250U};
   std::uint32_t baseline_duration_s{12U};
+  std::uint32_t baseline_interval_seconds{3600U};
+  std::uint32_t baseline_cooldown_seconds{300U};
+  std::uint32_t baseline_max_deferral_seconds{3600U};
+  std::uint32_t baseline_poll_step_ms{250U};
   std::uint32_t canary_duration_s{10U};
+  std::uint32_t canary_poll_step_ms{250U};
   double canary_min_rate_hz{5.0};
   double canary_max_rate_hz{2500.0};
+  double rate_runaway_hz{500.0};
+  std::uint32_t rate_runaway_hold_seconds{30U};
   double emi_backoff_seconds{60.0};
+  double drift_deadband_mean_adc{40.0};
+  double drift_deadband_sigma_ratio{0.15};
+  std::string daq_output_dir{};
+  std::string channel_map_path{};
+  std::string conditions_db_dir{};
+  std::string contracts_dir{};
+  std::string campaign_config_resolved_json{};
+  std::uint32_t trigger_fired_strips{2U};
+  std::uint32_t trigger_layers{2U};
+  std::string hardware_threshold_policy{"frozen"};
+  std::string rethreshold_policy{"frozen"};
+  std::string hot_strip_policy{"bounded_mask_overlay"};
+  std::string motion_policy{"record_with_pose_iov"};
+  std::string microphonics_policy{"record_and_tag"};
+  std::uint32_t fast_feedback_window_seconds{10U};
+  double feedback_slow_ewma_alpha{0.10};
+  double feedback_cusum_slack_k{0.50};
+  double feedback_cusum_threshold_h{4.00};
+  double feedback_hysteresis_clear_ratio{0.50};
+  std::uint32_t feedback_settling_blank_seconds{120U};
 };
 
 struct InstrumentCorePorts {
   std::shared_ptr<IDaqPort> daq{};
+  std::shared_ptr<IDqmPort> dqm{};
   std::shared_ptr<IDomainPort> hv{};
   std::shared_ptr<IDomainPort> lv{};
   std::shared_ptr<IDomainPort> gas{};
@@ -96,40 +125,27 @@ class InstrumentCore {
   [[nodiscard]] ControlActionOutcome ReleaseAuthority(
       const muon::v1::ReleaseAuthorityRequest& req,
       const std::string& principal = {},
-      const std::string& caller_role = {});
-
-  /// Evaluates StartRecipe guards (role, authority, token, safety, lifecycle == IDLE, recipe_exists,
-  /// DAQ non-transitional) without launching `RunRecipeAsync`, used when delegating
-  /// `"continuous_campaign"` execution to `InstrumentCoordinator`.
-  [[nodiscard]] ControlActionOutcome ValidateStartRecipe(
-      const muon::v1::StartRecipeRequest& req,
-      const std::string& caller_role = {}) const;
-
-  /// Records a journal command entry when an external engine (`InstrumentCoordinator`) accepts
-  /// `StartRecipe("continuous_campaign")`.
-  void RecordExternalStartRecipe(const std::string& recipe_id,
-                                 const std::string& principal = {},
-                                 const std::string& reason = {});
+      const std::string& caller_role = "operator");
 
   [[nodiscard]] ControlActionOutcome StartRecipe(
       const muon::v1::StartRecipeRequest& req,
       const std::string& principal = {},
-      const std::string& caller_role = {});
+      const std::string& caller_role = "operator");
 
   [[nodiscard]] ControlActionOutcome StopRecipe(
       const muon::v1::StopRecipeRequest& req,
       const std::string& principal = {},
-      const std::string& caller_role = {});
+      const std::string& caller_role = "operator");
 
   [[nodiscard]] ControlActionOutcome PauseRecipe(
       const muon::v1::PauseRecipeRequest& req,
       const std::string& principal = {},
-      const std::string& caller_role = {});
+      const std::string& caller_role = "operator");
 
   [[nodiscard]] ControlActionOutcome ResumeRecipe(
       const muon::v1::ResumeRecipeRequest& req,
       const std::string& principal = {},
-      const std::string& caller_role = {});
+      const std::string& caller_role = "operator");
 
   [[nodiscard]] muon::v1::ListRecipesResponse ListRecipes(
       const muon::v1::ListRecipesRequest& req) const;
@@ -140,34 +156,34 @@ class InstrumentCore {
   [[nodiscard]] ControlActionOutcome SafetyPreempt(
       const muon::v1::SafetyCommandRequest& req,
       const std::string& actor = {},
-      const std::string& caller_role = {});
+      const std::string& caller_role = "operator");
 
   [[nodiscard]] ControlActionOutcome SafetyAck(
       const muon::v1::SafetyAckRequest& req,
       const std::string& actor = {},
-      const std::string& caller_role = {});
+      const std::string& caller_role = "operator");
 
   [[nodiscard]] ControlActionOutcome FaultReset(
       const muon::v1::FaultResetRequest& req,
       const std::string& actor = {},
-      const std::string& caller_role = {});
+      const std::string& caller_role = "operator");
 
   [[nodiscard]] muon::v1::SetBypassResponse SetBypass(
       const muon::v1::SetBypassRequest& req,
       const std::string& actor = {},
       muon::v1::ErrorCode* out_error = nullptr,
       int* out_http_status = nullptr,
-      const std::string& caller_role = {});
+      const std::string& caller_role = "engineer");
 
   [[nodiscard]] ControlActionOutcome DomainCommand(
       const muon::v1::DomainCommandRequest& req,
       const std::string& actor = {},
-      const std::string& caller_role = {});
+      const std::string& caller_role = "operator");
 
   [[nodiscard]] muon::v1::AckAlarmResponse AckAlarm(
       const muon::v1::AckAlarmRequest& req,
       const std::string& actor = {},
-      const std::string& caller_role = {});
+      const std::string& caller_role = "operator");
 
   [[nodiscard]] muon::v1::QueryJournalResponse QueryJournal(
       const muon::v1::QueryJournalRequest& req) const;
@@ -175,7 +191,7 @@ class InstrumentCore {
   [[nodiscard]] muon::v1::SignOffQcResponse SignOffQc(
       const muon::v1::SignOffQcRequest& req,
       const std::string& actor = {},
-      const std::string& caller_role = {});
+      const std::string& caller_role = "engineer");
 
   // ---------------- Operational Helpers for StationHost / ConfigService / Coordinator ----------------
   bool SetDeploymentProfile(const std::string& profile_id,
@@ -188,20 +204,16 @@ class InstrumentCore {
 
   bool RegisterOrUpdateRecipe(const RecipeDefinition& recipe, std::string& error_out);
 
-  /// Synchronizes core statechart/recipe summary from an external v1 coordinator driver.
-  void SyncObservedLifecycle(muon::v1::LifecycleState lifecycle,
-                             const std::string& recipe_id,
-                             const std::string& step_id,
-                             const std::string& step_type,
-                             const std::string& current_run_id,
-                             const std::vector<muon::v1::PauseReason>& pause_reasons,
-                             const std::string& reason);
+  /// Requests an on-demand 0x0F pedestal + canary cycle during an active continuous campaign.
+  [[nodiscard]] ControlActionOutcome TriggerOnDemandCalibration(
+      const std::string& kind = "full",
+      std::optional<double> k_sigma = std::nullopt,
+      std::optional<std::uint32_t> duration_s = std::nullopt,
+      const std::string& actor = "operator",
+      const std::string& reason = {});
 
-  /// Synchronizes threshold/geometry epochs and run metadata without altering lifecycle state.
-  void SyncEpochAndRunMetadata(std::uint64_t threshold_epoch_id,
-                               std::uint64_t geometry_epoch_id,
-                               const std::string& current_run_id,
-                               const std::string& daq_state = {});
+  void SetGeometryEpoch(std::uint64_t geometry_epoch_id);
+  [[nodiscard]] CoreCalibrationTelemetry GetCalibrationTelemetry() const;
 
   [[nodiscard]] std::string active_deployment_profile() const;
   [[nodiscard]] std::string active_recipe_id() const;
