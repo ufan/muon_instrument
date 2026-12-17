@@ -184,6 +184,22 @@ HazardAssessment SafetySupervisorService::AssessHazards(const StationSnapshot& s
   if (snap.pose.configured && snap.pose.fresh && snap.pose.value.tilt_shifted) {
     a.degraded.push_back("pose:tilt_shifted");
   }
+  // Roll up fresh domain-level HEALTH_DEGRADED / HEALTH_FAULT so InstrumentStatus never reports
+  // HEALTH_OK with empty degraded_domains while a configured domain is degraded or faulted.
+  auto check_domain_health = [&](const auto& view, const char* name) {
+    if (!view.configured || !view.fresh) return;
+    if (view.value.health == "degraded" || view.value.health == "fault") {
+      a.degraded.push_back(std::string(name) + ":" + view.value.health);
+    }
+  };
+  check_domain_health(snap.lv, "lv");
+  check_domain_health(snap.hv, "hv");
+  check_domain_health(snap.gas, "gas");
+  check_domain_health(snap.env_internal, "env_internal");
+  check_domain_health(snap.env_external, "env_external");
+  check_domain_health(snap.vibration_internal, "vibration_internal");
+  check_domain_health(snap.vibration_external, "vibration_external");
+  check_domain_health(snap.pose, "pose");
   return a;
 }
 

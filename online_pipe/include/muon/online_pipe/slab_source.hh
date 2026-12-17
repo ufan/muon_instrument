@@ -75,6 +75,9 @@ class BackboneSlabSource final : public muon::pipeline::IDataSource {
   /// Requests graceful drain and EOF termination of blocked NextBatch() calls.
   void RequestStop() noexcept;
 
+  /// Updates the active DAQ run_id and baseline-mode filter dynamically from StateBus `daq/status`.
+  void SetActiveRunContext(std::string run_id, bool is_baseline_mode);
+
   /// Optional notification fired once Open() has started the underlying SlabSubscriber.
   void SetOnOpenCallback(std::function<void()> cb);
 

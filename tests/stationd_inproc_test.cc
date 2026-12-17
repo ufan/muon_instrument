@@ -204,6 +204,8 @@ void TestZeroIoThreadInprocStationd() {
   auto sim_pwr = std::make_shared<muon::hal::SimModbusBus>(1);
   auto sim_box = std::make_shared<muon::hal::SimModbusBus>(1);
   auto sim_other = std::make_shared<muon::hal::SimModbusBus>(1);
+  muon::domains::LvController ref_lv;
+  muon::domains::Gen1LvModbusAdapter::SeedSimRegisters(*sim_pwr, 1U, ref_lv);
   muon::domains::Gen1HvModbusAdapter::SeedSimInputRegisters(
       *sim_pwr, 8U, {880.0, 880.0, 880.0, 980.0}, {10.0, 10.0, 10.0, 5.0});
   sim_pwr->SetHoldingRegisters(

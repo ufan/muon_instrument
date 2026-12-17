@@ -69,6 +69,8 @@ unit_id = 7
 driver_model = "gen1_pose_inclinometer"
 pose_axis_map = [0, 1, 2]
 pose_axis_sign = [1.0, 1.0, 1.0]
+# Inclinometer is mounted 90 deg pitched on interior cabinet wall; Ry(-90) maps flat floor to ~0 deg.
+pose_mount_rpy_deg = [0.0, -90.0, 0.0]
 pose_tilt_warn_deg = 0.5
 
 [[devices]]
@@ -108,3 +110,4 @@ bus_id = "bus_usrio_rtu"
 unit_id = 10
 driver_model = "gen1_gas_usrio"
 flow_out_gas_factor = 0.63
+pressure_sensor_installed = false

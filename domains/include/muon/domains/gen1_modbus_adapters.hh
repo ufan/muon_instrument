@@ -63,7 +63,8 @@ class Gen1GasModbusAdapter {
                        std::uint8_t mfc_unit_id,
                        std::shared_ptr<hal::IModbusClient> usrio_client,
                        std::uint8_t usrio_unit_id,
-                       double flow_out_gas_factor = 1.0);
+                       double flow_out_gas_factor = 1.0,
+                       bool pressure_sensor_installed = true);
 
   bool PollInputs(GasPlantInputs& out, std::string& err);
   bool ApplyOutputs(const GasPlantOutputs& outputs, std::string& err);
@@ -86,6 +87,7 @@ class Gen1GasModbusAdapter {
   std::shared_ptr<hal::IModbusClient> usrio_client_;
   std::uint8_t usrio_unit_id_;
   double flow_out_gas_factor_{1.0};
+  bool pressure_sensor_installed_{true};
   bool have_prev_outputs_{false};
   GasPlantOutputs prev_outputs_{};
 };
@@ -138,7 +140,8 @@ class Gen1PoseModbusAdapter {
   Gen1PoseModbusAdapter(std::shared_ptr<hal::IModbusClient> client,
                         std::uint8_t unit_id,
                         std::array<int, 3> axis_map = {0, 1, 2},
-                        std::array<double, 3> axis_sign = {1.0, 1.0, 1.0});
+                        std::array<double, 3> axis_sign = {1.0, 1.0, 1.0},
+                        std::array<double, 3> mount_rpy_deg = {0.0, 0.0, 0.0});
 
   bool PollInputs(PosePlantInputs& out, std::string& err);
   bool ApplyOutputs(const PosePlantOutputs& outputs, std::string& err);
@@ -155,6 +158,7 @@ class Gen1PoseModbusAdapter {
   std::uint8_t unit_id_;
   std::array<int, 3> axis_map_{0, 1, 2};
   std::array<double, 3> axis_sign_{1.0, 1.0, 1.0};
+  std::array<double, 3> mount_rpy_deg_{0.0, 0.0, 0.0};
 };
 
 // Resolves a client from DeviceMap using BusConfig::EffectiveClientUri() (mux_listen_uri if shared).

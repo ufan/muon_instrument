@@ -281,6 +281,26 @@ bool ParseDeviceMapJson(const Json& j, DeviceMap& out, std::string& error_out) {
         db.pose_axis_sign[i] = s;
       }
     }
+    if (dj.contains("pressure_sensor_installed")) {
+      if (!dj["pressure_sensor_installed"].is_boolean()) {
+        error_out = "device '" + db.component_id + "' pressure_sensor_installed must be boolean";
+        return false;
+      }
+      db.pressure_sensor_installed = dj["pressure_sensor_installed"].get<bool>();
+    }
+    if (dj.contains("pose_mount_rpy_deg")) {
+      if (!dj["pose_mount_rpy_deg"].is_array() || dj["pose_mount_rpy_deg"].size() != 3U) {
+        error_out = "device '" + db.component_id + "' pose_mount_rpy_deg must be array of 3 numbers";
+        return false;
+      }
+      for (std::size_t i = 0; i < 3U; ++i) {
+        if (!dj["pose_mount_rpy_deg"][i].is_number()) {
+          error_out = "device '" + db.component_id + "' pose_mount_rpy_deg elements must be numeric";
+          return false;
+        }
+        db.pose_mount_rpy_deg[i] = dj["pose_mount_rpy_deg"][i].get<double>();
+      }
+    }
     if (dj.contains("pose_ref_roll_deg") && dj["pose_ref_roll_deg"].is_number()) {
       db.pose_ref_roll_deg = dj["pose_ref_roll_deg"].get<double>();
     }
@@ -378,8 +398,10 @@ std::string SerializeDeviceMapToJson(const DeviceMap& map) {
         {"driver_model", d.driver_model},
         {"velocity_scale", d.velocity_scale},
         {"flow_out_gas_factor", d.flow_out_gas_factor},
+        {"pressure_sensor_installed", d.pressure_sensor_installed},
         {"pose_axis_map", d.pose_axis_map},
         {"pose_axis_sign", d.pose_axis_sign},
+        {"pose_mount_rpy_deg", d.pose_mount_rpy_deg},
         {"pose_tilt_warn_deg", d.pose_tilt_warn_deg},
     };
     if (d.pose_ref_roll_deg.has_value()) dj["pose_ref_roll_deg"] = *d.pose_ref_roll_deg;

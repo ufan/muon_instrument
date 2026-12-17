@@ -733,8 +733,8 @@ void RegisterBuiltinRecipeComponents() {
     RegisterStep(
         step, "pedestal_calib", "Pedestal Calibration (0x0F)",
         "Execute 0x0F baseline run, extract pedestal fits, and synthesize trigger thresholds",
-        R"({"type":"object","additionalProperties":false,"properties":{"duration_s":{"type":"number","minimum":1,"maximum":600},"skip_if_startup_disabled":{"type":"boolean"},"update_lkg":{"type":"boolean"}}})",
-        R"({"duration_s":12,"skip_if_startup_disabled":true,"update_lkg":false})",
+        R"({"type":"object","additionalProperties":false,"properties":{"duration_s":{"type":"number","minimum":1,"maximum":600},"skip_if_startup_disabled":{"type":"boolean"},"update_lkg":{"type":"boolean"},"resume_acquiring_if_unchanged":{"type":"boolean"}}})",
+        R"({"duration_s":12,"skip_if_startup_disabled":true,"update_lkg":false,"resume_acquiring_if_unchanged":true})",
         &ExecPedestalCalib);
     RegisterStep(
         step, "daq_start", "Start DAQ Acquisition",
@@ -1096,6 +1096,8 @@ type = "pedestal_calib"
 [steps.params]
 duration_s = 12
 skip_if_startup_disabled = false
+update_lkg = true
+resume_acquiring_if_unchanged = false
 )"},
       {"hv_scan",
        R"([recipe]
@@ -1168,6 +1170,49 @@ duration_s = 15
 min_rate_hz = 5.0
 max_rate_hz = 2500.0
 rollback_on_fail = false
+
+[[steps]]
+id = "stop_daq"
+type = "daq_stop"
+[steps.params]
+settle_timeout_s = 15
+)"},
+      {"device_commissioning",
+       R"([recipe]
+id = "device_commissioning"
+label = "New Device Commissioning"
+description = "Formal new-device bring-up: safety check, 0x0F pedestal & LKG threshold promotion, canary verification, and cosmic calibration dwell."
+continuous = false
+products = ["field", "lab", "qc_bench"]
+
+[[steps]]
+id = "precheck"
+type = "condition_check"
+[steps.params]
+require_safety_normal = true
+
+[[steps]]
+id = "pedestal_fit"
+type = "pedestal_calib"
+[steps.params]
+duration_s = 12
+skip_if_startup_disabled = false
+update_lkg = true
+resume_acquiring_if_unchanged = false
+
+[[steps]]
+id = "canary"
+type = "canary_verify"
+[steps.params]
+duration_s = 15
+rollback_on_fail = false
+
+[[steps]]
+id = "cosmic_dwell"
+type = "daq_acquire"
+[steps.params]
+continuous = false
+duration_s = 300
 
 [[steps]]
 id = "stop_daq"

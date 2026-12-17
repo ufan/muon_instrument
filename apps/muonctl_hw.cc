@@ -609,7 +609,7 @@ Json InspectHwIpc(muon::bb::BackboneContext& ctx,
     std::string uri;
   };
   std::vector<EpEntry> list = {
-      {"station_rpc", "rpc", "station", topo.station_rpc},
+      {"station_rpc", "rpc", "instrument", topo.station_rpc},
       {"station_state", "state", "", topo.station_state},
       {"daq_rpc", "rpc", "daq", topo.daq_rpc},
       {"daq_state", "state", "", topo.daq_state},

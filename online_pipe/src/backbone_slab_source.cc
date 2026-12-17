@@ -67,6 +67,9 @@ struct BackboneSlabSource::Impl {
   bool eos_reached{false};
   bool open{false};
   std::uint64_t last_seq{0};
+  std::string active_run_id{};
+  std::uint64_t eos_epoch{0};
+  std::atomic<bool> skip_baseline_slabs{false};
 
   // Counters updated under mu or atomically
   std::atomic<std::uint64_t> slabs_received{0};
@@ -99,6 +102,7 @@ struct BackboneSlabSource::Impl {
     if (cfg.column_tag.empty()) {
       cfg.column_tag = "raw.bytes";
     }
+    active_run_id = cfg.run_id;
   }
 
   void OnSlab(const muon::bb::SlabView& view) {
@@ -117,6 +121,9 @@ struct BackboneSlabSource::Impl {
       eos_slabs_received.fetch_add(1U, std::memory_order_relaxed);
     }
 
+    if (!is_eos && skip_baseline_slabs.load(std::memory_order_acquire)) {
+      return;
+    }
     PendingSlab item{};
     item.mono_ns = view.timestamp_ns();
     item.flags = flags;
@@ -357,6 +364,8 @@ bool BackboneSlabSource::NextBatch(muon::edm::BatchFrame& frame_out,
           impl_->eos_flushed = true;
         } else {
           impl_->demuxer.ResetStreamBoundary();
+          std::lock_guard<std::mutex> lk(impl_->mu);
+          ++impl_->eos_epoch;
         }
       }
     } else if (finish_now) {
@@ -395,11 +404,34 @@ bool BackboneSlabSource::NextBatch(muon::edm::BatchFrame& frame_out,
   }
 
   const std::uint64_t id = impl_->batches_emitted.fetch_add(1U, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    std::string rid = impl_->active_run_id;
+    if (impl_->eos_epoch > 0U && rid.empty()) {
+      rid = "online-epoch-" + std::to_string(impl_->eos_epoch);
+    }
+    if (!rid.empty()) {
+      frame_out.set_run_id(std::move(rid));
+    }
+  }
+  const auto utc_ns = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+  frame_out.set_timestamp_ns(utc_ns);
   batch_id_out = id;
   seq_no_out = id;
   event_key_out = id;
   eof_out = false;
   return true;
+}
+
+void BackboneSlabSource::SetActiveRunContext(std::string run_id, bool is_baseline_mode) {
+  impl_->skip_baseline_slabs.store(is_baseline_mode, std::memory_order_release);
+  if (!run_id.empty()) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->active_run_id = std::move(run_id);
+  }
 }
 
 void BackboneSlabSource::RequestStop() noexcept {

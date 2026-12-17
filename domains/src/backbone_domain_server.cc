@@ -276,7 +276,7 @@ DomainAdaptersBinding BuildModbusAdaptersFromDeviceMap(
       if (mfc_cli && usrio_cli) {
         out.gas_modbus = std::make_shared<Gen1GasModbusAdapter>(
             std::move(mfc_cli), mfc_b->unit_id, std::move(usrio_cli), usrio_b->unit_id,
-            usrio_b->flow_out_gas_factor);
+            usrio_b->flow_out_gas_factor, usrio_b->pressure_sensor_installed);
       }
     }
   } else if (domain_instance == "env/internal" || domain_instance == "env/external" ||
@@ -304,7 +304,8 @@ DomainAdaptersBinding BuildModbusAdaptersFromDeviceMap(
     if (const auto* b = find_dev("box_inclinometer", "pose")) {
       if (auto cli = MakeClientForDeviceBinding(map, *b, sim_for(*b))) {
         out.pose_modbus = std::make_shared<Gen1PoseModbusAdapter>(
-            std::move(cli), b->unit_id, b->pose_axis_map, b->pose_axis_sign);
+            std::move(cli), b->unit_id, b->pose_axis_map, b->pose_axis_sign,
+            b->pose_mount_rpy_deg);
       }
     }
   }

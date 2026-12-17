@@ -115,6 +115,16 @@ class ConditionsBridge {
   [[nodiscard]] bool LoadLatestDetectorAlignmentEpoch(std::uint64_t& epoch_id_out,
                                                       std::string& error_out) const;
 
+  [[nodiscard]] bool PromoteStagedCandidate(const std::string& subsystem,
+                                            const std::string& candidate_tag,
+                                            const std::string& candidate_blob_sha256,
+                                            const std::string& campaign_id,
+                                            const std::string& run_id,
+                                            std::int64_t& promoted_iov_id_out,
+                                            std::string& promoted_sha256_out,
+                                            std::uint64_t& geometry_epoch_id_out,
+                                            std::string& error_out);
+
   [[nodiscard]] std::uint64_t gas_gain_iovs_written() const noexcept;
   [[nodiscard]] std::uint64_t attitude_iovs_written() const noexcept;
   [[nodiscard]] std::uint64_t extrinsics_iovs_written() const noexcept;

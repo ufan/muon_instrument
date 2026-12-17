@@ -262,6 +262,7 @@ class IDqmPort {
  public:
   virtual ~IDqmPort() = default;
   virtual DqmPortStatus GetStatus() = 0;
+  virtual bool ReloadConditions(std::string_view /*reason*/) { return true; }
 };
 
 struct CalibBaselineRequest {
@@ -347,6 +348,21 @@ class ICalibrationPort {
                                         std::string& /*error_out*/) const {
     found_out = false;
     return true;
+  }
+  virtual bool PromoteStagedCandidate(const std::string& /*subsystem*/,
+                                      const std::string& /*candidate_tag*/,
+                                      const std::string& /*candidate_blob_sha256*/,
+                                      const std::string& /*campaign_id*/,
+                                      const std::string& /*run_id*/,
+                                      std::int64_t& promoted_iov_id_out,
+                                      std::string& promoted_sha256_out,
+                                      std::uint64_t& geometry_epoch_id_out,
+                                      std::string& error_out) {
+    promoted_iov_id_out = 0;
+    promoted_sha256_out.clear();
+    geometry_epoch_id_out = 0;
+    error_out = "staged candidate promotion not attached";
+    return false;
   }
 };
 

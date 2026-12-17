@@ -1314,6 +1314,8 @@ struct InstrumentCore::Impl {
       NotifyLegacyEvent("muon.instrument.pedestal_iov_missing", "warning",
                         "Baseline extracted but no pedestal IOV published",
                         Json{{"pedestal_sha256", bres.sha256}}.dump());
+    } else if (bres.pedestal_iov_published && ports.dqm) {
+      (void)ports.dqm->ReloadConditions("pedestal_calib");
     }
 
     bool skip_threshold_build = false;
@@ -1331,9 +1333,9 @@ struct InstrumentCore::Impl {
       baseline_deferral_active = false;
       last_baseline_sha256 = bres.sha256;
 
+      const bool resume_if_unchanged = params.value("resume_acquiring_if_unchanged", true);
       if (!lkg_threshold_file.empty()) {
         if (opts.hardware_threshold_policy == "frozen" ||
-            opts.hardware_threshold_policy == "safety_guard_only" ||
             opts.rethreshold_policy == "frozen" ||
             opts.rethreshold_policy == "monitor_only") {
           prev_baseline_median_mean = bres.median_mean_adc;
@@ -1356,6 +1358,10 @@ struct InstrumentCore::Impl {
             keep_lkg_sha = lkg_threshold_sha256;
           }
         }
+      }
+      if (!resume_if_unchanged) {
+        skip_threshold_build = false;
+        within_deadband = false;
       }
       if (!skip_threshold_build && !within_deadband) {
         prev_baseline_median_mean = bres.median_mean_adc;
@@ -3501,7 +3507,33 @@ muon::v1::SignOffQcResponse InstrumentCore::SignOffQc(
     rep.set_message(gdec.reason);
     return rep;
   }
-  return impl_->journal.SignOffQc(req, actor, muon::v1::ROLE_KIND_ENGINEER);
+  auto rep = impl_->journal.SignOffQc(req, actor, muon::v1::ROLE_KIND_ENGINEER);
+  if (rep.ok() && req.promote_staged() &&
+      (req.decision() == "APPROVE" || req.decision() == "PASS") &&
+      impl_->ports.calib) {
+    std::int64_t iov_id = 0;
+    std::string sha;
+    std::uint64_t geom_epoch = 0;
+    std::string perr;
+    if (!impl_->ports.calib->PromoteStagedCandidate(
+            req.subsystem(), req.candidate_tag(), req.candidate_blob_sha256(),
+            impl_->opts.identity.campaign_id, req.run_id(), iov_id, sha, geom_epoch, perr)) {
+      rep.set_ok(false);
+      rep.set_code(muon::v1::ERROR_CODE_INTERNAL);
+      rep.set_message(perr.empty() ? "failed to promote staged candidate" : perr);
+      return rep;
+    }
+    rep.set_promoted_iov_id(iov_id);
+    rep.set_promoted_blob_sha256(sha);
+    if (geom_epoch > 0) {
+      SetGeometryEpoch(geom_epoch);
+      rep.set_geometry_epoch_id(geom_epoch);
+    }
+    if (impl_->ports.dqm) {
+      (void)impl_->ports.dqm->ReloadConditions("sign_off_qc_promote");
+    }
+  }
+  return rep;
 }
 
 bool InstrumentCore::SetDeploymentProfile(const std::string& profile_id,

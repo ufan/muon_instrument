@@ -122,13 +122,14 @@ void TestValidateApplySafetyLockRollbackAndPublish() {
     EXPECT_TRUE(!snap.safety_lock().locked());
     EXPECT_TRUE(snap.site_params().at("site_origin_id") == "tunnel-a");
 
-    EXPECT_TRUE(snap.approved_profiles_size() == 21);
+    EXPECT_TRUE(snap.approved_profiles_size() == 22);
     std::set<std::pair<std::string, std::string>> seen_builtins;
     for (const auto& ap : snap.approved_profiles()) {
       seen_builtins.emplace(ap.kind(), ap.profile_id());
       EXPECT_TRUE(ap.published_by() == "builtin");
       EXPECT_TRUE(!ap.content_toml().empty());
     }
+    EXPECT_TRUE(seen_builtins.count({"recipe", "device_commissioning"}) == 1U);
     EXPECT_TRUE(seen_builtins.count({"pipeline", "T1_standard_muon"}) == 1U);
     EXPECT_TRUE(seen_builtins.count({"pipeline", "T2_noisy_pedestal_cm"}) == 1U);
     EXPECT_TRUE(seen_builtins.count({"pipeline", "T9_dut_calibration_bench"}) == 1U);
@@ -233,7 +234,7 @@ void TestValidateApplySafetyLockRollbackAndPublish() {
     muon::v1::GetStationConfigRequest sreq;
     muon::v1::StationConfigSnapshot snap_after_pub;
     svc.GetStationConfig(sreq, snap_after_pub);
-    EXPECT_TRUE(snap_after_pub.approved_profiles_size() == 22);
+    EXPECT_TRUE(snap_after_pub.approved_profiles_size() == 23);
     int open_sky_count = 0;
     for (const auto& ap : snap_after_pub.approved_profiles()) {
       if (ap.kind() == "qc" && ap.profile_id() == "open_sky_bench") {

@@ -293,14 +293,16 @@ Gen1GasModbusAdapter::Gen1GasModbusAdapter(std::shared_ptr<hal::IModbusClient> m
                                            std::uint8_t mfc_unit_id,
                                            std::shared_ptr<hal::IModbusClient> usrio_client,
                                            std::uint8_t usrio_unit_id,
-                                           double flow_out_gas_factor)
+                                           double flow_out_gas_factor,
+                                           bool pressure_sensor_installed)
     : mfc_client_(std::move(mfc_client)),
       mfc_unit_id_(mfc_unit_id),
       usrio_client_(std::move(usrio_client)),
       usrio_unit_id_(usrio_unit_id),
       flow_out_gas_factor_((std::isfinite(flow_out_gas_factor) && flow_out_gas_factor > 0.0)
                                ? flow_out_gas_factor
-                               : 1.0) {}
+                               : 1.0),
+      pressure_sensor_installed_(pressure_sensor_installed) {}
 
 bool Gen1GasModbusAdapter::PollInputs(GasPlantInputs& out, std::string& err) {
   if (!EnsureClientConnected(mfc_client_.get(), err)) return false;
@@ -341,13 +343,15 @@ bool Gen1GasModbusAdapter::PollInputs(GasPlantInputs& out, std::string& err) {
     err = "non-finite IEEE-754 float in USR-IO analog input registers";
     return false;
   }
-  // Flag 4-20 mA pressure loop fault (< 3.5 mA) without discarding live MFC flow telemetry.
-  out.pressure_sensor_fault = (ai2_ua < 3500.0F);
+  // Flag 4-20 mA pressure loop fault (< 3.5 mA) only when a pressure transmitter is installed.
+  out.pressure_sensor_fault = pressure_sensor_installed_ && (ai2_ua < 3500.0F);
   const double raw_flow_out =
       (ai1_ua >= 3130.0F) ? ((static_cast<double>(ai1_ua) / 1000.0 - 3.125) * 8.0) : 0.0;
   out.flow_out_sccm = raw_flow_out / flow_out_gas_factor_;
   out.box_pressure_kpa =
-      (ai2_ua >= 4000.0F) ? ((static_cast<double>(ai2_ua) / 1000.0 - 4.0) * 0.625) : 0.0;
+      (pressure_sensor_installed_ && ai2_ua >= 4000.0F)
+          ? ((static_cast<double>(ai2_ua) / 1000.0 - 4.0) * 0.625)
+          : 0.0;
 
   if (!have_prev_outputs_) {
     prev_outputs_.flow_set_sccm = out.hw_flow_set_sccm;
@@ -553,11 +557,13 @@ void Gen1VibrationModbusAdapter::SeedSimRegisters(hal::SimModbusBus& bus,
 Gen1PoseModbusAdapter::Gen1PoseModbusAdapter(std::shared_ptr<hal::IModbusClient> client,
                                              std::uint8_t unit_id,
                                              std::array<int, 3> axis_map,
-                                             std::array<double, 3> axis_sign)
+                                             std::array<double, 3> axis_sign,
+                                             std::array<double, 3> mount_rpy_deg)
     : client_(std::move(client)),
       unit_id_(unit_id),
       axis_map_(axis_map),
-      axis_sign_(axis_sign) {}
+      axis_sign_(axis_sign),
+      mount_rpy_deg_(mount_rpy_deg) {}
 
 bool Gen1PoseModbusAdapter::PollInputs(PosePlantInputs& out, std::string& err) {
   if (!EnsureClientConnected(client_.get(), err)) return false;
@@ -578,10 +584,41 @@ bool Gen1PoseModbusAdapter::PollInputs(PosePlantInputs& out, std::string& err) {
     return raw[clamped] * axis_sign_[dst];
   };
 
+  double r_deg = map_axis(0U);
+  double p_deg = map_axis(1U);
+  double y_deg = map_axis(2U);
+
+  // Gimbal-lock-free SO(3) mounting transform R_world_det = R_world_sensor * R_mount.
+  if (std::abs(mount_rpy_deg_[0]) > 1e-6 || std::abs(mount_rpy_deg_[1]) > 1e-6 ||
+      std::abs(mount_rpy_deg_[2]) > 1e-6) {
+    constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+    auto rot_zyx = [](double r, double p, double y) -> std::array<std::array<double, 3>, 3> {
+      const double cr = std::cos(r * kDegToRad), sr = std::sin(r * kDegToRad);
+      const double cp = std::cos(p * kDegToRad), sp = std::sin(p * kDegToRad);
+      const double cy = std::cos(y * kDegToRad), sy = std::sin(y * kDegToRad);
+      return {{
+          {{cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr}},
+          {{sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr}},
+          {{-sp, cp * sr, cp * cr}},
+      }};
+    };
+    const auto rs = rot_zyx(r_deg, p_deg, y_deg);
+    const auto rm = rot_zyx(mount_rpy_deg_[0], mount_rpy_deg_[1], mount_rpy_deg_[2]);
+    std::array<std::array<double, 3>, 3> rd{};
+    for (std::size_t i = 0; i < 3U; ++i) {
+      for (std::size_t j = 0; j < 3U; ++j) {
+        rd[i][j] = rs[i][0] * rm[0][j] + rs[i][1] * rm[1][j] + rs[i][2] * rm[2][j];
+      }
+    }
+    p_deg = std::asin(std::clamp(-rd[2][0], -1.0, 1.0)) / kDegToRad;
+    r_deg = std::atan2(rd[2][1], rd[2][2]) / kDegToRad;
+    y_deg = std::atan2(rd[1][0], rd[0][0]) / kDegToRad;
+  }
+
   out = PosePlantInputs{};
-  out.raw_roll_deg = map_axis(0U);
-  out.raw_pitch_deg = map_axis(1U);
-  out.raw_yaw_deg = map_axis(2U);
+  out.raw_roll_deg = r_deg;
+  out.raw_pitch_deg = p_deg;
+  out.raw_yaw_deg = y_deg;
   out.sensor_temp_c = static_cast<double>(static_cast<std::int16_t>(regs[3])) / 100.0;
   return true;
 }

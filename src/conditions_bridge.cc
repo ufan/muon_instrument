@@ -940,6 +940,140 @@ bool ConditionsBridge::LoadLatestDetectorAlignmentEpoch(std::uint64_t& epoch_id_
   return true;
 }
 
+bool ConditionsBridge::PromoteStagedCandidate(const std::string& subsystem,
+                                              const std::string& candidate_tag,
+                                              const std::string& candidate_blob_sha256,
+                                              const std::string& campaign_id,
+                                              const std::string& run_id,
+                                              std::int64_t& promoted_iov_id_out,
+                                              std::string& promoted_sha256_out,
+                                              std::uint64_t& geometry_epoch_id_out,
+                                              std::string& error_out) {
+  promoted_iov_id_out = 0;
+  promoted_sha256_out.clear();
+  geometry_epoch_id_out = 0;
+  error_out.clear();
+
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  if (impl_->db == nullptr) {
+    error_out = "ConditionsBridge is not open";
+    return false;
+  }
+  const std::string eff_sub = subsystem.empty() ? std::string("detector_alignment") : subsystem;
+  const std::string eff_tag = candidate_tag.empty() ? std::string("staged") : candidate_tag;
+
+  std::string sha = candidate_blob_sha256;
+  if (sha.empty()) {
+    sqlite3_stmt* qstmt = nullptr;
+    const char* qsql =
+        "SELECT blob_sha256 FROM conditions_iov "
+        "WHERE subsystem = ? AND tag = ? "
+        "ORDER BY revision DESC, valid_from_ns DESC, id DESC LIMIT 1;";
+    if (::sqlite3_prepare_v2(impl_->db, qsql, -1, &qstmt, nullptr) != SQLITE_OK) {
+      error_out = ::sqlite3_errmsg(impl_->db);
+      return false;
+    }
+    ::sqlite3_bind_text(qstmt, 1, eff_sub.c_str(), -1, SQLITE_TRANSIENT);
+    ::sqlite3_bind_text(qstmt, 2, eff_tag.c_str(), -1, SQLITE_TRANSIENT);
+    if (::sqlite3_step(qstmt) == SQLITE_ROW) {
+      const unsigned char* txt = ::sqlite3_column_text(qstmt, 0);
+      if (txt != nullptr) sha = reinterpret_cast<const char*>(txt);
+    }
+    ::sqlite3_finalize(qstmt);
+  }
+  if (sha.empty()) {
+    error_out = "no staged candidate blob found for " + eff_sub + "/" + eff_tag;
+    return false;
+  }
+
+  // Verify blob exists in conditions_blobs.
+  {
+    sqlite3_stmt* bstmt = nullptr;
+    const char* bsql = "SELECT payload_blob FROM conditions_blobs WHERE sha256 = ? LIMIT 1;";
+    if (::sqlite3_prepare_v2(impl_->db, bsql, -1, &bstmt, nullptr) != SQLITE_OK) {
+      error_out = ::sqlite3_errmsg(impl_->db);
+      return false;
+    }
+    ::sqlite3_bind_text(bstmt, 1, sha.c_str(), -1, SQLITE_TRANSIENT);
+    const int brc = ::sqlite3_step(bstmt);
+    if (brc != SQLITE_ROW) {
+      ::sqlite3_finalize(bstmt);
+      error_out = "candidate blob sha256 not found in conditions_blobs: " + sha;
+      return false;
+    }
+    if (eff_sub == "detector_alignment" && ::sqlite3_column_type(bstmt, 0) != SQLITE_NULL) {
+      const void* raw_blob = ::sqlite3_column_blob(bstmt, 0);
+      const int raw_bytes = ::sqlite3_column_bytes(bstmt, 0);
+      if (raw_blob != nullptr && raw_bytes > 0) {
+        try {
+          const Json j = Json::parse(std::string_view(static_cast<const char*>(raw_blob),
+                                                      static_cast<std::size_t>(raw_bytes)));
+          geometry_epoch_id_out = j.value("geometry_epoch_id", std::uint64_t{0});
+        } catch (...) {
+        }
+      }
+    }
+    ::sqlite3_finalize(bstmt);
+  }
+
+  if (!ExecSql(impl_->db, "BEGIN IMMEDIATE;", error_out)) {
+    return false;
+  }
+  std::int64_t vfrom = NowUtcNs();
+  {
+    sqlite3_stmt* mstmt = nullptr;
+    const char* msql =
+        "SELECT MAX(valid_from_ns) FROM conditions_iov "
+        "WHERE subsystem = ? AND tag = 'live' AND revision = 1 AND valid_to_ns IS NULL;";
+    if (::sqlite3_prepare_v2(impl_->db, msql, -1, &mstmt, nullptr) != SQLITE_OK) {
+      error_out = ::sqlite3_errmsg(impl_->db);
+      std::string dummy;
+      (void)ExecSql(impl_->db, "ROLLBACK;", dummy);
+      return false;
+    }
+    ::sqlite3_bind_text(mstmt, 1, eff_sub.c_str(), -1, SQLITE_TRANSIENT);
+    if (::sqlite3_step(mstmt) == SQLITE_ROW && ::sqlite3_column_type(mstmt, 0) != SQLITE_NULL) {
+      const std::int64_t prev_max = static_cast<std::int64_t>(::sqlite3_column_int64(mstmt, 0));
+      if (vfrom <= prev_max) vfrom = prev_max + 1;
+    }
+    ::sqlite3_finalize(mstmt);
+  }
+  {
+    sqlite3_stmt* istmt = nullptr;
+    const char* isql =
+        "INSERT INTO conditions_iov "
+        "(subsystem, tag, valid_from_ns, valid_to_ns, blob_sha256, run_id, campaign_id, "
+        " revision, origin_tier) VALUES (?, 'live', ?, NULL, ?, ?, ?, 1, 'qc_signoff_promote');";
+    if (::sqlite3_prepare_v2(impl_->db, isql, -1, &istmt, nullptr) != SQLITE_OK) {
+      error_out = ::sqlite3_errmsg(impl_->db);
+      std::string dummy;
+      (void)ExecSql(impl_->db, "ROLLBACK;", dummy);
+      return false;
+    }
+    ::sqlite3_bind_text(istmt, 1, eff_sub.c_str(), -1, SQLITE_TRANSIENT);
+    ::sqlite3_bind_int64(istmt, 2, static_cast<sqlite3_int64>(vfrom));
+    ::sqlite3_bind_text(istmt, 3, sha.c_str(), -1, SQLITE_TRANSIENT);
+    ::sqlite3_bind_text(istmt, 4, run_id.c_str(), -1, SQLITE_TRANSIENT);
+    ::sqlite3_bind_text(istmt, 5, campaign_id.c_str(), -1, SQLITE_TRANSIENT);
+    const int irc = ::sqlite3_step(istmt);
+    ::sqlite3_finalize(istmt);
+    if (irc != SQLITE_DONE) {
+      error_out = ::sqlite3_errmsg(impl_->db);
+      std::string dummy;
+      (void)ExecSql(impl_->db, "ROLLBACK;", dummy);
+      return false;
+    }
+    promoted_iov_id_out = static_cast<std::int64_t>(::sqlite3_last_insert_rowid(impl_->db));
+  }
+  if (!ExecSql(impl_->db, "COMMIT;", error_out)) {
+    std::string dummy;
+    (void)ExecSql(impl_->db, "ROLLBACK;", dummy);
+    return false;
+  }
+  promoted_sha256_out = sha;
+  return true;
+}
+
 std::uint64_t ConditionsBridge::gas_gain_iovs_written() const noexcept {
   std::lock_guard<std::mutex> lk(impl_->mu);
   return impl_->gas_gain_written;

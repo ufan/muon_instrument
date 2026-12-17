@@ -406,9 +406,14 @@ void HvController::RecomputeHealthAndState(std::size_t idx) {
     return;
   }
   constexpr double kZeroEpsV = 0.05;
-  // Real Gen-1 HV modules exhibit ~1-2 V analog readback offset at 880-985 V plateau (~0.25%);
-  // use a proportional settling tolerance (0.5% of setpoint, capped at 5.0 V, min 0.05 V).
-  const double settle_tol_v = std::max(kZeroEpsV, std::min(5.0, ch.setpoint_v * 0.005));
+  // Real Gen-1 HV modules exhibit up to ~5-8 V static analog readback offset at 870-975 V (~0.9%);
+  // once |dV| <= 0.5 V across >= 3 consecutive polls within 1.2% (min 10 V), classify as settled "on".
+  const double tight_tol_v = std::max(kZeroEpsV, std::min(5.0, ch.setpoint_v * 0.005));
+  const double settled_tol_v = std::max(10.0, ch.setpoint_v * 0.012);
+  const double settle_tol_v =
+      (idx < stable_v_ticks_.size() && stable_v_ticks_[idx] >= 3U && ch.setpoint_v > kZeroEpsV)
+          ? settled_tol_v
+          : tight_tol_v;
   if (ch.setpoint_v <= kZeroEpsV && ch.voltage_v <= kZeroEpsV) {
     ch.state = "off";
   } else if (ch.voltage_v + settle_tol_v < ch.setpoint_v) {
@@ -529,7 +534,14 @@ HvPlantOutputs HvController::Step(double dt_s, const HvPlantInputs* plant_in) {
 
     if (!ch.tripped) {
       if (plant_in != nullptr && plant_in->use_measured_voltage && !emergency_cut_latched_) {
-        ch.voltage_v = plant_in->voltage_v[i];
+        const double next_v = plant_in->voltage_v[i];
+        if (std::abs(next_v - prev_measured_v_[i]) <= 0.5) {
+          if (stable_v_ticks_[i] < 100U) ++stable_v_ticks_[i];
+        } else {
+          stable_v_ticks_[i] = 0U;
+        }
+        prev_measured_v_[i] = next_v;
+        ch.voltage_v = next_v;
       } else if (emergency_cut_latched_) {
         ch.voltage_v = 0.0;
       } else if (step_s > 0.0) {

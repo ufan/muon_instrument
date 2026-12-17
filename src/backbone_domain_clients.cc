@@ -698,6 +698,14 @@ class BackboneDqmServiceClient final : public IDqmServiceClient, public RpcEndpo
     }
     return out;
   }
+
+  bool ReloadConditions(std::string_view reason) override {
+    muon::v1::ReloadConditionsRequest req;
+    req.set_reason(std::string(reason));
+    const auto res = Call<muon::v1::ReloadConditionsRequest, muon::v1::CommandResponse>(
+        "pipeline", "ReloadConditions", req);
+    return res.status.ok && res.reply.accepted();
+  }
 };
 
 class BackboneContextServiceClient final : public IContextServiceClient,
@@ -1572,16 +1580,16 @@ void ComputeCsvMedianMeanSigma(const std::string& csv_path, double& med_mean, do
     double s = 0.0;
     std::string flag;
     while (std::getline(ss, tok, ',')) {
-      if (col == 3) {
+      if (col == 5) {
         try { m = std::stod(tok); } catch (...) {}
-      } else if (col == 4) {
+      } else if (col == 6) {
         try { s = std::stod(tok); } catch (...) {}
-      } else if (col == 11) {
+      } else if (col == 10) {
         flag = tok;
       }
       ++col;
     }
-    if (col >= 6 && flag != "UNCONNECTED" && s > 0.0) {
+    if (col >= 7 && flag != "unconnected" && flag != "UNCONNECTED" && s > 0.0) {
       means.push_back(m);
       sigmas.push_back(s);
     }
@@ -1651,6 +1659,10 @@ class SubprocessCalibrationRunner final : public ICalibrationRunner {
     if (!req.snapshot_id.empty()) {
       args.push_back("--snapshot-id");
       args.push_back(req.snapshot_id);
+    }
+    if (!req.source_run_id.empty()) {
+      args.push_back("--run-id");
+      args.push_back(req.source_run_id);
     }
     if (req.valid_from_utc_ns > 0) {
       args.push_back("--valid-from-utc-ns");
@@ -1788,22 +1800,42 @@ class SubprocessCalibrationRunner final : public ICalibrationRunner {
       args.push_back("--contracts-dir");
       args.push_back(req.contracts_dir);
     }
+    const std::string report_path =
+        "/tmp/muon_align_report_" + std::to_string(static_cast<long>(::getpid())) + "_" +
+        std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()) +
+        ".json";
+    args.push_back("--report-json");
+    args.push_back(report_path);
     if (req.publish_conditions) {
       args.push_back("--publish-conditions");
     }
+    struct ReportGuard {
+      std::string p;
+      ~ReportGuard() {
+        std::error_code ec;
+        if (!p.empty()) std::filesystem::remove(p, ec);
+      }
+    } report_guard{report_path};
     int rc = -1;
     std::string out_json;
-    if (!RunSubprocessCaptureStdout(args, rc, out_json, res.error)) {
+    if (!RunSubprocessCaptureStdout(args, rc, out_json, res.error, 300)) {
       return res;
     }
     try {
-      const Json j = Json::parse(out_json);
+      Json j;
+      std::ifstream rfs(report_path);
+      if (rfs.is_open()) {
+        j = Json::parse(rfs);
+      } else {
+        j = Json::parse(out_json);
+      }
       res.shadow_canary_passed = j.value("shadow_canary_passed", false);
       res.published = j.value("published", false);
       res.geometry_epoch_id =
           std::max<std::uint64_t>(1U, j.value("geometry_epoch_id", std::uint64_t{1U}));
       res.blob_sha256 = j.value("blob_sha256", std::string{});
-      res.ok = (rc == 0 && j.value("ok", false));
+      res.ok = (rc == 0 && (j.value("ok", false) || j.contains("schema_version")));
       if (!res.ok) {
         res.error = j.value("error", "muon_calib align exited " + std::to_string(rc));
       }

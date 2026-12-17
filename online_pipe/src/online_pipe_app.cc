@@ -27,6 +27,7 @@
 
 #include "muon/backbone/backbone.hh"
 #include "muon/backbone/logging.hh"
+#include <nlohmann/json.hpp>
 #include "muon/backbone/sd_notify.hh"
 #include "muon/calibration/calibration_stages.hh"
 #include "muon/edm/column_schema.hh"
@@ -1520,20 +1521,27 @@ struct OnlinePipeApp::Impl {
       } else {
         lvc_daq_running_ = is_running;
       }
+      const bool is_baseline =
+          (ds.mode() == muon::v1::DAQ_MODE_BASELINE || ds.run_type() == "baseline");
       if (!ds.run_id().empty() && cfg_.run_id.empty()) {
         const bool run_changed =
             !observed_daq_run_id_.empty() && observed_daq_run_id_ != ds.run_id();
         observed_daq_run_id_ = ds.run_id();
         if (active_gen_ != nullptr) {
-          if (run_changed) {
+          if (active_gen_->slab_source) {
+            active_gen_->slab_source->SetActiveRunContext(ds.run_id(), is_baseline);
+          }
+          if (run_changed && !is_baseline) {
             if (active_gen_->telemetry_sink) {
               active_gen_->telemetry_sink->ResetQcAndWindows(ds.run_id());
             }
-          } else {
+          } else if (!is_baseline) {
             if (active_gen_->telemetry_sink) active_gen_->telemetry_sink->SetRunId(ds.run_id());
           }
-          if (active_gen_->track_sink) active_gen_->track_sink->SetRunId(ds.run_id());
+          if (active_gen_->track_sink && !is_baseline) active_gen_->track_sink->SetRunId(ds.run_id());
         }
+      } else if (active_gen_ != nullptr && active_gen_->slab_source) {
+        active_gen_->slab_source->SetActiveRunContext(ds.run_id(), is_baseline);
       }
     } else if (topic == "replay/status") {
       muon::v1::ReplayStatus rs;
@@ -1613,12 +1621,73 @@ struct OnlinePipeApp::Impl {
     if (active_gen_->pipe) {
       active_gen_->telemetry_sink->PublishSnapshot(*active_gen_->pipe);
     }
+    if (logger_ != nullptr) {
+      LOG_INFO(logger_, "ResetQc applied profile={} preserve={} issued_by={} reason={}",
+               cfg_.qc_profile, preserve, req.issued_by(), req.reason());
+    }
     rep.set_accepted(true);
     rep.set_state(preserve ? "qc_profile_updated" : "qc_reset");
     rep.set_action_summary(req.reason().empty()
                                ? (preserve ? ("QC profile set to " + cfg_.qc_profile)
                                            : "QC accumulators reset")
                                : req.reason());
+    rep.set_health(muon::v1::HEALTH_OK);
+    return true;
+  }
+
+  void RefreshLiveQcTiltLocked() {
+    if (active_gen_ == nullptr || !active_gen_->pipe || !active_gen_->qc_engine) return;
+    const auto& store = active_gen_->pipe->resolved_conditions().conditions_store;
+    if (!store || !store->IsOpen()) return;
+    std::optional<muon::conditions::IovRecord> iov;
+    std::string qerr;
+    if (!store->ResolveIovAt("station_extrinsics", "default",
+                             std::numeric_limits<std::int64_t>::max() / 2, iov, qerr) ||
+        !iov.has_value()) {
+      return;
+    }
+    muon::conditions::BlobRecord blob;
+    if (!store->GetBlob(iov->blob_sha256, blob, qerr)) return;
+    try {
+      const auto j = nlohmann::json::parse(blob.bytes);
+      if (j.contains("site_pose_6dof") && j["site_pose_6dof"].is_object()) {
+        const auto& sp = j["site_pose_6dof"];
+        const double r = sp.value("roll_deg", 0.0);
+        const double p = sp.value("pitch_deg", 0.0);
+        if (std::isfinite(r) && std::isfinite(p)) {
+          active_gen_->qc_engine->SetLiveTiltOverrideDeg(r, p);
+        }
+      }
+    } catch (...) {
+    }
+  }
+
+  bool ReloadConditions(const muon::v1::ReloadConditionsRequest& req,
+                        muon::v1::CommandResponse& rep) {
+    std::lock_guard<std::mutex> lk(pipe_mu_);
+    if (shutting_down_.load(std::memory_order_acquire) || active_gen_ == nullptr ||
+        !active_gen_->pipe) {
+      rep.set_accepted(false);
+      rep.set_error_code("SHUTTING_DOWN");
+      rep.set_message("online_pipe shutting down");
+      rep.set_health(muon::v1::HEALTH_FAULT);
+      return false;
+    }
+    std::string rerr;
+    if (!active_gen_->pipe->ReloadConditions(rerr)) {
+      rep.set_accepted(false);
+      rep.set_error_code("CONDITIONS_RELOAD_FAILED");
+      rep.set_message(rerr.empty() ? "ReloadConditions failed" : rerr);
+      rep.set_health(muon::v1::HEALTH_DEGRADED);
+      return false;
+    }
+    RefreshLiveQcTiltLocked();
+    if (logger_ != nullptr) {
+      LOG_INFO(logger_, "ReloadConditions succeeded reason={}", req.reason());
+    }
+    rep.set_accepted(true);
+    rep.set_state("conditions_reloaded");
+    rep.set_action_summary(req.reason().empty() ? "Reloaded conditions.db IOVs" : req.reason());
     rep.set_health(muon::v1::HEALTH_OK);
     return true;
   }
@@ -1895,12 +1964,24 @@ struct OnlinePipeApp::Impl {
               (void)ResetQc(req, rep);
               return muon::bb::RpcStatus::Ok();
             }));
+
+    register_pipe_rpc(
+        "ReloadConditions",
+        muon::bb::ServiceEndpoint::TypedHandler<muon::v1::ReloadConditionsRequest,
+                                                muon::v1::CommandResponse>(
+            [this](const muon::bb::RpcContext&,
+                   const muon::v1::ReloadConditionsRequest& req,
+                   muon::v1::CommandResponse& rep) {
+              (void)ReloadConditions(req, rep);
+              return muon::bb::RpcStatus::Ok();
+            }));
   }
 
   void BgLoop(long ping_every_ms) {
     auto last_wd_ping = std::chrono::steady_clock::now();
     auto next_pub = std::chrono::steady_clock::now() +
                     std::chrono::milliseconds(std::max<std::uint32_t>(cfg_.telemetry_period_ms, 50U));
+    auto next_tilt_refresh = std::chrono::steady_clock::now();
     bool stop_dispatched = false;
     while (!stop_bg_.load(std::memory_order_acquire)) {
       if (!stop_dispatched && external_stop_flag_ != nullptr && *external_stop_flag_ != 0) {
@@ -1921,6 +2002,10 @@ struct OnlinePipeApp::Impl {
         if (active_gen_ != nullptr) {
           if (active_gen_->recording_mgr) {
             active_gen_->recording_mgr->ServicePeriodic();
+          }
+          if (now >= next_tilt_refresh) {
+            RefreshLiveQcTiltLocked();
+            next_tilt_refresh = now + std::chrono::seconds(5);
           }
           if (now >= next_pub && active_gen_->telemetry_sink && active_gen_->pipe) {
             active_gen_->telemetry_sink->PublishSnapshot(*active_gen_->pipe);

@@ -715,8 +715,40 @@ bool DqmIntrinsicExtractor::UpdateLive(const SignalObservation& obs,
       prev_event_utc_ns_ = obs.event_time_utc_ns;
     }
 
-    if (reg == "excavating" || computed_rate_hz >= cfg_.coherent_burst_rate_hz ||
-        (!has_rate && has_count && burst_count >= cfg_.coherent_burst_count_threshold)) {
+    const bool explicit_excav = (reg == "excavating");
+    const bool above_enter =
+        (computed_rate_hz >= cfg_.coherent_burst_rate_hz) ||
+        (!has_rate && !has_prev_burst_ && has_count &&
+         burst_count >= cfg_.coherent_burst_count_threshold);
+    const bool below_exit = (computed_rate_hz < cfg_.coherent_burst_rate_hz * 0.5);
+
+    if (explicit_excav) {
+      burst_active_ = true;
+      burst_enter_streak_ = 3U;
+      burst_exit_streak_ = 0U;
+    } else if (!burst_active_) {
+      if (above_enter) {
+        ++burst_enter_streak_;
+        if (burst_enter_streak_ >= 3U) {
+          burst_active_ = true;
+          burst_exit_streak_ = 0U;
+        }
+      } else {
+        burst_enter_streak_ = 0U;
+      }
+    } else {
+      if (below_exit) {
+        ++burst_exit_streak_;
+        if (burst_exit_streak_ >= 5U) {
+          burst_active_ = false;
+          burst_enter_streak_ = 0U;
+        }
+      } else {
+        burst_exit_streak_ = 0U;
+      }
+    }
+
+    if (burst_active_) {
       est.noise_level = cfg_.muon_intrinsic_noise_level;
       est.regime_label = "dqm_coherent_burst";
     } else {

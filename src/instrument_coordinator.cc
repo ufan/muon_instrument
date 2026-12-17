@@ -249,6 +249,11 @@ class DqmPortAdapter final : public muon::instrument_core::IDqmPort {
     return out;
   }
 
+  bool ReloadConditions(std::string_view reason) override {
+    if (!client_) return true;
+    return client_->ReloadConditions(reason);
+  }
+
  private:
   IDqmServiceClient* client_;
 };
@@ -548,6 +553,24 @@ class CalibPortAdapter final : public muon::instrument_core::ICalibrationPort {
     out.median_sigma_adc = opt->median_sigma_adc;
     out.observed_utc_ns = opt->observed_utc_ns;
     return true;
+  }
+
+  bool PromoteStagedCandidate(const std::string& subsystem,
+                              const std::string& candidate_tag,
+                              const std::string& candidate_blob_sha256,
+                              const std::string& campaign_id,
+                              const std::string& run_id,
+                              std::int64_t& promoted_iov_id_out,
+                              std::string& promoted_sha256_out,
+                              std::uint64_t& geometry_epoch_id_out,
+                              std::string& error_out) override {
+    if (!bridge_ || !bridge_->IsOpen()) {
+      error_out = "ConditionsBridge is not open";
+      return false;
+    }
+    return bridge_->PromoteStagedCandidate(subsystem, candidate_tag, candidate_blob_sha256,
+                                           campaign_id, run_id, promoted_iov_id_out,
+                                           promoted_sha256_out, geometry_epoch_id_out, error_out);
   }
 
  private:
@@ -1370,6 +1393,7 @@ ControlActionResult InstrumentCoordinator::RequestRunCalibration(const Calibrati
       po.proceed = true;
       po.base_geom_epoch = geometry_epoch_id_;
       po.areq.input_path = options_.daq_output_dir;
+      po.areq.site_config_dir = options_.channel_map_path;
       po.areq.conditions_db_dir = options_.conditions_db_dir;
       po.areq.contracts_dir = options_.contracts_dir;
       {
@@ -1394,6 +1418,9 @@ ControlActionResult InstrumentCoordinator::RequestRunCalibration(const Calibrati
     if (!ares.ok) {
       return {false, 500, "ALIGNMENT_CALIBRATION_FAILED",
               ares.error.empty() ? "Alignment calibration failed" : ares.error, SnapshotStatus()};
+    }
+    if (ares.published && dqm_client_) {
+      (void)dqm_client_->ReloadConditions("alignment_calibrated");
     }
 
     std::promise<ControlActionResult> fin_prom;
@@ -1572,7 +1599,7 @@ void InstrumentCoordinator::OnStationSnapshot(const StationSnapshot& snap) {
       if (dqm_recalib && !prev_dqm_recalib_needed_ &&
           config_.alignment_policy != AlignmentPolicy::kManualOnly) {
         alignment_recalib_needed_ = true;
-        if (alignment_recalib_reason_.empty()) alignment_recalib_reason_ = "qc_recalibration_needed";
+        if (alignment_recalib_reason_.empty()) alignment_recalib_reason_ = "periodic_qc_drift";
         pending_events.push_back(
             {"muon.instrument.alignment_recalibration_needed", "warning",
              "Live Muon::Qc reported RECALIBRATION_NEEDED; alignment verification staged", {}});

@@ -1582,7 +1582,7 @@ void RunMuon150TestConfigAndQcRecalibAuditTest() {
         [&]() {
           const auto st = coord.SnapshotStatus();
           return st.alignment_recalib_needed &&
-                 st.alignment_recalib_reason == "qc_recalibration_needed";
+                 st.alignment_recalib_reason == "periodic_qc_drift";
         },
         3000));
 

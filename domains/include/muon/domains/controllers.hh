@@ -192,6 +192,8 @@ class HvController {
   bool local_env_interlocked_{false};
   bool local_env_fault_active_{false};
   std::string local_env_interlock_reason_{};
+  std::array<double, kChannelCount> prev_measured_v_{};
+  std::array<std::uint32_t, kChannelCount> stable_v_ticks_{};
 };
 
 // ============================================================================

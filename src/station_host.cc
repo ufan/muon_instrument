@@ -896,6 +896,10 @@ bool StationHost::Start(std::string& error_out) {
         return false;
       }
       coord_opts.campaign_config_path = c.campaign_config_path;
+      if ((coord_opts.campaign_id.empty() || coord_opts.campaign_id == "camp-default") &&
+          !camp_cfg.campaign_name.empty()) {
+        coord_opts.campaign_id = camp_cfg.campaign_name;
+      }
     }
 
     std::filesystem::create_directories(c.db_dir);
@@ -1019,7 +1023,7 @@ bool StationHost::Start(std::string& error_out) {
 
       // 3. Register consolidated RegimeEngine + BackboneRegimeServer onto shared endpoint + publisher.
       regime::RegimeEngineConfig reng_cfg{};
-      reng_cfg.campaign_id = c.campaign_id;
+      reng_cfg.campaign_id = coord_opts.campaign_id;
       reng_cfg.instance_id = c.instance_id + "-regime";
       impl_->regime_engine = std::make_unique<regime::RegimeEngine>(reng_cfg, &impl_->regime_store);
 

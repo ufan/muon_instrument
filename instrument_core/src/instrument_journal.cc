@@ -16,6 +16,7 @@
 #pragma GCC diagnostic ignored "-Wshadow"
 #endif
 #include <SQLiteCpp/SQLiteCpp.h>
+#include <nlohmann/json.hpp>
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
@@ -519,10 +520,19 @@ muon::v1::SignOffQcResponse SqliteInstrumentJournal::SignOffQc(
   entry.set_target(!req.run_id().empty() ? req.run_id() : req.profile_id());
   entry.set_accepted(true);
   entry.set_summary("QC sign-off (" + req.decision() + "): " + req.comment());
-  std::ostringstream js;
-  js << "{\"profile_id\":\"" << req.profile_id() << "\",\"run_id\":\"" << req.run_id()
-     << "\",\"decision\":\"" << req.decision() << "\"}";
-  entry.set_details_json(js.str());
+  nlohmann::json details = {
+      {"profile_id", req.profile_id()},
+      {"run_id", req.run_id()},
+      {"decision", req.decision()},
+      {"comment", req.comment()},
+  };
+  if (!req.subsystem().empty()) details["subsystem"] = req.subsystem();
+  if (!req.candidate_tag().empty()) details["candidate_tag"] = req.candidate_tag();
+  if (!req.candidate_blob_sha256().empty()) {
+    details["candidate_blob_sha256"] = req.candidate_blob_sha256();
+  }
+  if (req.promote_staged()) details["promote_staged"] = true;
+  entry.set_details_json(details.dump());
 
   const std::uint64_t seq = Append(std::move(entry));
   rep.set_ok(seq > 0U);

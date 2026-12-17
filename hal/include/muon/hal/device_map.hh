@@ -36,8 +36,10 @@ struct DeviceBinding {
   // Optional per-device sensor scaling & mounting calibration (P1-5, P1-6).
   double velocity_scale{0.01};  // raw WTVB01-485 count -> mm/s (0.01 mm/s per LSB)
   double flow_out_gas_factor{1.0};  // divisor for USR-IO outlet flow (e.g. 0.63 for Ar/CO2 on device-3)
+  bool pressure_sensor_installed{true};  // set false when 4-20 mA gas box pressure transmitter is absent
   std::array<int, 3> pose_axis_map{0, 1, 2};
   std::array<double, 3> pose_axis_sign{1.0, 1.0, 1.0};
+  std::array<double, 3> pose_mount_rpy_deg{0.0, 0.0, 0.0};  // 3D SO(3) sensor->detector mounting Euler RPY
   std::optional<double> pose_ref_roll_deg;
   std::optional<double> pose_ref_pitch_deg;
   double pose_tilt_warn_deg{0.5};

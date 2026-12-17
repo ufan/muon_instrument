@@ -141,6 +141,7 @@ class IDqmServiceClient {
  public:
   virtual ~IDqmServiceClient() = default;
   virtual DqmStatusDto GetStatus() = 0;
+  virtual bool ReloadConditions(std::string_view /*reason*/) { return true; }
 };
 
 // ---------------- Operational Context (`muon_regimed` or DQM fallback) ----------------
@@ -506,6 +507,7 @@ struct BaselineExtractRequest {
   AcousticRegime regime{AcousticRegime::kQuiet};
   std::string campaign_id{};
   std::string snapshot_id{};
+  std::string source_run_id{};
   // UTC start of the 0x0F capture; published as the pedestal IOV valid_from (0 = muon_calib default).
   std::int64_t valid_from_utc_ns{0};
 };

@@ -143,6 +143,9 @@ class DqmIntrinsicExtractor {
   bool has_prev_burst_{false};
   std::uint64_t prev_burst_count_{0};
   std::uint64_t prev_event_utc_ns_{0};
+  bool burst_active_{false};
+  std::uint32_t burst_enter_streak_{0};
+  std::uint32_t burst_exit_streak_{0};
   ExtractedTierEstimate latest_{};
 };
 
