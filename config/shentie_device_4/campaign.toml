@@ -1,0 +1,52 @@
+# Campaign configuration for shentie-device-4 (3-layer 409.6 x 409.6 mm Micromegas field TBM instrument).
+# Firmware: field_relative (0x4000 relative baseline offset, 6 chips/ADM, 3 ADMs = 2304 ch).
+
+schema_version = 1
+campaign_name = "shentie-device-4-field-tbm"
+deployment_profile = "field_tbm"
+firmware_convention = "field_relative"
+hardware_threshold_policy = "safety_guard_only"
+rethreshold_policy = "drift_deadband"
+hot_strip_policy = "bounded_mask_overlay"
+motion_policy = "track_continuous_iov"
+alignment_policy = "stage_for_approval"
+
+[trigger]
+fired_strips = 2
+trigger_layers = 3
+
+[thresholds]
+preset = "field_tbm_4sigma"
+k_sigma = 4.0
+min_delta_adc = 128
+max_delta_adc = 8192
+field_relative_mask_wire = 16384
+lab_absolute_mask_wire = 0
+
+[baseline_schedule]
+startup_baseline = true
+interval_seconds = 3600
+duration_seconds = 10
+min_frames_per_adm = 500
+cooldown_seconds = 300
+max_deferral_seconds = 3600
+max_deadtime_fraction = 0.02
+
+[health_budgets]
+plane_warn_masked_frac = 0.05
+plane_max_masked_frac = 0.15
+chi2_ndf_max = 10.0
+sigma_inflation_max_ratio = 2.0
+
+[rate_bands]
+abs_min_hz = 0.5
+abs_max_hz = 250.0
+canary_duration_seconds = 15
+relative_warn_ratio = 3.0
+runaway_hz = 500.0
+runaway_hold_seconds = 30
+
+[control_lease]
+manual_auto_revert_enabled = true
+manual_auto_revert_seconds = 1800
+lease_ttl_seconds = 120

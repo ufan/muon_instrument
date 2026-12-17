@@ -1,0 +1,46 @@
+# Standalone muon_gatewayd configuration for shentie-device-4.
+
+schema_version = 1
+
+[http]
+bind_host = "0.0.0.0"
+# Port 1880 is already permitted through shentie-device-4's UFW firewall (formerly Node-RED web UI).
+bind_port = 1880
+cors_allowed_origin = "*"
+worker_threads = 1
+protect_metrics = false
+max_pending_msgs = 64
+tap_max_hz = 30.0
+
+[ui]
+default_app = "operator"
+enabled_apps = ["monitor", "operator", "workbench", "lab"]
+
+[backbone]
+rpc_timeout_ms = 5000
+io_threads = 1
+state_endpoints = [
+  "ipc:///tmp/muon_station_state.ipc",
+  "ipc:///tmp/muon_pipe_state.ipc",
+  "ipc:///tmp/muon_daq_state.ipc",
+]
+
+[backbone.rpc_endpoints]
+instrument = "ipc:///tmp/muon_station_rpc.ipc"
+config = "ipc:///tmp/muon_station_rpc.ipc"
+pipeline = "ipc:///tmp/muon_pipe_rpc.ipc"
+daq = "ipc:///tmp/muon_daq_rpc.ipc"
+telemetry_history = "ipc:///tmp/muon_telem_history_rpc.ipc"
+lv = "ipc:///tmp/muon_station_rpc.ipc"
+hv = "ipc:///tmp/muon_station_rpc.ipc"
+gas = "ipc:///tmp/muon_station_rpc.ipc"
+"env/internal" = "ipc:///tmp/muon_station_rpc.ipc"
+"env/external" = "ipc:///tmp/muon_station_rpc.ipc"
+"vibration/internal" = "ipc:///tmp/muon_station_rpc.ipc"
+"vibration/external" = "ipc:///tmp/muon_station_rpc.ipc"
+pose = "ipc:///tmp/muon_station_rpc.ipc"
+regime = "ipc:///tmp/muon_station_rpc.ipc"
+
+[logging]
+log_level = "INFO"
+quiet = false

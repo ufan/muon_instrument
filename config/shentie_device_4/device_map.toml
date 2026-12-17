@@ -1,0 +1,110 @@
+# Per-machine slow-control transport and Modbus device map for shentie-device-4.
+# Derived from live /home/muon/software/node-red/flows.json archaeology (ADR-014, ADR-018).
+# Key difference vs shentie-device-3:
+#   - hv_bias_4ch (uid=2) is the sole slave on /dev/ttyS0 (shared = false).
+#   - lv_pdu (uid=1) sits on shared TCP bus 192.168.0.7:1330 alongside env/internal, pose, and vib/internal.
+# Note: Retired uid=3 cabinet HVAC is explicitly omitted.
+
+schema_version = 1
+machine_id = "shentie-device-4"
+
+[buses.bus_hv_rtu]
+uri = "rtu:///dev/ttyS0?baud=19200&parity=N&data=8&stop=1"
+shared = false
+command_delay_ms = 5
+timeout_ms = 250
+
+[buses.bus_box_tcp]
+uri = "tcp://192.168.0.7:1330"
+shared = true
+mux_listen_uri = "tcp://127.0.0.1:15330"
+command_delay_ms = 5
+timeout_ms = 250
+
+[buses.bus_mfc_rtu]
+uri = "rtu:///dev/ttyS1?baud=9600&parity=N&data=8&stop=1"
+shared = false
+command_delay_ms = 5
+timeout_ms = 250
+
+[buses.bus_ext_tcp]
+uri = "tcp://192.168.0.7:1331"
+shared = true
+mux_listen_uri = "tcp://127.0.0.1:15331"
+command_delay_ms = 5
+timeout_ms = 250
+
+[buses.bus_usrio_rtu]
+uri = "rtu:///dev/ttyS3?baud=9600&parity=N&data=8&stop=1"
+shared = false
+command_delay_ms = 5
+timeout_ms = 250
+
+[[devices]]
+component_id = "hv_bias_4ch"
+domain_instance = "hv"
+bus_id = "bus_hv_rtu"
+unit_id = 2
+driver_model = "gen1_hv_4ch"
+
+[[devices]]
+component_id = "lv_pdu"
+domain_instance = "lv"
+bus_id = "bus_box_tcp"
+unit_id = 1
+driver_model = "gen1_lv_pdu"
+
+[[devices]]
+component_id = "box_th_sensor"
+domain_instance = "env/internal"
+bus_id = "bus_box_tcp"
+unit_id = 5
+driver_model = "gen1_env_float100"
+
+[[devices]]
+component_id = "box_inclinometer"
+domain_instance = "pose"
+bus_id = "bus_box_tcp"
+unit_id = 7
+driver_model = "gen1_pose_inclinometer"
+pose_axis_map = [0, 1, 2]
+pose_axis_sign = [1.0, 1.0, 1.0]
+pose_tilt_warn_deg = 0.5
+
+[[devices]]
+component_id = "box_vibration_sensor"
+domain_instance = "vibration/internal"
+bus_id = "bus_box_tcp"
+unit_id = 8
+driver_model = "gen1_vib_witsensor"
+velocity_scale = 0.01
+
+[[devices]]
+component_id = "gas_mfc"
+domain_instance = "gas"
+bus_id = "bus_mfc_rtu"
+unit_id = 4
+driver_model = "gen1_gas_mfc"
+
+[[devices]]
+component_id = "ext_th_sensor"
+domain_instance = "env/external"
+bus_id = "bus_ext_tcp"
+unit_id = 6
+driver_model = "gen1_env_float100"
+
+[[devices]]
+component_id = "ext_vibration_sensor"
+domain_instance = "vibration/external"
+bus_id = "bus_ext_tcp"
+unit_id = 9
+driver_model = "gen1_vib_witsensor"
+velocity_scale = 0.01
+
+[[devices]]
+component_id = "gas_usrio"
+domain_instance = "gas"
+bus_id = "bus_usrio_rtu"
+unit_id = 10
+driver_model = "gen1_gas_usrio"
+flow_out_gas_factor = 0.63
