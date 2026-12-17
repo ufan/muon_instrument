@@ -1197,7 +1197,7 @@ type = "pedestal_calib"
 [steps.params]
 duration_s = 12
 skip_if_startup_disabled = false
-update_lkg = true
+update_lkg = false
 resume_acquiring_if_unchanged = false
 
 [[steps]]

@@ -1412,10 +1412,7 @@ struct OnlinePipeApp::Impl {
       }
       if (g->qc_engine->Configure(qprof, g->pipe->resolved_conditions(), g->pipe->schema(), qerr)) {
         const std::uint64_t geom_epoch =
-            g->pipe->resolved_conditions().layer_tuning
-                ? std::max<std::uint64_t>(
-                      1U, g->pipe->resolved_conditions().layer_tuning->tuning_epoch_id)
-                : 1U;
+            ResolveActiveGeometryEpoch(g->pipe->resolved_conditions());
         g->qc_engine->SetRunMetadata(eff_run_id, "", 0U, geom_epoch);
       } else {
         g->qc_engine.reset();
@@ -1424,6 +1421,8 @@ struct OnlinePipeApp::Impl {
 
     g->telemetry_sink = std::make_unique<BackboneTelemetrySink>(
         state_pub_.get(), g->pipe->config().name, eff_run_id, cfg_.metrics_out_path);
+    g->telemetry_sink->SetGeometryEpochId(
+        ResolveActiveGeometryEpoch(g->pipe->resolved_conditions()));
     g->telemetry_sink->SetLayerCount(n_layers);
     g->telemetry_sink->SetQcEngine(g->qc_engine);
     auto slab_src_copy = g->slab_source;
@@ -1635,6 +1634,31 @@ struct OnlinePipeApp::Impl {
     return true;
   }
 
+  static std::uint64_t ResolveActiveGeometryEpoch(
+      const muon::pipeline::ConditionsBundle& conds) {
+    if (conds.conditions_store && conds.conditions_store->IsOpen()) {
+      std::optional<muon::conditions::IovRecord> iov;
+      std::string qerr;
+      if (conds.conditions_store->ResolveIovAt(
+              "detector_alignment", "internal",
+              std::numeric_limits<std::int64_t>::max() / 2, iov, qerr) &&
+          iov.has_value()) {
+        muon::conditions::BlobRecord blob;
+        if (conds.conditions_store->GetBlob(iov->blob_sha256, blob, qerr)) {
+          try {
+            const auto j = nlohmann::json::parse(blob.bytes);
+            const auto ep = j.value("geometry_epoch_id", std::uint64_t{0});
+            if (ep > 0U) return ep;
+          } catch (...) {
+          }
+        }
+      }
+    }
+    return conds.layer_tuning
+               ? std::max<std::uint64_t>(1U, conds.layer_tuning->tuning_epoch_id)
+               : 1U;
+  }
+
   void RefreshLiveQcTiltLocked() {
     if (active_gen_ == nullptr || !active_gen_->pipe || !active_gen_->qc_engine) return;
     const auto& store = active_gen_->pipe->resolved_conditions().conditions_store;
@@ -1682,6 +1706,16 @@ struct OnlinePipeApp::Impl {
       return false;
     }
     RefreshLiveQcTiltLocked();
+    const std::uint64_t geom_epoch =
+        ResolveActiveGeometryEpoch(active_gen_->pipe->resolved_conditions());
+    if (active_gen_->telemetry_sink) {
+      active_gen_->telemetry_sink->SetGeometryEpochId(geom_epoch);
+    }
+    if (active_gen_->qc_engine) {
+      active_gen_->qc_engine->SetRunMetadata(
+          observed_daq_run_id_.empty() ? std::string("online") : observed_daq_run_id_, "", 0U,
+          geom_epoch);
+    }
     if (logger_ != nullptr) {
       LOG_INFO(logger_, "ReloadConditions succeeded reason={}", req.reason());
     }

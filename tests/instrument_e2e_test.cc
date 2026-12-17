@@ -33,6 +33,7 @@
 #include <vector>
 
 #include <asio/io_context.hpp>
+#include <sqlite3.h>
 #include <nlohmann/json.hpp>
 
 #define EXPECT_TRUE(cond)                                                              \
@@ -2034,12 +2035,77 @@ void RunCoordinatorV1GoldenTraceParityTest() {
             << " CloudEvents)\n";
 }
 
+void RunConditionsBridgePromoteActiveTagTest() {
+  const std::string dir = "/tmp/muon_inst_promote_tag_" + std::to_string(::getpid());
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  {
+    ConditionsBridge bridge;
+    std::string err;
+    EXPECT_TRUE(bridge.Open(dir, err));
+    // Insert staged alignment + staged layer_tuning_profile rows directly via sqlite3.
+    sqlite3* db = nullptr;
+    EXPECT_TRUE(::sqlite3_open((dir + "/conditions.db").c_str(), &db) == SQLITE_OK);
+    const char* seed_sql =
+        "INSERT INTO conditions_blobs (sha256, kind, payload_format, byte_size, meta_json, "
+        " created_utc_ns, payload_blob) VALUES "
+        " ('sha_align_1', 'detector_alignment', 'json', 25, '{}', 1000, '{\"geometry_epoch_id\":7}'),"
+        " ('sha_tune_1', 'layer_tuning_profile', 'json', 22, '{}', 1000, '{\"tuning_epoch_id\":3}');"
+        "INSERT INTO conditions_iov (subsystem, tag, valid_from_ns, valid_to_ns, blob_sha256, "
+        " run_id, campaign_id, revision, origin_tier) VALUES "
+        " ('detector_alignment', 'staged', 1000, NULL, 'sha_align_1', 'r1', 'c1', 1, 'offline'),"
+        " ('layer_tuning_profile', 'staged', 1000, NULL, 'sha_tune_1', 'r1', 'c1', 1, 'offline');";
+    char* zerr = nullptr;
+    EXPECT_TRUE(::sqlite3_exec(db, seed_sql, nullptr, nullptr, &zerr) == SQLITE_OK);
+    if (zerr != nullptr) ::sqlite3_free(zerr);
+    ::sqlite3_close(db);
+
+    std::int64_t promoted_iov = 0;
+    std::string promoted_sha;
+    std::uint64_t geom_ep = 0;
+    EXPECT_TRUE(bridge.PromoteStagedCandidate("detector_alignment", "staged", "sha_align_1",
+                                              "c1", "r1", promoted_iov, promoted_sha, geom_ep,
+                                              err));
+    EXPECT_TRUE(promoted_iov > 0);
+    EXPECT_TRUE(promoted_sha == "sha_align_1");
+    EXPECT_TRUE(geom_ep == 7U);
+
+    std::int64_t tune_iov = 0;
+    std::string tune_sha;
+    std::uint64_t tune_ep = 0;
+    EXPECT_TRUE(bridge.PromoteStagedCandidate("layer_tuning_profile", "staged", "sha_tune_1",
+                                              "c1", "r1", tune_iov, tune_sha, tune_ep, err));
+    EXPECT_TRUE(tune_iov > 0);
+
+    // Verify promoted tags match active MuonCore consumer tags ('internal' & 'default').
+    sqlite3* vdb = nullptr;
+    EXPECT_TRUE(::sqlite3_open((dir + "/conditions.db").c_str(), &vdb) == SQLITE_OK);
+    auto check_tag = [&](const char* sub, const char* expected_tag, int expected_cnt) {
+      sqlite3_stmt* st = nullptr;
+      const char* q = "SELECT COUNT(*) FROM conditions_iov WHERE subsystem = ? AND tag = ?;";
+      EXPECT_TRUE(::sqlite3_prepare_v2(vdb, q, -1, &st, nullptr) == SQLITE_OK);
+      ::sqlite3_bind_text(st, 1, sub, -1, SQLITE_TRANSIENT);
+      ::sqlite3_bind_text(st, 2, expected_tag, -1, SQLITE_TRANSIENT);
+      EXPECT_TRUE(::sqlite3_step(st) == SQLITE_ROW);
+      EXPECT_TRUE(::sqlite3_column_int(st, 0) == expected_cnt);
+      ::sqlite3_finalize(st);
+    };
+    check_tag("detector_alignment", "internal", 1);
+    check_tag("layer_tuning_profile", "default", 1);
+    check_tag("detector_alignment", "live", 0);
+    ::sqlite3_close(vdb);
+  }
+  std::filesystem::remove_all(dir);
+  std::cout << "  [PASS] ConditionsBridge::PromoteStagedCandidate active consumer tags\n";
+}
+
 int main() {
   RunCampaignConfigSchemaParityAndValidationTest();
   RunMuon150TestConfigAndQcRecalibAuditTest();
   RunBackboneInstrumentServerTest();
   RunM0SafetyPreemptAndLeaseRedactionTest();
   RunCoordinatorV1GoldenTraceParityTest();
+  RunConditionsBridgePromoteActiveTagTest();
   RunDeterministicScenarios();
   RunConditionsBridgeAppendOnlyAndMonotonicTest();
   RunThresholdEpochPersistenceAcrossRestartTest();

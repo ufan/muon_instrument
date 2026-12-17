@@ -121,7 +121,14 @@ struct BackboneSlabSource::Impl {
       eos_slabs_received.fetch_add(1U, std::memory_order_relaxed);
     }
 
-    if (!is_eos && skip_baseline_slabs.load(std::memory_order_acquire)) {
+    if (skip_baseline_slabs.load(std::memory_order_acquire)) {
+      const std::uint64_t seq = view.seq();
+      if (seq > 0U) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (seq > last_seq) {
+          last_seq = seq;
+        }
+      }
       return;
     }
     PendingSlab item{};
@@ -324,7 +331,7 @@ bool BackboneSlabSource::NextBatch(muon::edm::BatchFrame& frame_out,
 
     {
       std::unique_lock<std::mutex> lk(impl_->mu);
-      impl_->cv.wait(lk, [&]() {
+      const bool ready = impl_->cv.wait_for(lk, std::chrono::milliseconds(250), [&]() {
         return !impl_->slab_queue.empty() || impl_->stop_requested;
       });
       if (!impl_->slab_queue.empty()) {
@@ -339,6 +346,8 @@ bool BackboneSlabSource::NextBatch(muon::edm::BatchFrame& frame_out,
         has_slab = true;
       } else if (impl_->stop_requested) {
         finish_now = true;
+      } else if (!ready && impl_->current_batch.frame_count > 0U) {
+        sink.FlushCurrent();
       }
     }
     if (has_slab) {

@@ -458,6 +458,7 @@ class CalibPortAdapter final : public muon::instrument_core::ICalibrationPort {
                    ? AcousticRegime::kExcavating
                    : AcousticRegime::kQuiet;
     r.campaign_id = req.campaign_id;
+    r.source_run_id = req.source_run_id;
     r.snapshot_id = req.snapshot_id;
     r.valid_from_utc_ns = req.valid_from_utc_ns;
     const auto res = runner_->ExtractBaseline(r);

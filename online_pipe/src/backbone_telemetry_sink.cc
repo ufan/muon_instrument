@@ -139,6 +139,8 @@ struct BackboneTelemetrySink::Impl {
   };
   mutable std::mutex win_mu;
   mutable std::deque<WindowSample> window_samples;
+  mutable bool window_reset_pending{false};
+  std::atomic<std::uint64_t> geometry_epoch_id{1U};
 
   struct QcCheckpoint {
     std::chrono::steady_clock::time_point tp;
@@ -241,7 +243,9 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
   std::uint64_t fallback_frames = 0ULL;
   std::uint64_t fallback_events = 0ULL;
   std::uint64_t fallback_tracks = 0ULL;
-  std::uint64_t total_coherent_bursts = 0ULL;
+  std::uint64_t event_coherent_bursts = 0ULL;
+  std::uint64_t cm_coherent_bursts = 0ULL;
+  bool saw_event_burst_gauge = false;
   std::unordered_map<std::string, std::uint64_t> frames_by_tag;
   std::unordered_map<std::string, std::uint64_t> events_by_tag;
   std::unordered_map<std::string, std::uint64_t> raw_digis_by_tag;
@@ -272,8 +276,13 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
     (*cg)["tap_dropped"] = static_cast<double>(ts.dropped);
     for (const auto& g : s.custom_gauges) {
       (*cg)[g.name] = g.value;
-      if (g.name == "coherent_burst_count" && g.value > 0.0) {
-        total_coherent_bursts += static_cast<std::uint64_t>(g.value);
+      if (g.name == "event_coherent_burst_count") {
+        saw_event_burst_gauge = true;
+        if (g.value > 0.0) {
+          event_coherent_bursts += static_cast<std::uint64_t>(g.value);
+        }
+      } else if (g.name == "coherent_burst_count" && g.value > 0.0) {
+        cm_coherent_bursts += static_cast<std::uint64_t>(g.value);
       }
     }
     for (const auto& hist : s.physics_hists) {
@@ -367,6 +376,8 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
     (*cg0)["bytes_dropped_overflow"] = static_cast<double>(ss.bytes_dropped_overflow);
   }
 
+  const std::uint64_t total_coherent_bursts =
+      saw_event_burst_gauge ? event_coherent_bursts : cm_coherent_bursts;
   const std::uint64_t eff_clean_tracks = (clean_tracks > 0ULL) ? clean_tracks : total_tracks;
   double win_ev_hz = static_cast<double>(total_events) / elapsed_s;
   double win_tr_hz = static_cast<double>(eff_clean_tracks) / elapsed_s;
@@ -389,10 +400,13 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
            std::chrono::duration<double>(now - impl_->window_samples.front().tp).count() > 15.0) {
       impl_->window_samples.pop_front();
     }
+    bool have_window_delta = false;
     if (impl_->window_samples.size() >= 2U) {
       const auto& oldest = impl_->window_samples.front();
       const double dt_win = std::chrono::duration<double>(now - oldest.tp).count();
       if (dt_win >= 0.5) {
+        have_window_delta = true;
+        impl_->window_reset_pending = false;
         const auto d_ev = (total_events >= oldest.events) ? (total_events - oldest.events) : 0ULL;
         const auto d_total_tr =
             (total_tracks >= oldest.tracks) ? (total_tracks - oldest.tracks) : 0ULL;
@@ -419,6 +433,12 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
           win_layer_hz[l] = static_cast<double>(d_lc) / dt_win;
         }
       }
+    }
+    if (!have_window_delta && impl_->window_reset_pending) {
+      win_ev_hz = 0.0;
+      win_tr_hz = 0.0;
+      win_burst_hz = 0.0;
+      std::fill(win_layer_hz.begin(), win_layer_hz.end(), 0.0);
     }
   }
 
@@ -762,6 +782,11 @@ void BackboneTelemetrySink::SetRunId(std::string run_id) {
   impl_->run_id = std::move(run_id);
 }
 
+void BackboneTelemetrySink::SetGeometryEpochId(std::uint64_t geometry_epoch_id) {
+  impl_->geometry_epoch_id.store(std::max<std::uint64_t>(1U, geometry_epoch_id),
+                                 std::memory_order_relaxed);
+}
+
 void BackboneTelemetrySink::ResetQcAndWindows(const std::string& new_run_id) {
   std::shared_ptr<muon::qc::QcEngine> qc_eng;
   std::string eff_run_id;
@@ -776,8 +801,15 @@ void BackboneTelemetrySink::ResetQcAndWindows(const std::string& new_run_id) {
   if (qc_eng) {
     qc_eng->Reset();
     if (!eff_run_id.empty()) {
-      qc_eng->SetRunMetadata(eff_run_id, "", 0U, 1U);
+      qc_eng->SetRunMetadata(
+          eff_run_id, "", 0U,
+          impl_->geometry_epoch_id.load(std::memory_order_relaxed));
     }
+  }
+  {
+    std::lock_guard<std::mutex> wlk(impl_->win_mu);
+    impl_->window_samples.clear();
+    impl_->window_reset_pending = true;
   }
   {
     std::lock_guard<std::mutex> qlk(impl_->qc_ring_mu);

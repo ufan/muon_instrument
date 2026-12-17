@@ -805,37 +805,52 @@ bool ConditionsBridge::LoadLatestThresholdEpoch(const std::string& campaign_id,
     return false;
   }
 
+  auto query_epoch_for_tag = [&](const std::string& qtag,
+                                 std::string& sha_out,
+                                 bool& inline_out,
+                                 std::string& bytes_out) -> bool {
+    sqlite3_stmt* stmt = nullptr;
+    const char* sql =
+        "SELECT i.blob_sha256, b.payload_blob "
+        "FROM conditions_iov i "
+        "JOIN conditions_blobs b ON b.sha256 = i.blob_sha256 "
+        "WHERE i.subsystem = 'trigger_threshold_epoch' AND i.tag = ? "
+        "ORDER BY i.revision DESC, i.valid_from_ns DESC, i.id DESC LIMIT 1;";
+    if (::sqlite3_prepare_v2(impl_->db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+      error_out = ::sqlite3_errmsg(impl_->db);
+      return false;
+    }
+    ::sqlite3_bind_text(stmt, 1, qtag.c_str(), -1, SQLITE_TRANSIENT);
+    if (::sqlite3_step(stmt) == SQLITE_ROW) {
+      const unsigned char* txt = ::sqlite3_column_text(stmt, 0);
+      if (txt != nullptr) {
+        sha_out = reinterpret_cast<const char*>(txt);
+      }
+      if (::sqlite3_column_type(stmt, 1) != SQLITE_NULL) {
+        const void* raw_blob = ::sqlite3_column_blob(stmt, 1);
+        const int raw_bytes = ::sqlite3_column_bytes(stmt, 1);
+        inline_out = true;
+        if (raw_blob != nullptr && raw_bytes > 0) {
+          bytes_out.assign(static_cast<const char*>(raw_blob), static_cast<std::size_t>(raw_bytes));
+        }
+      }
+    }
+    ::sqlite3_finalize(stmt);
+    return true;
+  };
+
   const std::string tag = campaign_id.empty() ? std::string("default") : campaign_id;
-  sqlite3_stmt* stmt = nullptr;
-  const char* sql =
-      "SELECT i.blob_sha256, b.payload_blob "
-      "FROM conditions_iov i "
-      "JOIN conditions_blobs b ON b.sha256 = i.blob_sha256 "
-      "WHERE i.subsystem = 'trigger_threshold_epoch' AND i.tag = ? "
-      "ORDER BY i.revision DESC, i.valid_from_ns DESC, i.id DESC LIMIT 1;";
-  if (::sqlite3_prepare_v2(impl_->db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-    error_out = ::sqlite3_errmsg(impl_->db);
-    return false;
-  }
-  ::sqlite3_bind_text(stmt, 1, tag.c_str(), -1, SQLITE_TRANSIENT);
   std::string sha256;
   bool has_inline_blob = false;
   std::string bytes;
-  if (::sqlite3_step(stmt) == SQLITE_ROW) {
-    const unsigned char* txt = ::sqlite3_column_text(stmt, 0);
-    if (txt != nullptr) {
-      sha256 = reinterpret_cast<const char*>(txt);
-    }
-    if (::sqlite3_column_type(stmt, 1) != SQLITE_NULL) {
-      const void* raw_blob = ::sqlite3_column_blob(stmt, 1);
-      const int raw_bytes = ::sqlite3_column_bytes(stmt, 1);
-      has_inline_blob = true;
-      if (raw_blob != nullptr && raw_bytes > 0) {
-        bytes.assign(static_cast<const char*>(raw_blob), static_cast<std::size_t>(raw_bytes));
-      }
+  if (!query_epoch_for_tag(tag, sha256, has_inline_blob, bytes)) {
+    return false;
+  }
+  if (sha256.empty() && tag != "default-campaign") {
+    if (!query_epoch_for_tag("default-campaign", sha256, has_inline_blob, bytes)) {
+      return false;
     }
   }
-  ::sqlite3_finalize(stmt);
   if (sha256.empty()) {
     return true;
   }
@@ -1019,12 +1034,14 @@ bool ConditionsBridge::PromoteStagedCandidate(const std::string& subsystem,
   if (!ExecSql(impl_->db, "BEGIN IMMEDIATE;", error_out)) {
     return false;
   }
+  const std::string active_tag =
+      (eff_sub == "detector_alignment") ? std::string("internal") : std::string("default");
   std::int64_t vfrom = NowUtcNs();
   {
     sqlite3_stmt* mstmt = nullptr;
     const char* msql =
         "SELECT MAX(valid_from_ns) FROM conditions_iov "
-        "WHERE subsystem = ? AND tag = 'live' AND revision = 1 AND valid_to_ns IS NULL;";
+        "WHERE subsystem = ? AND tag = ? AND revision = 1 AND valid_to_ns IS NULL;";
     if (::sqlite3_prepare_v2(impl_->db, msql, -1, &mstmt, nullptr) != SQLITE_OK) {
       error_out = ::sqlite3_errmsg(impl_->db);
       std::string dummy;
@@ -1032,6 +1049,7 @@ bool ConditionsBridge::PromoteStagedCandidate(const std::string& subsystem,
       return false;
     }
     ::sqlite3_bind_text(mstmt, 1, eff_sub.c_str(), -1, SQLITE_TRANSIENT);
+    ::sqlite3_bind_text(mstmt, 2, active_tag.c_str(), -1, SQLITE_TRANSIENT);
     if (::sqlite3_step(mstmt) == SQLITE_ROW && ::sqlite3_column_type(mstmt, 0) != SQLITE_NULL) {
       const std::int64_t prev_max = static_cast<std::int64_t>(::sqlite3_column_int64(mstmt, 0));
       if (vfrom <= prev_max) vfrom = prev_max + 1;
@@ -1043,7 +1061,7 @@ bool ConditionsBridge::PromoteStagedCandidate(const std::string& subsystem,
     const char* isql =
         "INSERT INTO conditions_iov "
         "(subsystem, tag, valid_from_ns, valid_to_ns, blob_sha256, run_id, campaign_id, "
-        " revision, origin_tier) VALUES (?, 'live', ?, NULL, ?, ?, ?, 1, 'qc_signoff_promote');";
+        " revision, origin_tier) VALUES (?, ?, ?, NULL, ?, ?, ?, 1, 'qc_signoff_promote');";
     if (::sqlite3_prepare_v2(impl_->db, isql, -1, &istmt, nullptr) != SQLITE_OK) {
       error_out = ::sqlite3_errmsg(impl_->db);
       std::string dummy;
@@ -1051,10 +1069,11 @@ bool ConditionsBridge::PromoteStagedCandidate(const std::string& subsystem,
       return false;
     }
     ::sqlite3_bind_text(istmt, 1, eff_sub.c_str(), -1, SQLITE_TRANSIENT);
-    ::sqlite3_bind_int64(istmt, 2, static_cast<sqlite3_int64>(vfrom));
-    ::sqlite3_bind_text(istmt, 3, sha.c_str(), -1, SQLITE_TRANSIENT);
-    ::sqlite3_bind_text(istmt, 4, run_id.c_str(), -1, SQLITE_TRANSIENT);
-    ::sqlite3_bind_text(istmt, 5, campaign_id.c_str(), -1, SQLITE_TRANSIENT);
+    ::sqlite3_bind_text(istmt, 2, active_tag.c_str(), -1, SQLITE_TRANSIENT);
+    ::sqlite3_bind_int64(istmt, 3, static_cast<sqlite3_int64>(vfrom));
+    ::sqlite3_bind_text(istmt, 4, sha.c_str(), -1, SQLITE_TRANSIENT);
+    ::sqlite3_bind_text(istmt, 5, run_id.c_str(), -1, SQLITE_TRANSIENT);
+    ::sqlite3_bind_text(istmt, 6, campaign_id.c_str(), -1, SQLITE_TRANSIENT);
     const int irc = ::sqlite3_step(istmt);
     ::sqlite3_finalize(istmt);
     if (irc != SQLITE_DONE) {

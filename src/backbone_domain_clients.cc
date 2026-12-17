@@ -672,19 +672,30 @@ class BackboneDqmServiceClient final : public IDqmServiceClient, public RpcEndpo
     out.frames = snap.total_frames();
     out.valid_frames = snap.total_frames();
     out.triggers = snap.total_events();
-    out.trigger_rate_1s_hz = snap.event_rate_hz();
-    out.trigger_rate_10s_hz = snap.event_rate_hz();
+    out.trigger_rate_1s_hz = snap.window_event_rate_hz();
+    out.trigger_rate_10s_hz = snap.window_event_rate_hz();
     out.regime = AcousticRegime::kQuiet;
     out.muon_intrinsic_noise_level = "quiet";
     out.regime_source = "muon_online_pipe";
     if (snap.has_live_qc()) {
       out.live_qc_usability_status = snap.live_qc().usability_status();
     }
+    std::uint64_t event_bursts = 0ULL;
+    std::uint64_t cm_bursts = 0ULL;
+    bool saw_event_bursts = false;
     for (const auto& st : snap.stages()) {
+      auto eb_it = st.custom_gauges().find("event_coherent_burst_count");
+      if (eb_it != st.custom_gauges().end()) {
+        saw_event_bursts = true;
+        if (eb_it->second > 0.0) {
+          event_bursts = std::max<std::uint64_t>(
+              event_bursts, static_cast<std::uint64_t>(eb_it->second));
+        }
+      }
       auto cb_it = st.custom_gauges().find("coherent_burst_count");
       if (cb_it != st.custom_gauges().end() && cb_it->second > 0.0) {
-        out.coherent_burst_count = std::max<std::uint64_t>(
-            out.coherent_burst_count, static_cast<std::uint64_t>(cb_it->second));
+        cm_bursts = std::max<std::uint64_t>(
+            cm_bursts, static_cast<std::uint64_t>(cb_it->second));
       }
       auto rate1_it = st.custom_gauges().find("trigger_rate_1s_hz");
       if (rate1_it != st.custom_gauges().end()) {
@@ -696,6 +707,7 @@ class BackboneDqmServiceClient final : public IDqmServiceClient, public RpcEndpo
         out.muon_intrinsic_noise_level = "elevated_coherent";
       }
     }
+    out.coherent_burst_count = saw_event_bursts ? event_bursts : cm_bursts;
     return out;
   }
 
@@ -730,6 +742,7 @@ class BackboneContextServiceClient final : public IContextServiceClient,
     const auto& rs = res.reply;
     const auto& s = rs.state();
     out.ok = true;
+    out.health = HealthToString(rs.health());
     out.observed_utc_ns = static_cast<std::int64_t>(s.observed_at().utc_ns());
     out.noise_level = ParseNoiseLevel(s.noise_level());
     out.motion_state = ParseMotionState(s.motion_state());
@@ -1809,6 +1822,12 @@ class SubprocessCalibrationRunner final : public ICalibrationRunner {
     args.push_back(report_path);
     if (req.publish_conditions) {
       args.push_back("--publish-conditions");
+      const auto now_utc_ns = static_cast<std::int64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::system_clock::now().time_since_epoch())
+              .count());
+      args.push_back("--valid-from-utc-ns");
+      args.push_back(std::to_string(now_utc_ns));
     }
     struct ReportGuard {
       std::string p;

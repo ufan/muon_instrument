@@ -896,7 +896,8 @@ bool StationHost::Start(std::string& error_out) {
         return false;
       }
       coord_opts.campaign_config_path = c.campaign_config_path;
-      if ((coord_opts.campaign_id.empty() || coord_opts.campaign_id == "camp-default") &&
+      if ((coord_opts.campaign_id.empty() || coord_opts.campaign_id == "default-campaign" ||
+           coord_opts.campaign_id == "camp-default" || coord_opts.campaign_id == "camp-001") &&
           !camp_cfg.campaign_name.empty()) {
         coord_opts.campaign_id = camp_cfg.campaign_name;
       }

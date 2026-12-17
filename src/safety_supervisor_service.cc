@@ -200,6 +200,8 @@ HazardAssessment SafetySupervisorService::AssessHazards(const StationSnapshot& s
   check_domain_health(snap.vibration_internal, "vibration_internal");
   check_domain_health(snap.vibration_external, "vibration_external");
   check_domain_health(snap.pose, "pose");
+  check_domain_health(snap.context, "regimed");
+  check_domain_health(snap.dqm, "dqm");
   return a;
 }
 

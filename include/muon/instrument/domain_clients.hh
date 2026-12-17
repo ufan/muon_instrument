@@ -160,6 +160,7 @@ struct ContextStateDto {
   std::int64_t ring_no{0};
   bool has_chainage_m{false};
   double chainage_m{0.0};
+  std::string health{"unknown"};
 };
 
 struct ContextBackfillBatchDto {

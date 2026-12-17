@@ -274,6 +274,7 @@ struct CalibBaselineRequest {
   std::string contracts_dir{};
   std::string regime_label{"quiet"};
   std::string campaign_id{};
+  std::string source_run_id{};
   std::string snapshot_id{};
   std::int64_t valid_from_utc_ns{0};
 };

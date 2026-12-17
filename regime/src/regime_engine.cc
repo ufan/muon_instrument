@@ -709,6 +709,7 @@ bool DqmIntrinsicExtractor::UpdateLive(const SignalObservation& obs,
         computed_rate_hz = static_cast<double>(burst_count - prev_burst_count_) / dt_s;
       }
     }
+    const bool had_prev_burst = has_prev_burst_;
     if (has_count) {
       has_prev_burst_ = true;
       prev_burst_count_ = burst_count;
@@ -718,7 +719,7 @@ bool DqmIntrinsicExtractor::UpdateLive(const SignalObservation& obs,
     const bool explicit_excav = (reg == "excavating");
     const bool above_enter =
         (computed_rate_hz >= cfg_.coherent_burst_rate_hz) ||
-        (!has_rate && !has_prev_burst_ && has_count &&
+        (!has_rate && !had_prev_burst && has_count &&
          burst_count >= cfg_.coherent_burst_count_threshold);
     const bool below_exit = (computed_rate_hz < cfg_.coherent_burst_rate_hz * 0.5);
 

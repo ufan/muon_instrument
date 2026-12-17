@@ -1301,6 +1301,7 @@ struct InstrumentCore::Impl {
     breq.contracts_dir = opts.contracts_dir;
     breq.regime_label = regime_lbl;
     breq.campaign_id = opts.identity.campaign_id;
+    breq.source_run_id = run_man.run_id;
     breq.snapshot_id = opts.identity.campaign_id + "-ped-" + std::to_string(seq);
     breq.valid_from_utc_ns = calib_started_utc;
 
@@ -1577,7 +1578,9 @@ struct InstrumentCore::Impl {
         }
         const double elapsed_s =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - canary_t0).count();
-        if (last_dqm.ok && elapsed_s >= std::min(1.0, 0.5 * canary_dur_s)) {
+        const double warmup_s =
+            (canary_dur_s >= 4.0) ? 2.0 : std::min(1.0, 0.5 * canary_dur_s);
+        if (last_dqm.ok && elapsed_s >= warmup_s) {
           PolicyEvalContext pctx{};
           {
             std::lock_guard<std::mutex> lk(state_mu);
