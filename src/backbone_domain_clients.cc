@@ -1690,7 +1690,7 @@ class SubprocessCalibrationRunner final : public ICalibrationRunner {
     try {
       const Json j = Json::parse(out_json);
       if (rc != 0 || !j.value("ok", false)) {
-        res.error = j.value("error", "muon_calib extract exited " + std::to_string(rc));
+        res.error = j.value("error", "muon-pipe extract exited " + std::to_string(rc));
         return res;
       }
       res.ok = true;
@@ -1703,7 +1703,7 @@ class SubprocessCalibrationRunner final : public ICalibrationRunner {
       ComputeCsvMedianMeanSigma(res.out_csv, res.median_mean_adc, res.median_sigma_adc);
     } catch (const std::exception& e) {
       res.ok = false;
-      res.error = std::string("failed to parse muon_calib extract output: ") + e.what() +
+      res.error = std::string("failed to parse muon-pipe extract output: ") + e.what() +
                   " (rc=" + std::to_string(rc) + ")";
     }
     return res;
@@ -1770,7 +1770,7 @@ class SubprocessCalibrationRunner final : public ICalibrationRunner {
       const Json j = Json::parse(out_json);
       res.plane_budget_ok = j.value("budget_passed", false);
       if (rc != 0 || !j.value("ok", false)) {
-        res.error = j.value("error", "muon_calib build-thresholds rejected (budget_passed=" +
+        res.error = j.value("error", "muon-pipe build-thresholds rejected (budget_passed=" +
                                          std::string(res.plane_budget_ok ? "true" : "false") + ")");
         return res;
       }
@@ -1785,7 +1785,7 @@ class SubprocessCalibrationRunner final : public ICalibrationRunner {
       res.masked_manual = j.value("masked_hot_overlay_count", std::uint32_t{0});
     } catch (const std::exception& e) {
       res.ok = false;
-      res.error = std::string("failed to parse muon_calib build-thresholds output: ") + e.what() +
+      res.error = std::string("failed to parse muon-pipe build-thresholds output: ") + e.what() +
                   " (rc=" + std::to_string(rc) + ")";
     }
     return res;
@@ -1856,11 +1856,11 @@ class SubprocessCalibrationRunner final : public ICalibrationRunner {
       res.blob_sha256 = j.value("blob_sha256", std::string{});
       res.ok = (rc == 0 && (j.value("ok", false) || j.contains("schema_version")));
       if (!res.ok) {
-        res.error = j.value("error", "muon_calib align exited " + std::to_string(rc));
+        res.error = j.value("error", "muon-pipe align exited " + std::to_string(rc));
       }
     } catch (const std::exception& e) {
       res.ok = false;
-      res.error = std::string("failed to parse muon_calib align output: ") + e.what();
+      res.error = std::string("failed to parse muon-pipe align output: ") + e.what();
     }
     return res;
   }

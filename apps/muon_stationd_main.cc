@@ -121,7 +121,7 @@ int main(int argc, char** argv) {
       ->envname("MUON_CHANNEL_MAP");
   app.add_option("--contracts-dir", cfg.contracts_dir, "Contracts directory")
       ->envname("MUON_CONTRACTS_DIR");
-  app.add_option("--calib-bin", cfg.calib_bin, "Path to muon_calib executable")
+  app.add_option("--calib-bin", cfg.calib_bin, "Path to muon-pipe calibration executable")
       ->envname("MUON_CALIB_BIN");
   app.add_option("--campaign-id", cfg.campaign_id, "Campaign ID")
       ->envname("MUON_CAMPAIGN_ID");

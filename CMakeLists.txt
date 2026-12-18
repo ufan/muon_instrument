@@ -918,7 +918,7 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
   )
   add_test(NAME instrument.instrument_core_m3_test COMMAND instrument_core_m3_test)
 
-  # Optional hints for sibling v3 binaries (muon_daqd & muon_calib) for full live E2E.
+  # Optional hints for sibling v3 binaries (muon_daqd & muon-pipe) for full live E2E.
   set(_muon_bin_hints "")
   foreach(_pfx IN LISTS CMAKE_PREFIX_PATH)
     list(APPEND _muon_bin_hints "${_pfx}/bin")
@@ -932,11 +932,11 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
   list(APPEND _muon_bin_hints
     "${CMAKE_CURRENT_SOURCE_DIR}/../daq/build/dev"
     "${CMAKE_CURRENT_SOURCE_DIR}/../daq/build/release"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../core/build/dev/calibration"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../core/build/release/calibration"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../core/build/dev/cli"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../core/build/release/cli"
   )
   find_program(MUON_DAQD_BIN_HINT NAMES muon_daqd PATHS ${_muon_bin_hints} NO_DEFAULT_PATH)
-  find_program(MUON_CALIB_BIN_HINT NAMES muon_calib PATHS ${_muon_bin_hints} NO_DEFAULT_PATH)
+  find_program(MUON_CALIB_BIN_HINT NAMES muon-pipe PATHS ${_muon_bin_hints} NO_DEFAULT_PATH)
 
   add_executable(instrument_e2e_test
     tests/instrument_e2e_test.cc

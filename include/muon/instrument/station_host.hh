@@ -77,7 +77,7 @@ struct StationHostConfig {
   std::string daq_output_dir{};
   std::string channel_map_path{};
   std::string contracts_dir{};
-  std::string calib_bin{"muon_calib"};
+  std::string calib_bin{"muon-pipe"};
   std::string campaign_id{"default-campaign"};
   std::string instance_id{"muon-station-01"};
 

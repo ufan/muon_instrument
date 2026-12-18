@@ -1054,8 +1054,8 @@ void RunLiveWorkspaceProcessE2E() {
 #else
       "",
 #endif
-      {ws + "/core/build/dev/calibration/muon_calib",
-       ws + "/core/build/release/calibration/muon_calib"});
+      {ws + "/core/build/dev/cli/muon-pipe",
+       ws + "/core/build/release/cli/muon-pipe"});
 
   const std::string contracts_dir = ws + "/core/contracts";
   const std::string channel_map_dir = ws + "/legacy/config/shentie";
@@ -1261,7 +1261,7 @@ void RunLiveWorkspaceProcessE2E() {
   dqm_client_probe.reset();
   bb_ctx.shutdown();
   cleanup();
-  std::cout << "  [PASS] live workspace v3 E2E (muon_daqd + muon_online_pipe + muon_calib + muon_instrumentd)\n";
+  std::cout << "  [PASS] live workspace v3 E2E (muon_daqd + muon_online_pipe + muon-pipe + muon_instrumentd)\n";
 }
 
 }  // namespace
