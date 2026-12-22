@@ -2,8 +2,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -50,6 +53,10 @@ struct CoordinatorOptions {
   bool startup_baseline_override{true};
   std::function<std::vector<muon::v1::ComponentDescriptor>()> external_components_provider{};
   std::function<bool()> replay_clock_frozen_fn{};
+  double probation_duration_s{300.0};
+  std::uint32_t probation_tracks_required{200U};
+  double probation_stall_grace_s{3.0};
+  double probation_noise_storm_ratio{10.0};
 };
 
 // Thin host adapter around the authoritative `Muon::InstrumentCore` runtime:
@@ -85,6 +92,17 @@ class InstrumentCoordinator {
   ControlActionResult RequestSafetyAck(const SafetyAckRequest& req);
   ControlActionResult RequestSafetyBypass(const SafetyBypassRequest& req);
   ControlActionResult RequestRunCalibration(const CalibrationRunParams& req);
+  ControlActionResult RequestApplyConditionsBundle(
+      const std::string& staged_bundle_path,
+      const std::vector<std::uint8_t>& inline_zstd_bytes,
+      const std::string& expected_sha256,
+      int upgrade_mode,
+      const std::string& issued_by,
+      bool async_queue = false);
+  ControlActionResult RequestRollbackConditionsEpoch(
+      const std::string& reason,
+      const std::string& issued_by);
+  ConditionsSummaryDto QueryConditionsSummary() const;
 
   [[nodiscard]] muon::instrument_core::InstrumentCore& core() noexcept { return *core_; }
   [[nodiscard]] const muon::instrument_core::InstrumentCore& core() const noexcept { return *core_; }
@@ -155,6 +173,46 @@ class InstrumentCoordinator {
 
   mutable std::mutex snapshot_mu_;
   InstrumentStatusSnapshot snapshot_{};
+
+  // Dedicated Sync-2 worker thread + persistent probation state (never blocks SafetyPreempt).
+  struct Sync2Job {
+    std::string staged_bundle_path{};
+    std::vector<std::uint8_t> inline_zstd_bytes{};
+    std::string expected_sha256{};
+    int upgrade_mode{0};
+    std::string issued_by{};
+    std::shared_ptr<std::promise<ControlActionResult>> completion{};
+  };
+  struct ProbationState {
+    std::string state{"IDLE"};  // "IDLE" | "PROBATION" | "REVERTED"
+    std::uint64_t probation_epoch_id{0};
+    std::uint64_t lkg_epoch_id{0};
+    std::int64_t started_utc_ns{0};
+    double required_duration_s{300.0};
+    std::uint32_t required_tracks{200U};
+    std::uint64_t tracks_at_start{0};
+    std::uint64_t tracks_seen{0};
+    double baseline_rate_hz{0.0};
+    std::uint32_t consecutive_zero_rate_polls{0};
+    std::uint32_t consecutive_dqm_missing_polls{0};
+    bool pending_u2_upgrade{false};
+    std::string u2_pending_bundle_path{};
+    std::string u2_pending_reason{};
+    std::string last_revert_reason{};
+  };
+  void Sync2WorkerLoop();
+  ControlActionResult ExecuteSync2Apply(const Sync2Job& job);
+  void LoadProbationStateLocked();
+  void SaveProbationStateLocked() const;
+  void EvaluateProbationOnPoll(const StationSnapshot& snap);
+
+  mutable std::mutex probation_mu_;
+  ProbationState probation_{};
+  std::mutex sync2_mu_;
+  std::condition_variable sync2_cv_;
+  std::deque<Sync2Job> sync2_queue_;
+  bool sync2_stop_{false};
+  std::thread sync2_worker_;
 
   // Declared last so borrowed clients/domains/conditions_bridge_ outlive core_ during destruction.
   std::unique_ptr<muon::instrument_core::InstrumentCore> core_;

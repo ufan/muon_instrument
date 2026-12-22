@@ -404,7 +404,7 @@ void TestControlStatechartRegionsAndTtl() {
 void TestGuardEvaluatorCatalogAndTransitionalBusy() {
   GuardEvaluator ge;
   const auto entries = ge.ListCatalogEntries();
-  EXPECT_TRUE(entries.size() == 20U);
+  EXPECT_TRUE(entries.size() == 22U);
   for (const auto& e : entries) {
     EXPECT_TRUE(!e.rpc_method().empty());
     EXPECT_TRUE(e.spec().summary().find("Lands in M3") == std::string::npos);
@@ -412,7 +412,7 @@ void TestGuardEvaluatorCatalogAndTransitionalBusy() {
 
   ControlStatechart sc;
   const auto actions = ge.BuildAllowedActions(sc.Snapshot(), "idle");
-  EXPECT_TRUE(actions.size() == 20U);
+  EXPECT_TRUE(actions.size() == 22U);
   for (const auto& a : actions) {
     EXPECT_TRUE(a.reason().find("Lands in M3") == std::string::npos);
   }
@@ -994,17 +994,23 @@ void TestConfigServiceT2ProfilesAndSafetyLock() {
   WriteFileText(cfg_dir / "station_topology.toml",
                 "schema_version = 1\n"
                 "machine_id = \"shentie-m3-test\"\n"
-                "[site]\n"
-                "site_origin_id = \"bench\"\n"
-                "origin_lat_deg = 22.5\n"
-                "origin_lon_deg = 114.0\n"
-                "ring_pitch_m = 1.5\n"
                 "[domains.daq]\n"
                 "presence = \"required\"\n"
                 "rpc_endpoint = \"inproc://daq\"\n"
                 "[domains.hv]\n"
                 "presence = \"optional\"\n"
                 "rpc_endpoint = \"inproc://hv\"\n");
+  WriteFileText(cfg_dir / "station.extrinsics.cond.toml",
+                "format = \"muon.condition.v1\"\n"
+                "condition_type = \"station.extrinsics\"\n"
+                "schema_id = \"station.extrinsics.v1\"\n"
+                "[payload.wgs84_origin]\n"
+                "lat_deg = 22.5\n"
+                "lon_deg = 114.0\n"
+                "height_m = 0.0\n"
+                "[payload.ring_frame]\n"
+                "ring_pitch_m = 1.5\n"
+                "origin_ring_no = 0\n");
   WriteFileText(cfg_dir / "device_map.toml",
                 "schema_version = 1\n"
                 "machine_id = \"shentie-m3-test\"\n"
@@ -1144,7 +1150,7 @@ void TestStationHostCoordinatorRole() {
       "instrument", "GetStatus", qreq, ropts);
   EXPECT_TRUE(st.status.ok);
   EXPECT_TRUE(st.reply.profile().profile_id() == "field_open_sky");
-  EXPECT_TRUE(st.reply.allowed_actions_size() == 20);
+  EXPECT_TRUE(st.reply.allowed_actions_size() == 22);
 
   rpc.stop();
   host.Stop();

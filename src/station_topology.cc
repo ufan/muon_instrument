@@ -1,6 +1,7 @@
 #include "muon/instrument/station_topology.hh"
 
 #include <algorithm>
+#include <filesystem>
 #include <string>
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -118,8 +119,11 @@ bool LoadStationTopologyFromTomlFile(const std::string& path,
     if (const auto* mid = root["machine_id"].as_string()) {
       topo.machine_id = mid->get();
     }
-    if (const auto* sid = root["site_origin_id"].as_string()) {
-      topo.site.site_origin_id = sid->get();
+    if (root["site"].is_table() || root["site_origin_id"].is_string()) {
+      error_out =
+          "legacy [site] / site_origin_id is forbidden in station_topology.toml (OD-05); "
+          "migrate site pose into station.extrinsics in v3 conditions";
+      return false;
     }
     if (const auto* hre = root["history_rpc_endpoint"].as_string()) {
       topo.history_rpc_endpoint = hre->get();
@@ -130,40 +134,31 @@ bool LoadStationTopologyFromTomlFile(const std::string& path,
       }
     }
 
-    if (const auto* site_tbl = root["site"].as_table()) {
-      if (const auto* sid = (*site_tbl)["site_origin_id"].as_string()) {
-        topo.site.site_origin_id = sid->get();
-      }
-      if (const auto* ge = (*site_tbl)["geometry_epoch_id"].as_integer()) {
-        topo.site.geometry_epoch_id = static_cast<std::uint32_t>(ge->get());
-      }
-      topo.site.origin_lat_deg = ReadDoubleOr(*site_tbl, "origin_lat_deg", topo.site.origin_lat_deg);
-      topo.site.origin_lon_deg = ReadDoubleOr(*site_tbl, "origin_lon_deg", topo.site.origin_lon_deg);
-      topo.site.origin_height_m =
-          ReadDoubleOr(*site_tbl, "origin_height_m", topo.site.origin_height_m);
-      topo.site.ring_pitch_m = ReadDoubleOr(*site_tbl, "ring_pitch_m", topo.site.ring_pitch_m);
-      topo.site.lever_arm_x_m = ReadDoubleOr(*site_tbl, "lever_arm_x_m", 0.0);
-      topo.site.lever_arm_y_m = ReadDoubleOr(*site_tbl, "lever_arm_y_m", 0.0);
-      topo.site.lever_arm_z_m = ReadDoubleOr(*site_tbl, "lever_arm_z_m", 0.0);
-      topo.site.static_x_m = ReadDoubleOr(*site_tbl, "static_x_m", 0.0);
-      topo.site.static_y_m = ReadDoubleOr(*site_tbl, "static_y_m", 0.0);
-      topo.site.static_z_m = ReadDoubleOr(*site_tbl, "static_z_m", 0.0);
-      topo.site.static_yaw_deg = ReadDoubleOr(*site_tbl, "static_yaw_deg", 0.0);
-
-      if (const auto* wps = (*site_tbl)["tunnel_waypoints"].as_array()) {
-        for (const auto& elem : *wps) {
-          if (const auto* wt = elem.as_table()) {
-            TunnelAlignmentWaypoint wp{};
-            wp.chainage_m = ReadDoubleOr(*wt, "chainage_m", 0.0);
-            if (const auto* rn = (*wt)["ring_no"].as_integer()) {
-              wp.ring_no = rn->get();
-            }
-            wp.x_m = ReadDoubleOr(*wt, "x_m", 0.0);
-            wp.y_m = ReadDoubleOr(*wt, "y_m", 0.0);
-            wp.z_m = ReadDoubleOr(*wt, "z_m", 0.0);
-            wp.azimuth_deg = ReadDoubleOr(*wt, "azimuth_deg", 0.0);
-            wp.grade_deg = ReadDoubleOr(*wt, "grade_deg", 0.0);
-            topo.site.tunnel_waypoints.push_back(wp);
+    // Populate SiteExtrinsicsConfig fallback from sibling station.extrinsics.cond.toml when present.
+    {
+      namespace fs = std::filesystem;
+      std::error_code ec;
+      const fs::path ext_path = fs::path(path).parent_path() / "station.extrinsics.cond.toml";
+      if (fs::is_regular_file(ext_path, ec)) {
+        const toml::table ext_root = toml::parse_file(ext_path.string());
+        if (const auto* params = ext_root["params"].as_table()) {
+          if (const auto* sid = (*params)["site_origin_id"].as_string()) {
+            topo.site.site_origin_id = sid->get();
+          }
+          if (const auto* tm = (*params)["t_m"].as_array(); tm != nullptr && tm->size() >= 3) {
+            auto arr_d = [&](std::size_t idx, double def_v) {
+              if (const auto* fp = (*tm)[idx].as_floating_point()) return fp->get();
+              if (const auto* iv = (*tm)[idx].as_integer()) return static_cast<double>(iv->get());
+              return def_v;
+            };
+            topo.site.lever_arm_x_m = arr_d(0, 0.0);
+            topo.site.lever_arm_y_m = arr_d(1, 0.0);
+            topo.site.lever_arm_z_m = arr_d(2, 0.0);
+          }
+          if (const auto* wgs = (*params)["site_origin_wgs84"].as_table()) {
+            topo.site.origin_lat_deg = ReadDoubleOr(*wgs, "lat_deg", topo.site.origin_lat_deg);
+            topo.site.origin_lon_deg = ReadDoubleOr(*wgs, "lon_deg", topo.site.origin_lon_deg);
+            topo.site.origin_height_m = ReadDoubleOr(*wgs, "height_m", topo.site.origin_height_m);
           }
         }
       }

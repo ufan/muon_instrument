@@ -228,7 +228,7 @@ int main() {
     const auto recipes = ic.ListRecipes(muon::v1::ListRecipesRequest{});
     ic.Shutdown();
     if (st.identity().instance_id() != "relocated-ic-consumer" ||
-        st.allowed_actions_size() != 20 || caps.registered_components_size() < 17 ||
+        st.allowed_actions_size() != 22 || caps.registered_components_size() < 17 ||
         recipes.recipes_size() < 5) {
       std::cerr << "InstrumentCore query API check failed\n";
       return 15;

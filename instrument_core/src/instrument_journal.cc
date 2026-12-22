@@ -73,8 +73,10 @@ struct SqliteInstrumentJournal::Impl {
     db->exec("PRAGMA busy_timeout=5000;");
     if (opts.db_path != ":memory:" && !opts.db_path.empty()) {
       db->exec("PRAGMA journal_mode=WAL;");
+      db->exec("PRAGMA synchronous=NORMAL;");
+    } else {
+      db->exec("PRAGMA synchronous=NORMAL;");
     }
-    db->exec("PRAGMA synchronous=FULL;");
     db->exec(
         "CREATE TABLE IF NOT EXISTS journal_entries ("
         "  seq INTEGER PRIMARY KEY AUTOINCREMENT,"

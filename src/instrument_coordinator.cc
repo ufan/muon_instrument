@@ -3,7 +3,10 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <sstream>
 #include <utility>
@@ -574,6 +577,44 @@ class CalibPortAdapter final : public muon::instrument_core::ICalibrationPort {
                                            promoted_sha256_out, geometry_epoch_id_out, error_out);
   }
 
+  bool CommitCanaryPedestalAndThresholdOnline(
+      std::uint64_t new_epoch_id,
+      const std::string& campaign_id,
+      const std::string& run_id,
+      const std::string& pedestal_path,
+      const std::string& threshold_path,
+      const std::string& threshold_policy,
+      const muon::instrument_core::CalibThresholdEpochState& state,
+      std::string& pedestal_sha256_out,
+      std::string& threshold_sha256_out,
+      std::string& error_out) override {
+    if (!bridge_ || !bridge_->IsOpen()) return true;
+    ThresholdEpochRecord rec{};
+    rec.campaign_id = state.campaign_id;
+    rec.threshold_epoch_id = new_epoch_id;
+    rec.hardware_threshold_policy = state.hardware_threshold_policy;
+    rec.active_threshold_file = state.active_threshold_file;
+    rec.active_threshold_sha256 = state.active_threshold_sha256;
+    rec.lkg_threshold_file = state.lkg_threshold_file;
+    rec.lkg_threshold_sha256 = state.lkg_threshold_sha256;
+    rec.last_baseline_run_id = state.last_baseline_run_id;
+    rec.last_baseline_sha256 = state.last_baseline_sha256;
+    rec.has_baseline_stats = state.has_baseline_stats;
+    rec.median_mean_adc = state.median_mean_adc;
+    rec.median_sigma_adc = state.median_sigma_adc;
+    rec.observed_utc_ns = state.observed_utc_ns;
+    return bridge_->CommitCanaryPedestalAndThresholdOnline(
+        new_epoch_id, campaign_id, run_id, pedestal_path, threshold_path, threshold_policy, rec,
+        pedestal_sha256_out, threshold_sha256_out, error_out);
+  }
+
+  bool ExportRunSnapshotZstd(const std::string& dest_zst_path,
+                             const std::string& run_id,
+                             std::string& error_out) override {
+    if (!bridge_ || !bridge_->IsOpen()) return true;
+    return bridge_->ExportRunSnapshotZstd(dest_zst_path, run_id, error_out);
+  }
+
  private:
   ICalibrationRunner* runner_;
   ConditionsBridge* bridge_;
@@ -670,7 +711,7 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
   EnsureDir(options_.work_dir);
   if (!options_.conditions_db_dir.empty()) {
     std::string cb_err;
-    if (conditions_bridge_.Open(options_.conditions_db_dir, cb_err)) {
+    if (conditions_bridge_.Open(options_.conditions_db_dir, options_.topology.machine_id, cb_err)) {
       std::uint64_t restored_geom_epoch = 1U;
       std::string load_err;
       if (conditions_bridge_.LoadLatestDetectorAlignmentEpoch(restored_geom_epoch, load_err)) {
@@ -678,6 +719,13 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
       }
     }
   }
+  {
+    std::lock_guard<std::mutex> plk(probation_mu_);
+    probation_.required_duration_s = options_.probation_duration_s;
+    probation_.required_tracks = options_.probation_tracks_required;
+    LoadProbationStateLocked();
+  }
+  sync2_worker_ = std::thread([this]() { Sync2WorkerLoop(); });
 
   poller_ = std::make_unique<StationPoller>(options_.topology, dqm_client_.get(), domains_);
   if (options_.replay_clock_frozen_fn) {
@@ -939,6 +987,36 @@ InstrumentStatusSnapshot InstrumentCoordinator::BuildSnapshotFromCore() const {
     if (out.regime_label.empty()) out.regime_label = regime_label_;
     out.alignment_recalib_needed = alignment_recalib_needed_;
     out.alignment_recalib_reason = alignment_recalib_reason_;
+  }
+  if (conditions_bridge_.IsOpen()) {
+    conditions_bridge_.QuerySummaryFast(out.conditions_summary);
+    out.conditions_bootstrap_required = (out.conditions_summary.active_epoch_id == 0U &&
+                                         out.conditions_summary.online_window_count == 0U);
+  } else {
+    out.conditions_bootstrap_required = false;
+  }
+  out.conditions_active_set = "LIVE_ONLINE";
+  {
+    std::lock_guard<std::mutex> plk(probation_mu_);
+    out.conditions_probation_state = probation_.state;
+    out.conditions_pending_u2_upgrade = probation_.pending_u2_upgrade;
+    if (probation_.state == "PROBATION" && probation_.started_utc_ns > 0) {
+      const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+      const double elapsed_s = std::max(0.0, static_cast<double>(now_ns - probation_.started_utc_ns) / 1e9);
+      const double rem_s = std::max(0.0, probation_.required_duration_s - elapsed_s);
+      out.conditions_probation_remaining_s = static_cast<std::uint32_t>(std::ceil(rem_s));
+    } else {
+      out.conditions_probation_remaining_s = 0U;
+    }
+    out.conditions_summary.probation_state = probation_.state;
+    out.conditions_summary.probation_active = (probation_.state == "PROBATION");
+    out.conditions_summary.probation_epoch_id = probation_.probation_epoch_id;
+    out.conditions_summary.probation_tracks_seen =
+        static_cast<std::uint32_t>(probation_.tracks_seen);
+    out.conditions_summary.probation_tracks_required = probation_.required_tracks;
+    out.conditions_summary.probation_required_s = probation_.required_duration_s;
   }
   return out;
 }
@@ -1474,6 +1552,14 @@ void InstrumentCoordinator::Shutdown() {
   if (shutting_down_.exchange(true, std::memory_order_acq_rel)) {
     return;
   }
+  {
+    std::lock_guard<std::mutex> slk(sync2_mu_);
+    sync2_stop_ = true;
+  }
+  sync2_cv_.notify_all();
+  if (sync2_worker_.joinable()) {
+    sync2_worker_.join();
+  }
   if (server_ != nullptr) {
     server_->AttachCore(nullptr);
   }
@@ -1692,7 +1778,526 @@ void InstrumentCoordinator::OnStationSnapshot(const StationSnapshot& snap) {
   if (core_) {
     core_->OnStationObservation(obs);
   }
+  EvaluateProbationOnPoll(snap);
   RefreshSnapshot();
+}
+
+void InstrumentCoordinator::Sync2WorkerLoop() {
+  while (true) {
+    Sync2Job job;
+    {
+      std::unique_lock<std::mutex> lk(sync2_mu_);
+      sync2_cv_.wait(lk, [this]() { return sync2_stop_ || !sync2_queue_.empty(); });
+      if (sync2_stop_ && sync2_queue_.empty()) {
+        return;
+      }
+      job = std::move(sync2_queue_.front());
+      sync2_queue_.pop_front();
+    }
+    ControlActionResult res = ExecuteSync2Apply(job);
+    if (job.completion) {
+      job.completion->set_value(std::move(res));
+    }
+  }
+}
+
+void InstrumentCoordinator::LoadProbationStateLocked() {
+  const std::filesystem::path base =
+      !options_.conditions_db_dir.empty() ? std::filesystem::path(options_.conditions_db_dir)
+                                         : std::filesystem::path(options_.work_dir);
+  const std::filesystem::path pfile = base / "probation_state.json";
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(pfile, ec)) return;
+  std::ifstream ifs(pfile);
+  if (!ifs.is_open()) return;
+  try {
+    const Json j = Json::parse(ifs);
+    probation_.state = j.value("state", std::string("IDLE"));
+    probation_.probation_epoch_id = j.value("probation_epoch_id", std::uint64_t{0});
+    probation_.lkg_epoch_id = j.value("lkg_epoch_id", std::uint64_t{0});
+    probation_.started_utc_ns = j.value("started_utc_ns", std::int64_t{0});
+    probation_.required_duration_s =
+        j.value("required_duration_s", options_.probation_duration_s);
+    probation_.required_tracks =
+        j.value("required_tracks", options_.probation_tracks_required);
+    probation_.tracks_at_start = j.value("tracks_at_start", std::uint64_t{0});
+    probation_.tracks_seen = j.value("tracks_seen", std::uint64_t{0});
+    probation_.baseline_rate_hz = j.value("baseline_rate_hz", 0.0);
+    probation_.pending_u2_upgrade = j.value("pending_u2_upgrade", false);
+    probation_.u2_pending_bundle_path = j.value("u2_pending_bundle_path", std::string{});
+    probation_.u2_pending_reason = j.value("u2_pending_reason", std::string{});
+    probation_.last_revert_reason = j.value("last_revert_reason", std::string{});
+  } catch (...) {
+  }
+}
+
+void InstrumentCoordinator::SaveProbationStateLocked() const {
+  const std::filesystem::path base =
+      !options_.conditions_db_dir.empty() ? std::filesystem::path(options_.conditions_db_dir)
+                                         : std::filesystem::path(options_.work_dir);
+  std::error_code ec;
+  std::filesystem::create_directories(base, ec);
+  const std::filesystem::path pfile = base / "probation_state.json";
+  const std::filesystem::path tmp = base / "probation_state.json.tmp";
+  Json j = {
+      {"state", probation_.state},
+      {"probation_epoch_id", probation_.probation_epoch_id},
+      {"lkg_epoch_id", probation_.lkg_epoch_id},
+      {"started_utc_ns", probation_.started_utc_ns},
+      {"required_duration_s", probation_.required_duration_s},
+      {"required_tracks", probation_.required_tracks},
+      {"tracks_at_start", probation_.tracks_at_start},
+      {"tracks_seen", probation_.tracks_seen},
+      {"baseline_rate_hz", probation_.baseline_rate_hz},
+      {"pending_u2_upgrade", probation_.pending_u2_upgrade},
+      {"u2_pending_bundle_path", probation_.u2_pending_bundle_path},
+      {"u2_pending_reason", probation_.u2_pending_reason},
+      {"last_revert_reason", probation_.last_revert_reason},
+  };
+  std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+  ofs << j.dump(2) << "\n";
+  ofs.close();
+  std::filesystem::rename(tmp, pfile, ec);
+}
+
+ControlActionResult InstrumentCoordinator::ExecuteSync2Apply(const Sync2Job& job) {
+  ControlActionResult res{};
+  if (!conditions_bridge_.IsOpen()) {
+    res.ok = false;
+    res.status_code = 500;
+    res.error_code = "CONDITIONS_NOT_OPEN";
+    res.detail = "ConditionsBridge is not open";
+    return res;
+  }
+
+  auto normalize_hex_lower = [](std::string s) {
+    for (char& ch : s) {
+      ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return s;
+  };
+  if (!job.expected_sha256.empty()) {
+    const std::string want_sha = normalize_hex_lower(job.expected_sha256);
+    std::string actual_sha;
+    if (!job.inline_zstd_bytes.empty()) {
+      actual_sha = ConditionsBridge::ComputeSha256Hex(std::string_view(
+          reinterpret_cast<const char*>(job.inline_zstd_bytes.data()),
+          job.inline_zstd_bytes.size()));
+    } else if (!job.staged_bundle_path.empty()) {
+      std::ifstream bfs(job.staged_bundle_path, std::ios::binary);
+      if (!bfs.is_open()) {
+        res.ok = false;
+        res.status_code = 400;
+        res.error_code = "INVALID_BUNDLE";
+        res.detail = "Cannot open staged_bundle_path for SHA-256 verification: " +
+                     job.staged_bundle_path;
+        return res;
+      }
+      std::string raw((std::istreambuf_iterator<char>(bfs)), std::istreambuf_iterator<char>());
+      actual_sha = ConditionsBridge::ComputeSha256Hex(raw);
+    }
+    if (!actual_sha.empty() && normalize_hex_lower(actual_sha) != want_sha) {
+      res.ok = false;
+      res.status_code = 400;
+      res.error_code = "SHA256_MISMATCH";
+      res.detail = "expected_sha256 mismatch: expected " + want_sha + ", got " + actual_sha;
+      return res;
+    }
+  }
+
+  // CONDITIONS_UPGRADE_MODE_IDLE_ONLY == 2: reject unless instrument & DAQ are idle.
+  if (job.upgrade_mode == static_cast<int>(muon::v1::CONDITIONS_UPGRADE_MODE_IDLE_ONLY)) {
+    const bool core_idle =
+        (!core_ || (core_->GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_IDLE &&
+                    !core_->has_active_core_recipe()));
+    bool daq_idle = true;
+    if (daq_client_) {
+      const auto dst = daq_client_->GetStatus();
+      daq_idle = (dst.state != "running" && dst.state != "starting");
+    }
+    if (!core_idle || !daq_idle) {
+      res.ok = false;
+      res.status_code = 409;
+      res.error_code = "ERROR_CODE_WRONG_LIFECYCLE_STATE";
+      res.detail = "CONDITIONS_UPGRADE_MODE_IDLE_ONLY requires idle instrument & DAQ lifecycle";
+      res.snapshot = SnapshotStatus();
+      return res;
+    }
+  }
+
+  bool chmap_changed = false;
+  std::string in_cm_sha, in_geom_sha, err;
+  std::uint64_t bseq = 0U;
+  if (!conditions_bridge_.InspectCandidateBundle(
+          job.staged_bundle_path, job.inline_zstd_bytes, chmap_changed, in_cm_sha, in_geom_sha,
+          bseq, err)) {
+    res.ok = false;
+    res.status_code = 400;
+    res.error_code = "INVALID_BUNDLE";
+    res.detail = err;
+    return res;
+  }
+
+  // CONDITIONS_UPGRADE_MODE_CONTROLLED_QUIESCE_NOW == 3
+  const bool explicit_quiesce = (job.upgrade_mode == 3);
+  const bool is_u2 = chmap_changed || explicit_quiesce;
+  const bool human_auth =
+      core_ &&
+      core_->GetStatus().authority().kind() != muon::v1::AUTHORITY_KIND_AUTONOMOUS &&
+      core_->GetStatus().authority().kind() != muon::v1::AUTHORITY_KIND_UNSPECIFIED;
+
+  if (is_u2 && human_auth && !explicit_quiesce) {
+    {
+      std::lock_guard<std::mutex> plk(probation_mu_);
+      probation_.pending_u2_upgrade = true;
+      probation_.u2_pending_bundle_path = job.staged_bundle_path;
+      probation_.u2_pending_reason = "U2 bundle modifies planar.channel_map under human authority";
+      SaveProbationStateLocked();
+    }
+    RefreshSnapshot();
+    EmitEvent("muon.instrument.sync2_awaiting_operator", "warning",
+              "U2 conditions bundle staged; awaiting operator quiesce confirmation");
+    res.ok = true;
+    res.status_code = 202;
+    res.error_code = "AWAITING_OPERATOR";
+    res.detail = "AWAITING_OPERATOR: U2 upgrade requires CONTROLLED_QUIESCE_NOW";
+    res.snapshot = SnapshotStatus();
+    return res;
+  }
+
+  // Class U2: CONTROLLED_QUIESCE_NOW -> stop DAQ + seal segment before applying.
+  const bool was_running_recipe = (core_ && core_->has_active_core_recipe());
+  std::string prior_recipe_id = "continuous_campaign";
+  if (was_running_recipe) {
+    const auto st = core_->GetStatus();
+    if (!st.active_recipe().recipe_id().empty()) {
+      prior_recipe_id = st.active_recipe().recipe_id();
+    }
+  }
+  if (is_u2) {
+    std::string seal_dir;
+    std::string seal_id;
+    if (daq_client_) {
+      const auto dst = daq_client_->GetStatus();
+      seal_dir = dst.run_dir;
+      seal_id = dst.run_id;
+    }
+    bool stopped = false;
+    if (was_running_recipe && core_) {
+      const auto sres = RequestStopCampaign();
+      stopped = sres.ok;
+    }
+    if (daq_client_) {
+      const auto after = daq_client_->GetStatus();
+      if (after.state == "running" || after.state == "starting") {
+        (void)stopped;
+        const auto lease = daq_client_->AcquireLease("sync2_u2", 30U, "");
+        (void)daq_client_->Stop(lease.lease_id);
+        if (!lease.lease_id.empty()) {
+          (void)daq_client_->ReleaseLease(lease.lease_id);
+        }
+      }
+      if (!seal_dir.empty()) {
+        std::string ex_err;
+        (void)conditions_bridge_.ExportRunSnapshotZstd(
+            (std::filesystem::path(seal_dir) / "conditions.cond.db.zst").string(), seal_id, ex_err);
+      }
+    }
+  }
+
+  Sync2ApplySummary sum{};
+  if (!conditions_bridge_.ApplySync2Bundle(
+          job.staged_bundle_path, job.inline_zstd_bytes,
+          job.issued_by.empty() ? "sync2" : job.issued_by,
+          is_u2 ? "sync2_u2_quiesce_apply" : "sync2_u1_hot_apply", false, sum, err)) {
+    res.ok = false;
+    res.status_code = 409;
+    res.error_code = "SYNC2_APPLY_FAILED";
+    res.detail = err;
+    res.snapshot = SnapshotStatus();
+    return res;
+  }
+
+  if (dqm_client_) {
+    (void)dqm_client_->ReloadConditions(is_u2 ? "sync2_u2_apply" : "sync2_u1_apply");
+  }
+
+  {
+    std::lock_guard<std::mutex> plk(probation_mu_);
+    probation_.state = "PROBATION";
+    probation_.probation_epoch_id = sum.active_epoch;
+    probation_.lkg_epoch_id = sum.previous_epoch;
+    probation_.started_utc_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::system_clock::now().time_since_epoch())
+                                    .count();
+    probation_.required_duration_s = options_.probation_duration_s;
+    probation_.required_tracks = options_.probation_tracks_required;
+    probation_.tracks_seen = 0U;
+    probation_.consecutive_zero_rate_polls = 0U;
+    probation_.consecutive_dqm_missing_polls = 0U;
+    probation_.pending_u2_upgrade = false;
+    probation_.u2_pending_bundle_path.clear();
+    probation_.u2_pending_reason.clear();
+    {
+      std::lock_guard<std::mutex> wlk(world_mu_);
+      probation_.baseline_rate_hz = latest_rate_1s_hz_;
+    }
+    if (dqm_client_) {
+      const auto dst = dqm_client_->GetStatus();
+      probation_.tracks_at_start = dst.triggers > 0U ? dst.triggers : dst.frames;
+      if (dst.ok && dst.trigger_rate_1s_hz > 0.0) {
+        probation_.baseline_rate_hz = dst.trigger_rate_1s_hz;
+      }
+    }
+    SaveProbationStateLocked();
+  }
+
+  EmitEvent(is_u2 ? "muon.instrument.sync2_u2_applied" : "muon.instrument.sync2_u1_applied",
+            "info",
+            std::string(is_u2 ? "U2 bundle applied with quiesce; entering PROBATION"
+                              : "U1 bundle hot-applied; entering PROBATION"),
+            Json{{"previous_epoch", sum.previous_epoch},
+                 {"active_epoch", sum.active_epoch},
+                 {"channel_map_changed", sum.channel_map_changed},
+                 {"promotion_id", sum.promotion_id}}
+                .dump());
+
+  // U2 channel_map change triggers mandatory 0x0F pedestal recalibration cascade!
+  if (is_u2 && sum.channel_map_changed && core_) {
+    const auto st = core_->GetStatus();
+    if (st.lifecycle() == muon::v1::LIFECYCLE_STATE_IDLE) {
+      muon::v1::StartRecipeRequest preq;
+      preq.set_recipe_id(was_running_recipe ? prior_recipe_id : std::string("pedestal"));
+      preq.set_reason("sync2_u2_0x0F_cascade");
+      const auto sres = core_->StartRecipe(preq, "sync2", "operator");
+      if (!sres.ok) {
+        std::cerr << "[Sync2] U2 0x0F StartRecipe failed: " << sres.error_code << " "
+                  << sres.message << "\n";
+      }
+    } else {
+      const auto od = core_->TriggerOnDemandCalibration("pedestal", std::nullopt, std::nullopt,
+                                                          "sync2", "sync2_u2_0x0F_cascade");
+      if (!od.ok) {
+        std::cerr << "[Sync2] U2 0x0F TriggerOnDemandCalibration failed: " << od.error_code << " "
+                  << od.message << "\n";
+      }
+    }
+  }
+
+  RefreshSnapshot();
+  res.ok = true;
+  res.status_code = 200;
+  res.error_code = is_u2 ? "APPLIED_U2" : "APPLIED_U1";
+  res.detail = std::string(is_u2 ? "APPLIED_U2" : "APPLIED_U1") +
+               " epoch=" + std::to_string(sum.active_epoch) + " PROBATION";
+  res.snapshot = SnapshotStatus();
+  return res;
+}
+
+void InstrumentCoordinator::EvaluateProbationOnPoll(const StationSnapshot& snap) {
+  std::string fault_reason;
+  bool clear_probation = false;
+  DaqStatusDto daq_st{};
+  if (daq_client_ && snap.dqm.configured && snap.dqm.fresh && snap.dqm.value.ok &&
+      snap.dqm.value.trigger_rate_1s_hz <= 0.0) {
+    daq_st = daq_client_->GetStatus();
+  }
+  {
+    std::lock_guard<std::mutex> plk(probation_mu_);
+    if (probation_.state != "PROBATION") {
+      return;
+    }
+    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    const double elapsed_s =
+        std::max(0.0, static_cast<double>(now_ns - probation_.started_utc_ns) / 1e9);
+
+    if (snap.dqm.configured) {
+      if (!snap.dqm.fresh || !snap.dqm.value.ok) {
+        ++probation_.consecutive_dqm_missing_polls;
+        if (probation_.consecutive_dqm_missing_polls >= 3U) {
+          fault_reason = "watchdog_auto_revert: online_pipe crash-loop/unhealthy during probation";
+        }
+      } else {
+        probation_.consecutive_dqm_missing_polls = 0U;
+        const std::uint64_t cur_cnt =
+            snap.dqm.value.triggers > 0U ? snap.dqm.value.triggers : snap.dqm.value.frames;
+        if (cur_cnt >= probation_.tracks_at_start) {
+          probation_.tracks_seen = cur_cnt - probation_.tracks_at_start;
+        }
+        if (daq_st.ok && daq_st.state == "running" &&
+            elapsed_s >= options_.probation_stall_grace_s &&
+            snap.dqm.value.trigger_rate_1s_hz <= 0.0) {
+          ++probation_.consecutive_zero_rate_polls;
+          if (probation_.consecutive_zero_rate_polls >= 2U) {
+            fault_reason = "watchdog_auto_revert: 0 Hz readout stall during probation";
+          }
+        } else {
+          probation_.consecutive_zero_rate_polls = 0U;
+        }
+        if (fault_reason.empty() && probation_.baseline_rate_hz > 0.5 &&
+            snap.dqm.value.trigger_rate_1s_hz >
+                options_.probation_noise_storm_ratio * probation_.baseline_rate_hz) {
+          fault_reason = "watchdog_auto_revert: >10x noise storm (" +
+                         std::to_string(snap.dqm.value.trigger_rate_1s_hz) + " Hz)";
+        }
+      }
+    }
+
+    if (fault_reason.empty() && elapsed_s >= probation_.required_duration_s &&
+        probation_.tracks_seen >= probation_.required_tracks) {
+      probation_.state = "IDLE";
+      SaveProbationStateLocked();
+      clear_probation = true;
+    }
+  }
+
+  if (clear_probation) {
+    EmitEvent("muon.instrument.conditions_probation_cleared", "info",
+              "Sync-2 probation cleared cleanly");
+    return;
+  }
+  if (!fault_reason.empty()) {
+    (void)RequestRollbackConditionsEpoch(fault_reason, "watchdog_auto_revert");
+  }
+}
+
+ControlActionResult InstrumentCoordinator::RequestApplyConditionsBundle(
+    const std::string& staged_bundle_path,
+    const std::vector<std::uint8_t>& inline_zstd_bytes,
+    const std::string& expected_sha256,
+    int upgrade_mode,
+    const std::string& issued_by,
+    bool async_queue) {
+  ControlActionResult res{};
+  if (shutting_down_.load(std::memory_order_acquire)) {
+    res.ok = false;
+    res.status_code = 409;
+    res.error_code = "SHUTTING_DOWN";
+    res.detail = "Coordinator shutting down";
+    return res;
+  }
+  if (staged_bundle_path.empty() && inline_zstd_bytes.empty()) {
+    res.ok = false;
+    res.status_code = 400;
+    res.error_code = "INVALID_ARGUMENT";
+    res.detail = "ApplyConditionsBundle requires staged_bundle_path or inline_zstd_bytes";
+    return res;
+  }
+  if (!expected_sha256.empty() && !inline_zstd_bytes.empty()) {
+    const std::string actual = ConditionsBridge::ComputeSha256Hex(std::string_view(
+        reinterpret_cast<const char*>(inline_zstd_bytes.data()), inline_zstd_bytes.size()));
+    if (actual != expected_sha256) {
+      res.ok = false;
+      res.status_code = 400;
+      res.error_code = "SHA256_MISMATCH";
+      res.detail = "expected_sha256 mismatch: got " + actual;
+      return res;
+    }
+  }
+
+  Sync2Job job{};
+  job.staged_bundle_path = staged_bundle_path;
+  job.inline_zstd_bytes = inline_zstd_bytes;
+  job.expected_sha256 = expected_sha256;
+  job.upgrade_mode = upgrade_mode;
+  job.issued_by = issued_by;
+
+  if (async_queue) {
+    {
+      std::lock_guard<std::mutex> slk(sync2_mu_);
+      sync2_queue_.push_back(std::move(job));
+    }
+    sync2_cv_.notify_one();
+    res.ok = true;
+    res.status_code = 202;
+    res.error_code = "SYNC2_QUEUED";
+    res.detail = "Bundle queued for Sync-2 worker import";
+    res.snapshot = SnapshotStatus();
+    return res;
+  }
+
+  job.completion = std::make_shared<std::promise<ControlActionResult>>();
+  auto fut = job.completion->get_future();
+  {
+    std::lock_guard<std::mutex> slk(sync2_mu_);
+    sync2_queue_.push_back(std::move(job));
+  }
+  sync2_cv_.notify_one();
+  return fut.get();
+}
+
+ControlActionResult InstrumentCoordinator::RequestRollbackConditionsEpoch(
+    const std::string& reason,
+    const std::string& issued_by) {
+  ControlActionResult res{};
+  if (!conditions_bridge_.IsOpen()) {
+    res.ok = false;
+    res.status_code = 500;
+    res.error_code = "CONDITIONS_NOT_OPEN";
+    res.detail = "ConditionsBridge is not open";
+    return res;
+  }
+  std::uint64_t target_ep = 0U;
+  {
+    std::lock_guard<std::mutex> plk(probation_mu_);
+    target_ep = probation_.lkg_epoch_id;
+  }
+  Sync2ApplySummary sum{};
+  std::string err;
+  if (!conditions_bridge_.RollbackToLastKnownGood(
+          issued_by.empty() ? "operator" : issued_by,
+          reason.empty() ? "rollback_conditions_epoch" : reason, target_ep, sum, err)) {
+    res.ok = false;
+    res.status_code = 409;
+    res.error_code = "ROLLBACK_FAILED";
+    res.detail = err;
+    res.snapshot = SnapshotStatus();
+    return res;
+  }
+  if (dqm_client_) {
+    (void)dqm_client_->ReloadConditions("rollback_conditions_epoch");
+  }
+  {
+    std::lock_guard<std::mutex> plk(probation_mu_);
+    probation_.state = "REVERTED";
+    probation_.probation_epoch_id = sum.active_epoch;
+    probation_.last_revert_reason = reason;
+    probation_.pending_u2_upgrade = false;
+    probation_.consecutive_zero_rate_polls = 0U;
+    probation_.consecutive_dqm_missing_polls = 0U;
+    SaveProbationStateLocked();
+  }
+  RefreshSnapshot();
+  EmitEvent("muon.instrument.conditions_watchdog_revert", "critical",
+            "Rolled back online conditions to LKG (" + reason + ")",
+            Json{{"restored_epoch", sum.active_epoch},
+                 {"promotion_id", sum.promotion_id},
+                 {"issued_by", issued_by}}
+                .dump());
+  res.ok = true;
+  res.status_code = 200;
+  res.error_code = "ROLLED_BACK_LKG";
+  res.detail = "Rolled back online conditions to LKG epoch=" + std::to_string(sum.active_epoch);
+  res.snapshot = SnapshotStatus();
+  return res;
+}
+
+ConditionsSummaryDto InstrumentCoordinator::QueryConditionsSummary() const {
+  ConditionsSummaryDto dto{};
+  std::string ignored;
+  if (conditions_bridge_.IsOpen()) {
+    (void)conditions_bridge_.QuerySummary(dto, ignored);
+  }
+  std::lock_guard<std::mutex> plk(probation_mu_);
+  dto.probation_state = probation_.state;
+  dto.probation_active = (probation_.state == "PROBATION");
+  dto.probation_epoch_id = probation_.probation_epoch_id;
+  dto.probation_tracks_seen = static_cast<std::uint32_t>(probation_.tracks_seen);
+  dto.probation_tracks_required = probation_.required_tracks;
+  dto.probation_required_s = probation_.required_duration_s;
+  return dto;
 }
 
 void InstrumentCoordinator::EmitEvent(const std::string& type,

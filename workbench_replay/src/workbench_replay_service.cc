@@ -32,7 +32,13 @@
 #pragma GCC diagnostic pop
 #endif
 
-#include "muon/conditions/channel_map.hh"
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/document.hh"
+#include "muon/conditions/v3/inspector_editor.hh"
+#include "muon/conditions/v3/provider.hh"
+#include "muon/conditions/v3/registry.hh"
+#include "muon/conditions/v3/store.hh"
+#include "muon/conditions/v3/types.hh"
 #include "muon/io/mcap_io.hh"
 #include "muon/online_pipe/frame_proto.hh"
 #include "muon/online_pipe/online_pipe_app.hh"
@@ -343,69 +349,190 @@ std::vector<std::byte> BuildSyntheticCosmicDatasetBytes(std::size_t n_events) {
   return all;
 }
 
-bool EnsureStandaloneReplaySiteDir(const fs::path& dir) {
+bool EnsureStandaloneReplayConditionsStore(const fs::path& dir) {
   std::error_code ec;
-  if (fs::is_regular_file(dir / "system.json", ec) &&
-      fs::is_regular_file(dir / "link_mapping.csv", ec)) {
+  const fs::path db_path = dir / "conditions.db";
+  if (fs::is_regular_file(db_path, ec)) {
     return true;
   }
-  fs::create_directories(dir / "channel_mapping", ec);
+  const fs::path pkg_dir = dir / "pkg";
+  fs::create_directories(pkg_dir, ec);
   if (ec) return false;
-  Json sys = {
-      {"graph", {{"theta_min", 0}, {"theta_max", 65}, {"phi_min", -180}, {"phi_max", 180}}},
-      {"interval", {{"event", 2}, {"status", 10}}},
-      {"category", "micromegas"},
-      {"geometry",
-       {
-           {"layer_cells", {{256, 256}, {256, 256}, {256, 256}}},
-           {"layer_nr", 3},
-           {"layer_position", {{0.0, 0.0, 150.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, -147.0}}},
-           {"layer_size", {{409.6, 409.6}, {409.6, 409.6}, {409.6, 409.6}}},
-           {"origin", {0, 0, 0}},
-           {"rotation", {0, 0, 0}},
-       }},
-      {"hv_channels", 4},
-      {"id", 2},
-      {"method", "transmission"},
-      {"type", "system"},
+
+  auto write_file = [&](const char* fname, const std::string& body) {
+    std::ofstream ofs(pkg_dir / fname, std::ios::binary | std::ios::trunc);
+    ofs.write(body.data(), static_cast<std::streamsize>(body.size()));
   };
-  {
-    std::ofstream ofs(dir / "system.json", std::ios::trunc);
-    ofs << sys.dump(2) << "\n";
+
+  write_file("condition_package.toml",
+             "[package]\npackage_id = \"workbench-shentie\"\ndetector_model = \"shentie\"\n"
+             "[[payloads]]\ncondition_type = \"planar.geometry\"\nfile = \"planar.geometry.cond.toml\"\n"
+             "[[payloads]]\ncondition_type = \"planar.channel_map\"\nfile = \"planar.channel_map.cond.ecsv\"\n"
+             "[[payloads]]\ncondition_type = \"planar.trigger_logic\"\nfile = \"planar.trigger_logic.cond.toml\"\n"
+             "[[payloads]]\ncondition_type = \"planar.pedestal\"\nfile = \"planar.pedestal.cond.ecsv\"\n"
+             "[[payloads]]\ncondition_type = \"planar.trigger_threshold\"\nfile = \"planar.trigger_threshold.cond.ecsv\"\n"
+             "[[payloads]]\ncondition_type = \"planar.alignment\"\nfile = \"planar.alignment.cond.toml\"\n"
+             "[[payloads]]\ncondition_type = \"planar.chamber_response\"\nfile = \"planar.chamber_response.cond.toml\"\n"
+             "[[payloads]]\ncondition_type = \"station.imu_mount\"\nfile = \"station.imu_mount.cond.toml\"\n"
+             "[[payloads]]\ncondition_type = \"station.extrinsics\"\nfile = \"station.extrinsics.cond.toml\"\n");
+  write_file("planar.trigger_logic.cond.toml",
+             "format = \"muon.condition.v1\"\ncondition_type = \"planar.trigger_logic\"\n"
+             "schema_id = \"planar.trigger_logic.v1\"\n"
+             "[meta]\nauthor = \"workbench_replay\"\ncreated_utc = \"2026-12-22T00:00:00Z\"\n"
+             "detector_model = \"shentie\"\npedigree = \"COMMISSIONED\"\n"
+             "[params]\ntrigger_chambers_min = 3\nfired_strips_min = 1\nwindow_ticks = 16\ndeadtime_ticks = 0\n");
+  write_file("planar.alignment.cond.toml",
+             "format = \"muon.condition.v1\"\ncondition_type = \"planar.alignment\"\n"
+             "schema_id = \"planar.alignment.v1\"\n"
+             "[meta]\nauthor = \"workbench_replay\"\ncreated_utc = \"2026-12-22T00:00:00Z\"\n"
+             "detector_model = \"shentie\"\npedigree = \"COMMISSIONED\"\n"
+             "[params]\n"
+             "[[params.chambers]]\nchamber_id = 0\ndx_mm = 0.0\ndy_mm = 0.0\ndz_mm = 0.0\n"
+             "dtheta_x_rad = 0.0\ndtheta_y_rad = 0.0\ndphi_z_rad = 0.0\n"
+             "[[params.chambers]]\nchamber_id = 1\ndx_mm = 0.0\ndy_mm = 0.0\ndz_mm = 0.0\n"
+             "dtheta_x_rad = 0.0\ndtheta_y_rad = 0.0\ndphi_z_rad = 0.0\n"
+             "[[params.chambers]]\nchamber_id = 2\ndx_mm = 0.0\ndy_mm = 0.0\ndz_mm = 0.0\n"
+             "dtheta_x_rad = 0.0\ndtheta_y_rad = 0.0\ndphi_z_rad = 0.0\n");
+  write_file("planar.chamber_response.cond.toml",
+             "format = \"muon.condition.v1\"\ncondition_type = \"planar.chamber_response\"\n"
+             "schema_id = \"planar.chamber_response.v1\"\n"
+             "[meta]\nauthor = \"workbench_replay\"\ncreated_utc = \"2026-12-22T00:00:00Z\"\n"
+             "detector_model = \"shentie\"\npedigree = \"COMMISSIONED\"\n"
+             "[params.gas_gain_model]\nref_temp_c = 20.0\nref_abs_pressure_kpa = 101.325\n"
+             "gas_mixture = \"Ar:CO2(93:7)\"\ntownsend_a = 0.0\ntownsend_b = 0.0\n"
+             "[[params.chambers]]\nchamber_id = 0\nenabled = true\nref_mesh_hv_v = 880.0\n"
+             "log_w0 = 4.5\npos_sigma_scale = 1.0\ndrift_broadening_mm_per_slope = 0.58\n"
+             "[[params.chambers.views]]\nview_id = \"X\"\neff = 1.0\nsigma_eff = 0.0\n"
+             "[[params.chambers.views]]\nview_id = \"Y\"\neff = 1.0\nsigma_eff = 0.0\n"
+             "[[params.chambers]]\nchamber_id = 1\nenabled = true\nref_mesh_hv_v = 880.0\n"
+             "log_w0 = 4.5\npos_sigma_scale = 1.0\ndrift_broadening_mm_per_slope = 0.58\n"
+             "[[params.chambers.views]]\nview_id = \"X\"\neff = 1.0\nsigma_eff = 0.0\n"
+             "[[params.chambers.views]]\nview_id = \"Y\"\neff = 1.0\nsigma_eff = 0.0\n"
+             "[[params.chambers]]\nchamber_id = 2\nenabled = true\nref_mesh_hv_v = 880.0\n"
+             "log_w0 = 4.5\npos_sigma_scale = 1.0\ndrift_broadening_mm_per_slope = 0.58\n"
+             "[[params.chambers.views]]\nview_id = \"X\"\neff = 1.0\nsigma_eff = 0.0\n"
+             "[[params.chambers.views]]\nview_id = \"Y\"\neff = 1.0\nsigma_eff = 0.0\n");
+  write_file("station.imu_mount.cond.toml",
+             "format = \"muon.condition.v1\"\ncondition_type = \"station.imu_mount\"\n"
+             "schema_id = \"station.imu_mount.v1\"\n"
+             "[meta]\nauthor = \"workbench_replay\"\ncreated_utc = \"2026-12-22T00:00:00Z\"\n"
+             "detector_model = \"shentie\"\npedigree = \"COMMISSIONED\"\n"
+             "[params]\nparent_frame_id = \"inclinometer_body\"\nchild_frame_id = \"detector_local\"\n"
+             "q_xyzw = [0.0, 0.0, 0.0, 1.0]\nt_mm = [0.0, 0.0, 0.0]\n");
+  write_file("station.extrinsics.cond.toml",
+             "format = \"muon.condition.v1\"\ncondition_type = \"station.extrinsics\"\n"
+             "schema_id = \"station.extrinsics.v1\"\n"
+             "[meta]\nauthor = \"workbench_replay\"\ncreated_utc = \"2026-12-22T00:00:00Z\"\n"
+             "detector_model = \"shentie\"\npedigree = \"COMMISSIONED\"\n"
+             "[params]\nparent_frame_id = \"site_metric\"\nchild_frame_id = \"detector_local\"\n"
+             "site_origin_id = \"workbench\"\nposition_source = \"static_survey\"\n"
+             "t_m = [0.0, 0.0, 0.0]\nq_xyzw = [0.0, 0.0, 0.0, 1.0]\n"
+             "cov_6x6 = ["
+             "0.0,0.0,0.0,0.0,0.0,0.0,"
+             "0.0,0.0,0.0,0.0,0.0,0.0,"
+             "0.0,0.0,0.0,0.0,0.0,0.0,"
+             "0.0,0.0,0.0,0.0,0.0,0.0,"
+             "0.0,0.0,0.0,0.0,0.0,0.0,"
+             "0.0,0.0,0.0,0.0,0.0,0.0]\n"
+             "[params.site_origin_wgs84]\nlat_deg = 22.543096\nlon_deg = 114.057865\nheight_m = 0.0\n");
+
+  std::ostringstream geom;
+  geom << "format = \"muon.condition.v1\"\ncondition_type = \"planar.geometry\"\n"
+       << "schema_id = \"planar.geometry.v1\"\n"
+       << "[meta]\nauthor = \"workbench_replay\"\ncreated_utc = \"2026-12-22T00:00:00Z\"\n"
+       << "detector_model = \"shentie\"\npedigree = \"COMMISSIONED\"\n"
+       << "[params]\nframe_id = \"detector_local\"\n";
+  const double zvals[3] = {150.0, 0.0, -147.0};
+  for (int ch = 0; ch < 3; ++ch) {
+    geom << "[[params.chambers]]\nchamber_id = " << ch << "\nz_center_mm = " << zvals[ch]
+         << "\ndrift_gap_mm = 5.0\n"
+         << "[params.chambers.apertures]\nreadout = [-204.8, 204.8, -204.8, 204.8]\n"
+         << "fiducial = [-200.0, 200.0, -200.0, 200.0]\ncalib_core = [-189.8, 189.8, -189.8, 189.8]\n"
+         << "[[params.chambers.views]]\nview_id = \"X\"\nkind = \"strip_1d\"\nz_offset_mm = 0.0\n"
+         << "angle_deg = " << (ch == 2 ? 180.0 : 0.0)
+         << "\nn_channels = 256\npitch_mm = 1.6\noffset_mm = -204.8\n"
+         << "[[params.chambers.views]]\nview_id = \"Y\"\nkind = \"strip_1d\"\nz_offset_mm = 0.0\n"
+         << "angle_deg = 90.0\nn_channels = 256\npitch_mm = 1.6\noffset_mm = -204.8\n";
   }
-  {
-    std::ofstream ofs(dir / "link_mapping.csv", std::ios::trunc);
-    ofs << "link,idx,layer,is_x,is_pos,lsb,width,offset\n"
-        << "0,0,0,0,1,15,1.6,-204.8\n0,1,0,1,1,15,1.6,-204.8\n"
-        << "1,0,1,0,1,15,1.6,-204.8\n1,1,1,1,1,15,1.6,-204.8\n"
-        << "2,0,2,0,1,15,1.6,-204.8\n2,1,2,1,1,15,1.6,-204.8\n";
-    for (int l = 3; l < 8; ++l) {
-      ofs << l << ",0,-1,-1,-1,-1,-1,-1\n" << l << ",1,-1,-1,-1,-1,-1,-1\n";
+  write_file("planar.geometry.cond.toml", geom.str());
+
+  std::ostringstream cmap_ecsv, ped_ecsv, th_ecsv;
+  cmap_ecsv
+      << "# %ECSV 1.0\n# ---\n# {\"datatype\": ["
+      << "{\"datatype\": \"uint8\", \"name\": \"adm\"},"
+      << "{\"datatype\": \"uint8\", \"name\": \"chip\"},"
+      << "{\"datatype\": \"uint8\", \"name\": \"ch\"},"
+      << "{\"datatype\": \"uint8\", \"name\": \"mux_idx\"},"
+      << "{\"datatype\": \"bool\", \"name\": \"connected\"},"
+      << "{\"datatype\": \"int16\", \"name\": \"chamber\"},"
+      << "{\"datatype\": \"string\", \"name\": \"view\"},"
+      << "{\"datatype\": \"int32\", \"name\": \"channel_idx\"}], "
+      << "\"meta\": {\"condition_type\": \"planar.channel_map\", \"format\": \"muon.condition.v1\", "
+      << "\"meta\": {\"author\": \"workbench_replay\", \"created_utc\": \"2026-12-22T00:00:00Z\", \"detector_model\": \"shentie\", \"pedigree\": \"COMMISSIONED\"}, "
+      << "\"params\": {\"adc_fc_per_lsb\": [0.0047591424, 0.0047591424, 0.0047591424], "
+      << "\"adm_count\": 3, \"channels_per_chip\": 128, \"chips_per_adm_list\": [6, 6, 6]}, "
+      << "\"schema_id\": \"planar.channel_map.v1\"}}\n"
+      << "adm,chip,ch,mux_idx,connected,chamber,view,channel_idx\n";
+  ped_ecsv
+      << "# %ECSV 1.0\n# ---\n# {\"datatype\": ["
+      << "{\"datatype\": \"uint8\", \"name\": \"adm\"},"
+      << "{\"datatype\": \"uint8\", \"name\": \"chip\"},"
+      << "{\"datatype\": \"uint8\", \"name\": \"ch\"},"
+      << "{\"datatype\": \"float64\", \"name\": \"mean_adc\"},"
+      << "{\"datatype\": \"float64\", \"name\": \"sigma_adc\"}, "
+      << "{\"datatype\": \"string\", \"name\": \"status\"}], "
+      << "\"meta\": {\"condition_type\": \"planar.pedestal\", \"format\": \"muon.condition.v1\", "
+      << "\"meta\": {\"author\": \"workbench_replay\", \"created_utc\": \"2026-12-22T00:00:00Z\", \"detector_model\": \"shentie\", \"pedigree\": \"COMMISSIONED\"}, "
+      << "\"params\": {\"polarity\": \"negative\"}, \"schema_id\": \"planar.pedestal.v1\"}}\n"
+      << "adm,chip,ch,mean_adc,sigma_adc,status\n";
+  th_ecsv
+      << "# %ECSV 1.0\n# ---\n# {\"datatype\": ["
+      << "{\"datatype\": \"uint8\", \"name\": \"adm\"},"
+      << "{\"datatype\": \"uint8\", \"name\": \"chip\"},"
+      << "{\"datatype\": \"uint8\", \"name\": \"ch\"},"
+      << "{\"datatype\": \"float64\", \"name\": \"pedestal_mean_adc\"},"
+      << "{\"datatype\": \"float64\", \"name\": \"threshold_delta_adc\"},"
+      << "{\"datatype\": \"bool\", \"name\": \"masked\"},"
+      << "{\"datatype\": \"string\", \"name\": \"mask_reason\"}], "
+      << "\"meta\": {\"condition_type\": \"planar.trigger_threshold\", \"format\": \"muon.condition.v1\", "
+      << "\"meta\": {\"author\": \"workbench_replay\", \"created_utc\": \"2026-12-22T00:00:00Z\", \"detector_model\": \"shentie\", \"pedigree\": \"COMMISSIONED\"}, "
+      << "\"params\": {}, \"schema_id\": \"planar.trigger_threshold.v1\"}}\n"
+      << "adm,chip,ch,pedestal_mean_adc,threshold_delta_adc,masked,mask_reason\n";
+
+  for (int adm = 0; adm < 3; ++adm) {
+    for (int chip = 0; chip < 6; ++chip) {
+      for (int ch = 0; ch < 128; ++ch) {
+        const bool is_y = (chip == 0 || chip == 1);
+        const bool is_x = (chip == 3 || chip == 4);
+        const bool conn = (is_y || is_x);
+        const int strip = is_y ? (chip * 128 + ch) : (is_x ? ((chip - 3) * 128 + ch) : -1);
+        cmap_ecsv << adm << "," << chip << "," << ch << ",0," << (conn ? "true" : "false") << ","
+                  << (conn ? adm : -1) << "," << (is_x ? "X" : (is_y ? "Y" : "")) << "," << strip
+                  << "\n";
+        ped_ecsv << adm << "," << chip << "," << ch << ",16384.0,20.0,ok\n";
+        th_ecsv << adm << "," << chip << "," << ch << ",16384.0,128.0,false,\n";
+      }
     }
   }
-  {
-    std::ofstream ofs(dir / "alignmentbase.csv", std::ios::trunc);
-    ofs << "0,0,0,0,0,0,0,0\n0,0,0,0,0,0,0,0\n0,0,0,0,0,0,0,0\n";
-  }
-  {
-    std::ofstream ofs(dir / "rotatebase.csv", std::ios::trunc);
-    ofs << "1,0,0,0,1,0,0,0,1\n1,0,0,0,1,0,0,0,1\n1,0,0,0,1,0,0,0,1\n";
-  }
-  {
-    std::ofstream ofs(dir / "z_position.csv", std::ios::trunc);
-    ofs << "150.0,0.0,-147.0\n";
-  }
-  for (int link = 0; link < 3; ++link) {
-    std::ofstream ofs(dir / "channel_mapping" / (std::to_string(link) + ".csv"), std::ios::trunc);
-    for (int strip = 0; strip < 256; ++strip) {
-      ofs << strip << "," << strip << "\n";
-    }
+  write_file("planar.channel_map.cond.ecsv", cmap_ecsv.str());
+  write_file("planar.pedestal.cond.ecsv", ped_ecsv.str());
+  write_file("planar.trigger_threshold.cond.ecsv", th_ecsv.str());
+
+  muon::conditions::v3::RegisterBuiltinConditionTypes();
+  std::string err;
+  if (!muon::conditions::v3::ConditionsEditor::InitStore(
+          db_path.string(), pkg_dir.string(), "workbench-replay", "workbench_replay", err,
+          "standalone")) {
+    std::cerr << "EnsureStandaloneReplayConditionsStore failed: " << err << "\n";
+    return false;
   }
   return true;
 }
 
-std::string MakeDefaultWorkbenchTopologyToml(const std::string& site_dir,
-                                             std::string_view pipe_name = "T1_standard_muon") {
+std::string MakeDefaultWorkbenchTopologyToml(const std::string& cond_db_path,
+                                             std::string_view pipe_name = "T1_standard_muon",
+                                             std::string_view cond_set = "LIVE_ONLINE",
+                                             std::string_view eval_mode = "step_hold") {
   std::ostringstream oss;
   oss << "[pipeline]\n"
       << "name = \"" << pipe_name << "\"\n"
@@ -414,14 +541,19 @@ std::string MakeDefaultWorkbenchTopologyToml(const std::string& site_dir,
       << "event_depot_capacity = 16\n"
       << "max_inflight = 4\n"
       << "metrics = \"physics_hist\"\n\n"
-      << "[conditions]\n"
-      << "detector_model = \"shentie\"\n"
-      << "site_config_dir = \"" << site_dir << "\"\n"
+      << "[pipeline.tuning]\n"
       << "signal_polarity = \"negative\"\n"
       << "seed_sn = 3.0\n"
       << "neighbor_sn = 2.0\n"
       << "min_signal_adc = 20.0\n"
       << "max_track_rmse_mm = 3.5\n\n"
+      << "[conditions.sources.base]\n"
+      << "db = \"" << cond_db_path << "\"\n\n"
+      << "[conditions.defaults]\n"
+      << "source = \"base\"\n"
+      << "set = \"" << cond_set << "\"\n"
+      << "eval_mode = \"" << eval_mode << "\"\n"
+      << "missing_policy = \"allow_synthetic_defaults\"\n\n"
       << "[[sources]]\n"
       << "id = \"primary\"\n"
       << "kind = \"raw_dat\"\n"
@@ -645,8 +777,8 @@ struct WorkbenchReplayService::Impl {
     }
     std::error_code ec;
     fs::create_directories(scratch_root, ec);
-    fallback_site_dir = scratch_root / "standalone_site_shentie";
-    (void)EnsureStandaloneReplaySiteDir(fallback_site_dir);
+    fallback_site_dir = scratch_root / "standalone_v3_conditions";
+    (void)EnsureStandaloneReplayConditionsStore(fallback_site_dir);
   }
 
   ~Impl() {
@@ -734,14 +866,18 @@ struct WorkbenchReplayService::Impl {
     return entries;
   }
 
-  std::string EffectiveSiteConfigDir(bool use_standalone_geometry) const {
-    if (!use_standalone_geometry && !cfg.site_config_dir.empty()) {
+  std::string EffectiveConditionsDbPath(bool use_standalone_geometry) const {
+    if (!use_standalone_geometry && !cfg.conditions_db_path.empty()) {
       std::error_code ec;
-      if (fs::is_directory(cfg.site_config_dir, ec)) {
-        return cfg.site_config_dir;
+      if (fs::is_regular_file(cfg.conditions_db_path, ec)) {
+        return cfg.conditions_db_path;
+      }
+      const fs::path child = fs::path(cfg.conditions_db_path) / "conditions.db";
+      if (fs::is_regular_file(child, ec)) {
+        return child.string();
       }
     }
-    return fallback_site_dir.string();
+    return (fallback_site_dir / "conditions.db").string();
   }
 };
 
@@ -948,7 +1084,85 @@ void WorkbenchReplayService::StartReplaySession(
 
   // Spin up isolated zero-port `inproc://` BackboneContext for Pipeline A (+ optional Pipeline B).
   const std::string pfx = "inproc://muon/wb_replay/" + std::to_string(seq);
-  const std::string site_dir = impl_->EffectiveSiteConfigDir(using_synthetic);
+  const std::string base_db_path = impl_->EffectiveConditionsDbPath(using_synthetic);
+  const std::string eff_condition_set =
+      req.has_condition_set() && !req.condition_set().empty()
+          ? req.condition_set()
+          : (sess->conditions_mode == "offline_bracketed" ? "LATEST_RECONCILED" : "LIVE_ONLINE");
+  const std::string eff_eval_mode =
+      req.has_eval_mode() && !req.eval_mode().empty()
+          ? req.eval_mode()
+          : (sess->conditions_mode == "offline_bracketed" ? "bracketed_interp" : "step_hold");
+
+  std::string effective_db_for_session = base_db_path;
+  std::string overlay_db_path;
+  if (req.has_conditions_overlay_patch_toml() && !req.conditions_overlay_patch_toml().empty()) {
+    namespace v3 = muon::conditions::v3;
+    v3::RegisterBuiltinConditionTypes();
+    const fs::path sess_dir = impl_->scratch_root / ("session_" + sess->session_id);
+    std::error_code ec;
+    fs::create_directories(sess_dir, ec);
+    v3::ConditionsPatchSpec patch;
+    std::string perr;
+    if (!v3::ParseConditionsPatchToml(req.conditions_overlay_patch_toml(), patch, perr)) {
+      sess->state = "error";
+      sess->status_message = "Invalid conditions_overlay_patch_toml: " + perr;
+      {
+        std::lock_guard<std::mutex> lk(impl_->sessions_mu);
+        impl_->sessions[sess->session_id] = sess;
+        impl_->latest_session_id = sess->session_id;
+      }
+      sess->FillSnapshot(resp);
+      return;
+    }
+    std::unique_ptr<v3::SqliteConditionsStoreV3> base_store;
+    if (!v3::SqliteConditionsStoreV3::OpenReadOnly(base_db_path, base_store, perr, true)) {
+      sess->state = "error";
+      sess->status_message = "Failed to open base conditions.db for isolated overlay: " + perr;
+      {
+        std::lock_guard<std::mutex> lk(impl_->sessions_mu);
+        impl_->sessions[sess->session_id] = sess;
+        impl_->latest_session_id = sess->session_id;
+      }
+      sess->FillSnapshot(resp);
+      return;
+    }
+    const fs::path sess_base_copy = sess_dir / "trial_session_base.cond.db";
+    if (!base_store->BackupToFile(sess_base_copy.string(), perr)) {
+      sess->state = "error";
+      sess->status_message = "Failed to isolate base conditions.db copy: " + perr;
+      {
+        std::lock_guard<std::mutex> lk(impl_->sessions_mu);
+        impl_->sessions[sess->session_id] = sess;
+        impl_->latest_session_id = sess->session_id;
+      }
+      sess->FillSnapshot(resp);
+      return;
+    }
+    std::unique_ptr<v3::SqliteConditionsStoreV3> sess_store;
+    std::string promo_id;
+    if (!v3::SqliteConditionsStoreV3::OpenWriter(sess_base_copy.string(), sess_store, perr) ||
+        !v3::ConditionsEditor::Promote(*sess_store, patch, sess_dir.string(), "", true, promo_id,
+                                       perr)) {
+      sess->state = "error";
+      sess->status_message = "Failed to materialize isolated trial overlay DB: " + perr;
+      {
+        std::lock_guard<std::mutex> lk(impl_->sessions_mu);
+        impl_->sessions[sess->session_id] = sess;
+        impl_->latest_session_id = sess->session_id;
+      }
+      sess->FillSnapshot(resp);
+      return;
+    }
+    sess_store.reset();
+    const fs::path ov_file = sess_dir / "trial_overlay.cond.db";
+    if (v3::ConditionsEditor::ApplyOverlay(*base_store, patch, sess_dir.string(),
+                                           ov_file.string(), perr)) {
+      overlay_db_path = ov_file.string();
+    }
+    effective_db_for_session = sess_base_copy.string();
+  }
+
   sess->inproc_ctx = std::make_unique<muon::bb::BackboneContext>(0);
 
   muon::bb::SlabPublisherOptions popts{};
@@ -960,10 +1174,24 @@ void WorkbenchReplayService::StartReplaySession(
       *sess->inproc_ctx, *sess->store_a, pfx + "/slab_a", popts);
   sess->pub_a->start();
 
+  // In A/B comparison mode (`has_comparison == true`), keep Pipeline A strictly on the
+  // unpatched baseline store/set while applying the trial overlay + condition_set + eval_mode
+  // ONLY to Pipeline B. In single-stream mode (`has_comparison == false`), apply the trial
+  // overlay directly to Pipeline A.
+  const std::string base_condition_set =
+      (sess->conditions_mode == "offline_bracketed") ? "LATEST_RECONCILED" : "LIVE_ONLINE";
+  const std::string base_eval_mode =
+      (sess->conditions_mode == "offline_bracketed") ? "bracketed_interp" : "step_hold";
+
   muon::online::OnlinePipeConfig cfg_a{};
   cfg_a.shared_context = sess->inproc_ctx.get();
-  cfg_a.site_config_dir = site_dir;
-  cfg_a.detector = "shentie";
+  cfg_a.conditions_db_dir = sess->has_comparison ? base_db_path : effective_db_for_session;
+  cfg_a.allow_replay_conditions_mode = true;
+  cfg_a.replay_condition_set = sess->has_comparison ? base_condition_set : eff_condition_set;
+  cfg_a.replay_eval_mode = sess->has_comparison ? base_eval_mode : eff_eval_mode;
+  if (!sess->has_comparison && !overlay_db_path.empty()) {
+    cfg_a.replay_overlay_db_paths.push_back(overlay_db_path);
+  }
   cfg_a.pattern = muon::bb::SlabTransportPattern::PushPull;
   cfg_a.stop_on_eos = !sess->loop;
   cfg_a.slab_endpoint = pfx + "/slab_a";
@@ -978,7 +1206,9 @@ void WorkbenchReplayService::StartReplaySession(
   } else if (!impl_->cfg.default_topology_path.empty()) {
     cfg_a.config_path = impl_->cfg.default_topology_path;
   } else {
-    cfg_a.topology_toml = MakeDefaultWorkbenchTopologyToml(site_dir, "Pipeline_A_primary");
+    cfg_a.topology_toml = MakeDefaultWorkbenchTopologyToml(
+        cfg_a.conditions_db_dir, "Pipeline_A_primary", cfg_a.replay_condition_set,
+        cfg_a.replay_eval_mode);
   }
 
   std::string err_a;
@@ -1022,8 +1252,13 @@ void WorkbenchReplayService::StartReplaySession(
 
     muon::online::OnlinePipeConfig cfg_b{};
     cfg_b.shared_context = sess->inproc_ctx.get();
-    cfg_b.site_config_dir = site_dir;
-    cfg_b.detector = "shentie";
+    cfg_b.conditions_db_dir = effective_db_for_session;
+    cfg_b.allow_replay_conditions_mode = true;
+    cfg_b.replay_condition_set = eff_condition_set;
+    cfg_b.replay_eval_mode = eff_eval_mode;
+    if (!overlay_db_path.empty()) {
+      cfg_b.replay_overlay_db_paths.push_back(overlay_db_path);
+    }
     cfg_b.pattern = muon::bb::SlabTransportPattern::PushPull;
     cfg_b.stop_on_eos = !sess->loop;
     cfg_b.slab_endpoint = pfx + "/slab_b";
@@ -1225,11 +1460,22 @@ void WorkbenchReplayService::StartReplaySession(
         publish_eos_to(*sess->pub_b, *sess->store_b, slab_no);
       }
       ++slab_no;
+      std::string wait_err_a;
+      bool pipe_ok_a = true;
       if (sess->pipe_a) {
-        (void)sess->pipe_a->Wait();
+        pipe_ok_a = (sess->pipe_a->Wait(wait_err_a) == 0);
       }
       if (sess->has_comparison && sess->pipe_b) {
-        (void)sess->pipe_b->Wait();
+        std::string wait_err_b;
+        if (sess->pipe_b->Wait(wait_err_b) != 0 && pipe_ok_a) {
+          pipe_ok_a = false;
+          wait_err_a = wait_err_b;
+        }
+      }
+      if (!pipe_ok_a && !wait_err_a.empty()) {
+        std::lock_guard<std::mutex> lk(sess->mu);
+        sess->state = "error";
+        sess->status_message = wait_err_a;
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
@@ -1267,7 +1513,9 @@ void WorkbenchReplayService::StartReplaySession(
           sess->anomaly_markers.push_back(std::move(anom));
         }
       }
-      if (!sess->stop_flag.load(std::memory_order_acquire)) {
+      if (sess->state == "error") {
+        // preserve failure status_message from pipeline Wait()
+      } else if (!sess->stop_flag.load(std::memory_order_acquire)) {
         sess->progress_pct = 100.0;
         sess->virtual_clock_utc_ms = sess->end_utc_ms;
         sess->state = "completed";

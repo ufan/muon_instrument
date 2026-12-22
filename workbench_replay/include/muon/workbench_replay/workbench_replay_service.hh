@@ -20,6 +20,9 @@ struct WorkbenchReplayServiceConfig {
   /// Optional detector site configuration directory (`legacy/config/shentie` or standalone).
   std::string site_config_dir{};
 
+  /// Optional live or archive conditions.db path used read-only as base for replay overlays.
+  std::string conditions_db_path{};
+
   /// Optional default pipeline topology `.toml` path when `primary_topology_toml` is omitted.
   std::string default_topology_path{};
 

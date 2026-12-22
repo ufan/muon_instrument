@@ -39,8 +39,13 @@
 
 #include "muon/backbone/backbone.hh"
 #include "../../include/muon/instrument/overview_helpers.hh"
-#include "muon/conditions/channel_map.hh"
-#include "muon/conditions/detector_geometry.hh"
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/document.hh"
+#include "muon/conditions/v3/inspector_editor.hh"
+#include "muon/conditions/v3/provider.hh"
+#include "muon/conditions/v3/registry.hh"
+#include "muon/conditions/v3/store.hh"
+#include "muon/conditions/v3/types.hh"
 #include "muon/config_service/station_config_service.hh"
 #include "muon/domains/domain_server.hh"
 #include "muon/domains/gen1_modbus_adapters.hh"
@@ -198,18 +203,30 @@ std::vector<std::byte> EncodeSyntheticAdmUsbFrame(std::uint8_t adm_idx,
   return frame;
 }
 
-/// Writes a self-contained legacy-compatible 3-layer 6-plane Micromegas site directory so
-/// `OnlinePipeApp` (`MuonCore`) compiles and runs hermetically even outside the workspace tree.
-bool MaterializeStandaloneSiteDir(const fs::path& site_dir,
-                                  const std::vector<double>& plane_z_mm,
-                                  double active_area_mm,
-                                  double strip_pitch_mm,
-                                  std::string& err_out) {
+/// Materializes a canonical v3 ConditionPackage and (if absent) initializes persistent
+/// `conditions.db` with `t=0` nominal records for sensorless Case 2 desktop benches.
+bool EnsureStandaloneSdkConditionsStore(const fs::path& pkg_dir,
+                                        const fs::path& cond_dir,
+                                        const std::string& station_id,
+                                        const std::vector<double>& plane_z_mm,
+                                        double active_area_mm,
+                                        double strip_pitch_mm,
+                                        std::string& err_out) {
   std::error_code ec;
-  fs::create_directories(site_dir / "channel_mapping", ec);
+  fs::create_directories(pkg_dir, ec);
   if (ec) {
-    err_out = "failed to create standalone site_config_dir: " + ec.message();
+    err_out = "failed to create sdk package dir: " + ec.message();
     return false;
+  }
+  fs::create_directories(cond_dir, ec);
+  if (ec) {
+    err_out = "failed to create sdk conditions dir: " + ec.message();
+    return false;
+  }
+
+  const fs::path db_path = cond_dir / "conditions.db";
+  if (fs::is_regular_file(db_path, ec)) {
+    return true;  // Preserve persistent conditions.db across Stop/Start restarts!
   }
 
   const double z0 = !plane_z_mm.empty() ? plane_z_mm[0] : 150.0;
@@ -217,68 +234,109 @@ bool MaterializeStandaloneSiteDir(const fs::path& site_dir,
   const double z2 = plane_z_mm.size() >= 5U ? plane_z_mm[4] : -147.0;
   const double eff_area = active_area_mm > 10.0 ? active_area_mm : 409.6;
   const double eff_pitch = strip_pitch_mm > 0.05 ? strip_pitch_mm : 1.6;
-  const double offset_mm = -0.5 * eff_area;
+  const double half = 0.5 * eff_area;
 
-  Json sys = {
-      {"graph", {{"theta_min", 0}, {"theta_max", 65}, {"phi_min", -180}, {"phi_max", 180}}},
-      {"interval", {{"event", 2}, {"status", 10}}},
-      {"category", "micromegas"},
-      {"geometry",
-       {
-           {"layer_cells", {{256, 256}, {256, 256}, {256, 256}}},
-           {"layer_nr", 3},
-           {"layer_position", {{0.0, 0.0, z0}, {0.0, 0.0, z1}, {0.0, 0.0, z2}}},
-           {"layer_size", {{eff_area, eff_area}, {eff_area, eff_area}, {eff_area, eff_area}}},
-           {"origin", {0, 0, 0}},
-           {"rotation", {0, 0, 0}},
-       }},
-      {"hv_channels", 4},
-      {"id", 2},
-      {"method", "transmission"},
-      {"type", "system"},
+  auto write_file = [&](const char* fname, const std::string& body) {
+    std::ofstream ofs(pkg_dir / fname, std::ios::binary | std::ios::trunc);
+    ofs.write(body.data(), static_cast<std::streamsize>(body.size()));
   };
-  {
-    std::ofstream ofs(site_dir / "system.json", std::ios::trunc);
-    ofs << sys.dump(2) << "\n";
+
+  write_file("condition_package.toml",
+             "[package]\npackage_id = \"sdk-shentie\"\ndetector_model = \"shentie\"\n"
+             "[[payloads]]\ncondition_type = \"planar.geometry\"\nfile = \"planar.geometry.cond.toml\"\n"
+             "[[payloads]]\ncondition_type = \"planar.channel_map\"\nfile = \"planar.channel_map.cond.ecsv\"\n"
+             "[[payloads]]\ncondition_type = \"planar.pedestal\"\nfile = \"planar.pedestal.cond.ecsv\"\n"
+             "[[payloads]]\ncondition_type = \"planar.trigger_threshold\"\nfile = \"planar.trigger_threshold.cond.ecsv\"\n");
+
+  std::ostringstream geom;
+  geom << "format = \"muon.condition.v1\"\ncondition_type = \"planar.geometry\"\n"
+       << "schema_id = \"planar.geometry.v1\"\n"
+       << "[meta]\nauthor = \"instrument_sdk\"\ncreated_utc = \"2026-12-22T00:00:00Z\"\n"
+       << "detector_model = \"shentie\"\npedigree = \"COMMISSIONED\"\n"
+       << "[params]\nframe_id = \"detector_local\"\n";
+  const double zvals[3] = {z0, z1, z2};
+  for (int ch = 0; ch < 3; ++ch) {
+    geom << "[[params.chambers]]\nchamber_id = " << ch << "\nz_center_mm = " << zvals[ch]
+         << "\ndrift_gap_mm = 5.0\n"
+         << "[params.chambers.apertures]\nreadout = [" << -half << ", " << half << ", " << -half << ", " << half << "]\n"
+         << "fiducial = [" << (-half + 4.8) << ", " << (half - 4.8) << ", " << (-half + 4.8) << ", " << (half - 4.8) << "]\n"
+         << "calib_core = [" << (-half + 15.0) << ", " << (half - 15.0) << ", " << (-half + 15.0) << ", " << (half - 15.0) << "]\n"
+         << "[[params.chambers.views]]\nview_id = \"X\"\nkind = \"strip_1d\"\nz_offset_mm = 0.0\n"
+         << "angle_deg = " << (ch == 2 ? 180.0 : 0.0)
+         << "\nn_channels = 256\npitch_mm = " << eff_pitch << "\noffset_mm = " << -half << "\n"
+         << "[[params.chambers.views]]\nview_id = \"Y\"\nkind = \"strip_1d\"\nz_offset_mm = 0.0\n"
+         << "angle_deg = 90.0\nn_channels = 256\npitch_mm = " << eff_pitch << "\noffset_mm = " << -half << "\n";
   }
-  {
-    std::ofstream ofs(site_dir / "link_mapping.csv", std::ios::trunc);
-    ofs << "link,idx,layer,is_x,is_pos,lsb,width,offset\n";
-    for (int lyr = 0; lyr < 3; ++lyr) {
-      ofs << lyr << ",0," << lyr << ",0,1,15," << eff_pitch << "," << offset_mm << "\n";
-      ofs << lyr << ",1," << lyr << ",1,1,15," << eff_pitch << "," << offset_mm << "\n";
+  write_file("planar.geometry.cond.toml", geom.str());
+
+  std::ostringstream cmap_ecsv, ped_ecsv, th_ecsv;
+  cmap_ecsv
+      << "# %ECSV 1.0\n# ---\n# {\"datatype\": ["
+      << "{\"datatype\": \"uint8\", \"name\": \"adm\"},"
+      << "{\"datatype\": \"uint8\", \"name\": \"chip\"},"
+      << "{\"datatype\": \"uint8\", \"name\": \"ch\"},"
+      << "{\"datatype\": \"uint8\", \"name\": \"mux_idx\"},"
+      << "{\"datatype\": \"bool\", \"name\": \"connected\"},"
+      << "{\"datatype\": \"int16\", \"name\": \"chamber\"},"
+      << "{\"datatype\": \"string\", \"name\": \"view\"},"
+      << "{\"datatype\": \"int32\", \"name\": \"channel_idx\"}], "
+      << "\"meta\": {\"condition_type\": \"planar.channel_map\", \"format\": \"muon.condition.v1\", "
+      << "\"meta\": {\"author\": \"instrument_sdk\", \"created_utc\": \"2026-12-22T00:00:00Z\", \"detector_model\": \"shentie\", \"pedigree\": \"COMMISSIONED\"}, "
+      << "\"params\": {\"adc_fc_per_lsb\": [0.0047591424, 0.0047591424, 0.0047591424], "
+      << "\"adm_count\": 3, \"channels_per_chip\": 128, \"chips_per_adm_list\": [6, 6, 6]}, "
+      << "\"schema_id\": \"planar.channel_map.v1\"}}\n"
+      << "adm,chip,ch,mux_idx,connected,chamber,view,channel_idx\n";
+  ped_ecsv
+      << "# %ECSV 1.0\n# ---\n# {\"datatype\": ["
+      << "{\"datatype\": \"uint8\", \"name\": \"adm\"},"
+      << "{\"datatype\": \"uint8\", \"name\": \"chip\"},"
+      << "{\"datatype\": \"uint8\", \"name\": \"ch\"},"
+      << "{\"datatype\": \"float64\", \"name\": \"mean_adc\"},"
+      << "{\"datatype\": \"float64\", \"name\": \"sigma_adc\"},"
+      << "{\"datatype\": \"string\", \"name\": \"status\"}], "
+      << "\"meta\": {\"condition_type\": \"planar.pedestal\", \"format\": \"muon.condition.v1\", "
+      << "\"meta\": {\"author\": \"instrument_sdk\", \"created_utc\": \"2026-12-22T00:00:00Z\", \"detector_model\": \"shentie\", \"pedigree\": \"COMMISSIONED\"}, "
+      << "\"params\": {\"polarity\": \"negative\"}, \"schema_id\": \"planar.pedestal.v1\"}}\n"
+      << "adm,chip,ch,mean_adc,sigma_adc,status\n";
+  th_ecsv
+      << "# %ECSV 1.0\n# ---\n# {\"datatype\": ["
+      << "{\"datatype\": \"uint8\", \"name\": \"adm\"},"
+      << "{\"datatype\": \"uint8\", \"name\": \"chip\"},"
+      << "{\"datatype\": \"uint8\", \"name\": \"ch\"},"
+      << "{\"datatype\": \"float64\", \"name\": \"pedestal_mean_adc\"},"
+      << "{\"datatype\": \"float64\", \"name\": \"threshold_delta_adc\"},"
+      << "{\"datatype\": \"bool\", \"name\": \"masked\"},"
+      << "{\"datatype\": \"string\", \"name\": \"mask_reason\"}], "
+      << "\"meta\": {\"condition_type\": \"planar.trigger_threshold\", \"format\": \"muon.condition.v1\", "
+      << "\"meta\": {\"author\": \"instrument_sdk\", \"created_utc\": \"2026-12-22T00:00:00Z\", \"detector_model\": \"shentie\", \"pedigree\": \"COMMISSIONED\"}, "
+      << "\"params\": {}, \"schema_id\": \"planar.trigger_threshold.v1\"}}\n"
+      << "adm,chip,ch,pedestal_mean_adc,threshold_delta_adc,masked,mask_reason\n";
+
+  for (int adm = 0; adm < 3; ++adm) {
+    for (int chip = 0; chip < 6; ++chip) {
+      for (int ch = 0; ch < 128; ++ch) {
+        const bool is_y = (chip == 0 || chip == 1);
+        const bool is_x = (chip == 3 || chip == 4);
+        const bool conn = (is_y || is_x);
+        const int strip = is_y ? (chip * 128 + ch) : (is_x ? ((chip - 3) * 128 + ch) : -1);
+        cmap_ecsv << adm << "," << chip << "," << ch << ",0," << (conn ? "true" : "false") << ","
+                  << (conn ? adm : -1) << "," << (is_x ? "X" : (is_y ? "Y" : "")) << "," << strip
+                  << "\n";
+        ped_ecsv << adm << "," << chip << "," << ch << ",16384.0,20.0,ok\n";
+        th_ecsv << adm << "," << chip << "," << ch << ",16384.0,128.0,false,\n";
+      }
     }
-    for (int lyr = 3; lyr < 8; ++lyr) {
-      ofs << lyr << ",0,-1,-1,-1,-1,-1,-1\n";
-      ofs << lyr << ",1,-1,-1,-1,-1,-1,-1\n";
-    }
   }
-  {
-    std::ofstream ofs(site_dir / "alignmentbase.csv", std::ios::trunc);
-    ofs << "0,0,0,0,0,0,0,0\n0,0,0,0,0,0,0,0\n0,0,0,0,0,0,0,0\n";
-  }
-  {
-    std::ofstream ofs(site_dir / "rotatebase.csv", std::ios::trunc);
-    ofs << "1,0,0,0,1,0,0,0,1\n1,0,0,0,1,0,0,0,1\n1,0,0,0,1,0,0,0,1\n";
-  }
-  {
-    std::ofstream ofs(site_dir / "z_position.csv", std::ios::trunc);
-    ofs << z0 << "," << z1 << "," << z2 << "\n";
-  }
-  // Identity 256-strip headerless 2-column (`local_ch,strip`) channel_mapping/<link>.csv
-  // expected by `muon::conditions::LoadChannelMapFromLegacySiteDir` (3 chips per idx:
-  // chips 0..1 -> idx 0 Y, chips 3..4 -> idx 1 X).
-  for (int link = 0; link < 3; ++link) {
-    std::ofstream ofs(site_dir / "channel_mapping" / (std::to_string(link) + ".csv"),
-                      std::ios::trunc);
-    for (int strip = 0; strip < 256; ++strip) {
-      ofs << strip << "," << strip << "\n";
-    }
-  }
-  return true;
+  write_file("planar.channel_map.cond.ecsv", cmap_ecsv.str());
+  write_file("planar.pedestal.cond.ecsv", ped_ecsv.str());
+  write_file("planar.trigger_threshold.cond.ecsv", th_ecsv.str());
+
+  muon::conditions::v3::RegisterBuiltinConditionTypes();
+  return muon::conditions::v3::ConditionsEditor::InitStore(
+      db_path.string(), pkg_dir.string(), station_id, "instrument_sdk", err_out, "standalone");
 }
 
-std::string MakeDefaultSdkPipelineTopologyToml(const std::string& site_dir) {
+std::string MakeDefaultSdkPipelineTopologyToml(const std::string& cond_db_path) {
   std::ostringstream oss;
   oss << "[pipeline]\n"
       << "name = \"T1_standard_muon\"\n"
@@ -287,14 +345,19 @@ std::string MakeDefaultSdkPipelineTopologyToml(const std::string& site_dir) {
       << "event_depot_capacity = 16\n"
       << "max_inflight = 4\n"
       << "metrics = \"physics_hist\"\n\n"
-      << "[conditions]\n"
-      << "detector_model = \"shentie\"\n"
-      << "site_config_dir = \"" << site_dir << "\"\n"
+      << "[pipeline.tuning]\n"
       << "signal_polarity = \"negative\"\n"
       << "seed_sn = 3.0\n"
       << "neighbor_sn = 2.0\n"
       << "min_signal_adc = 20.0\n"
       << "max_track_rmse_mm = 3.5\n\n"
+      << "[conditions.sources.base]\n"
+      << "db = \"" << cond_db_path << "\"\n\n"
+      << "[conditions.defaults]\n"
+      << "source = \"base\"\n"
+      << "set = \"LIVE_ONLINE\"\n"
+      << "eval_mode = \"step_hold\"\n"
+      << "missing_policy = \"allow_synthetic_defaults\"\n\n"
       << "[[sources]]\n"
       << "id = \"primary\"\n"
       << "kind = \"raw_dat\"\n"
@@ -391,7 +454,7 @@ struct InstrumentRuntime::Impl {
   fs::path temp_work_dir;
   bool owns_temp_work_dir{false};
   fs::path resolved_config_dir;
-  fs::path resolved_site_dir;
+  fs::path resolved_conditions_dir;
 
   mutable std::mutex err_mu;
   std::string last_err;
@@ -407,8 +470,8 @@ struct InstrumentRuntime::Impl {
   std::unique_ptr<muon::config_service::StationConfigService> config_service;
   std::unique_ptr<muon::online::OnlinePipeApp> pipe_app;
 
-  // ChannelMap lookup table for synthetic 6-plane cosmic ray generation.
-  muon::conditions::ChannelMap synth_cmap;
+  // v3 PlanarChannelMap lookup table for synthetic 6-plane cosmic ray generation.
+  muon::conditions::v3::PlanarChannelMap synth_cmap;
   bool has_synth_cmap{false};
 
   mutable std::mutex run_mu;
@@ -597,10 +660,10 @@ struct InstrumentRuntime::Impl {
                          std::uint8_t& wire_ch_out) -> bool {
       const int clamped_strip = std::clamp(strip, 0, 255);
       if (has_synth_cmap) {
-        const auto& pchs =
-            synth_cmap.PlaneChannels(static_cast<std::int8_t>(layer), axis);
-        for (const auto& e : pchs) {
-          if (e.adm == static_cast<std::uint8_t>(layer) && e.strip == clamped_strip) {
+        const std::string want_view(1U, axis);
+        for (const auto& e : synth_cmap.entries) {
+          if (e.connected && e.adm == static_cast<std::uint8_t>(layer) && e.view == want_view &&
+              e.channel_idx == clamped_strip) {
             chip_out = e.chip;
             wire_ch_out = static_cast<std::uint8_t>(e.ch + 1U);
             return true;
@@ -795,38 +858,50 @@ bool InstrumentRuntime::Start(std::string& error_out) {
     fs::create_directories(impl_->resolved_config_dir);
     fs::create_directories(impl_->temp_work_dir);
 
-    if (!impl_->cfg.site_config_dir.empty()) {
-      impl_->resolved_site_dir = fs::path(impl_->cfg.site_config_dir);
+    if (!impl_->cfg.conditions_dir.empty()) {
+      impl_->resolved_conditions_dir = fs::path(impl_->cfg.conditions_dir);
     } else {
-      impl_->resolved_site_dir = impl_->temp_work_dir / "site_shentie";
-      if (!MaterializeStandaloneSiteDir(impl_->resolved_site_dir, impl_->cfg.plane_z_mm,
-                                        impl_->cfg.active_area_mm, impl_->cfg.strip_pitch_mm,
-                                        error_out)) {
-        impl_->RecordError(error_out);
-        return false;
-      }
+      impl_->resolved_conditions_dir = impl_->resolved_config_dir / "conditions";
+    }
+    const fs::path pkg_dir = impl_->temp_work_dir / "pkg_shentie";
+    if (!EnsureStandaloneSdkConditionsStore(pkg_dir, impl_->resolved_conditions_dir,
+                                            impl_->cfg.station_id, impl_->cfg.plane_z_mm,
+                                            impl_->cfg.active_area_mm, impl_->cfg.strip_pitch_mm,
+                                            error_out)) {
+      impl_->RecordError(error_out);
+      return false;
     }
 
     {
+      namespace v3 = muon::conditions::v3;
+      v3::RegisterBuiltinConditionTypes();
       std::string cm_err;
-      if (muon::conditions::LoadChannelMapFromLegacySiteDir(impl_->resolved_site_dir.string(),
-                                                            impl_->synth_cmap, cm_err)) {
-        impl_->has_synth_cmap = true;
+      std::unique_ptr<v3::SqliteConditionsStoreV3> ro_store;
+      std::optional<v3::EffectiveWindow> win;
+      v3::ConditionDocument doc;
+      if (v3::SqliteConditionsStoreV3::OpenReadOnly(
+              (impl_->resolved_conditions_dir / "conditions.db").string(), ro_store, cm_err, true) &&
+          ro_store->Resolve(v3::PlanarChannelMap::kTypeId, v3::kTimelineOnline, false,
+                            v3::kOpenEndedValidToNs - 1, win, cm_err) &&
+          win.has_value() &&
+          ro_store->LoadDocument(win->payload_sha256, win->calibration_json, doc, cm_err)) {
+        if (const auto codec = v3::ConditionTypeRegistry::Instance().FindCodec(
+                v3::PlanarChannelMap::kTypeId)) {
+          v3::CompiledPayloadPtr compiled;
+          if (codec->Compile(doc, compiled, cm_err) && compiled) {
+            impl_->synth_cmap = *std::static_pointer_cast<const v3::PlanarChannelMap>(compiled);
+            impl_->has_synth_cmap = true;
+          }
+        }
       }
     }
 
-    // Seed initial station_topology.toml & device_map.toml if config_dir is empty.
+    // Seed initial station_topology.toml (OD-05: no [site]) & station.extrinsics.cond.toml.
     const fs::path topo_file = impl_->resolved_config_dir / "station_topology.toml";
     if (!fs::exists(topo_file)) {
       std::ofstream ofs(topo_file, std::ios::trunc);
       ofs << "schema_version = 1\n"
           << "machine_id = \"" << impl_->cfg.station_id << "\"\n"
-          << "[site]\n"
-          << "site_origin_id = \"lab-bench\"\n"
-          << "geometry_epoch_id = 1\n"
-          << "origin_lat_deg = 22.543096\n"
-          << "origin_lon_deg = 114.057865\n"
-          << "ring_pitch_m = 1.5\n"
           << "[domains.daq]\n"
           << "presence = \"required\"\n"
           << "rpc_endpoint = \"" << impl_->rpc_ep << "\"\n"
@@ -838,6 +913,19 @@ bool InstrumentRuntime::Start(std::string& error_out) {
           << "presence = \"" << (impl_->cfg.enable_hv_controller ? "optional" : "disabled")
           << "\"\n"
           << "rpc_endpoint = \"" << impl_->rpc_ep << "\"\n";
+    }
+    const fs::path ext_file = impl_->resolved_config_dir / "station.extrinsics.cond.toml";
+    if (!fs::exists(ext_file)) {
+      std::ofstream ofs(ext_file, std::ios::trunc);
+      ofs << "format = \"muon.condition.v1\"\n"
+          << "condition_type = \"station.extrinsics\"\n"
+          << "schema_id = \"station.extrinsics.v1\"\n"
+          << "[meta]\nauthor = \"instrument_sdk\"\ncreated_utc = \"2026-12-22T00:00:00Z\"\n"
+          << "pedigree = \"COMMISSIONED\"\n"
+          << "[params]\nparent_frame_id = \"site_metric\"\nchild_frame_id = \"detector_local\"\n"
+          << "site_origin_id = \"lab-bench\"\nposition_source = \"static_survey\"\n"
+          << "t_m = [0.0, 0.0, 0.0]\nq_xyzw = [0.0, 0.0, 0.0, 1.0]\n"
+          << "[params.site_origin_wgs84]\nlat_deg = 22.543096\nlon_deg = 114.057865\nheight_m = 20.0\n";
     }
 
     // 2. Single zero-port `inproc://` BackboneContext (io_threads = 0!).
@@ -882,6 +970,7 @@ bool InstrumentRuntime::Start(std::string& error_out) {
     // 4. StationConfigService on shared `inproc://` endpoint with live run/HV safety lock!
     muon::config_service::StationConfigServiceOptions cs_opts{};
     cs_opts.config_dir = impl_->resolved_config_dir.string();
+    cs_opts.conditions_dir = impl_->resolved_conditions_dir.string();
     cs_opts.default_station_id = impl_->cfg.station_id;
     cs_opts.safety_lock_callback = [this]() {
       muon::v1::ConfigSafetyLock lk;
@@ -1098,15 +1187,15 @@ bool InstrumentRuntime::Start(std::string& error_out) {
     // 7. Start OnlinePipeApp (`MuonCore`) on the shared `inproc://` BackboneContext.
     muon::online::OnlinePipeConfig pcfg{};
     pcfg.shared_context = impl_->bb_ctx.get();
-    pcfg.site_config_dir = impl_->resolved_site_dir.string();
+    pcfg.conditions_db_dir = impl_->resolved_conditions_dir.string();
     pcfg.detector = impl_->cfg.detector_model;
     if (!impl_->cfg.topology_toml.empty()) {
       pcfg.topology_toml = impl_->cfg.topology_toml;
     } else if (!impl_->cfg.pipeline_config_path.empty()) {
       pcfg.config_path = impl_->cfg.pipeline_config_path;
     } else {
-      pcfg.topology_toml =
-          MakeDefaultSdkPipelineTopologyToml(impl_->resolved_site_dir.string());
+      pcfg.topology_toml = MakeDefaultSdkPipelineTopologyToml(
+          (impl_->resolved_conditions_dir / "conditions.db").string());
     }
     pcfg.slab_endpoint = impl_->slab_ep;
     pcfg.state_pub_endpoint = impl_->pipe_state_ep;

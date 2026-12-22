@@ -3,6 +3,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -30,6 +31,9 @@
 #include <nlohmann/json.hpp>
 #include "muon/backbone/sd_notify.hh"
 #include "muon/calibration/calibration_stages.hh"
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/provider.hh"
+#include "muon/conditions/v3/types.hh"
 #include "muon/edm/column_schema.hh"
 #include "muon/io/data_sources.hh"
 #include "muon/monitoring/monitoring_stages.hh"
@@ -654,38 +658,89 @@ bool PreparePipelineConfigAndOptions(const OnlinePipeConfig& cfg,
     opts.override_metrics = mode;
   }
 
-  const bool need_cond_override = !cfg.site_config_dir.empty() || !cfg.conditions_db_dir.empty() ||
-                                  !cfg.detector.empty() || !cfg.pedestal_csv.empty() ||
-                                  !cfg.gain_csv.empty() || !cfg.run_id.empty();
-  if (need_cond_override) {
-    auto cb = pcfg.conditions;
-    if (!cfg.site_config_dir.empty()) {
-      cb.site_config_dir = cfg.site_config_dir;
-      cb.geometry.reset();
-      cb.channel_map.reset();
+  auto resolve_pkg_dir = [&](std::string_view det_name) -> std::string {
+    std::error_code ec;
+    auto probe = [&](std::filesystem::path root) -> std::string {
+      for (int d = 0; d < 8 && !root.empty(); ++d) {
+        const auto cand = root / "core/configs/conditions" / std::string(det_name);
+        if (std::filesystem::is_regular_file(cand / "condition_package.toml", ec)) {
+          return cand.string();
+        }
+        root = root.parent_path();
+      }
+      return {};
+    };
+    if (!cfg.topology_base_dir.empty()) {
+      auto p = probe(cfg.topology_base_dir);
+      if (!p.empty()) return p;
     }
+    if (!cfg.config_path.empty()) {
+      auto p = probe(std::filesystem::path(cfg.config_path).parent_path());
+      if (!p.empty()) return p;
+    }
+    return probe(std::filesystem::current_path(ec));
+  };
+
+  {
+    auto binding = pcfg.conditions.binding;
+    if (cfg.allow_replay_conditions_mode) {
+      binding.mode = muon::conditions::v3::ConditionsRuntimeMode::kImmutableSnapshot;
+      binding.live_lock_to_online = false;
+      if (!cfg.replay_condition_set.empty()) {
+        binding.spec.defaults.condition_set = cfg.replay_condition_set;
+        binding.spec.defaults.timeline.clear();
+      }
+      if (!cfg.replay_eval_mode.empty()) {
+        muon::conditions::v3::ConditionsEvalMode em{};
+        if (muon::conditions::v3::ParseConditionsEvalMode(cfg.replay_eval_mode, em)) {
+          binding.spec.defaults.eval_mode = em;
+        }
+      }
+      for (const auto& ov : cfg.replay_overlay_db_paths) {
+        if (!ov.empty()) binding.candidate_overlay_paths.push_back(ov);
+      }
+    } else {
+      binding.mode = muon::conditions::v3::ConditionsRuntimeMode::kLiveWalWatch;
+      binding.live_lock_to_online = true;
+      binding.spec.defaults.condition_set = muon::conditions::v3::kConditionSetLiveOnline;
+      binding.spec.defaults.timeline.clear();
+      binding.spec.defaults.eval_mode = muon::conditions::v3::ConditionsEvalMode::kStepHold;
+    }
+
     if (!cfg.conditions_db_dir.empty()) {
-      cb.conditions_db_path = cfg.conditions_db_dir;
-    }
-    if (!cfg.detector.empty()) {
-      const bool changed_model = (cb.detector_model != cfg.detector);
-      cb.detector_model = cfg.detector;
-      if (cfg.site_config_dir.empty() && changed_model) {
-        cb.site_config_dir.clear();
-        cb.geometry.reset();
-        cb.channel_map.reset();
+      const std::filesystem::path p(cfg.conditions_db_dir);
+      if (p.extension() == ".db") {
+        binding.db_path = p.string();
+      } else {
+        binding.db_path = (p / "conditions.db").string();
+      }
+      binding.package_dir.reset();
+    } else if (!cfg.detector.empty()) {
+      const auto pdir = resolve_pkg_dir(cfg.detector);
+      if (!pdir.empty()) {
+        binding.package_dir = pdir;
+      }
+    } else if (!cfg.site_config_dir.empty()) {
+      const auto base_name = std::filesystem::path(cfg.site_config_dir).filename().string();
+      const auto pdir = resolve_pkg_dir(base_name.empty() ? std::string_view("shentie")
+                                                          : std::string_view(base_name));
+      if (!pdir.empty()) {
+        binding.package_dir = pdir;
       }
     }
     if (!cfg.pedestal_csv.empty()) {
-      cb.pedestal_csv_path = cfg.pedestal_csv;
-    }
-    if (!cfg.gain_csv.empty()) {
-      cb.gain_csv_path = cfg.gain_csv;
+      binding.cli_overrides.push_back(std::string(muon::conditions::v3::PlanarPedestal::kTypeId) +
+                                      "=" + cfg.pedestal_csv);
     }
     if (!cfg.run_id.empty()) {
-      cb.run_id = cfg.run_id;
+      binding.run_id = cfg.run_id;
     }
-    opts.override_conditions = cb;
+    opts.override_conditions_binding = std::move(binding);
+  }
+  if (!cfg.run_id.empty()) {
+    auto cb = pcfg.conditions;
+    cb.run_id = cfg.run_id;
+    opts.override_conditions = std::move(cb);
   }
 
   effective_out0_cols_out = ComputeEffectiveOut0Cols(cfg, pcfg);
@@ -1253,6 +1308,7 @@ struct OnlinePipeApp::Impl {
 
   std::unique_ptr<GenerationRuntime> gen_;
   GenerationRuntime* active_gen_{nullptr};
+  std::optional<muon::v1::PipelineMetricsSnapshot> last_metrics_snapshot_;
   std::unique_ptr<muon::pipeline::CompiledPipeline> pending_reload_pipe_;
   std::string pending_reload_toml_;
   bool reload_in_progress_{false};
@@ -1353,8 +1409,8 @@ struct OnlinePipeApp::Impl {
     g->track_sink->SetPublishMinIntervalMs(cfg_.telemetry_period_ms);
     {
       bool dual_wp = false;
-      if (g->pipe->resolved_conditions().layer_tuning) {
-        const auto& sm = g->pipe->resolved_conditions().layer_tuning->scorer_mode;
+      {
+        const auto& sm = g->pipe->resolved_conditions().tuning.scorer_mode;
         if (sm == "dual_working_points" || sm == "dual") {
           dual_wp = true;
         }
@@ -1394,11 +1450,13 @@ struct OnlinePipeApp::Impl {
       g->extra_sinks.push_back(std::move(sink));
     }
 
+    const auto init_slice = g->pipe->initial_conditions_slice();
+    const auto eff_geom =
+        init_slice
+            ? init_slice->GetDerived<muon::conditions::v3::PlanarEffectiveGeometry>()
+            : nullptr;
     const std::size_t n_layers =
-        (g->pipe->resolved_conditions().geometry &&
-         g->pipe->resolved_conditions().geometry->layer_count() > 0U)
-            ? g->pipe->resolved_conditions().geometry->layer_count()
-            : 3U;
+        (eff_geom && !eff_geom->chambers.empty()) ? eff_geom->chambers.size() : 3U;
 
     g->qc_engine = std::make_shared<muon::qc::QcEngine>();
     {
@@ -1411,8 +1469,7 @@ struct OnlinePipeApp::Impl {
         qprof = muon::qc::QcProfile{};
       }
       if (g->qc_engine->Configure(qprof, g->pipe->resolved_conditions(), g->pipe->schema(), qerr)) {
-        const std::uint64_t geom_epoch =
-            ResolveActiveGeometryEpoch(g->pipe->resolved_conditions());
+        const std::uint64_t geom_epoch = ResolveActiveGeometryEpoch(*g->pipe);
         g->qc_engine->SetRunMetadata(eff_run_id, "", 0U, geom_epoch);
       } else {
         g->qc_engine.reset();
@@ -1421,8 +1478,7 @@ struct OnlinePipeApp::Impl {
 
     g->telemetry_sink = std::make_unique<BackboneTelemetrySink>(
         state_pub_.get(), g->pipe->config().name, eff_run_id, cfg_.metrics_out_path);
-    g->telemetry_sink->SetGeometryEpochId(
-        ResolveActiveGeometryEpoch(g->pipe->resolved_conditions()));
+    g->telemetry_sink->SetGeometryEpochId(ResolveActiveGeometryEpoch(*g->pipe));
     g->telemetry_sink->SetLayerCount(n_layers);
     g->telemetry_sink->SetQcEngine(g->qc_engine);
     auto slab_src_copy = g->slab_source;
@@ -1555,6 +1611,10 @@ struct OnlinePipeApp::Impl {
     std::lock_guard<std::mutex> lk(pipe_mu_);
     if (shutting_down_.load(std::memory_order_acquire) || active_gen_ == nullptr ||
         !active_gen_->telemetry_sink || !active_gen_->pipe) {
+      if (last_metrics_snapshot_.has_value()) {
+        rep = *last_metrics_snapshot_;
+        return true;
+      }
       return false;
     }
     rep = active_gen_->telemetry_sink->BuildSnapshot(*active_gen_->pipe);
@@ -1634,55 +1694,54 @@ struct OnlinePipeApp::Impl {
     return true;
   }
 
-  static std::uint64_t ResolveActiveGeometryEpoch(
-      const muon::pipeline::ConditionsBundle& conds) {
-    if (conds.conditions_store && conds.conditions_store->IsOpen()) {
-      std::optional<muon::conditions::IovRecord> iov;
-      std::string qerr;
-      if (conds.conditions_store->ResolveIovAt(
-              "detector_alignment", "internal",
-              std::numeric_limits<std::int64_t>::max() / 2, iov, qerr) &&
-          iov.has_value()) {
-        muon::conditions::BlobRecord blob;
-        if (conds.conditions_store->GetBlob(iov->blob_sha256, blob, qerr)) {
-          try {
-            const auto j = nlohmann::json::parse(blob.bytes);
-            const auto ep = j.value("geometry_epoch_id", std::uint64_t{0});
-            if (ep > 0U) return ep;
-          } catch (...) {
-          }
+  static std::uint64_t ResolveActiveGeometryEpoch(const muon::pipeline::CompiledPipeline& pipe) {
+    const auto check_receipt = [&](const muon::conditions::v3::ConditionsReceipt& rec) {
+      for (const auto& entry : rec.entries) {
+        if ((entry.condition_type == muon::conditions::v3::PlanarAlignment::kTypeId ||
+             entry.condition_type == muon::conditions::v3::PlanarChannelMap::kTypeId) &&
+            entry.active_window.has_value() && entry.active_window->epoch_id > 0U) {
+          return entry.active_window->epoch_id;
         }
       }
+      return std::uint64_t{0};
+    };
+    if (const auto s = pipe.initial_conditions_slice()) {
+      const auto ep = check_receipt(s->receipt);
+      if (ep > 0U) return ep;
     }
-    return conds.layer_tuning
-               ? std::max<std::uint64_t>(1U, conds.layer_tuning->tuning_epoch_id)
-               : 1U;
+    const auto ep = check_receipt(pipe.conditions_receipt());
+    return (ep > 0U) ? ep : 1U;
   }
 
-  void RefreshLiveQcTiltLocked() {
+  void RefreshLiveQcTiltLocked(
+      const std::shared_ptr<const muon::conditions::v3::ConditionsSlice>& override_slice = nullptr) {
     if (active_gen_ == nullptr || !active_gen_->pipe || !active_gen_->qc_engine) return;
-    const auto& store = active_gen_->pipe->resolved_conditions().conditions_store;
-    if (!store || !store->IsOpen()) return;
-    std::optional<muon::conditions::IovRecord> iov;
-    std::string qerr;
-    if (!store->ResolveIovAt("station_extrinsics", "default",
-                             std::numeric_limits<std::int64_t>::max() / 2, iov, qerr) ||
-        !iov.has_value()) {
-      return;
-    }
-    muon::conditions::BlobRecord blob;
-    if (!store->GetBlob(iov->blob_sha256, blob, qerr)) return;
-    try {
-      const auto j = nlohmann::json::parse(blob.bytes);
-      if (j.contains("site_pose_6dof") && j["site_pose_6dof"].is_object()) {
-        const auto& sp = j["site_pose_6dof"];
-        const double r = sp.value("roll_deg", 0.0);
-        const double p = sp.value("pitch_deg", 0.0);
-        if (std::isfinite(r) && std::isfinite(p)) {
-          active_gen_->qc_engine->SetLiveTiltOverrideDeg(r, p);
-        }
+    const auto slice =
+        override_slice ? override_slice : active_gen_->pipe->initial_conditions_slice();
+    if (!slice) return;
+    const auto chain = slice->GetDerived<muon::conditions::v3::StationFrameChain>();
+    std::array<double, 4> q{{0.0, 0.0, 0.0, 1.0}};
+    bool have_q = false;
+    if (chain && chain->has_extrinsics) {
+      q = chain->T_level_from_det.q_xyzw;
+      have_q = true;
+    } else if (auto* prov = active_gen_->pipe->conditions_provider()) {
+      const auto slot = prov->ResolveSlot(muon::conditions::v3::StationAttitude::kTypeId);
+      if (const auto att = slice->Get<muon::conditions::v3::StationAttitude>(slot)) {
+        q = att->q_xyzw;
+        have_q = true;
       }
-    } catch (...) {
+    }
+    if (!have_q) return;
+    constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+    const double x = q[0], y = q[1], z = q[2], w = q[3];
+    const double sinr_cosp = 2.0 * (w * x + y * z);
+    const double cosr_cosp = 1.0 - 2.0 * (x * x + y * y);
+    const double roll_deg = std::atan2(sinr_cosp, cosr_cosp) * kRadToDeg;
+    const double sinp = std::clamp(2.0 * (w * y - z * x), -1.0, 1.0);
+    const double pitch_deg = std::asin(sinp) * kRadToDeg;
+    if (std::isfinite(roll_deg) && std::isfinite(pitch_deg)) {
+      active_gen_->qc_engine->SetLiveTiltOverrideDeg(roll_deg, pitch_deg);
     }
   }
 
@@ -1698,16 +1757,38 @@ struct OnlinePipeApp::Impl {
       return false;
     }
     std::string rerr;
-    if (!active_gen_->pipe->ReloadConditions(rerr)) {
-      rep.set_accepted(false);
-      rep.set_error_code("CONDITIONS_RELOAD_FAILED");
-      rep.set_message(rerr.empty() ? "ReloadConditions failed" : rerr);
-      rep.set_health(muon::v1::HEALTH_DEGRADED);
-      return false;
+    std::shared_ptr<const muon::conditions::v3::ConditionsSlice> refreshed_slice;
+    if (auto* prov = active_gen_->pipe->conditions_provider()) {
+      if (!prov->ProbeNow(rerr)) {
+        rep.set_accepted(false);
+        rep.set_error_code("CONDITIONS_RELOAD_FAILED");
+        rep.set_message(rerr.empty() ? "ProbeNow failed" : rerr);
+        rep.set_health(muon::v1::HEALTH_DEGRADED);
+        return false;
+      }
+      const std::int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::system_clock::now().time_since_epoch())
+                                      .count();
+      if (!prov->AcquireSlice(now_ns, refreshed_slice, rerr)) {
+        rep.set_accepted(false);
+        rep.set_error_code("CONDITIONS_RELOAD_FAILED");
+        rep.set_message(rerr.empty() ? "AcquireSlice after ProbeNow failed" : rerr);
+        rep.set_health(muon::v1::HEALTH_DEGRADED);
+        return false;
+      }
     }
-    RefreshLiveQcTiltLocked();
-    const std::uint64_t geom_epoch =
-        ResolveActiveGeometryEpoch(active_gen_->pipe->resolved_conditions());
+    RefreshLiveQcTiltLocked(refreshed_slice);
+    std::uint64_t geom_epoch = ResolveActiveGeometryEpoch(*active_gen_->pipe);
+    if (refreshed_slice) {
+      for (const auto& e : refreshed_slice->receipt.entries) {
+        if ((e.condition_type == muon::conditions::v3::PlanarAlignment::kTypeId ||
+             e.condition_type == muon::conditions::v3::PlanarChannelMap::kTypeId) &&
+            e.active_window.has_value() && e.active_window->epoch_id > 0U) {
+          geom_epoch = e.active_window->epoch_id;
+          break;
+        }
+      }
+    }
     if (active_gen_->telemetry_sink) {
       active_gen_->telemetry_sink->SetGeometryEpochId(geom_epoch);
     }
@@ -2167,6 +2248,7 @@ struct OnlinePipeApp::Impl {
           gen_->recording_mgr->ShutdownAll();
         }
         if (gen_->telemetry_sink && gen_->pipe) {
+          last_metrics_snapshot_ = gen_->telemetry_sink->BuildSnapshot(*gen_->pipe);
           gen_->telemetry_sink->PublishSnapshot(*gen_->pipe);
         }
       }

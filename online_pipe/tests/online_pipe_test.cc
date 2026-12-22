@@ -13,6 +13,10 @@
 #include <vector>
 
 #include "muon/backbone/backbone.hh"
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/document.hh"
+#include "muon/conditions/v3/inspector_editor.hh"
+#include "muon/conditions/v3/store.hh"
 #include "muon/edm/canonical_tracks.hh"
 #include "muon/edm/column_schema.hh"
 #include "muon/edm/planar_edm.hh"
@@ -1428,17 +1432,39 @@ ports = { spacepoints = "digis.raw" }
     (void)pub.publish(std::move(eos), 1U, seq, seq * 1000ULL,
                       muon::online::kSlabFlagEndOfStream, 0x46583331U);
 
+    // Wait for the streamed EOS fixture (`f2_cosmic_t0.dat`) to completely drain through all
+    // pipeline stages and QcEngine (event pool empty + counters unchanged across 4 consecutive
+    // 30 ms polls) so no in-flight BatchFrame races with the subsequent ResetQc assertions.
     bool reconstructed_on_reloaded = false;
-    for (int i = 0; i < 150; ++i) {
+    std::uint64_t last_frames = 0U;
+    std::uint64_t last_events = 0U;
+    std::uint64_t last_qc_eval = 0U;
+    int stable_polls = 0;
+    for (int i = 0; i < 200; ++i) {
       const auto mres =
           rpc.call<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
               "muon.v1.PipelineService", "GetStatus", greq, ropts);
       if (mres.status.ok && mres.reply.pipeline_name() == "T1_reloaded_idle" &&
-          mres.reply.total_events() > 0U) {
-        reconstructed_on_reloaded = true;
-        break;
+          mres.reply.total_events() > 0U && mres.reply.has_live_qc() &&
+          mres.reply.live_qc().events_evaluated() > 0U &&
+          mres.reply.event_pool_in_use() == 0U) {
+        if (mres.reply.total_frames() == last_frames &&
+            mres.reply.total_events() == last_events &&
+            mres.reply.live_qc().events_evaluated() == last_qc_eval) {
+          if (++stable_polls >= 4) {
+            reconstructed_on_reloaded = true;
+            break;
+          }
+        } else {
+          stable_polls = 0;
+        }
+        last_frames = mres.reply.total_frames();
+        last_events = mres.reply.total_events();
+        last_qc_eval = mres.reply.live_qc().events_evaluated();
+      } else {
+        stable_polls = 0;
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
     }
     if (!reconstructed_on_reloaded) {
       stop_and_join();
@@ -1529,6 +1555,157 @@ ports = { spacepoints = "digis.raw" }
   return true;
 }
 
+bool TestConditionsLiveWalWatchAndReload(const fs::path& tmp_dir) {
+  namespace v3 = muon::conditions::v3;
+  v3::RegisterBuiltinConditionTypes();
+
+  const fs::path pkg_dir = fs::path(MUON_WORKSPACE_ROOT) / "core/configs/conditions/shentie";
+  const fs::path db_dir = tmp_dir / "wal_watch_cond";
+  fs::create_directories(db_dir);
+  const fs::path db_path = db_dir / "conditions.db";
+  std::string err;
+  if (!v3::ConditionsEditor::InitStore(db_path.string(), pkg_dir.string(), "wal-test-01",
+                                       "wal_test", err, "standalone")) {
+    std::cerr << "InitStore failed: " << err << "\n";
+    return false;
+  }
+
+  const fs::path src_t1 =
+      fs::path(MUON_WORKSPACE_ROOT) / "core/configs/topologies/T1_standard_muon.toml";
+  const std::string slab_ep = "ipc://" + (tmp_dir / "wal_slab.ipc").string();
+  const std::string state_ep = "ipc://" + (tmp_dir / "wal_state.ipc").string();
+  const std::string rpc_ep = "ipc://" + (tmp_dir / "wal_rpc.ipc").string();
+
+  muon::bb::BackboneContext ext_ctx(1);
+  muon::bb::SlabStore store(64U, 65536U);
+  muon::bb::SlabPublisher pub(ext_ctx, store, slab_ep,
+                              muon::bb::SlabPublisherOptions{muon::bb::SlabTransportPattern::PubSub, 256});
+  pub.start();
+
+  muon::online::OnlinePipeConfig cfg{};
+  cfg.config_path = src_t1.string();
+  cfg.conditions_db_dir = db_dir.string();
+  cfg.slab_endpoint = slab_ep;
+  cfg.pattern = muon::bb::SlabTransportPattern::PubSub;
+  cfg.stop_on_eos = false;
+  cfg.state_pub_endpoint = state_ep;
+  cfg.rpc_endpoint = rpc_ep;
+  cfg.telemetry_period_ms = 50U;
+  cfg.quiet = true;
+
+  std::atomic<int> app_rc{-1};
+  std::string app_err;
+  volatile std::sig_atomic_t stop_flag = 0;
+  std::thread app_thread([&]() {
+    app_rc.store(muon::online::RunOnlinePipeApp(cfg, &stop_flag, app_err),
+                 std::memory_order_release);
+  });
+
+  auto stop_and_join = [&]() {
+    stop_flag = 1;
+    if (app_thread.joinable()) app_thread.join();
+    pub.stop();
+    ext_ctx.shutdown();
+  };
+
+  bool connected = false;
+  for (int i = 0; i < 400; ++i) {
+    if (app_rc.load(std::memory_order_acquire) != -1) break;
+    muon::bb::RpcClient probe(ext_ctx, rpc_ep);
+    muon::bb::RpcCallOptions ropts{};
+    ropts.timeout = std::chrono::milliseconds(100);
+    muon::v1::GetStatusRequest qreq;
+    const auto res =
+        probe.call<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
+            "pipeline", "GetStatus", qreq, ropts);
+    probe.stop();
+    if (res.status.ok) {
+      connected = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  if (!connected) {
+    stop_and_join();
+    std::cerr << "TestConditionsLiveWalWatchAndReload: pipe failed to start: " << app_err << "\n";
+    return false;
+  }
+
+  // Commit a new epoch=5 planar.trigger_logic window into online while online_pipe runs in kLiveWalWatch!
+  {
+    std::unique_ptr<v3::SqliteConditionsStoreV3> wstore;
+    if (!v3::SqliteConditionsStoreV3::OpenWriter(db_path.string(), wstore, err)) {
+      stop_and_join();
+      std::cerr << "OpenWriter failed: " << err << "\n";
+      return false;
+    }
+    v3::ConditionMeta meta{};
+    meta.author = "wal_test";
+    meta.created_utc = "2026-12-22T00:05:00Z";
+    meta.pedigree = "CALIBRATED";
+    v3::ConditionDocument doc;
+    if (!v3::ConditionDocument::FromJsonTreeString(
+            v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1", meta, std::nullopt,
+            R"({"trigger_chambers_min":3,"fired_strips_min":2,"window_ticks":24,"deadtime_ticks":0})",
+            doc, err)) {
+      stop_and_join();
+      std::cerr << "FromJsonTreeString failed: " << err << "\n";
+      return false;
+    }
+    std::string sha;
+    const std::int64_t ts = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::system_clock::now().time_since_epoch())
+                                .count();
+    if (!wstore->PutPayload(doc, v3::PayloadFormat::kJsonZst, ts, sha, err)) {
+      stop_and_join();
+      std::cerr << "PutPayload failed: " << err << "\n";
+      return false;
+    }
+    v3::WindowInsertSpec wi{};
+    wi.condition_type = v3::PlanarTriggerLogic::kTypeId;
+    wi.timeline = v3::kTimelineOnline;
+    wi.valid_from_ns = ts;
+    wi.is_epoch_promotion = true;
+    wi.epoch_id = 5U;
+    wi.payload_sha256 = sha;
+    wi.committed_utc_ns = ts;
+    wi.author = "wal_test";
+    std::uint64_t oseq = 0, lseq = 0;
+    if (!wstore->InsertWindow(wi, oseq, lseq, err) || !wstore->CheckpointWal(false, err)) {
+      stop_and_join();
+      std::cerr << "InsertWindow failed: " << err << "\n";
+      return false;
+    }
+  }
+
+  muon::bb::RpcClient rpc(ext_ctx, rpc_ep);
+  muon::bb::RpcCallOptions ropts{};
+  ropts.timeout = std::chrono::milliseconds(1500);
+  muon::v1::ReloadConditionsRequest rreq;
+  rreq.set_reason("s3_w9_probe_now");
+  const auto rrep =
+      rpc.call<muon::v1::ReloadConditionsRequest, muon::v1::CommandResponse>(
+          "pipeline", "ReloadConditions", rreq, ropts);
+  if (!rrep.status.ok || !rrep.reply.accepted() || rrep.reply.state() != "conditions_reloaded") {
+    rpc.stop();
+    stop_and_join();
+    std::cerr << "ReloadConditions failed: " << rrep.status.error_code << " " << rrep.reply.message() << "\n";
+    return false;
+  }
+
+  muon::v1::GetStatusRequest greq;
+  const auto grep =
+      rpc.call<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
+          "pipeline", "GetStatus", greq, ropts);
+  rpc.stop();
+  stop_and_join();
+  if (!grep.status.ok) {
+    std::cerr << "GetStatus after ReloadConditions failed\n";
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1567,6 +1744,9 @@ int main() {
     return EXIT_FAILURE;
   }
   if (!TestPipelineServiceTopologyValidateAndIdleGuardedReload(tmp_dir.path, shentie_dat)) {
+    return EXIT_FAILURE;
+  }
+  if (!TestConditionsLiveWalWatchAndReload(tmp_dir.path)) {
     return EXIT_FAILURE;
   }
 

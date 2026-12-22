@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "muon/instrument/campaign_config.hh"
+#include "muon/instrument/conditions_bridge.hh"
 #include "muon/instrument/instrument_types.hh"
 #include "muon/instrument_core/instrument_core.hh"
 
@@ -123,6 +124,14 @@ struct InstrumentStatusSnapshot {
   double latest_trigger_rate_1s_hz{0.0};
   double latest_trigger_rate_10s_hz{0.0};
 
+  // v3 Conditions & Sync-2 Probation state (published on InstrumentStatus.conditions_status).
+  bool conditions_bootstrap_required{false};
+  std::string conditions_active_set{"LIVE_ONLINE"};
+  std::string conditions_probation_state{"IDLE"};
+  std::uint32_t conditions_probation_remaining_s{0};
+  bool conditions_pending_u2_upgrade{false};
+  ConditionsSummaryDto conditions_summary{};
+
   DomainSummarySnapshot domains{};
 };
 
@@ -207,6 +216,16 @@ struct InstrumentServerCallbacks {
   std::function<std::string()> fill_overview_proto_bytes;
   std::function<ScenarioReplaySnapshot()> get_scenario_replay_status;
   std::function<ScenarioReplaySnapshot(const ScenarioReplayCommand&)> control_scenario_replay;
+  std::function<ControlActionResult(const std::string& staged_bundle_path,
+                                    const std::vector<std::uint8_t>& inline_zstd_bytes,
+                                    const std::string& expected_sha256,
+                                    int upgrade_mode,
+                                    const std::string& issued_by,
+                                    bool async_queue)>
+      apply_conditions_bundle;
+  std::function<ControlActionResult(const std::string& reason,
+                                    const std::string& issued_by)>
+      rollback_conditions_epoch;
 };
 
 struct InstrumentServerConfig {

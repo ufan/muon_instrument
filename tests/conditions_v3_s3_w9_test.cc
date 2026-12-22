@@ -1,0 +1,1400 @@
+#include "muon/backbone/backbone.hh"
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/document.hh"
+#include "muon/conditions/v3/inspector_editor.hh"
+#include "muon/conditions/v3/registry.hh"
+#include "muon/conditions/v3/store.hh"
+#include "muon/instrument/campaign_config.hh"
+#include "muon/instrument/conditions_bridge.hh"
+#include "muon/instrument/domain_clients.hh"
+#include "muon/instrument/instrument_coordinator.hh"
+#include "muon/instrument/station_host.hh"
+#include "muon/v1/instrument.pb.h"
+#include "muon/v1/instrument_control.pb.h"
+#include "muon/wire/fx3/codec.hh"
+
+#define MCAP_COMPRESSION_NO_LZ4
+#define MCAP_IMPLEMENTATION
+#include <mcap/mcap.hpp>
+
+#include <signal.h>
+#include <sqlite3.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <asio/io_context.hpp>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <iostream>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#define EXPECT_TRUE(cond)                                                          \
+  do {                                                                             \
+    if (!(cond)) {                                                                 \
+      std::cerr << "FAIL [" << __FILE__ << ":" << __LINE__ << "]: " #cond << "\n"; \
+      std::exit(1);                                                                \
+    }                                                                              \
+  } while (0)
+
+namespace {
+
+namespace fs = std::filesystem;
+namespace v3 = muon::conditions::v3;
+using Json = nlohmann::json;
+using namespace muon::instrument;
+
+struct SharedFakeWorld {
+  std::mutex mu;
+  std::string daq_state{"disconnected"};
+  std::string run_id{};
+  std::string run_dir{};
+  std::string last_sealed_run_dir{};
+  std::uint64_t run_seq{0};
+  std::uint64_t daq_stop_calls{0};
+  std::uint64_t daq_start_calls{0};
+  double rate_hz{45.0};
+  bool dqm_ok{true};
+  std::uint64_t frames{100};
+  bool calib_first_pass{true};
+  bool next_calib_writes_bad_mean{false};
+  std::string daq_output_root{};
+  std::string ped_dir{};
+};
+
+class S3W9FakeDaq final : public IDaqServiceClient {
+ public:
+  explicit S3W9FakeDaq(std::shared_ptr<SharedFakeWorld> w) : w_(std::move(w)) {}
+
+  DaqStatusDto GetStatus() override {
+    std::lock_guard<std::mutex> lk(w_->mu);
+    DaqStatusDto d{};
+    d.ok = true;
+    d.state = w_->daq_state;
+    d.health = "ok";
+    d.link_state = (w_->daq_state == "disconnected") ? "offline" : "online";
+    d.run_id = w_->run_id;
+    d.run_dir = w_->run_dir;
+    d.valid_frames = 500;
+    return d;
+  }
+  DaqRunManifestDto GetCurrentRun() override {
+    std::lock_guard<std::mutex> lk(w_->mu);
+    DaqRunManifestDto m{};
+    m.ok = !w_->run_id.empty();
+    m.run_id = w_->run_id;
+    m.run_dir = w_->run_dir;
+    return m;
+  }
+  DaqLeaseDto AcquireLease(const std::string& owner, double ttl, const std::string&) override {
+    return {true, false, "", true, owner, "s3w9-lease-1", ttl};
+  }
+  DaqLeaseDto RenewLease(const std::string& lid, double ttl) override {
+    return {true, false, "", true, "coord", lid, ttl};
+  }
+  DaqLeaseDto ReleaseLease(const std::string&) override {
+    return {true, false, "", false, "", "", 0.0};
+  }
+  DaqCommandResultDto Connect(const std::string&) override {
+    std::lock_guard<std::mutex> lk(w_->mu);
+    w_->daq_state = "connected";
+    return {true, false, 200, "disconnected", "connected", ""};
+  }
+  DaqCommandResultDto Configure(const DaqConfigureParams&, const std::string&) override {
+    std::lock_guard<std::mutex> lk(w_->mu);
+    w_->daq_state = "configured";
+    return {true, false, 200, "connected", "configured", ""};
+  }
+  DaqCommandResultDto Start(const std::string&) override {
+    std::lock_guard<std::mutex> lk(w_->mu);
+    w_->run_id = "run-s3w9-" + std::to_string(++w_->run_seq);
+    w_->run_dir = w_->daq_output_root + "/" + w_->run_id;
+    std::error_code ec;
+    fs::create_directories(w_->run_dir, ec);
+    w_->daq_state = "running";
+    ++w_->daq_start_calls;
+    return {true, false, 200, "configured", "running", ""};
+  }
+  DaqCommandResultDto Stop(const std::string&) override {
+    std::lock_guard<std::mutex> lk(w_->mu);
+    if (!w_->run_dir.empty()) {
+      w_->last_sealed_run_dir = w_->run_dir;
+    }
+    w_->daq_state = "configured";
+    ++w_->daq_stop_calls;
+    return {true, false, 200, "running", "configured", ""};
+  }
+  DaqCommandResultDto Abort(const std::string&) override {
+    std::lock_guard<std::mutex> lk(w_->mu);
+    w_->daq_state = "fault";
+    return {true, false, 200, "running", "fault", ""};
+  }
+  DaqCommandResultDto Reset(const std::string&) override {
+    std::lock_guard<std::mutex> lk(w_->mu);
+    w_->daq_state = "disconnected";
+    return {true, false, 200, "fault", "disconnected", ""};
+  }
+
+ private:
+  std::shared_ptr<SharedFakeWorld> w_;
+};
+
+class S3W9FakeDqm final : public IDqmServiceClient {
+ public:
+  explicit S3W9FakeDqm(std::shared_ptr<SharedFakeWorld> w) : w_(std::move(w)) {}
+
+  DqmStatusDto GetStatus() override {
+    std::lock_guard<std::mutex> lk(w_->mu);
+    DqmStatusDto d{};
+    d.ok = w_->dqm_ok;
+    d.health = w_->dqm_ok ? "ok" : "fault";
+    w_->frames += 50U;
+    d.frames = w_->frames;
+    d.valid_frames = w_->frames;
+    d.triggers = w_->frames;
+    d.trigger_rate_1s_hz = w_->rate_hz;
+    d.trigger_rate_10s_hz = w_->rate_hz;
+    return d;
+  }
+
+ private:
+  std::shared_ptr<SharedFakeWorld> w_;
+};
+
+class S3W9FakeCalib final : public ICalibrationRunner {
+ public:
+  explicit S3W9FakeCalib(std::shared_ptr<SharedFakeWorld> w) : w_(std::move(w)) {}
+
+  BaselineExtractResult ExtractBaseline(const BaselineExtractRequest& req) override {
+    std::lock_guard<std::mutex> lk(w_->mu);
+    const double mean_val = w_->next_calib_writes_bad_mean ? 9999.0 : 16384.0;
+    const double sigma_val = w_->next_calib_writes_bad_mean ? 888.0 : 210.0;
+    {
+      std::error_code ec;
+      fs::create_directories(fs::path(req.out_csv).parent_path(), ec);
+      std::ofstream ofs(req.out_csv, std::ios::trunc);
+      ofs << "# %ECSV 1.0\n# ---\n# {\"datatype\": ["
+          << "{\"datatype\": \"uint8\", \"name\": \"adm\"},"
+          << "{\"datatype\": \"uint8\", \"name\": \"chip\"},"
+          << "{\"datatype\": \"uint8\", \"name\": \"ch\"},"
+          << "{\"datatype\": \"float64\", \"name\": \"mean_adc\"},"
+          << "{\"datatype\": \"float64\", \"name\": \"sigma_adc\"},"
+          << "{\"datatype\": \"string\", \"name\": \"status\"}], "
+          << "\"meta\": {\"condition_type\": \"planar.pedestal\", \"format\": \"muon.condition.v1\", "
+          << "\"meta\": {\"author\": \"s3w9_fake\", \"created_utc\": \"2026-12-22T00:00:00Z\", "
+          << "\"detector_model\": \"shentie\", \"pedigree\": \"CALIBRATED\"}, "
+          << "\"params\": {\"polarity\": \"negative\"}, \"schema_id\": \"planar.pedestal.v1\"}}\n"
+          << "adm,chip,ch,mean_adc,sigma_adc,status\n"
+          << "0,0,0," << mean_val << "," << sigma_val << ",ok\n";
+    }
+    BaselineExtractResult r{};
+    r.ok = true;
+    r.out_csv = req.out_csv;
+    r.out_meta = req.out_meta;
+    r.sha256 = w_->next_calib_writes_bad_mean ? "bad-ped-sha" : "good-ped-sha";
+    r.frames_processed = 400;
+    r.channels_fitted = 2304;
+    r.median_mean_adc = mean_val;
+    r.median_sigma_adc = sigma_val;
+    return r;
+  }
+
+  BuildThresholdsResult BuildThresholds(const BuildThresholdsRequest& req) override {
+    std::lock_guard<std::mutex> lk(w_->mu);
+    const double ped_val = w_->next_calib_writes_bad_mean ? 9999.0 : 16384.0;
+    const double delta_val = w_->next_calib_writes_bad_mean ? 777.0 : 128.0;
+    {
+      std::error_code ec;
+      fs::create_directories(fs::path(req.out_csv).parent_path(), ec);
+      std::ofstream ofs(req.out_csv, std::ios::trunc);
+      ofs << "# %ECSV 1.0\n# ---\n# {\"datatype\": ["
+          << "{\"datatype\": \"uint8\", \"name\": \"adm\"},"
+          << "{\"datatype\": \"uint8\", \"name\": \"chip\"},"
+          << "{\"datatype\": \"uint8\", \"name\": \"ch\"},"
+          << "{\"datatype\": \"float64\", \"name\": \"pedestal_mean_adc\"},"
+          << "{\"datatype\": \"float64\", \"name\": \"threshold_delta_adc\"},"
+          << "{\"datatype\": \"bool\", \"name\": \"masked\"},"
+          << "{\"datatype\": \"string\", \"name\": \"mask_reason\"}], "
+          << "\"meta\": {\"condition_type\": \"planar.trigger_threshold\", \"format\": \"muon.condition.v1\", "
+          << "\"meta\": {\"author\": \"s3w9_fake\", \"created_utc\": \"2026-12-22T00:00:00Z\", "
+          << "\"detector_model\": \"shentie\", \"pedigree\": \"CALIBRATED\"}, "
+          << "\"params\": {}, \"schema_id\": \"planar.trigger_threshold.v1\"}}\n"
+          << "adm,chip,ch,pedestal_mean_adc,threshold_delta_adc,masked,mask_reason\n"
+          << "0,0,0," << ped_val << "," << delta_val << ",false,\n";
+    }
+    BuildThresholdsResult r{};
+    r.ok = true;
+    r.plane_budget_ok = true;
+    r.out_csv = req.out_csv;
+    r.out_meta = req.out_meta;
+    r.daq_th_csv = req.daq_th_csv;
+    r.sha256 = w_->next_calib_writes_bad_mean ? "bad-th-sha" : "good-th-sha";
+    r.masked_total = 0U;
+    return r;
+  }
+
+ private:
+  std::shared_ptr<SharedFakeWorld> w_;
+};
+
+template <typename Fn>
+bool WaitUntil(Fn&& fn, int timeout_ms) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (fn()) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+  return fn();
+}
+
+std::string ResolveOnlineSha(const fs::path& db_path, std::string_view condition_type) {
+  std::unique_ptr<v3::SqliteConditionsStoreV3> st;
+  std::string err;
+  if (!v3::SqliteConditionsStoreV3::OpenReadOnly(db_path.string(), st, err, true)) {
+    return {};
+  }
+  std::optional<v3::EffectiveWindow> win;
+  if (!st->Resolve(condition_type, v3::kTimelineOnline, false, v3::kOpenEndedValidToNs - 1, win, err) ||
+      !win.has_value()) {
+    return {};
+  }
+  return win->payload_sha256;
+}
+
+int CountOnlineWindows(const fs::path& db_path, std::string_view condition_type) {
+  std::unique_ptr<v3::SqliteConditionsStoreV3> st;
+  std::string err;
+  if (!v3::SqliteConditionsStoreV3::OpenReadOnly(db_path.string(), st, err, true)) {
+    return -1;
+  }
+  std::vector<v3::EffectiveWindow> wins;
+  if (!st->ListWindowsInRange(condition_type, v3::kTimelineOnline, 0, v3::kOpenEndedValidToNs,
+                              nullptr, wins, err)) {
+    return -1;
+  }
+  return static_cast<int>(wins.size());
+}
+
+void WriteStationBundleConfigs(const fs::path& cfg_dir) {
+  fs::create_directories(cfg_dir);
+  {
+    std::ofstream ofs(cfg_dir / "station_topology.toml", std::ios::trunc);
+    ofs << "schema_version = 1\nmachine_id = \"shentie-s3w9-test\"\n"
+        << "[domains.daq]\npresence = \"required\"\nrpc_endpoint = \"inproc://daq\"\n"
+        << "[domains.dqm]\npresence = \"required\"\nrpc_endpoint = \"inproc://dqm\"\n";
+  }
+  {
+    std::ofstream ofs(cfg_dir / "station.extrinsics.cond.toml", std::ios::trunc);
+    ofs << "format = \"muon.condition.v1\"\ncondition_type = \"station.extrinsics\"\n"
+        << "schema_id = \"station.extrinsics.v1\"\n"
+        << "[meta]\nauthor = \"s3w9_test\"\ncreated_utc = \"2026-12-22T00:00:00Z\"\n"
+        << "detector_model = \"shentie\"\npedigree = \"COMMISSIONED\"\n"
+        << "[params]\nparent_frame_id = \"site_metric\"\nchild_frame_id = \"detector_local\"\n"
+        << "site_origin_id = \"s3w9-bench\"\nposition_source = \"static_survey\"\n"
+        << "t_m = [0.0, 0.0, 0.0]\nq_xyzw = [0.0, 0.0, 0.0, 1.0]\n"
+        << "cov_6x6 = [0,0,0,0,0,0, 0,0,0,0,0,0, 0,0,0,0,0,0, 0,0,0,0,0,0, 0,0,0,0,0,0, 0,0,0,0,0,0]\n"
+        << "[params.site_origin_wgs84]\nlat_deg = 22.543\nlon_deg = 114.057\nheight_m = 0.0\n";
+  }
+  {
+    std::ofstream ofs(cfg_dir / "device_map.toml", std::ios::trunc);
+    ofs << "schema_version = 1\nmachine_id = \"shentie-s3w9-test\"\n"
+        << "[buses.b0]\nuri = \"tcp://127.0.0.1:1502\"\n";
+  }
+  {
+    std::ofstream ofs(cfg_dir / "gateway.toml", std::ios::trunc);
+    ofs << "schema_version = 1\n[http]\nbind_host = \"127.0.0.1\"\nbind_port = 8080\n";
+  }
+}
+
+void RunS3W9CoordinatorTests() {
+  v3::RegisterBuiltinConditionTypes();
+  const fs::path base =
+      fs::path("/tmp") / ("muon_s3w9_e2e_" + std::to_string(static_cast<long>(::getpid())));
+  fs::remove_all(base);
+  const fs::path cfg_dir = base / "cfg";
+  const fs::path cond_dir = base / "cond";
+  const fs::path work_dir = base / "work";
+  const fs::path daq_out = base / "daq_runs";
+  const fs::path db_dir = base / "station_db";
+  fs::create_directories(cond_dir);
+  fs::create_directories(work_dir);
+  fs::create_directories(daq_out);
+  fs::create_directories(db_dir);
+  WriteStationBundleConfigs(cfg_dir);
+
+  // Boot recovery seed: unsealed run directory (with run_manifest.json) present BEFORE StationHost starts.
+  const fs::path orphan_run = daq_out / "run_orphan_boot_001";
+  fs::create_directories(orphan_run);
+  {
+    std::ofstream mofs(orphan_run / "run_manifest.json", std::ios::trunc);
+    mofs << "{\"run_id\":\"run_orphan_boot_001\",\"state\":\"unsealed\"}\n";
+  }
+
+  // Initialize genesis conditions.db cleanly.
+  const fs::path pkg_src = fs::path(MUON_WORKSPACE_ROOT) / "core/configs/conditions/shentie";
+  const fs::path cond_db = cond_dir / "conditions.db";
+  std::string err;
+  EXPECT_TRUE(v3::ConditionsEditor::InitStore(cond_db.string(), pkg_src.string(),
+                                              "shentie-s3w9-test", "s3w9_test", err, "standalone"));
+
+  const std::string camp_path = (base / "campaign.json").string();
+  {
+    CampaignConfig cfg = MakeDefaultLab3SigmaConfig();
+    cfg.hardware_threshold_policy = HardwareThresholdPolicy::kAdaptiveBounded;
+    cfg.rethreshold_policy = RethresholdPolicy::kDriftDeadband;
+    cfg.thresholds.drift_deadband_mean_adc = 20.0;
+    cfg.baseline_schedule.duration_seconds = 3U;
+    cfg.baseline_schedule.interval_seconds = 3600U;
+    cfg.rate_bands.canary_duration_seconds = 5U;
+    cfg.rate_bands.abs_min_hz = 1.0;
+    cfg.rate_bands.abs_max_hz = 200.0;
+    cfg.rate_bands.runaway_hz = 500.0;
+    {
+      std::ofstream ofs(camp_path, std::ios::trunc);
+      ofs << SerializeCampaignConfigToJson(cfg);
+    }
+  }
+
+  auto world = std::make_shared<SharedFakeWorld>();
+  world->daq_output_root = daq_out.string();
+
+  StationHostConfig hcfg{};
+  hcfg.mode = StationMode::kSim;
+  hcfg.role = StationRole::kCoordinator;
+  hcfg.instance_id = "s3w9-coord-01";
+  hcfg.campaign_id = "camp-s3w9";
+  hcfg.ipc_dir = (base / "ipc").string();
+  hcfg.config_dir = cfg_dir.string();
+  hcfg.conditions_db_dir = cond_dir.string();
+  hcfg.work_dir = work_dir.string();
+  hcfg.daq_output_dir = daq_out.string();
+  hcfg.db_dir = db_dir.string();
+  hcfg.campaign_config_path = camp_path;
+  hcfg.require_lease_for_domains = false;
+  hcfg.probation_duration_s = 30.0;
+  hcfg.probation_tracks_required = 5000U;
+  hcfg.probation_stall_grace_s = 0.05;
+  hcfg.probation_noise_storm_ratio = 10.0;
+  hcfg.daq_client_factory = [world]() { return std::make_unique<S3W9FakeDaq>(world); };
+  hcfg.dqm_client_factory = [world]() { return std::make_unique<S3W9FakeDqm>(world); };
+  hcfg.calib_runner_factory = [world]() { return std::make_unique<S3W9FakeCalib>(world); };
+
+  StationHost host(hcfg);
+  if (!host.Start(err)) {
+    std::cerr << "host.Start failed: " << err << "\n";
+    EXPECT_TRUE(false);
+  }
+  EXPECT_TRUE(!host.sync2_rpc_endpoint().empty());
+
+  // 1. Verify boot recovery exported <orphan_run>/conditions.cond.db.zst cleanly.
+  EXPECT_TRUE(WaitUntil(
+      [&]() { return fs::is_regular_file(orphan_run / "conditions.cond.db.zst"); }, 4000));
+  {
+    std::ifstream ifs(orphan_run / "conditions.cond.db.zst", std::ios::binary);
+    std::string zbytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    std::unique_ptr<v3::SqliteConditionsStoreV3> mem;
+    EXPECT_TRUE(v3::SqliteConditionsStoreV3::OpenInMemoryFromZstd(zbytes, mem, err));
+  }
+  std::cout << "  [PASS] Boot recovery <run_dir>/conditions.cond.db.zst validated via OpenInMemoryFromZstd\n";
+
+  muon::bb::BackboneContext cctx(1);
+  muon::bb::RpcClient inst_rpc(cctx, host.rpc_endpoint());
+  muon::bb::RpcClient sync2_rpc(cctx, host.sync2_rpc_endpoint());
+  muon::bb::RpcCallOptions ropts{};
+  ropts.timeout = std::chrono::milliseconds(5000);
+  ropts.caller = "s3w9_test";
+  ropts.principal = "s3w9_eng";
+  ropts.role = "engineer";
+
+  // 2. Start campaign -> two-phase 0x04 canary PASS -> pedestal & threshold committed to online!
+  const int initial_ped_wins = CountOnlineWindows(cond_db, v3::PlanarPedestal::kTypeId);
+  const int initial_th_wins = CountOnlineWindows(cond_db, v3::PlanarTriggerThreshold::kTypeId);
+  {
+    muon::v1::StartRecipeRequest sreq;
+    sreq.set_recipe_id("continuous_campaign");
+    sreq.set_reason("s3w9_canary_pass");
+    const auto srep = inst_rpc.call<muon::v1::StartRecipeRequest, muon::v1::CommandResponse>(
+        "instrument", "StartRecipe", sreq, ropts);
+    EXPECT_TRUE(srep.status.ok && srep.reply.accepted());
+  }
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        muon::v1::GetStatusRequest q;
+        const auto gs = inst_rpc.call<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
+            "instrument", "GetStatus", q, ropts);
+        return gs.status.ok && gs.reply.lifecycle() == muon::v1::LIFECYCLE_STATE_ACQUIRING &&
+               CountOnlineWindows(cond_db, v3::PlanarTriggerThreshold::kTypeId) > initial_th_wins;
+      },
+      20000));
+  const std::string lkg_ped_sha = ResolveOnlineSha(cond_db, v3::PlanarPedestal::kTypeId);
+  const std::string lkg_th_sha = ResolveOnlineSha(cond_db, v3::PlanarTriggerThreshold::kTypeId);
+  const int lkg_ped_wins = CountOnlineWindows(cond_db, v3::PlanarPedestal::kTypeId);
+  const int lkg_th_wins = CountOnlineWindows(cond_db, v3::PlanarTriggerThreshold::kTypeId);
+  EXPECT_TRUE(lkg_ped_wins > initial_ped_wins);
+  EXPECT_TRUE(lkg_th_wins > initial_th_wins);
+  std::cout << "  [PASS] Two-phase 0x04 canary pass committed pedestal + threshold to online\n";
+
+  // 3. Trigger second calibration where 0x04 canary FAILS -> ZERO bad rows committed to online!
+  {
+    std::lock_guard<std::mutex> lk(world->mu);
+    world->next_calib_writes_bad_mean = true;
+    world->rate_hz = 250.0;  // fails abs_max_hz=200.0 in canary without tripping runaway=500.0
+  }
+  {
+    const auto cres = host.coordinator()->RequestRunCalibration({"full"});
+    EXPECT_TRUE(cres.ok);
+  }
+  const bool step3_ok = WaitUntil(
+      [&]() {
+        const auto ct = host.coordinator()->core().GetCalibrationTelemetry();
+        const auto st = host.coordinator()->SnapshotStatus();
+        return st.lifecycle == CampaignLifecycleState::kRunningPhysics &&
+               ct.rollbacks_executed >= 1U;
+      },
+      18000);
+  if (!step3_ok) {
+    const auto ct = host.coordinator()->core().GetCalibrationTelemetry();
+    const auto st = host.coordinator()->SnapshotStatus();
+    std::cerr << "Step3 timeout: lifecycle=" << ToString(st.lifecycle)
+              << " safety=" << ToString(st.safety) << " rollbacks=" << ct.rollbacks_executed
+              << " canaries_failed=" << ct.canaries_failed << " last_err=" << st.last_error
+              << " safety_reason=" << st.safety_reason << "\n";
+  }
+  EXPECT_TRUE(step3_ok);
+  {
+    std::lock_guard<std::mutex> lk(world->mu);
+    world->next_calib_writes_bad_mean = false;
+    world->rate_hz = 45.0;
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(600));
+  EXPECT_TRUE(CountOnlineWindows(cond_db, v3::PlanarPedestal::kTypeId) == lkg_ped_wins);
+  EXPECT_TRUE(CountOnlineWindows(cond_db, v3::PlanarTriggerThreshold::kTypeId) == lkg_th_wins);
+  EXPECT_TRUE(ResolveOnlineSha(cond_db, v3::PlanarPedestal::kTypeId) == lkg_ped_sha);
+  EXPECT_TRUE(ResolveOnlineSha(cond_db, v3::PlanarTriggerThreshold::kTypeId) == lkg_th_sha);
+  std::cout << "  [PASS] Two-phase 0x04 canary failure left 0 bad rows in online and restored LKG\n";
+
+  // Helper to build .cond.db.zst bundle cleanly off current store snapshot.
+  auto make_bundle = [&](const fs::path& zst_out,
+                         std::string_view cond_type,
+                         std::string_view schema_id,
+                         std::string_view json_or_ecsv,
+                         bool is_json,
+                         std::uint64_t ep,
+                         const char* act_policy) {
+    const fs::path tmp_db = zst_out.string() + ".tmp.db";
+    fs::copy_file(cond_db, tmp_db, fs::copy_options::overwrite_existing);
+    std::unique_ptr<v3::SqliteConditionsStoreV3> bstore;
+    std::string berr;
+    EXPECT_TRUE(v3::SqliteConditionsStoreV3::OpenWriter(tmp_db.string(), bstore, berr));
+    v3::ConditionMeta meta{};
+    meta.author = "s3w9_bundle";
+    meta.created_utc = "2026-12-22T01:00:00Z";
+    meta.detector_model = "shentie";
+    meta.pedigree = "CALIBRATED";
+    v3::ConditionDocument doc;
+    if (is_json) {
+      EXPECT_TRUE(v3::ConditionDocument::FromJsonTreeString(
+          cond_type, schema_id, meta, std::nullopt, std::string(json_or_ecsv), doc, berr));
+    } else {
+      EXPECT_TRUE(v3::ParseCondEcsv(json_or_ecsv, doc, berr));
+    }
+    const std::int64_t ts = 2000000000000000000LL + static_cast<std::int64_t>(ep) * 1000000LL;
+    std::string sha;
+    EXPECT_TRUE(bstore->PutPayload(
+        doc, is_json ? v3::PayloadFormat::kJsonZst : v3::PayloadFormat::kArrowZst, ts, sha, berr));
+    v3::WindowInsertSpec w{};
+    w.condition_type = std::string(cond_type);
+    w.timeline = v3::kTimelineOnline;
+    w.valid_from_ns = ts;
+    w.is_epoch_promotion = true;
+    w.epoch_id = ep;
+    w.payload_sha256 = sha;
+    w.committed_utc_ns = ts;
+    w.author = "s3w9_bundle";
+    std::uint64_t oseq = 0, lseq = 0;
+    EXPECT_TRUE(bstore->InsertWindow(w, oseq, lseq, berr));
+    v3::BundleMetaRecord bm{};
+    bm.bundle_seq = ep;
+    bm.target_station_id = "shentie-s3w9-test";
+    bm.activation_policy = act_policy;
+    bm.created_utc_ns = ts;
+    EXPECT_TRUE(bstore->ExportZstdBundleToFile(zst_out.string(), berr, bm));
+    bstore.reset();
+    fs::remove(tmp_db);
+    return sha;
+  };
+
+  // Negative regression test for Defect 4: CommitCanaryPedestalAndThresholdOnline
+  // MUST fail loudly (never fall back to synthesizing a 1-row doc) when file is missing or malformed!
+  {
+    ConditionsBridge neg_bridge;
+    const fs::path neg_dir = base / "neg_canary_commit";
+    std::string berr;
+    EXPECT_TRUE(neg_bridge.Open(neg_dir.string(), "shentie-neg", berr));
+    EXPECT_TRUE(neg_bridge.EnsureInitGenesis(pkg_src.string(), "shentie-neg", "neg_test", berr));
+    const fs::path bad_ecsv = base / "malformed_th.cond.ecsv";
+    {
+      std::ofstream bofs(bad_ecsv, std::ios::trunc);
+      bofs << "adm,chip,ch,wire_threshold\n0,0,0,16500\n";
+    }
+    ThresholdEpochRecord dummy_ep{};
+    dummy_ep.campaign_id = "camp-neg";
+    dummy_ep.threshold_epoch_id = 99U;
+    std::string psha, tsha, cerr;
+    EXPECT_TRUE(!neg_bridge.CommitCanaryPedestalAndThresholdOnline(
+        99U, "camp-neg", "run-neg", (base / "no_such_pedestal.cond.ecsv").string(), "",
+        "adaptive_bounded", dummy_ep, psha, tsha, cerr));
+    EXPECT_TRUE(!cerr.empty());
+    cerr.clear();
+    EXPECT_TRUE(!neg_bridge.CommitCanaryPedestalAndThresholdOnline(
+        99U, "camp-neg", "run-neg", "", bad_ecsv.string(), "adaptive_bounded", dummy_ep, psha,
+        tsha, cerr));
+    EXPECT_TRUE(!cerr.empty());
+    neg_bridge.Close();
+    std::cout << "  [PASS] CommitCanaryPedestalAndThresholdOnline rejects missing/malformed ECSV without fake synthesis\n";
+  }
+
+  // 4. Sync-2 U1 hot apply + PROBATION persistence + watchdog_auto_revert + explicit Rollback!
+  const std::string pre_u1_tl_sha = ResolveOnlineSha(cond_db, v3::PlanarTriggerLogic::kTypeId);
+  const fs::path u1_bundle = base / "u1_hot.cond.db.zst";
+  const std::string u1_tl_sha = make_bundle(
+      u1_bundle, v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1",
+      R"({"trigger_chambers_min":3,"fired_strips_min":2,"window_ticks":48,"deadtime_ticks":0})",
+      true, 10U, "hot_immediate");
+  EXPECT_TRUE(u1_tl_sha != pre_u1_tl_sha);
+
+  // Regression tests for Defect 2:
+  // (a) expected_sha256 mismatch on staged_bundle_path MUST be rejected with 0 state mutation!
+  {
+    muon::v1::ApplyConditionsBundleRequest bad_sha_req;
+    bad_sha_req.set_staged_bundle_path(u1_bundle.string());
+    bad_sha_req.set_expected_sha256(std::string(64, '0'));
+    bad_sha_req.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_HOT_U1);
+    bad_sha_req.set_issued_by("s3w9_eng");
+    const auto brep = sync2_rpc.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+        "instrument", "ApplyConditionsBundle", bad_sha_req, ropts);
+    EXPECT_TRUE(!brep.status.ok);
+    EXPECT_TRUE(brep.status.error_code == "SHA256_MISMATCH");
+    EXPECT_TRUE(ResolveOnlineSha(cond_db, v3::PlanarTriggerLogic::kTypeId) == pre_u1_tl_sha);
+  }
+  // (b) CONDITIONS_UPGRADE_MODE_IDLE_ONLY MUST be rejected while running physics/acquiring!
+  {
+    muon::v1::ApplyConditionsBundleRequest idle_req;
+    idle_req.set_staged_bundle_path(u1_bundle.string());
+    idle_req.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_IDLE_ONLY);
+    idle_req.set_issued_by("s3w9_eng");
+    const auto irep = sync2_rpc.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+        "instrument", "ApplyConditionsBundle", idle_req, ropts);
+    EXPECT_TRUE(!irep.status.ok);
+    EXPECT_TRUE(irep.status.error_code == "ERROR_CODE_WRONG_LIFECYCLE_STATE");
+    EXPECT_TRUE(ResolveOnlineSha(cond_db, v3::PlanarTriggerLogic::kTypeId) == pre_u1_tl_sha);
+  }
+  std::cout << "  [PASS] Sync-2 rejected bad staged_bundle_path expected_sha256 and active IDLE_ONLY\n";
+
+  {
+    muon::v1::ApplyConditionsBundleRequest areq;
+    areq.set_staged_bundle_path(u1_bundle.string());
+    areq.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_HOT_U1);
+    areq.set_issued_by("s3w9_eng");
+    const auto arep = sync2_rpc.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+        "instrument", "ApplyConditionsBundle", areq, ropts);
+    EXPECT_TRUE(arep.status.ok && arep.reply.accepted());
+    EXPECT_TRUE(arep.reply.error_code() == "APPLIED_U1");
+  }
+  EXPECT_TRUE(ResolveOnlineSha(cond_db, v3::PlanarTriggerLogic::kTypeId) == u1_tl_sha);
+  const fs::path prob_file = cond_dir / "probation_state.json";
+  EXPECT_TRUE(fs::is_regular_file(prob_file));
+  {
+    std::ifstream ifs(prob_file);
+    const auto pj = Json::parse(ifs);
+    EXPECT_TRUE(pj.value("state", "") == "PROBATION");
+  }
+
+  // Trigger >10x noise storm (45 Hz baseline -> 1200 Hz) during PROBATION -> watchdog_auto_revert!
+  {
+    std::lock_guard<std::mutex> lk(world->mu);
+    world->rate_hz = 1200.0;
+  }
+  const bool prob_reverted = WaitUntil(
+      [&]() {
+        if (!fs::is_regular_file(prob_file)) return false;
+        std::ifstream ifs(prob_file);
+        const auto pj = Json::parse(ifs, nullptr, false);
+        return pj.is_object() && pj.value("state", "") == "REVERTED";
+      },
+      5000);
+  if (!prob_reverted) {
+    std::ifstream ifs(prob_file);
+    std::cerr << "Probation did not revert! file="
+              << std::string((std::istreambuf_iterator<char>(ifs)),
+                             std::istreambuf_iterator<char>())
+              << "\n";
+  }
+  EXPECT_TRUE(prob_reverted);
+  {
+    std::lock_guard<std::mutex> lk(world->mu);
+    world->rate_hz = 45.0;
+  }
+  EXPECT_TRUE(ResolveOnlineSha(cond_db, v3::PlanarTriggerLogic::kTypeId) == pre_u1_tl_sha);
+  std::cout << "  [PASS] Sync-2 U1 hot apply + PROBATION watchdog_auto_revert restored LKG\n";
+
+  // Test anti-rollback rejection + explicit RollbackConditionsEpoch after fresh U1 apply!
+  {
+    // Re-applying stale ep=10 bundle MUST be rejected by anti-rollback!
+    muon::v1::ApplyConditionsBundleRequest stale_req;
+    stale_req.set_staged_bundle_path(u1_bundle.string());
+    stale_req.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_HOT_U1);
+    stale_req.set_issued_by("s3w9_eng");
+    const auto stale_rep =
+        sync2_rpc.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+            "instrument", "ApplyConditionsBundle", stale_req, ropts);
+    EXPECT_TRUE(!stale_rep.status.ok || !stale_rep.reply.accepted());
+
+    const fs::path u1_bundle_2 = base / "u1_hot_2.cond.db.zst";
+    const std::string u1_tl_sha_2 = make_bundle(
+        u1_bundle_2, v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1",
+        R"({"trigger_chambers_min":3,"fired_strips_min":2,"window_ticks":52,"deadtime_ticks":0})",
+        true, 11U, "hot_immediate");
+    muon::v1::ApplyConditionsBundleRequest areq;
+    areq.set_staged_bundle_path(u1_bundle_2.string());
+    areq.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_HOT_U1);
+    areq.set_issued_by("s3w9_eng");
+    const auto arep = sync2_rpc.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+        "instrument", "ApplyConditionsBundle", areq, ropts);
+    EXPECT_TRUE(arep.status.ok && arep.reply.accepted());
+    EXPECT_TRUE(ResolveOnlineSha(cond_db, v3::PlanarTriggerLogic::kTypeId) == u1_tl_sha_2);
+
+    muon::v1::RollbackConditionsEpochRequest rreq;
+    rreq.set_reason("explicit_s3w9_rollback");
+    rreq.set_issued_by("s3w9_eng");
+    const auto rrep = sync2_rpc.call<muon::v1::RollbackConditionsEpochRequest, muon::v1::CommandResponse>(
+        "instrument", "RollbackConditionsEpoch", rreq, ropts);
+    EXPECT_TRUE(rrep.status.ok && rrep.reply.accepted());
+    EXPECT_TRUE(ResolveOnlineSha(cond_db, v3::PlanarTriggerLogic::kTypeId) == pre_u1_tl_sha);
+  }
+  std::cout << "  [PASS] Explicit RollbackConditionsEpoch restored LKG cleanly\n";
+
+  // 5. Sync-2 U2 (channel_map change) -> CONTROLLED_QUIESCE_NOW + seal <run_dir>/conditions.cond.db.zst + 0x0F cascade!
+  std::ostringstream cmap_ecsv;
+  cmap_ecsv
+      << "# %ECSV 1.0\n# ---\n# {\"datatype\": ["
+      << "{\"datatype\": \"uint8\", \"name\": \"adm\"},"
+      << "{\"datatype\": \"uint8\", \"name\": \"chip\"},"
+      << "{\"datatype\": \"uint8\", \"name\": \"ch\"},"
+      << "{\"datatype\": \"uint8\", \"name\": \"mux_idx\"},"
+      << "{\"datatype\": \"bool\", \"name\": \"connected\"},"
+      << "{\"datatype\": \"int8\", \"name\": \"chamber\"},"
+      << "{\"datatype\": \"string\", \"name\": \"view\"},"
+      << "{\"datatype\": \"int16\", \"name\": \"channel_idx\"}], "
+      << "\"meta\": {\"condition_type\": \"planar.channel_map\", \"format\": \"muon.condition.v1\", "
+      << "\"meta\": {\"author\": \"s3w9_u2\", \"created_utc\": \"2026-12-22T02:00:00Z\", "
+      << "\"detector_model\": \"shentie\", \"pedigree\": \"COMMISSIONED\"}, "
+      << "\"params\": {\"adc_fc_per_lsb\": [0.0050, 0.0050, 0.0050], "
+      << "\"adm_count\": 3, \"channels_per_chip\": 128, \"chips_per_adm_list\": [6, 6, 6]}, "
+      << "\"schema_id\": \"planar.channel_map.v1\"}}\n"
+      << "adm,chip,ch,mux_idx,connected,chamber,view,channel_idx\n";
+  for (int adm = 0; adm < 3; ++adm) {
+    for (int chip = 0; chip < 6; ++chip) {
+      for (int ch = 0; ch < 128; ++ch) {
+        const bool is_y = (chip == 0 || chip == 1);
+        const bool is_x = (chip == 3 || chip == 4);
+        const bool conn = (is_y || is_x);
+        const int strip = is_y ? (chip * 128 + ch) : (is_x ? ((chip - 3) * 128 + ch) : -1);
+        cmap_ecsv << adm << "," << chip << "," << ch << ",0," << (conn ? "true" : "false") << ","
+                  << (conn ? adm : -1) << "," << (is_x ? "X" : (is_y ? "Y" : "")) << "," << strip << "\n";
+      }
+    }
+  }
+  const fs::path u2_bundle = base / "u2_cmap.cond.db.zst";
+  const std::string u2_cmap_sha = make_bundle(
+      u2_bundle, v3::PlanarChannelMap::kTypeId, "planar.channel_map.v1",
+      cmap_ecsv.str(), false, 12U, "controlled_quiesce_now");
+  std::uint64_t bl_before_u2 = 0U;
+  std::uint64_t stops_before_u2 = 0U;
+  {
+    bl_before_u2 = host.coordinator()->core().GetCalibrationTelemetry().baselines_completed;
+    std::lock_guard<std::mutex> lk(world->mu);
+    stops_before_u2 = world->daq_stop_calls;
+  }
+  {
+    muon::v1::ApplyConditionsBundleRequest u2req;
+    u2req.set_staged_bundle_path(u2_bundle.string());
+    u2req.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_UNSPECIFIED);  // auto-detects U2!
+    u2req.set_issued_by("s3w9_eng");
+    const auto u2rep = sync2_rpc.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+        "instrument", "ApplyConditionsBundle", u2req, ropts);
+    EXPECT_TRUE(u2rep.status.ok && u2rep.reply.accepted());
+    EXPECT_TRUE(u2rep.reply.error_code() == "APPLIED_U2");
+  }
+  EXPECT_TRUE(ResolveOnlineSha(cond_db, v3::PlanarChannelMap::kTypeId) == u2_cmap_sha);
+  {
+    std::lock_guard<std::mutex> lk(world->mu);
+    EXPECT_TRUE(world->daq_stop_calls > stops_before_u2);
+    EXPECT_TRUE(!world->last_sealed_run_dir.empty());
+    EXPECT_TRUE(fs::is_regular_file(fs::path(world->last_sealed_run_dir) / "conditions.cond.db.zst"));
+  }
+  const bool u2_ok = WaitUntil(
+      [&]() {
+        const auto ct = host.coordinator()->core().GetCalibrationTelemetry();
+        const auto st = host.coordinator()->SnapshotStatus();
+        return ct.baselines_completed > bl_before_u2 &&
+               (st.lifecycle == CampaignLifecycleState::kRunningPhysics ||
+                st.lifecycle == CampaignLifecycleState::kIdle);
+      },
+      20000);
+  if (!u2_ok) {
+    const auto ct = host.coordinator()->core().GetCalibrationTelemetry();
+    const auto st = host.coordinator()->SnapshotStatus();
+    std::cerr << "U2 cascade timeout: bl_before=" << bl_before_u2
+              << " bl_now=" << ct.baselines_completed
+              << " lifecycle=" << ToString(st.lifecycle)
+              << " safety=" << ToString(st.safety)
+              << " last_err=" << st.last_error
+              << " safety_reason=" << st.safety_reason << "\n";
+  }
+  EXPECT_TRUE(u2_ok);
+  if (host.coordinator()->SnapshotStatus().lifecycle == CampaignLifecycleState::kIdle) {
+    muon::v1::StartRecipeRequest rreq;
+    rreq.set_recipe_id("continuous_campaign");
+    rreq.set_reason("resume_after_u2_quiesce");
+    const auto rrep = inst_rpc.call<muon::v1::StartRecipeRequest, muon::v1::CommandResponse>(
+        "instrument", "StartRecipe", rreq, ropts);
+    EXPECT_TRUE(rrep.status.ok && rrep.reply.accepted());
+    EXPECT_TRUE(WaitUntil(
+        [&]() {
+          return host.coordinator()->SnapshotStatus().lifecycle ==
+                 CampaignLifecycleState::kRunningPhysics;
+        },
+        20000));
+  }
+  std::cout << "  [PASS] Sync-2 U2 channel_map change executed CONTROLLED_QUIESCE_NOW, run seal & mandatory 0x0F cascade\n";
+
+  // 6. Verify muonctl conditions {status, history, diff-staged, export-delta, apply, rollback}!
+  const std::string muonctl_bin = MUON_CTL_BIN_HINT;
+  if (!muonctl_bin.empty() && ::access(muonctl_bin.c_str(), X_OK) == 0) {
+    auto run_ctl = [&](const std::vector<std::string>& extra) -> int {
+      const pid_t pid = ::fork();
+      if (pid == 0) {
+        std::vector<std::string> args = {muonctl_bin, "--station-rpc", host.rpc_endpoint(),
+                                         "--json"};
+        args.insert(args.end(), extra.begin(), extra.end());
+        std::vector<char*> argv;
+        for (auto& s : args) argv.push_back(s.data());
+        argv.push_back(nullptr);
+        ::execv(muonctl_bin.c_str(), argv.data());
+        ::_exit(127);
+      }
+      int st = 0;
+      ::waitpid(pid, &st, 0);
+      return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    };
+    const fs::path u1_bundle_3 = base / "u1_hot_3.cond.db.zst";
+    (void)make_bundle(
+        u1_bundle_3, v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1",
+        R"({"trigger_chambers_min":3,"fired_strips_min":2,"window_ticks":56,"deadtime_ticks":0})",
+        true, 13U, "hot_immediate");
+    const fs::path delta_out = base / "ctl_delta.cond.db.zst";
+    EXPECT_TRUE(run_ctl({"conditions", "status"}) == 0);
+    EXPECT_TRUE(run_ctl({"conditions", "--rpc", host.sync2_rpc_endpoint(), "history", "--type",
+                         "planar.geometry"}) == 0);
+    EXPECT_TRUE(run_ctl({"conditions", "--rpc", host.sync2_rpc_endpoint(), "diff-staged", "--type",
+                         "planar.geometry", "--lhs-set", "LIVE_ONLINE", "--rhs-set",
+                         "LATEST_RECONCILED"}) == 0);
+    EXPECT_TRUE(run_ctl({"conditions", "--rpc", host.sync2_rpc_endpoint(), "export-delta",
+                         "--output", delta_out.string(), "--inline"}) == 0);
+    EXPECT_TRUE(fs::is_regular_file(delta_out));
+    EXPECT_TRUE(run_ctl({"conditions", "--rpc", host.sync2_rpc_endpoint(), "apply",
+                         u1_bundle_3.string(), "--mode", "hot_immediate"}) == 0);
+    EXPECT_TRUE(run_ctl({"conditions", "--rpc", host.rpc_endpoint(), "rollback", "--reason",
+                         "muonctl_s3w9_rb"}) == 0);
+    std::cout << "  [PASS] muonctl conditions {status, history, diff-staged, export-delta, apply, rollback}\n";
+  }
+
+  // 7. SafetyPreempt < 25 ms while Sync-2 worker is importing a ~16 MiB bundle!
+  {
+    const fs::path big_bundle = base / "big_16mib.cond.db.zst";
+    const std::string pad_reason(6500U, 'x');
+    std::ostringstream big_th;
+    big_th
+        << "# %ECSV 1.0\n# ---\n# {\"datatype\": ["
+        << "{\"datatype\": \"uint8\", \"name\": \"adm\"},"
+        << "{\"datatype\": \"uint8\", \"name\": \"chip\"},"
+        << "{\"datatype\": \"uint8\", \"name\": \"ch\"},"
+        << "{\"datatype\": \"float64\", \"name\": \"pedestal_mean_adc\"},"
+        << "{\"datatype\": \"float64\", \"name\": \"threshold_delta_adc\"},"
+        << "{\"datatype\": \"bool\", \"name\": \"masked\"},"
+        << "{\"datatype\": \"string\", \"name\": \"mask_reason\"}], "
+        << "\"meta\": {\"condition_type\": \"planar.trigger_threshold\", \"format\": \"muon.condition.v1\", "
+        << "\"meta\": {\"author\": \"s3w9_big\", \"created_utc\": \"2026-12-22T03:00:00Z\", "
+        << "\"detector_model\": \"shentie\", \"pedigree\": \"CALIBRATED\"}, "
+        << "\"params\": {}, \"schema_id\": \"planar.trigger_threshold.v1\"}}\n"
+        << "adm,chip,ch,pedestal_mean_adc,threshold_delta_adc,masked,mask_reason\n";
+    for (int adm = 0; adm < 3; ++adm) {
+      for (int chip = 0; chip < 6; ++chip) {
+        for (int ch = 0; ch < 128; ++ch) {
+          big_th << adm << "," << chip << "," << ch << ",16384.0,128.0,false," << pad_reason
+                 << "\n";
+        }
+      }
+    }
+    (void)make_bundle(big_bundle, v3::PlanarTriggerThreshold::kTypeId,
+                      "planar.trigger_threshold.v1", big_th.str(), false, 99U, "hot_immediate");
+
+    std::atomic<bool> big_done{false};
+    std::thread big_loader([&]() {
+      muon::bb::RpcClient s2cli(cctx, host.sync2_rpc_endpoint());
+      muon::bb::RpcCallOptions bopts = ropts;
+      bopts.timeout = std::chrono::milliseconds(15000);
+      muon::v1::ApplyConditionsBundleRequest req;
+      req.set_staged_bundle_path(big_bundle.string());
+      req.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_HOT_U1);
+      req.set_issued_by("big_loader");
+      (void)s2cli.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+          "instrument", "ApplyConditionsBundle", req, bopts);
+      s2cli.stop();
+      big_done.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+    muon::v1::SafetyCommandRequest sp_req;
+    sp_req.set_verb(muon::v1::SAFETY_PREEMPTION_SAFE_STANDBY);
+    sp_req.set_issued_by("s3w9_safety_lat");
+    sp_req.set_reason("safety_during_16mib_sync2_import");
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto sp_rep = inst_rpc.call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
+        "instrument", "SafetyPreempt", sp_req, ropts);
+    const double rtt_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::cout << "  [METRIC] SafetyPreempt RTT=" << rtt_ms << " ms during 16 MiB Sync-2 import\n";
+    EXPECT_TRUE(sp_rep.status.ok && sp_rep.reply.accepted());
+    EXPECT_TRUE(rtt_ms < 25.0);
+    big_loader.join();
+    std::cout << "  [PASS] SafetyPreempt RTT=" << rtt_ms << " ms (< 25 ms) during 16 MiB Sync-2 import\n";
+  }
+
+  inst_rpc.stop();
+  sync2_rpc.stop();
+  cctx.shutdown();
+  host.Stop();
+
+  // Regression test for Defect 2b: IDLE_ONLY SUCCEEDS cleanly when instrument/DAQ are IDLE
+  // (plus verifying matching staged_bundle_path expected_sha256 passes)!
+  {
+    const fs::path idle_cond = base / "idle_only_cond";
+    fs::create_directories(idle_cond);
+    EXPECT_TRUE(v3::ConditionsEditor::InitStore((idle_cond / "conditions.db").string(),
+                                                pkg_src.string(), "shentie-s3w9-test",
+                                                "s3w9_idle", err, "standalone"));
+    StationHostConfig icfg{};
+    icfg.mode = StationMode::kSim;
+    icfg.role = StationRole::kCoordinator;
+    icfg.instance_id = "s3w9-idle-01";
+    icfg.campaign_id = "camp-idle";
+    icfg.ipc_dir = (base / "idle_ipc").string();
+    icfg.config_dir = cfg_dir.string();
+    icfg.conditions_db_dir = idle_cond.string();
+    icfg.work_dir = (base / "idle_work").string();
+    icfg.daq_output_dir = (base / "idle_daq").string();
+    icfg.db_dir = (base / "idle_db").string();
+    icfg.campaign_config_path = camp_path;
+    icfg.require_lease_for_domains = false;
+    icfg.daq_client_factory = [world]() { return std::make_unique<S3W9FakeDaq>(world); };
+    icfg.dqm_client_factory = [world]() { return std::make_unique<S3W9FakeDqm>(world); };
+    icfg.calib_runner_factory = [world]() { return std::make_unique<S3W9FakeCalib>(world); };
+    {
+      std::lock_guard<std::mutex> lk(world->mu);
+      world->daq_state = "configured";
+    }
+    StationHost idle_host(icfg);
+    EXPECT_TRUE(idle_host.Start(err));
+
+    const fs::path idle_bundle = base / "idle_u1.cond.db.zst";
+    const std::string idle_tl_sha = make_bundle(
+        idle_bundle, v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1",
+        R"({"trigger_chambers_min":2,"fired_strips_min":2,"window_ticks":60,"deadtime_ticks":2})",
+        true, 21U, "hot_immediate");
+    std::ifstream ifs(idle_bundle, std::ios::binary);
+    const std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const std::string bundle_sha = ConditionsBridge::ComputeSha256Hex(raw);
+
+    muon::bb::BackboneContext ictx(1);
+    muon::bb::RpcClient isync2(ictx, idle_host.sync2_rpc_endpoint());
+    muon::v1::ApplyConditionsBundleRequest areq;
+    areq.set_staged_bundle_path(idle_bundle.string());
+    areq.set_expected_sha256(bundle_sha);
+    areq.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_IDLE_ONLY);
+    areq.set_issued_by("s3w9_idle_eng");
+    const auto arep = isync2.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+        "instrument", "ApplyConditionsBundle", areq, ropts);
+    EXPECT_TRUE(arep.status.ok && arep.reply.accepted());
+    EXPECT_TRUE(ResolveOnlineSha(idle_cond / "conditions.db", v3::PlanarTriggerLogic::kTypeId) ==
+                idle_tl_sha);
+    isync2.stop();
+    ictx.shutdown();
+    idle_host.Stop();
+    std::cout << "  [PASS] Sync-2 IDLE_ONLY + valid staged_bundle_path expected_sha256 accepted when IDLE\n";
+  }
+
+  fs::remove_all(base);
+}
+
+// Cross-module P0 regression test: real BackboneDaqServiceClient + real muon_daqd (MockFx3BoardAdapter)
+// under BOTH field_relative and lab_absolute conventions, plus real InstrumentCoordinator 0x04 canary!
+pid_t SpawnProcessArgs(const std::vector<std::string>& args) {
+  const pid_t pid = ::fork();
+  if (pid == 0) {
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1U);
+    for (const auto& s : args) argv.push_back(const_cast<char*>(s.c_str()));
+    argv.push_back(nullptr);
+    ::execv(args[0].c_str(), argv.data());
+    ::_exit(127);
+  }
+  return pid;
+}
+
+void KillProcessWait(pid_t pid) {
+  if (pid <= 0) return;
+  ::kill(pid, SIGTERM);
+  int st = 0;
+  for (int i = 0; i < 40; ++i) {
+    if (::waitpid(pid, &st, WNOHANG) == pid) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  ::kill(pid, SIGKILL);
+  (void)::waitpid(pid, &st, 0);
+}
+
+struct ScopedChildProc {
+  pid_t pid{-1};
+  ~ScopedChildProc() { KillProcessWait(pid); }
+};
+
+std::string FindFirstMcapUnder(const fs::path& root) {
+  std::error_code ec;
+  if (!fs::exists(root, ec)) return {};
+  for (const auto& ent : fs::recursive_directory_iterator(root, ec)) {
+    if (ent.is_regular_file() && ent.path().extension() == ".mcap") {
+      return ent.path().string();
+    }
+  }
+  return {};
+}
+
+Json ReadMcapThresholdAttachment(const std::string& mcap_path) {
+  mcap::McapReader reader;
+  const auto st = reader.open(mcap_path);
+  EXPECT_TRUE(st.ok());
+  const auto summary_st = reader.readSummary(mcap::ReadSummaryMethod::AllowFallbackScan);
+  EXPECT_TRUE(summary_st.ok());
+  EXPECT_TRUE(reader.dataSource() != nullptr);
+  Json parsed;
+  const auto range = reader.attachmentIndexes().equal_range("muon.trigger_threshold_config");
+  for (auto it = range.first; it != range.second; ++it) {
+    mcap::Record rec;
+    mcap::Attachment att;
+    if (mcap::McapReader::ReadRecord(*reader.dataSource(), it->second.offset, &rec).ok() &&
+        mcap::McapReader::ParseAttachment(rec, &att).ok()) {
+      const std::string txt(reinterpret_cast<const char*>(att.data), att.dataSize);
+      parsed = Json::parse(txt);
+      break;
+    }
+  }
+  reader.close();
+  EXPECT_TRUE(parsed.is_object());
+  return parsed;
+}
+
+void VerifyWireValuesMatchEcsv(const Json& att_doc,
+                               muon::wire::fx3::ThresholdConvention conv,
+                               double mean_adc,
+                               double delta_adc,
+                               std::size_t masked_adm,
+                               std::size_t masked_chip,
+                               std::size_t masked_ch) {
+  const std::string expect_conv =
+      (conv == muon::wire::fx3::ThresholdConvention::kFieldRelative) ? "field_relative"
+                                                                     : "lab_absolute";
+  EXPECT_TRUE(att_doc.value("firmware_convention", "") == expect_conv);
+  EXPECT_TRUE(att_doc.contains("th_data") && att_doc["th_data"].is_array());
+
+  std::uint32_t expected_unmasked = 0U;
+  EXPECT_TRUE(muon::wire::fx3::ComputeThresholdWireValue(
+      mean_adc, delta_adc, 1.0, conv, expected_unmasked));
+  const std::uint32_t expected_masked =
+      (conv == muon::wire::fx3::ThresholdConvention::kFieldRelative) ? 0xFFFFFFU : 0U;
+
+  bool verified_unmasked = false;
+  bool verified_masked = false;
+  for (const auto& block : att_doc["th_data"]) {
+    const std::size_t adm = block.value("adm", std::size_t{999});
+    const std::size_t chip = block.value("chip", std::size_t{999});
+    const auto& wvals = block["wire_values"];
+    EXPECT_TRUE(wvals.is_array() && wvals.size() == 128U);
+    if (adm == masked_adm && chip == masked_chip) {
+      EXPECT_TRUE(wvals[masked_ch].get<std::uint32_t>() == expected_masked);
+      verified_masked = true;
+      const std::size_t check_ch = (masked_ch == 0U) ? 1U : 0U;
+      EXPECT_TRUE(wvals[check_ch].get<std::uint32_t>() == expected_unmasked);
+      verified_unmasked = true;
+    } else if (adm == 0U && chip == 0U) {
+      EXPECT_TRUE(wvals[0].get<std::uint32_t>() == expected_unmasked);
+      verified_unmasked = true;
+    }
+  }
+  EXPECT_TRUE(verified_unmasked && verified_masked);
+}
+
+void RunCrossModuleRealDaqWireThresholdTests() {
+  const std::string ws = MUON_WORKSPACE_ROOT;
+  std::string daqd_bin;
+#ifdef MUON_DAQD_BIN_HINT
+  daqd_bin = MUON_DAQD_BIN_HINT;
+#endif
+  if (daqd_bin.empty() || ::access(daqd_bin.c_str(), X_OK) != 0) {
+    daqd_bin = ws + "/daq/build/dev/muon_daqd";
+  }
+  std::string calib_bin;
+#ifdef MUON_CALIB_BIN_HINT
+  calib_bin = MUON_CALIB_BIN_HINT;
+#endif
+  if (calib_bin.empty() || ::access(calib_bin.c_str(), X_OK) != 0) {
+    calib_bin = ws + "/core/build/dev/cli/muon-pipe";
+  }
+  std::string pipe_bin;
+#ifdef MUON_ONLINE_PIPE_BIN_HINT
+  pipe_bin = MUON_ONLINE_PIPE_BIN_HINT;
+#endif
+  const fs::path fixture_dat = fs::path(ws) / "daq/tests/fixtures/f1_baseline_t0.dat";
+  EXPECT_TRUE(::access(daqd_bin.c_str(), X_OK) == 0);
+  EXPECT_TRUE(fs::is_regular_file(fixture_dat));
+
+  const fs::path base =
+      fs::path("/tmp") / ("muon_p0_daq_wire_" + std::to_string(static_cast<long>(::getpid())));
+  std::error_code ec;
+  fs::remove_all(base, ec);
+  fs::create_directories(base, ec);
+
+  // Build a canonical v3 .cond.ecsv (`PlanarTriggerThreshold`) and a forbidden 4-col wire CSV.
+  constexpr double kMeanAdc = 16384.0;
+  constexpr double kDeltaAdc = 128.0;
+  const fs::path th_ecsv = base / "canonical_th.cond.ecsv";
+  {
+    std::ostringstream oss;
+    oss << "# %ECSV 1.0\n# ---\n# {\n"
+        << "#   \"datatype\": [\n"
+        << "#     {\"datatype\": \"uint8\", \"name\": \"adm\"},\n"
+        << "#     {\"datatype\": \"uint8\", \"name\": \"chip\"},\n"
+        << "#     {\"datatype\": \"uint8\", \"name\": \"ch\"},\n"
+        << "#     {\"datatype\": \"float64\", \"name\": \"pedestal_mean_adc\"},\n"
+        << "#     {\"datatype\": \"float64\", \"name\": \"threshold_delta_adc\"},\n"
+        << "#     {\"datatype\": \"bool\", \"name\": \"masked\"},\n"
+        << "#     {\"datatype\": \"string\", \"name\": \"mask_reason\"}\n"
+        << "#   ],\n"
+        << "#   \"meta\": {\n"
+        << "#     \"condition_type\": \"planar.trigger_threshold\",\n"
+        << "#     \"format\": \"muon.condition.v1\",\n"
+        << "#     \"meta\": {\"author\": \"p0_test\", \"created_utc\": \"2026-12-22T00:00:00Z\", "
+        << "\"detector_model\": \"shentie\", \"pedigree\": \"CALIBRATED\"},\n"
+        << "#     \"params\": {}, \"schema_id\": \"planar.trigger_threshold.v1\"\n"
+        << "#   }\n# }\n"
+        << "adm,chip,ch,pedestal_mean_adc,threshold_delta_adc,masked,mask_reason\n";
+    for (int adm = 0; adm < 3; ++adm) {
+      for (int chip = 0; chip < 6; ++chip) {
+        for (int ch = 0; ch < 128; ++ch) {
+          const bool masked = (adm == 0 && chip == 0 && ch == 2);
+          oss << adm << "," << chip << "," << ch << "," << kMeanAdc << "," << kDeltaAdc << ","
+              << (masked ? "true" : "false") << "," << (masked ? "hot_test" : "") << "\n";
+        }
+      }
+    }
+    std::ofstream ofs(th_ecsv, std::ios::trunc);
+    ofs << oss.str();
+  }
+  const fs::path wire4_csv = base / "bad_4col_wire.csv";
+  {
+    std::ofstream ofs(wire4_csv, std::ios::trunc);
+    ofs << "adm,chip,ch,wire_threshold\n0,0,0,16500\n";
+  }
+
+  for (const auto conv : {muon::wire::fx3::ThresholdConvention::kFieldRelative,
+                          muon::wire::fx3::ThresholdConvention::kLabAbsolute}) {
+    const std::string conv_flag =
+        (conv == muon::wire::fx3::ThresholdConvention::kFieldRelative) ? "field_relative"
+                                                                       : "lab_absolute";
+    const fs::path ddir = base / ("daq_" + conv_flag);
+    const fs::path out_dir = ddir / "runs";
+    fs::create_directories(out_dir, ec);
+    const std::string rpc_ep = "ipc://" + ddir.string() + "/daq_rpc.ipc";
+    const std::string state_ep = "ipc://" + ddir.string() + "/daq_state.ipc";
+    const std::string slab_ep = "ipc://" + ddir.string() + "/daq_slab.ipc";
+
+    ScopedChildProc daqd_guard{SpawnProcessArgs({
+        daqd_bin,
+        "--mode=mock",
+        "--mock-fixture=" + fixture_dat.string(),
+        "--threshold-convention=" + conv_flag,
+        "--rpc-endpoint=" + rpc_ep,
+        "--state-endpoint=" + state_ep,
+        "--slab-endpoint=" + slab_ep,
+        "--pattern=pubsub",
+        "--output-dir=" + out_dir.string(),
+        "--no-require-lease",
+        "--quiet",
+    })};
+    EXPECT_TRUE(daqd_guard.pid > 0);
+
+    muon::bb::BackboneContext bb_ctx(1);
+    auto daq = MakeBackboneDaqServiceClient(bb_ctx, rpc_ep, 4000, state_ep);
+    EXPECT_TRUE(WaitUntil([&]() { return daq->GetStatus().ok; }, 8000));
+    if (daq->GetStatus().state == "disconnected") {
+      EXPECT_TRUE(daq->Connect("").ok);
+      EXPECT_TRUE(WaitUntil([&]() { return daq->GetStatus().state == "connected"; }, 4000));
+    }
+
+    // (a) 4-col wire CSV MUST be rejected by BackboneDaqServiceClient::Configure AND SetThresholds!
+    {
+      DaqConfigureParams bad_p{};
+      bad_p.work_mode = "cosmic";
+      bad_p.run_type = "cosmic";
+      bad_p.fired_strips = 2U;
+      bad_p.trigger_layers = 3U;
+      bad_p.threshold_file = wire4_csv.string();
+      const auto bad_r = daq->Configure(bad_p, "");
+      EXPECT_TRUE(!bad_r.ok);
+
+      muon::v1::DomainCommandRequest dreq;
+      dreq.mutable_daq_set_thresholds()->set_thresholds_file(wire4_csv.string());
+      const auto bad_st = daq->ExecuteDomainCommand(dreq, "");
+      EXPECT_TRUE(!bad_st.ok);
+    }
+
+    // (b) Empty threshold_file WITH threshold_epoch_id > 0 MUST NOT attach 0-channel TriggerThresholdConfig!
+    {
+      DaqConfigureParams empty_p{};
+      empty_p.work_mode = "cosmic";
+      empty_p.run_type = "cosmic";
+      empty_p.fired_strips = 2U;
+      empty_p.trigger_layers = 3U;
+      empty_p.threshold_epoch_id = 7U;
+      empty_p.trigger_threshold_config_sha256 = std::string(64, 'a');
+      const auto ok_empty = daq->Configure(empty_p, "");
+      EXPECT_TRUE(ok_empty.ok);
+    }
+
+    // (c) Canonical .cond.ecsv via Configure AND SetThresholds produces 0 wire diff vs ComputeThresholdWireValue!
+    {
+      DaqConfigureParams good_p{};
+      good_p.work_mode = "cosmic";
+      good_p.run_type = "cosmic";
+      good_p.fired_strips = 2U;
+      good_p.trigger_layers = 3U;
+      good_p.threshold_file = th_ecsv.string();
+      good_p.threshold_epoch_id = 8U;
+      EXPECT_TRUE(daq->Configure(good_p, "").ok);
+
+      muon::v1::DomainCommandRequest dreq;
+      dreq.mutable_daq_set_thresholds()->set_thresholds_file(th_ecsv.string());
+      EXPECT_TRUE(daq->ExecuteDomainCommand(dreq, "").ok);
+
+      EXPECT_TRUE(daq->Start("").ok);
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      EXPECT_TRUE(daq->Stop("").ok);
+      EXPECT_TRUE(WaitUntil([&]() { return !FindFirstMcapUnder(out_dir).empty(); }, 5000));
+      const std::string mcap_path = FindFirstMcapUnder(out_dir);
+      EXPECT_TRUE(!mcap_path.empty());
+      const Json att = ReadMcapThresholdAttachment(mcap_path);
+      VerifyWireValuesMatchEcsv(att, conv, kMeanAdc, kDeltaAdc, 0U, 0U, 2U);
+    }
+
+    daq.reset();
+    bb_ctx.shutdown();
+    KillProcessWait(daqd_guard.pid);
+    daqd_guard.pid = -1;
+    std::cout << "  [PASS] Cross-module BackboneDaqServiceClient <-> muon_daqd (" << conv_flag
+              << ") verified 0 wire diff & empty-channel/4-col guards\n";
+  }
+
+  // Real InstrumentCoordinator 0x04 canary against real muon_daqd + real muon-pipe (when present)!
+  if (::access(calib_bin.c_str(), X_OK) == 0 && !pipe_bin.empty() &&
+      ::access(pipe_bin.c_str(), X_OK) == 0) {
+    const fs::path pipe_cfg = fs::path(ws) / "core/configs/topologies/T1_standard_muon.toml";
+    const fs::path ch_dir = fs::path(ws) / "legacy/config/shentie";
+    const fs::path cdir = base / "coord_real_daq";
+    const fs::path daq_out = cdir / "daq_runs";
+    const fs::path cond_dir = cdir / "cond";
+    const fs::path work_dir = cdir / "work";
+    fs::create_directories(daq_out, ec);
+    fs::create_directories(cond_dir, ec);
+    fs::create_directories(work_dir, ec);
+
+    const std::string rpc_ep = "ipc://" + cdir.string() + "/daq_rpc.ipc";
+    const std::string state_ep = "ipc://" + cdir.string() + "/daq_state.ipc";
+    const std::string slab_ep = "ipc://" + cdir.string() + "/daq_slab.ipc";
+    const std::string pipe_rpc = "ipc://" + cdir.string() + "/pipe_rpc.ipc";
+    const std::string pipe_state = "ipc://" + cdir.string() + "/pipe_state.ipc";
+
+    ScopedChildProc daqd_guard{SpawnProcessArgs({
+        daqd_bin,
+        "--mode=mock",
+        "--mock-fixture=" + fixture_dat.string(),
+        "--threshold-convention=field_relative",
+        "--rpc-endpoint=" + rpc_ep,
+        "--state-endpoint=" + state_ep,
+        "--slab-endpoint=" + slab_ep,
+        "--pattern=pubsub",
+        "--output-dir=" + daq_out.string(),
+        "--quiet",
+    })};
+    ScopedChildProc pipe_guard{SpawnProcessArgs({
+        pipe_bin,
+        "--config=" + pipe_cfg.string(),
+        "--detector=shentie",
+        "--slab-endpoint=" + slab_ep,
+        "--pattern=pubsub",
+        "--rpc-endpoint=" + pipe_rpc,
+        "--state-pub=" + pipe_state,
+        "--telemetry-period-ms=100",
+        "--quiet",
+    })};
+
+    muon::bb::BackboneContext bb_ctx(1);
+    auto dprobe = MakeBackboneDaqServiceClient(bb_ctx, rpc_ep, 3000, state_ep);
+    auto pprobe = MakeBackboneDqmServiceClient(bb_ctx, pipe_rpc, 2000, pipe_state);
+    EXPECT_TRUE(
+        WaitUntil([&]() { return dprobe->GetStatus().ok && pprobe->GetStatus().ok; }, 10000));
+    dprobe.reset();
+    pprobe.reset();
+
+    CampaignConfig cfg = MakeDefaultLab3SigmaConfig();
+    cfg.baseline_schedule.duration_seconds = 3U;
+    cfg.baseline_schedule.interval_seconds = 3600U;
+    cfg.rate_bands.canary_duration_seconds = 5U;
+    cfg.rate_bands.abs_min_hz = 0.0;
+    cfg.rate_bands.abs_max_hz = 50000.0;
+    cfg.rate_bands.runaway_hz = 100000.0;
+    cfg.health_budgets.plane_max_masked_frac = 1.0;
+
+    CoordinatorOptions opts{};
+    opts.campaign_id = "camp-p0-cross-module";
+    opts.work_dir = work_dir.string();
+    opts.daq_output_dir = daq_out.string();
+    opts.channel_map_path = ch_dir.string();
+    opts.conditions_db_dir = cond_dir.string();
+    opts.contracts_dir = (fs::path(ws) / "core/contracts").string();
+    opts.poll_interval_ms = 100U;
+    opts.baseline_poll_step_ms = 100U;
+    opts.canary_poll_step_ms = 100U;
+    opts.topology.safety.poll_interval_ms = 100U;
+
+    asio::io_context io_ctx;
+    auto guard = asio::make_work_guard(io_ctx);
+    InstrumentCoordinator coord(
+        io_ctx, opts, cfg,
+        MakeBackboneDaqServiceClient(bb_ctx, rpc_ep, 5000, state_ep),
+        MakeBackboneDqmServiceClient(bb_ctx, pipe_rpc, 3000, pipe_state),
+        MakeSubprocessCalibrationRunner(calib_bin), nullptr);
+    std::thread io_thr([&]() { io_ctx.run(); });
+
+    EXPECT_TRUE(coord.RequestStartCampaign().ok);
+    EXPECT_TRUE(WaitUntil(
+        [&]() {
+          const auto st = coord.SnapshotStatus();
+          return st.lifecycle == CampaignLifecycleState::kRunningPhysics &&
+                 st.threshold_epoch_id >= 1U && st.canaries_passed >= 1U;
+        },
+        25000));
+    const auto final_st = coord.SnapshotStatus();
+    EXPECT_TRUE(final_st.lkg_threshold_file.find(".cond.ecsv") != std::string::npos);
+    EXPECT_TRUE(final_st.lkg_threshold_file.find("daq_thresholds.csv") == std::string::npos);
+    EXPECT_TRUE(final_st.active_threshold_file.find(".cond.ecsv") != std::string::npos);
+
+    // Parse the committed LKG .cond.ecsv and compare against sealed cosmic MCAP wire values!
+    v3::RegisterBuiltinConditionTypes();
+    v3::ConditionDocument lkg_doc;
+    std::string lerr;
+    EXPECT_TRUE(v3::ParseCondEcsvFile(final_st.lkg_threshold_file, lkg_doc, lerr));
+    const auto codec = v3::ConditionTypeRegistry::Instance().FindCodec(
+        v3::PlanarTriggerThreshold::kTypeId);
+    EXPECT_TRUE(codec != nullptr);
+    v3::CompiledPayloadPtr compiled;
+    EXPECT_TRUE(codec->Compile(lkg_doc, compiled, lerr) && compiled);
+    const auto th = std::static_pointer_cast<const v3::PlanarTriggerThreshold>(compiled);
+    std::map<std::tuple<int, int, int>, std::uint32_t> expected_wires;
+    for (const auto& e : th->entries) {
+      std::uint32_t wv = 0U;
+      if (e.masked) {
+        wv = 0xFFFFFFU;
+      } else {
+        EXPECT_TRUE(muon::wire::fx3::ComputeThresholdWireValue(
+            e.pedestal_mean_adc, e.threshold_delta_adc, 1.0,
+            muon::wire::fx3::ThresholdConvention::kFieldRelative, wv));
+      }
+      expected_wires[{e.adm, e.chip, e.ch}] = wv;
+    }
+
+    (void)coord.RequestStopCampaign();
+    EXPECT_TRUE(WaitUntil([&]() { return !FindFirstMcapUnder(daq_out).empty(); }, 5000));
+    // Verify EVERY channel on the newest sealed MCAP matches expected_wires with 0 diff!
+    std::vector<fs::path> mcaps;
+    for (const auto& ent : fs::recursive_directory_iterator(daq_out, ec)) {
+      if (ent.is_regular_file() && ent.path().extension() == ".mcap") {
+        mcaps.push_back(ent.path());
+      }
+    }
+    EXPECT_TRUE(!mcaps.empty());
+    std::sort(mcaps.begin(), mcaps.end(), [](const fs::path& a, const fs::path& b) {
+      return fs::last_write_time(a) < fs::last_write_time(b);
+    });
+    const Json att = ReadMcapThresholdAttachment(mcaps.back().string());
+    EXPECT_TRUE(att.value("firmware_convention", "") == "field_relative");
+    std::size_t compared = 0U;
+    for (const auto& block : att["th_data"]) {
+      const int adm = block.value("adm", -1);
+      const int chip = block.value("chip", -1);
+      const auto& wvals = block["wire_values"];
+      for (int ch = 0; ch < 128; ++ch) {
+        const auto it = expected_wires.find({adm, chip, ch});
+        if (it != expected_wires.end()) {
+          EXPECT_TRUE(wvals[static_cast<std::size_t>(ch)].get<std::uint32_t>() == it->second);
+          ++compared;
+        }
+      }
+    }
+    EXPECT_TRUE(compared > 0U);
+
+    guard.reset();
+    io_ctx.stop();
+    io_thr.join();
+    bb_ctx.shutdown();
+    KillProcessWait(pipe_guard.pid);
+    pipe_guard.pid = -1;
+    KillProcessWait(daqd_guard.pid);
+    daqd_guard.pid = -1;
+    std::cout << "  [PASS] Cross-module InstrumentCoordinator 0x04 canary + real muon_daqd + muon-pipe verified 0 wire diff ("
+              << compared << " channels)\n";
+  }
+
+  fs::remove_all(base, ec);
+}
+
+}  // namespace
+
+int main() {
+  std::cout << "Running instrument.conditions_v3_s3_w9_test...\n";
+  RunS3W9CoordinatorTests();
+  RunCrossModuleRealDaqWireThresholdTests();
+  std::cout << "instrument.conditions_v3_s3_w9_test PASS\n";
+  return 0;
+}

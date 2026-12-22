@@ -1,8 +1,11 @@
+#include "muon/conditions/v3/inspector_editor.hh"
+#include "muon/conditions/v3/store.hh"
 #include "muon/config_service/station_config_service.hh"
 #include "muon/instrument/station_host.hh"
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
 #include <fstream>
@@ -10,7 +13,9 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #define EXPECT_TRUE(cond)                                                          \
   do {                                                                             \
@@ -53,17 +58,33 @@ void TestValidateApplySafetyLockRollbackAndPublish() {
   const std::string initial_topo =
       "schema_version = 1\n"
       "machine_id = \"shentie-bench-01\"\n"
-      "[site]\n"
-      "site_origin_id = \"tunnel-a\"\n"
-      "origin_lat_deg = 22.543\n"
-      "origin_lon_deg = 114.057\n"
-      "ring_pitch_m = 1.5\n"
       "[domains.daq]\n"
       "presence = \"required\"\n"
       "rpc_endpoint = \"ipc:///tmp/daq.ipc\"\n"
       "[domains.hv]\n"
       "presence = \"required\"\n"
       "rpc_endpoint = \"ipc:///tmp/hv.ipc\"\n";
+
+  const std::string initial_extrinsics =
+      "format = \"muon.condition.v1\"\n"
+      "condition_type = \"station.extrinsics\"\n"
+      "schema_id = \"station.extrinsics.v1\"\n"
+      "[meta]\n"
+      "author = \"cfg-svc-test\"\n"
+      "created_utc = \"2026-12-22T00:00:00Z\"\n"
+      "pedigree = \"COMMISSIONED\"\n"
+      "[params]\n"
+      "parent_frame_id = \"site_metric\"\n"
+      "child_frame_id = \"detector_local\"\n"
+      "site_origin_id = \"tunnel-a\"\n"
+      "position_source = \"static_survey\"\n"
+      "t_m = [0.0, 0.0, 0.0]\n"
+      "q_xyzw = [0.0, 0.0, 0.0, 1.0]\n"
+      "ring_pitch_m = 1.5\n"
+      "[params.site_origin_wgs84]\n"
+      "lat_deg = 22.543\n"
+      "lon_deg = 114.057\n"
+      "height_m = 0.0\n";
 
   const std::string initial_dev =
       "schema_version = 1\n"
@@ -88,6 +109,7 @@ void TestValidateApplySafetyLockRollbackAndPublish() {
       "default_app = \"operator\"\n";
 
   WriteText(cfg_dir / "station_topology.toml", initial_topo);
+  WriteText(cfg_dir / "station.extrinsics.cond.toml", initial_extrinsics);
   WriteText(cfg_dir / "device_map.toml", initial_dev);
   WriteText(cfg_dir / "gateway.toml", initial_gw);
 
@@ -431,14 +453,22 @@ void TestStructuredSiteParamsPatching() {
   WriteText(cfg_dir / "station_topology.toml",
             "schema_version = 1\n"
             "machine_id = \"bench-sp\"\n"
-            "[site]\n"
-            "site_origin_id = \"orig\"\n"
             "[domains.hv]\n"
             "presence = \"required\"\n"
             "rpc_endpoint = \"ipc:///tmp/hv.ipc\"\n"
             "[domains.\"env/internal\"]\n"
             "presence = \"optional\"\n"
             "rpc_endpoint = \"ipc:///tmp/env_i.ipc\"\n");
+  WriteText(cfg_dir / "station.extrinsics.cond.toml",
+            "format = \"muon.condition.v1\"\n"
+            "condition_type = \"station.extrinsics\"\n"
+            "schema_id = \"station.extrinsics.v1\"\n"
+            "[params]\n"
+            "parent_frame_id = \"site_metric\"\n"
+            "child_frame_id = \"detector_local\"\n"
+            "site_origin_id = \"orig\"\n"
+            "t_m = [0.0, 0.0, 0.0]\n"
+            "q_xyzw = [0.0, 0.0, 0.0, 1.0]\n");
   WriteText(cfg_dir / "device_map.toml",
             "schema_version = 1\n"
             "machine_id = \"bench-sp\"\n"
@@ -485,6 +515,235 @@ void TestStructuredSiteParamsPatching() {
   EXPECT_TRUE(snap.station_topology_toml().find("required") != std::string::npos);
 }
 
+void TestConditionsV3ConfigServiceRpcsAndLegacySiteRejection() {
+  ScopedTempDir tmp("muon_cfg_v3_rpcs");
+  const fs::path cfg_dir = tmp.path / "station_cfg";
+  const fs::path cond_dir = tmp.path / "cond_db";
+  fs::create_directories(cfg_dir);
+  fs::create_directories(cond_dir);
+
+  WriteText(cfg_dir / "station_topology.toml",
+            "schema_version = 1\n"
+            "machine_id = \"shentie-v3-rpc\"\n"
+            "[domains.daq]\n"
+            "presence = \"required\"\n"
+            "rpc_endpoint = \"ipc:///tmp/daq.ipc\"\n");
+  WriteText(cfg_dir / "station.extrinsics.cond.toml",
+            "format = \"muon.condition.v1\"\n"
+            "condition_type = \"station.extrinsics\"\n"
+            "schema_id = \"station.extrinsics.v1\"\n"
+            "[meta]\nauthor = \"test\"\ncreated_utc = \"2026-12-22T00:00:00Z\"\n"
+            "detector_model = \"shentie\"\npedigree = \"COMMISSIONED\"\n"
+            "[params]\nparent_frame_id = \"site_metric\"\nchild_frame_id = \"detector_local\"\n"
+            "site_origin_id = \"rpc-bench\"\nposition_source = \"static_survey\"\n"
+            "t_m = [0.0, 0.0, 0.0]\nq_xyzw = [0.0, 0.0, 0.0, 1.0]\n"
+            "cov_6x6 = [0,0,0,0,0,0, 0,0,0,0,0,0, 0,0,0,0,0,0, 0,0,0,0,0,0, 0,0,0,0,0,0, 0,0,0,0,0,0]\n"
+            "[params.site_origin_wgs84]\nlat_deg = 22.5\nlon_deg = 114.0\nheight_m = 0.0\n");
+  WriteText(cfg_dir / "device_map.toml",
+            "schema_version = 1\nmachine_id = \"shentie-v3-rpc\"\n"
+            "[buses.b0]\nuri = \"tcp://127.0.0.1:1502\"\n");
+  WriteText(cfg_dir / "gateway.toml",
+            "schema_version = 1\n[http]\nbind_host = \"127.0.0.1\"\nbind_port = 8080\n");
+
+  muon::config_service::StationConfigServiceOptions opts{};
+  opts.config_dir = cfg_dir.string();
+  opts.conditions_dir = cond_dir.string();
+  opts.default_station_id = "shentie-v3-rpc";
+  muon::config_service::StationConfigService svc(std::move(opts));
+
+  // 1. OD-05 negative test: [site] or site_origin_id inside station_topology.toml MUST be rejected.
+  {
+    muon::v1::ValidateStationConfigRequest vreq;
+    vreq.set_station_topology_toml(
+        "schema_version = 1\nmachine_id = \"bad\"\n[site]\nsite_origin_id = \"legacy\"\n");
+    muon::v1::ValidateStationConfigResponse vresp;
+    svc.ValidateStationConfig(vreq, vresp);
+    EXPECT_TRUE(!vresp.valid());
+    bool saw_od05 = false;
+    for (const auto& d : vresp.diagnostics()) {
+      if (d.message().find("OD-05") != std::string::npos ||
+          d.field_path() == "site") {
+        saw_od05 = true;
+      }
+    }
+    EXPECT_TRUE(saw_od05);
+  }
+
+  // 2. InitConditionsGenesis -> initializes canonical v3 store at cond_dir/conditions.db
+  {
+    muon::v1::InitConditionsGenesisRequest greq;
+    greq.set_package_id("shentie");
+    greq.set_station_id("shentie-v3-rpc");
+    greq.set_author("cfg_svc_test");
+    muon::v1::InitConditionsGenesisResponse gresp;
+    svc.InitConditionsGenesis(greq, gresp);
+    EXPECT_TRUE(gresp.ok());
+    EXPECT_TRUE(fs::is_regular_file(cond_dir / "conditions.db"));
+  }
+
+  // 3. QueryConditionsSwimlanes
+  {
+    muon::v1::QueryConditionsSwimlanesRequest qreq;
+    qreq.set_condition_set("LIVE_ONLINE");
+    qreq.add_condition_types("planar.geometry");
+    muon::v1::QueryConditionsSwimlanesResponse qresp;
+    svc.QueryConditionsSwimlanes(qreq, qresp);
+    EXPECT_TRUE(qresp.ok());
+    EXPECT_TRUE(qresp.series_size() >= 1);
+    EXPECT_TRUE(qresp.series(0).spans_size() >= 1);
+  }
+
+  // 4. GetConditionPayload + DiffConditionPayloads
+  std::string geom_sha;
+  {
+    muon::v1::GetConditionPayloadRequest preq;
+    preq.set_condition_type("planar.geometry");
+    preq.set_condition_set("LIVE_ONLINE");
+    preq.set_include_rows(true);
+    muon::v1::GetConditionPayloadResponse presp;
+    svc.GetConditionPayload(preq, presp);
+    EXPECT_TRUE(presp.ok());
+    EXPECT_TRUE(!presp.payload_sha256().empty());
+    EXPECT_TRUE(!presp.params_json().empty());
+    geom_sha = presp.payload_sha256();
+
+    muon::v1::DiffConditionPayloadsRequest dreq;
+    dreq.set_condition_type("planar.geometry");
+    dreq.set_lhs_sha256(geom_sha);
+    dreq.set_rhs_sha256(geom_sha);
+    muon::v1::DiffConditionPayloadsResponse dresp;
+    svc.DiffConditionPayloads(dreq, dresp);
+    EXPECT_TRUE(dresp.ok());
+    EXPECT_TRUE(dresp.total_changed_rows() == 0U);
+  }
+
+  // 5. ExportConditionsBundle -> returns valid zstd bundle readable via OpenInMemoryFromZstd
+  {
+    muon::v1::ExportConditionsBundleRequest ereq;
+    ereq.set_condition_set("LIVE_ONLINE");
+    ereq.set_inline_bytes(true);
+    muon::v1::ExportConditionsBundleResponse eresp;
+    svc.ExportConditionsBundle(ereq, eresp);
+    EXPECT_TRUE(eresp.ok());
+    EXPECT_TRUE(!eresp.inline_zstd_bytes().empty());
+    EXPECT_TRUE(!eresp.bundle_sha256().empty());
+    std::unique_ptr<muon::conditions::v3::SqliteConditionsStoreV3> mem;
+    std::string merr;
+    EXPECT_TRUE(muon::conditions::v3::SqliteConditionsStoreV3::OpenInMemoryFromZstd(
+        eresp.inline_zstd_bytes(), mem, merr));
+  }
+
+  // 6. Concurrent ExportConditionsBundle across 8 threads -> 8 unique files, zero collision.
+  {
+    constexpr int kThreads = 8;
+    std::vector<std::thread> workers;
+    std::vector<muon::v1::ExportConditionsBundleResponse> resps(kThreads);
+    for (int i = 0; i < kThreads; ++i) {
+      workers.emplace_back([&, i]() {
+        muon::v1::ExportConditionsBundleRequest ereq;
+        ereq.set_condition_set("LIVE_ONLINE");
+        ereq.set_timeline("online");
+        ereq.set_inline_bytes(true);
+        svc.ExportConditionsBundle(ereq, resps[i]);
+      });
+    }
+    for (auto& th : workers) th.join();
+
+    std::set<std::string> unique_paths;
+    for (int i = 0; i < kThreads; ++i) {
+      EXPECT_TRUE(resps[i].ok());
+      EXPECT_TRUE(!resps[i].staged_bundle_path().empty());
+      EXPECT_TRUE(fs::is_regular_file(resps[i].staged_bundle_path()));
+      EXPECT_TRUE(unique_paths.insert(resps[i].staged_bundle_path()).second);
+      std::unique_ptr<muon::conditions::v3::SqliteConditionsStoreV3> mem;
+      std::string merr;
+      EXPECT_TRUE(muon::conditions::v3::SqliteConditionsStoreV3::OpenInMemoryFromZstd(
+          resps[i].inline_zstd_bytes(), mem, merr));
+    }
+  }
+
+  // 7. Filtered ExportConditionsBundle: honors condition_set, timeline, since_commit_seq,
+  //    and rejects unknown condition_set cleanly.
+  {
+    muon::v1::ExportConditionsBundleRequest bad_req;
+    bad_req.set_condition_set("NO_SUCH_SET");
+    muon::v1::ExportConditionsBundleResponse bad_resp;
+    svc.ExportConditionsBundle(bad_req, bad_resp);
+    EXPECT_TRUE(!bad_resp.ok());
+
+    std::unique_ptr<muon::conditions::v3::SqliteConditionsStoreV3> wstore;
+    std::string werr;
+    EXPECT_TRUE(muon::conditions::v3::SqliteConditionsStoreV3::OpenWriter(
+        (cond_dir / "conditions.db").string(), wstore, werr));
+    std::uint64_t max_seq_before = 0U;
+    for (const auto& t : {"planar.channel_map", "planar.geometry", "planar.pedestal",
+                          "planar.trigger_threshold", "planar.alignment",
+                          "planar.trigger_logic"}) {
+      std::vector<muon::conditions::v3::EffectiveWindow> tw;
+      if (wstore->ListWindowsInRange(t, muon::conditions::v3::kTimelineReconciled, 0,
+                                     muon::conditions::v3::kOpenEndedValidToNs, nullptr, tw,
+                                     werr)) {
+        for (const auto& w : tw) max_seq_before = std::max(max_seq_before, w.origin_seq);
+      }
+      if (wstore->ListWindowsInRange(t, muon::conditions::v3::kTimelineOnline, 0,
+                                     muon::conditions::v3::kOpenEndedValidToNs, nullptr, tw,
+                                     werr)) {
+        for (const auto& w : tw) max_seq_before = std::max(max_seq_before, w.origin_seq);
+      }
+    }
+    EXPECT_TRUE(max_seq_before > 0U);
+
+    muon::conditions::v3::ConditionMeta delta_meta{};
+    delta_meta.author = "delta_test";
+    delta_meta.created_utc = "2026-12-22T01:00:00Z";
+    delta_meta.detector_model = "shentie";
+    delta_meta.pedigree = "COMMISSIONED";
+    muon::conditions::v3::ConditionDocument delta_doc;
+    EXPECT_TRUE(muon::conditions::v3::ConditionDocument::FromJsonTreeString(
+        muon::conditions::v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1",
+        delta_meta, std::nullopt,
+        R"({"trigger_chambers_min":3,"fired_strips_min":2,"window_ticks":64,"deadtime_ticks":4})",
+        delta_doc, werr));
+    EXPECT_TRUE(muon::conditions::v3::ConditionsEditor::PutWindow(
+        *wstore, muon::conditions::v3::PlanarTriggerLogic::kTypeId,
+        muon::conditions::v3::kTimelineReconciled, 1790000000000000000LL, std::nullopt,
+        delta_doc, 42U, "delta_test", "since_commit_seq_test", werr));
+    wstore.reset();
+
+    muon::v1::ExportConditionsBundleRequest dreq;
+    dreq.set_condition_set("LATEST_RECONCILED");
+    dreq.set_timeline("reconciled");
+    dreq.set_since_commit_seq(static_cast<std::int64_t>(max_seq_before));
+    dreq.set_inline_bytes(true);
+    muon::v1::ExportConditionsBundleResponse dresp;
+    svc.ExportConditionsBundle(dreq, dresp);
+    if (!dresp.ok()) {
+      std::cerr << "ExportConditionsBundle filtered error: " << dresp.message() << "\n";
+    }
+    EXPECT_TRUE(dresp.ok());
+    std::unique_ptr<muon::conditions::v3::SqliteConditionsStoreV3> dmem;
+    EXPECT_TRUE(muon::conditions::v3::SqliteConditionsStoreV3::OpenInMemoryFromZstd(
+        dresp.inline_zstd_bytes(), dmem, werr));
+
+    std::vector<muon::conditions::v3::EffectiveWindow> d_tl;
+    EXPECT_TRUE(dmem->ListWindowsInRange(
+        muon::conditions::v3::PlanarTriggerLogic::kTypeId,
+        muon::conditions::v3::kTimelineReconciled, 0,
+        muon::conditions::v3::kOpenEndedValidToNs, nullptr, d_tl, werr));
+    EXPECT_TRUE(d_tl.size() == 1U);
+    EXPECT_TRUE(d_tl[0].epoch_id == 42U);
+
+    // Online timeline was filtered out by condition_set/timeline AND since_commit_seq!
+    std::vector<muon::conditions::v3::EffectiveWindow> d_geom;
+    if (dmem->ListWindowsInRange(muon::conditions::v3::PlanarGeometry::kTypeId,
+                                 muon::conditions::v3::kTimelineOnline, 0,
+                                 muon::conditions::v3::kOpenEndedValidToNs, nullptr, d_geom,
+                                 werr)) {
+      EXPECT_TRUE(d_geom.empty());
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -492,6 +751,7 @@ int main() {
   TestStationHostConfigServiceRpcWiring();
   TestShippedGatewayTomlConfigs();
   TestStructuredSiteParamsPatching();
+  TestConditionsV3ConfigServiceRpcsAndLegacySiteRejection();
   std::cout << "instrument.config_service_test PASS\n";
   return 0;
 }

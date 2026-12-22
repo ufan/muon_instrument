@@ -6,18 +6,6 @@
 
 schema_version = 1
 machine_id = "jw-muon-150test"
-site_origin_id = "lab-150test"
-
-[site]
-site_origin_id = "lab-150test"
-geometry_epoch_id = 1
-origin_lat_deg = 22.543096
-origin_lon_deg = 114.057865
-origin_height_m = 20.0
-ring_pitch_m = 0.0
-lever_arm_x_m = 0.0
-lever_arm_y_m = 0.0
-lever_arm_z_m = 0.0
 
 [safety]
 time_source = "live"

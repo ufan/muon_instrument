@@ -1,0 +1,32 @@
+format = "muon.condition.v1"
+condition_type = "station.extrinsics"
+schema_id = "station.extrinsics.v1"
+
+[meta]
+author = "muon-site-survey"
+created_utc = "2026-12-22T00:00:00Z"
+detector_model = "150only"
+pedigree = "COMMISSIONED"
+label = "jw-muon-150test-extrinsics"
+description = "Migrated from station_topology.toml [site] per OD-05"
+
+[params]
+parent_frame_id = "site_metric"
+child_frame_id = "detector_local"
+site_origin_id = "lab-150test"
+position_source = "static_survey"
+t_m = [0.0, 0.0, 0.0]
+q_xyzw = [0.0, 0.0, 0.0, 1.0]
+cov_6x6 = [
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+]
+
+[params.site_origin_wgs84]
+lat_deg = 22.543096
+lon_deg = 114.057865
+height_m = 20.0

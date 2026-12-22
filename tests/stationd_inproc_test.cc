@@ -340,14 +340,14 @@ void TestZeroIoThreadInprocStationd() {
         "instrument", "GetStatus", qreq, ropts);
     EXPECT_TRUE(st2.status.ok);
     EXPECT_TRUE(st2.reply.lifecycle() == muon::v1::LIFECYCLE_STATE_ACQUIRING);
-    EXPECT_TRUE(st2.reply.allowed_actions_size() == 20);
+    EXPECT_TRUE(st2.reply.allowed_actions_size() == 22);
 
     muon::v1::ListActionsRequest areq;
     areq.set_request_id("stationd-list-actions");
     const auto acts = rpc.call<muon::v1::ListActionsRequest, muon::v1::ListActionsResponse>(
         "instrument", "ListActions", areq, ropts);
     EXPECT_TRUE(acts.status.ok);
-    EXPECT_TRUE(acts.reply.actions_size() == 20);
+    EXPECT_TRUE(acts.reply.actions_size() == 22);
 
     muon::v1::ListRecipesRequest lreq;
     const auto recs = rpc.call<muon::v1::ListRecipesRequest, muon::v1::ListRecipesResponse>(
