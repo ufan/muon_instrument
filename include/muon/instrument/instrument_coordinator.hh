@@ -176,7 +176,9 @@ class InstrumentCoordinator {
 
   // Dedicated Sync-2 worker thread + persistent probation state (never blocks SafetyPreempt).
   struct Sync2Job {
+    std::uint64_t job_id{0};
     std::string staged_bundle_path{};
+    bool owns_staged_file{false};
     std::vector<std::uint8_t> inline_zstd_bytes{};
     std::string expected_sha256{};
     int upgrade_mode{0};
@@ -211,6 +213,7 @@ class InstrumentCoordinator {
   std::mutex sync2_mu_;
   std::condition_variable sync2_cv_;
   std::deque<Sync2Job> sync2_queue_;
+  std::atomic<std::uint64_t> sync2_job_seq_{1U};
   bool sync2_stop_{false};
   std::thread sync2_worker_;
 

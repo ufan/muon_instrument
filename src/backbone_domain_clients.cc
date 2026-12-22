@@ -1802,12 +1802,13 @@ class SubprocessCalibrationRunner final : public ICalibrationRunner {
       }
       res.ok = true;
       res.pedestal_iov_published = j.contains("pedestal_iov");
-      res.out_csv = j.value("out_csv", req.out_csv);
+      const std::string legacy_csv = j.value("out_csv", req.out_csv);
+      ComputeCsvMedianMeanSigma(legacy_csv, res.median_mean_adc, res.median_sigma_adc);
+      res.out_csv = j.value("out", ped_ecsv);
       res.out_meta = j.value("out_meta", req.out_meta);
       res.sha256 = j.value("payload_sha256", std::string{});
       res.frames_processed = j.value("decoded_frames", std::uint64_t{0});
       res.channels_fitted = j.value("channel_count", std::uint32_t{0});
-      ComputeCsvMedianMeanSigma(res.out_csv, res.median_mean_adc, res.median_sigma_adc);
     } catch (const std::exception& e) {
       res.ok = false;
       res.error = std::string("failed to parse muon-pipe extract output: ") + e.what() +

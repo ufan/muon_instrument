@@ -198,6 +198,9 @@ struct ControlActionResult {
   std::string error_code{};
   std::string detail{};
   InstrumentStatusSnapshot snapshot{};
+  std::uint64_t sync2_job_id{0};
+  std::string state_override{};
+  std::string action_summary_json{};
 };
 
 struct InstrumentServerCallbacks {

@@ -1139,6 +1139,24 @@ void WorkbenchReplayService::StartReplaySession(
       sess->FillSnapshot(resp);
       return;
     }
+    v3::PatchPlanReport plan_rep;
+    if (!v3::ConditionsEditor::PlanPatch(*base_store, patch, sess_dir.string(), plan_rep, perr,
+                                         /*confine_payload_paths_to_base_dir=*/true) ||
+        !plan_rep.valid || !plan_rep.errors.empty()) {
+      sess->state = "error";
+      std::string joined = perr;
+      if (!plan_rep.errors.empty()) {
+        joined = plan_rep.errors.front();
+      }
+      sess->status_message = "Confined conditions_overlay_patch_toml rejected: " + joined;
+      {
+        std::lock_guard<std::mutex> lk(impl_->sessions_mu);
+        impl_->sessions[sess->session_id] = sess;
+        impl_->latest_session_id = sess->session_id;
+      }
+      sess->FillSnapshot(resp);
+      return;
+    }
     std::unique_ptr<v3::SqliteConditionsStoreV3> sess_store;
     std::string promo_id;
     if (!v3::SqliteConditionsStoreV3::OpenWriter(sess_base_copy.string(), sess_store, perr) ||
@@ -1156,10 +1174,20 @@ void WorkbenchReplayService::StartReplaySession(
     }
     sess_store.reset();
     const fs::path ov_file = sess_dir / "trial_overlay.cond.db";
-    if (v3::ConditionsEditor::ApplyOverlay(*base_store, patch, sess_dir.string(),
-                                           ov_file.string(), perr)) {
-      overlay_db_path = ov_file.string();
+    if (!v3::ConditionsEditor::ApplyOverlay(*base_store, patch, sess_dir.string(),
+                                            ov_file.string(), perr,
+                                            /*confine_payload_paths_to_base_dir=*/true)) {
+      sess->state = "error";
+      sess->status_message = "Confined ApplyOverlay failed: " + perr;
+      {
+        std::lock_guard<std::mutex> lk(impl_->sessions_mu);
+        impl_->sessions[sess->session_id] = sess;
+        impl_->latest_session_id = sess->session_id;
+      }
+      sess->FillSnapshot(resp);
+      return;
     }
+    overlay_db_path = ov_file.string();
     effective_db_for_session = sess_base_copy.string();
   }
 

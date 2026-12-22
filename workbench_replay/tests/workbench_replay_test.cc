@@ -80,6 +80,9 @@ int main() {
     EXPECT_TRUE(muon::conditions::v3::ConditionsEditor::InitStore(
         base_cond_db.string(), pkg_shentie.string(), "wb-replay-test", "wb_test", ierr, "standalone"));
   }
+  const fs::path scratch_dir = base / "scratch";
+  fs::create_directories(scratch_dir, ec);
+  cfg.scratch_dir = scratch_dir.string();
   cfg.conditions_db_path = base_cond_db.string();
   cfg.shared_context = &ctx;
   cfg.shared_state_pub = &state_pub;
@@ -203,7 +206,9 @@ int main() {
   // 4. Isolated trial conditions_overlay_patch_toml + condition_set + eval_mode
   //    MUST execute without mutating the live base conditions.db!
   {
-    const fs::path ov_align = base / "trial_align_v2.cond.toml";
+    const fs::path ov_sess_dir = scratch_dir / "session_overlay-isolated-99";
+    fs::create_directories(ov_sess_dir, ec);
+    const fs::path ov_align = ov_sess_dir / "trial_align_v2.cond.toml";
     {
       std::ofstream ofs(ov_align, std::ios::trunc);
       ofs << "format = \"muon.condition.v1\"\ncondition_type = \"planar.alignment\"\n"
@@ -225,9 +230,8 @@ int main() {
         "parent_timeline = \"online\"\n"
         "[[edits]]\nop = \"put_window\"\ncondition_type = \"planar.alignment\"\n"
         "timeline = \"trial_align_study\"\nvalid_from = \"2020-01-01T00:00:00Z\"\n"
-        "valid_to = \"2035-01-01T00:00:00Z\"\npayload_path = \"" +
-        ov_align.string() +
-        "\"\nepoch_id = 9\n"
+        "valid_to = \"2035-01-01T00:00:00Z\"\npayload_path = \"trial_align_v2.cond.toml\"\n"
+        "epoch_id = 9\n"
         "[condition_set]\nname = \"TRIAL_ALIGN_SET\"\nbase_set = \"LIVE_ONLINE\"\n"
         "description = \"Trial alignment overlay\"\n"
         "[condition_set.members]\n\"planar.alignment\" = \"trial_align_study\"\n";
@@ -288,7 +292,9 @@ int main() {
     // 5. A/B overlay differential regression test: when `comparison_topology_toml` is set,
     //    Pipeline A stays on unpatched baseline (`LIVE_ONLINE`, zero overlay) while Pipeline B
     //    receives ONLY the trial overlay + `condition_set` + `eval_mode`, producing distinct tracks!
-    const fs::path ab_shift_align = base / "trial_ab_shift_align.cond.toml";
+    const fs::path ab_sess_dir = scratch_dir / "session_ab-overlay-diff-100";
+    fs::create_directories(ab_sess_dir, ec);
+    const fs::path ab_shift_align = ab_sess_dir / "trial_ab_shift_align.cond.toml";
     {
       std::ofstream ofs(ab_shift_align, std::ios::trunc);
       ofs << "format = \"muon.condition.v1\"\ncondition_type = \"planar.alignment\"\n"
@@ -310,9 +316,8 @@ int main() {
         "parent_timeline = \"online\"\n"
         "[[edits]]\nop = \"put_window\"\ncondition_type = \"planar.alignment\"\n"
         "timeline = \"trial_ab_align\"\nvalid_from = \"2020-01-01T00:00:00Z\"\n"
-        "valid_to = \"2035-01-01T00:00:00Z\"\npayload_path = \"" +
-        ab_shift_align.string() +
-        "\"\nepoch_id = 11\n"
+        "valid_to = \"2035-01-01T00:00:00Z\"\npayload_path = \"trial_ab_shift_align.cond.toml\"\n"
+        "epoch_id = 11\n"
         "[condition_set]\nname = \"TRIAL_AB_ALIGN_SET\"\nbase_set = \"LIVE_ONLINE\"\n"
         "description = \"Trial AB alignment overlay\"\n"
         "[condition_set.members]\n\"planar.alignment\" = \"trial_ab_align\"\n";
@@ -358,6 +363,44 @@ int main() {
                 ab_snap.primary_metrics().SerializeAsString() !=
                     ab_snap.comparison_metrics().SerializeAsString());
     EXPECT_TRUE(resolve_live_align_sha() == pre_sha);
+
+    // 6. Negative confinement regression tests: absolute (`/etc/passwd`) and relative traversal
+    //    (`../outside.cond.toml`) payload_path MUST be rejected cleanly!
+    const fs::path escaped_file = scratch_dir / "outside.cond.toml";
+    {
+      std::ofstream ofs(escaped_file, std::ios::trunc);
+      ofs << "format = \"muon.condition.v1\"\ncondition_type = \"planar.alignment\"\n"
+          << "schema_id = \"planar.alignment.v1\"\n"
+          << "[meta]\nauthor = \"wb\"\ncreated_utc = \"2026-12-22T00:00:00Z\"\n"
+          << "detector_model = \"shentie\"\npedigree = \"CALIBRATED\"\n"
+          << "[params]\n[[params.chambers]]\nchamber_id = 0\ndx_mm = 0.0\n";
+    }
+    for (const auto& [bad_id, bad_path] :
+         std::vector<std::pair<std::string, std::string>>{
+             {"confine-abs-101", "/etc/passwd"},
+             {"confine-trav-102", "../outside.cond.toml"},
+         }) {
+      const std::string bad_patch =
+          "[patch]\nstation_id = \"wb-replay-test\"\nauthor = \"wb_sec\"\n"
+          "reason = \"Confinement test\"\n"
+          "[[timelines]]\nname = \"trial_sec\"\ncondition_type = \"planar.alignment\"\n"
+          "parent_timeline = \"online\"\n"
+          "[[edits]]\nop = \"put_window\"\ncondition_type = \"planar.alignment\"\n"
+          "timeline = \"trial_sec\"\nvalid_from = \"2020-01-01T00:00:00Z\"\n"
+          "valid_to = \"2035-01-01T00:00:00Z\"\npayload_path = \"" +
+          bad_path + "\"\nepoch_id = 12\n";
+      muon::v1::StartReplaySessionRequest breq;
+      breq.set_session_id(bad_id);
+      breq.set_entry_id(target_entry_id);
+      breq.set_conditions_mode("live_step_hold");
+      breq.set_conditions_overlay_patch_toml(bad_patch);
+      breq.set_primary_topology_toml(base_t1);
+      const auto bres =
+          cli.call<muon::v1::StartReplaySessionRequest, muon::v1::ReplaySessionSnapshot>(
+              "workbench_replay", "StartReplaySession", breq);
+      EXPECT_TRUE(bres.status.ok);
+      EXPECT_TRUE(bres.reply.state() == "error");
+    }
   }
 
   // Verify zero bytes modified in archive_root!

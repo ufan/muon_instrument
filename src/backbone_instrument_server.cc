@@ -302,10 +302,15 @@ void FillControlReply(const std::string& req_id,
                       muon::v1::CommandResponse& rep) {
   rep.set_request_id(req_id);
   rep.set_accepted(r.ok);
-  rep.set_state(std::string(ToString(r.snapshot.lifecycle)));
+  rep.set_state(!r.state_override.empty() ? r.state_override
+                                          : std::string(ToString(r.snapshot.lifecycle)));
   rep.set_health(ToProtoHealth(r.snapshot.health));
   rep.set_error_code(r.error_code);
   rep.set_message(r.detail);
+  if (!r.action_summary_json.empty()) {
+    rep.set_action_summary(r.action_summary_json);
+    return;
+  }
   const Json summary = {
       {"mode", r.snapshot.mode},
       {"safety", ToString(r.snapshot.safety)},

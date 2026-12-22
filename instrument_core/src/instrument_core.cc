@@ -1804,10 +1804,12 @@ struct InstrumentCore::Impl {
     // Rollback to LKG threshold after canary failure.
     std::string lkg_file_copy;
     std::string lkg_sha_copy;
+    std::uint64_t lkg_epoch_copy{0};
     {
       std::lock_guard<std::mutex> lk(state_mu);
       lkg_file_copy = lkg_threshold_file;
       lkg_sha_copy = lkg_threshold_sha256;
+      lkg_epoch_copy = threshold_epoch_id;
     }
     if (!rollback_on_fail || lkg_file_copy.empty()) {
       err_out = lkg_file_copy.empty()
@@ -1843,6 +1845,16 @@ struct InstrumentCore::Impl {
       active_threshold_file = lkg_file_copy;
       active_threshold_sha256 = lkg_sha_copy;
       PersistThresholdEpochLocked(latest_daq.current_run_id);
+    }
+    if (ports.calib) {
+      std::string rb_audit_err;
+      if (!ports.calib->RecordCanaryRollbackAudit(
+              lkg_epoch_copy, opts.identity.campaign_id, latest_daq.current_run_id, lkg_sha_copy,
+              "0x04 canary failed; restored LKG TriggerThresholdConfig", rb_audit_err) &&
+          !rb_audit_err.empty()) {
+        NotifyLegacyEvent("muon.instrument.canary_rollback_audit_warning", "warning",
+                          rb_audit_err);
+      }
     }
     NotifyLegacyEvent("muon.instrument.canary_failed_rollback", "critical",
                       "Rolled back to last-known-good TriggerThresholdConfig and resumed physics",

@@ -185,6 +185,14 @@ class ConditionsBridge {
       std::string& threshold_sha256_out,
       std::string& error_out);
 
+  [[nodiscard]] bool RecordCanaryRollbackAudit(
+      std::uint64_t lkg_epoch_id,
+      const std::string& campaign_id,
+      const std::string& run_id,
+      const std::string& lkg_threshold_sha256,
+      const std::string& reason,
+      std::string& error_out);
+
   // Atomic run-end / boot-recovery `<run_dir>/conditions.cond.db.zst` export.
   [[nodiscard]] bool ExportRunSnapshotZstd(const std::string& dest_zst_path,
                                            const std::string& run_id,

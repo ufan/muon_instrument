@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <iostream>
 #include <string>
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -119,7 +120,7 @@ bool LoadStationTopologyFromTomlFile(const std::string& path,
     if (const auto* mid = root["machine_id"].as_string()) {
       topo.machine_id = mid->get();
     }
-    if (root["site"].is_table() || root["site_origin_id"].is_string()) {
+    if (root.get("site") != nullptr || root.get("site_origin_id") != nullptr) {
       error_out =
           "legacy [site] / site_origin_id is forbidden in station_topology.toml (OD-05); "
           "migrate site pose into station.extrinsics in v3 conditions";
@@ -155,16 +156,24 @@ bool LoadStationTopologyFromTomlFile(const std::string& path,
             topo.site.lever_arm_y_m = arr_d(1, 0.0);
             topo.site.lever_arm_z_m = arr_d(2, 0.0);
           }
-          if (const auto* wgs = (*params)["site_origin_wgs84"].as_table()) {
+            if (const auto* wgs = (*params)["site_origin_wgs84"].as_table()) {
             topo.site.origin_lat_deg = ReadDoubleOr(*wgs, "lat_deg", topo.site.origin_lat_deg);
             topo.site.origin_lon_deg = ReadDoubleOr(*wgs, "lon_deg", topo.site.origin_lon_deg);
             topo.site.origin_height_m = ReadDoubleOr(*wgs, "height_m", topo.site.origin_height_m);
           }
         }
+      } else {
+        std::cerr << "[StationTopology] WARN: sibling station.extrinsics.cond.toml missing "
+                  << "alongside '" << path << "' (OD-05); site extrinsics default to identity\n";
       }
     }
 
-    const toml::table* doms = root["domains"].as_table();
+    const auto* dom_node = root.get("domains");
+    if (dom_node != nullptr && !dom_node->is_table()) {
+      error_out = "'domains' must be a TOML table in station_topology.toml";
+      return false;
+    }
+    const toml::table* doms = (dom_node != nullptr) ? dom_node->as_table() : nullptr;
 
     if (const auto* sf = root["safety"].as_table()) {
       if (const auto* ts = (*sf)["time_source"].as_string()) {

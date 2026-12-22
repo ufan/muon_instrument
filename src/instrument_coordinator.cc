@@ -1,8 +1,11 @@
 #include "muon/instrument/instrument_coordinator.hh"
 
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -606,6 +609,17 @@ class CalibPortAdapter final : public muon::instrument_core::ICalibrationPort {
     return bridge_->CommitCanaryPedestalAndThresholdOnline(
         new_epoch_id, campaign_id, run_id, pedestal_path, threshold_path, threshold_policy, rec,
         pedestal_sha256_out, threshold_sha256_out, error_out);
+  }
+
+  bool RecordCanaryRollbackAudit(std::uint64_t lkg_epoch_id,
+                                 const std::string& campaign_id,
+                                 const std::string& run_id,
+                                 const std::string& lkg_threshold_sha256,
+                                 const std::string& reason,
+                                 std::string& error_out) override {
+    if (!bridge_ || !bridge_->IsOpen()) return true;
+    return bridge_->RecordCanaryRollbackAudit(lkg_epoch_id, campaign_id, run_id,
+                                              lkg_threshold_sha256, reason, error_out);
   }
 
   bool ExportRunSnapshotZstd(const std::string& dest_zst_path,
@@ -1795,6 +1809,47 @@ void InstrumentCoordinator::Sync2WorkerLoop() {
       sync2_queue_.pop_front();
     }
     ControlActionResult res = ExecuteSync2Apply(job);
+    if (job.owns_staged_file && !job.staged_bundle_path.empty() &&
+        res.error_code != "AWAITING_OPERATOR") {
+      std::error_code ec;
+      std::filesystem::remove(job.staged_bundle_path, ec);
+    }
+    if (core_ && job.job_id > 0U) {
+      muon::v1::JournalEntry je{};
+      je.set_kind(muon::v1::JOURNAL_ENTRY_KIND_CONFIG_CHANGE);
+      je.set_principal(job.issued_by.empty() ? "sync2" : job.issued_by);
+      je.set_role(muon::v1::ROLE_KIND_OPERATOR);
+      je.set_verb("apply_conditions_bundle");
+      je.set_target("sync2_job:" + std::to_string(job.job_id));
+      je.set_accepted(res.ok);
+      if (res.ok) {
+        je.set_error_code(muon::v1::ERROR_CODE_UNSPECIFIED);
+      } else if (res.status_code == 409 ||
+                 res.error_code == "ERROR_CODE_WRONG_LIFECYCLE_STATE") {
+        je.set_error_code(muon::v1::ERROR_CODE_WRONG_LIFECYCLE_STATE);
+      } else {
+        je.set_error_code(muon::v1::ERROR_CODE_INVALID_ARGUMENT);
+      }
+      je.set_summary("sync2_job:" + std::to_string(job.job_id) + " " +
+                     (!res.error_code.empty() ? res.error_code
+                                              : (res.ok ? std::string("APPLIED")
+                                                        : std::string("FAILED"))));
+      const std::string state_str = !res.state_override.empty()
+                                        ? res.state_override
+                                        : (!res.error_code.empty()
+                                               ? res.error_code
+                                               : (res.ok ? std::string("APPLIED")
+                                                         : std::string("FAILED")));
+      const Json det = {
+          {"ok", res.ok},
+          {"status_code", res.status_code},
+          {"error_code", res.error_code},
+          {"detail", res.detail},
+          {"state", state_str},
+      };
+      je.set_details_json(det.dump());
+      (void)core_->journal().Append(std::move(je));
+    }
     if (job.completion) {
       job.completion->set_value(std::move(res));
     }
@@ -2185,10 +2240,16 @@ ControlActionResult InstrumentCoordinator::RequestApplyConditionsBundle(
     res.detail = "ApplyConditionsBundle requires staged_bundle_path or inline_zstd_bytes";
     return res;
   }
+  auto normalize_hex_lower = [](std::string s) {
+    for (char& ch : s) {
+      ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return s;
+  };
   if (!expected_sha256.empty() && !inline_zstd_bytes.empty()) {
     const std::string actual = ConditionsBridge::ComputeSha256Hex(std::string_view(
         reinterpret_cast<const char*>(inline_zstd_bytes.data()), inline_zstd_bytes.size()));
-    if (actual != expected_sha256) {
+    if (normalize_hex_lower(actual) != normalize_hex_lower(expected_sha256)) {
       res.ok = false;
       res.status_code = 400;
       res.error_code = "SHA256_MISMATCH";
@@ -2197,7 +2258,28 @@ ControlActionResult InstrumentCoordinator::RequestApplyConditionsBundle(
     }
   }
 
+  // Enforce CONDITIONS_UPGRADE_MODE_IDLE_ONLY (2) synchronously before queuing.
+  if (upgrade_mode == static_cast<int>(muon::v1::CONDITIONS_UPGRADE_MODE_IDLE_ONLY)) {
+    const bool core_idle =
+        (!core_ || (core_->GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_IDLE &&
+                    !core_->has_active_core_recipe()));
+    bool daq_idle = true;
+    if (daq_client_) {
+      const auto dst = daq_client_->GetStatus();
+      daq_idle = (dst.state != "running" && dst.state != "starting");
+    }
+    if (!core_idle || !daq_idle) {
+      res.ok = false;
+      res.status_code = 409;
+      res.error_code = "ERROR_CODE_WRONG_LIFECYCLE_STATE";
+      res.detail = "CONDITIONS_UPGRADE_MODE_IDLE_ONLY requires idle instrument & DAQ lifecycle";
+      res.snapshot = SnapshotStatus();
+      return res;
+    }
+  }
+
   Sync2Job job{};
+  job.job_id = sync2_job_seq_.fetch_add(1U, std::memory_order_relaxed);
   job.staged_bundle_path = staged_bundle_path;
   job.inline_zstd_bytes = inline_zstd_bytes;
   job.expected_sha256 = expected_sha256;
@@ -2205,6 +2287,30 @@ ControlActionResult InstrumentCoordinator::RequestApplyConditionsBundle(
   job.issued_by = issued_by;
 
   if (async_queue) {
+    if (!staged_bundle_path.empty()) {
+      const std::filesystem::path inbox_root =
+          (!options_.conditions_db_dir.empty()
+               ? std::filesystem::path(options_.conditions_db_dir)
+               : (!options_.work_dir.empty() ? std::filesystem::path(options_.work_dir)
+                                             : std::filesystem::temp_directory_path())) /
+          "sync2_inbox";
+      std::error_code ec;
+      std::filesystem::create_directories(inbox_root, ec);
+      const std::filesystem::path inbox_file =
+          inbox_root / ("bundle_" + std::to_string(job.job_id) + ".cond.db.zst");
+      if (::link(staged_bundle_path.c_str(), inbox_file.c_str()) == 0) {
+        job.staged_bundle_path = inbox_file.string();
+        job.owns_staged_file = true;
+      } else if (std::filesystem::is_regular_file(staged_bundle_path, ec)) {
+        std::filesystem::copy_file(staged_bundle_path, inbox_file,
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+        if (!ec) {
+          job.staged_bundle_path = inbox_file.string();
+          job.owns_staged_file = true;
+        }
+      }
+    }
+    const std::uint64_t jid = job.job_id;
     {
       std::lock_guard<std::mutex> slk(sync2_mu_);
       sync2_queue_.push_back(std::move(job));
@@ -2214,6 +2320,9 @@ ControlActionResult InstrumentCoordinator::RequestApplyConditionsBundle(
     res.status_code = 202;
     res.error_code = "SYNC2_QUEUED";
     res.detail = "Bundle queued for Sync-2 worker import";
+    res.sync2_job_id = jid;
+    res.state_override = "SYNC2_QUEUED";
+    res.action_summary_json = Json({{"sync2_job_id", jid}}).dump();
     res.snapshot = SnapshotStatus();
     return res;
   }

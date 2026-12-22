@@ -9,6 +9,7 @@
 #include "muon/instrument/domain_clients.hh"
 #include "muon/instrument/instrument_coordinator.hh"
 #include "muon/instrument/station_host.hh"
+#include "muon/instrument/station_topology.hh"
 #include "muon/v1/instrument.pb.h"
 #include "muon/v1/instrument_control.pb.h"
 #include "muon/wire/fx3/codec.hh"
@@ -23,7 +24,13 @@
 #include <unistd.h>
 
 #include <asio/io_context.hpp>
+#include <asio/ip/tcp.hpp>
+#include <asio/read.hpp>
+#include <asio/write.hpp>
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -482,7 +489,18 @@ void RunS3W9CoordinatorTests() {
   EXPECT_TRUE(CountOnlineWindows(cond_db, v3::PlanarTriggerThreshold::kTypeId) == lkg_th_wins);
   EXPECT_TRUE(ResolveOnlineSha(cond_db, v3::PlanarPedestal::kTypeId) == lkg_ped_sha);
   EXPECT_TRUE(ResolveOnlineSha(cond_db, v3::PlanarTriggerThreshold::kTypeId) == lkg_th_sha);
-  std::cout << "  [PASS] Two-phase 0x04 canary failure left 0 bad rows in online and restored LKG\n";
+  {
+    std::unique_ptr<v3::SqliteConditionsStoreV3> audit_st;
+    std::string aerr;
+    EXPECT_TRUE(v3::SqliteConditionsStoreV3::OpenReadOnly(cond_db.string(), audit_st, aerr, true));
+    std::vector<v3::PromotionRecord> promos;
+    EXPECT_TRUE(audit_st->ListPromotions(50U, promos, aerr));
+    const bool has_rb_audit = std::any_of(promos.begin(), promos.end(), [](const auto& p) {
+      return p.source_kind == "hardware_rollback_lkg" && p.quality_grade == "AUTO_REVERT_LKG";
+    });
+    EXPECT_TRUE(has_rb_audit);
+  }
+  std::cout << "  [PASS] Two-phase 0x04 canary failure left 0 bad rows in online, restored LKG, and recorded hardware_rollback_lkg audit\n";
 
   // Helper to build .cond.db.zst bundle cleanly off current store snapshot.
   auto make_bundle = [&](const fs::path& zst_out,
@@ -535,14 +553,54 @@ void RunS3W9CoordinatorTests() {
     return sha;
   };
 
-  // Negative regression test for Defect 4: CommitCanaryPedestalAndThresholdOnline
-  // MUST fail loudly (never fall back to synthesizing a 1-row doc) when file is missing or malformed!
+  // Negative regression test for Defect 4 / [P1-2]: CommitCanaryPedestalAndThresholdOnline
+  // MUST fail loudly (never fall back to synthesizing a 1-row doc) on empty paths,
+  // missing/malformed ECSV, OR wrong condition_type (e.g. planar.pedestal passed as threshold)!
   {
     ConditionsBridge neg_bridge;
     const fs::path neg_dir = base / "neg_canary_commit";
     std::string berr;
     EXPECT_TRUE(neg_bridge.Open(neg_dir.string(), "shentie-neg", berr));
     EXPECT_TRUE(neg_bridge.EnsureInitGenesis(pkg_src.string(), "shentie-neg", "neg_test", berr));
+    const std::string init_ped_sha =
+        ResolveOnlineSha(neg_dir / "conditions.db", v3::PlanarPedestal::kTypeId);
+    const std::string init_th_sha =
+        ResolveOnlineSha(neg_dir / "conditions.db", v3::PlanarTriggerThreshold::kTypeId);
+
+    const fs::path valid_ped_ecsv = base / "valid_ped_only.cond.ecsv";
+    {
+      std::ofstream pofs(valid_ped_ecsv, std::ios::trunc);
+      pofs << "# %ECSV 1.0\n# ---\n# {\"datatype\": ["
+           << "{\"datatype\": \"uint8\", \"name\": \"adm\"},"
+           << "{\"datatype\": \"uint8\", \"name\": \"chip\"},"
+           << "{\"datatype\": \"uint8\", \"name\": \"ch\"},"
+           << "{\"datatype\": \"float64\", \"name\": \"mean_adc\"},"
+           << "{\"datatype\": \"float64\", \"name\": \"sigma_adc\"},"
+           << "{\"datatype\": \"string\", \"name\": \"status\"}], "
+           << "\"meta\": {\"condition_type\": \"planar.pedestal\", \"format\": \"muon.condition.v1\", "
+           << "\"meta\": {\"author\": \"neg\", \"created_utc\": \"2026-12-22T00:00:00Z\", "
+           << "\"detector_model\": \"shentie\", \"pedigree\": \"CALIBRATED\"}, "
+           << "\"params\": {\"polarity\": \"negative\"}, \"schema_id\": \"planar.pedestal.v1\"}}\n"
+           << "adm,chip,ch,mean_adc,sigma_adc,status\n0,0,0,16384.0,250.0,ok\n";
+    }
+    const fs::path valid_th_ecsv = base / "valid_th_only.cond.ecsv";
+    {
+      std::ofstream tofs(valid_th_ecsv, std::ios::trunc);
+      tofs << "# %ECSV 1.0\n# ---\n# {\"datatype\": ["
+           << "{\"datatype\": \"uint8\", \"name\": \"adm\"},"
+           << "{\"datatype\": \"uint8\", \"name\": \"chip\"},"
+           << "{\"datatype\": \"uint8\", \"name\": \"ch\"},"
+           << "{\"datatype\": \"float64\", \"name\": \"pedestal_mean_adc\"},"
+           << "{\"datatype\": \"float64\", \"name\": \"threshold_delta_adc\"},"
+           << "{\"datatype\": \"bool\", \"name\": \"masked\"},"
+           << "{\"datatype\": \"string\", \"name\": \"mask_reason\"}], "
+           << "\"meta\": {\"condition_type\": \"planar.trigger_threshold\", \"format\": \"muon.condition.v1\", "
+           << "\"meta\": {\"author\": \"neg\", \"created_utc\": \"2026-12-22T00:00:00Z\", "
+           << "\"detector_model\": \"shentie\", \"pedigree\": \"CALIBRATED\"}, "
+           << "\"params\": {}, \"schema_id\": \"planar.trigger_threshold.v1\"}}\n"
+           << "adm,chip,ch,pedestal_mean_adc,threshold_delta_adc,masked,mask_reason\n"
+           << "0,0,0,16384.0,128.0,false,\n";
+    }
     const fs::path bad_ecsv = base / "malformed_th.cond.ecsv";
     {
       std::ofstream bofs(bad_ecsv, std::ios::trunc);
@@ -552,17 +610,59 @@ void RunS3W9CoordinatorTests() {
     dummy_ep.campaign_id = "camp-neg";
     dummy_ep.threshold_epoch_id = 99U;
     std::string psha, tsha, cerr;
+    // Empty pedestal_path rejected
     EXPECT_TRUE(!neg_bridge.CommitCanaryPedestalAndThresholdOnline(
-        99U, "camp-neg", "run-neg", (base / "no_such_pedestal.cond.ecsv").string(), "",
+        99U, "camp-neg", "run-neg", "", valid_th_ecsv.string(), "adaptive_bounded", dummy_ep, psha,
+        tsha, cerr));
+    EXPECT_TRUE(!cerr.empty());
+    // Empty threshold_path rejected
+    cerr.clear();
+    EXPECT_TRUE(!neg_bridge.CommitCanaryPedestalAndThresholdOnline(
+        99U, "camp-neg", "run-neg", valid_ped_ecsv.string(), "", "adaptive_bounded", dummy_ep, psha,
+        tsha, cerr));
+    EXPECT_TRUE(!cerr.empty());
+    // Wrong condition_type (`planar.pedestal` passed as threshold_path) rejected
+    cerr.clear();
+    EXPECT_TRUE(!neg_bridge.CommitCanaryPedestalAndThresholdOnline(
+        99U, "camp-neg", "run-neg", valid_ped_ecsv.string(), valid_ped_ecsv.string(),
         "adaptive_bounded", dummy_ep, psha, tsha, cerr));
+    EXPECT_TRUE(!cerr.empty());
+    // Missing & malformed files rejected
+    cerr.clear();
+    EXPECT_TRUE(!neg_bridge.CommitCanaryPedestalAndThresholdOnline(
+        99U, "camp-neg", "run-neg", (base / "no_such_pedestal.cond.ecsv").string(),
+        valid_th_ecsv.string(), "adaptive_bounded", dummy_ep, psha, tsha, cerr));
     EXPECT_TRUE(!cerr.empty());
     cerr.clear();
     EXPECT_TRUE(!neg_bridge.CommitCanaryPedestalAndThresholdOnline(
-        99U, "camp-neg", "run-neg", "", bad_ecsv.string(), "adaptive_bounded", dummy_ep, psha,
-        tsha, cerr));
+        99U, "camp-neg", "run-neg", valid_ped_ecsv.string(), bad_ecsv.string(), "adaptive_bounded",
+        dummy_ep, psha, tsha, cerr));
     EXPECT_TRUE(!cerr.empty());
+    EXPECT_TRUE(ResolveOnlineSha(neg_dir / "conditions.db", v3::PlanarPedestal::kTypeId) ==
+                init_ped_sha);
+    EXPECT_TRUE(ResolveOnlineSha(neg_dir / "conditions.db", v3::PlanarTriggerThreshold::kTypeId) ==
+                init_th_sha);
     neg_bridge.Close();
-    std::cout << "  [PASS] CommitCanaryPedestalAndThresholdOnline rejects missing/malformed ECSV without fake synthesis\n";
+    std::cout << "  [PASS] CommitCanaryPedestalAndThresholdOnline rejects empty/missing/malformed/wrong-type ECSV with 0 online mutations\n";
+  }
+
+  // [P2-3] StationTopology negative regression tests: non-table site, non-string site_origin_id, non-table domains
+  {
+    for (const auto& [name, content] : std::vector<std::pair<std::string, std::string>>{
+             {"topo_site_str.toml", "schema_version = 1\nmachine_id = \"t\"\nsite = \"bad\"\n"},
+             {"topo_origin_int.toml", "schema_version = 1\nmachine_id = \"t\"\nsite_origin_id = 123\n"},
+             {"topo_domains_str.toml", "schema_version = 1\nmachine_id = \"t\"\ndomains = \"bad\"\n"},
+         }) {
+      const fs::path tp = base / name;
+      std::ofstream tofs(tp, std::ios::trunc);
+      tofs << content;
+      tofs.close();
+      StationTopology t_out{};
+      std::string terr;
+      EXPECT_TRUE(!LoadStationTopologyFromTomlFile(tp.string(), t_out, terr));
+      EXPECT_TRUE(!terr.empty());
+    }
+    std::cout << "  [PASS] LoadStationTopologyFromTomlFile rejects non-table site/domains and non-string site_origin_id\n";
   }
 
   // 4. Sync-2 U1 hot apply + PROBATION persistence + watchdog_auto_revert + explicit Rollback!
@@ -930,6 +1030,7 @@ void RunS3W9CoordinatorTests() {
 
     muon::bb::BackboneContext ictx(1);
     muon::bb::RpcClient isync2(ictx, idle_host.sync2_rpc_endpoint());
+    muon::bb::RpcClient istation(ictx, idle_host.rpc_endpoint());
     muon::v1::ApplyConditionsBundleRequest areq;
     areq.set_staged_bundle_path(idle_bundle.string());
     areq.set_expected_sha256(bundle_sha);
@@ -940,10 +1041,265 @@ void RunS3W9CoordinatorTests() {
     EXPECT_TRUE(arep.status.ok && arep.reply.accepted());
     EXPECT_TRUE(ResolveOnlineSha(idle_cond / "conditions.db", v3::PlanarTriggerLogic::kTypeId) ==
                 idle_tl_sha);
+
+    // [P2-1] Uppercase hex expected_sha256 on inline_zstd_bytes MUST succeed!
+    {
+      const fs::path upper_bundle = base / "idle_upper_inline.cond.db.zst";
+      const std::string upper_tl_sha = make_bundle(
+          upper_bundle, v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1",
+          R"({"trigger_chambers_min":2,"fired_strips_min":2,"window_ticks":62,"deadtime_ticks":2})",
+          true, 22U, "hot_immediate");
+      std::ifstream uifs(upper_bundle, std::ios::binary);
+      const std::string uraw((std::istreambuf_iterator<char>(uifs)),
+                             std::istreambuf_iterator<char>());
+      std::string upper_sha = ConditionsBridge::ComputeSha256Hex(uraw);
+      for (char& ch : upper_sha) {
+        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+      }
+      muon::v1::ApplyConditionsBundleRequest ureq;
+      ureq.set_inline_zstd_bytes(uraw);
+      ureq.set_expected_sha256(upper_sha);
+      ureq.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_HOT_U1);
+      ureq.set_issued_by("s3w9_upper_eng");
+      const auto urep = isync2.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+          "instrument", "ApplyConditionsBundle", ureq, ropts);
+      EXPECT_TRUE(urep.status.ok && urep.reply.accepted());
+      EXPECT_TRUE(ResolveOnlineSha(idle_cond / "conditions.db", v3::PlanarTriggerLogic::kTypeId) ==
+                  upper_tl_sha);
+    }
+
+    // [P0-1] Async station_rpc path (`async_queue=true`):
+    // 1) Returns SYNC2_QUEUED + sync2_job_id in action_summary.
+    // 2) Transfers staged_bundle_path into sync2_inbox/ so IMMEDIATE caller unlink still applies!
+    // 3) Records completion (both 200 success and 400 SHA256_MISMATCH) in InstrumentJournal (`sync2_job:<N>`).
+    auto poll_sync2_journal = [&](std::uint64_t jid, Json& details_out) -> bool {
+      const std::string target = "sync2_job:" + std::to_string(jid);
+      return WaitUntil(
+          [&]() {
+            muon::v1::QueryJournalRequest jq;
+            jq.set_limit(30U);
+            const auto jrep = istation.call<muon::v1::QueryJournalRequest, muon::v1::QueryJournalResponse>(
+                "instrument", "QueryJournal", jq, ropts);
+            if (!jrep.status.ok) return false;
+            for (const auto& e : jrep.reply.entries()) {
+              if (e.target() == target) {
+                details_out = Json::parse(e.details_json(), nullptr, false);
+                return details_out.is_object();
+              }
+            }
+            return false;
+          },
+          6000);
+    };
+
+    {
+      const fs::path async_bundle = base / "async_unlink_u1.cond.db.zst";
+      const std::string async_tl_sha = make_bundle(
+          async_bundle, v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1",
+          R"({"trigger_chambers_min":2,"fired_strips_min":2,"window_ticks":64,"deadtime_ticks":2})",
+          true, 23U, "hot_immediate");
+      std::ifstream aifs(async_bundle, std::ios::binary);
+      const std::string araw((std::istreambuf_iterator<char>(aifs)),
+                             std::istreambuf_iterator<char>());
+      const std::string asha = ConditionsBridge::ComputeSha256Hex(araw);
+
+      muon::v1::ApplyConditionsBundleRequest qreq;
+      qreq.set_staged_bundle_path(async_bundle.string());
+      qreq.set_expected_sha256(asha);
+      qreq.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_HOT_U1);
+      qreq.set_issued_by("s3w9_async_eng");
+      const auto qrep =
+          istation.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+              "instrument", "ApplyConditionsBundle", qreq, ropts);
+      EXPECT_TRUE(qrep.status.ok && qrep.reply.accepted());
+      EXPECT_TRUE(qrep.reply.state() == "SYNC2_QUEUED");
+      EXPECT_TRUE(qrep.reply.error_code() == "SYNC2_QUEUED");
+      const Json sum = Json::parse(qrep.reply.action_summary());
+      const std::uint64_t jid = sum.value("sync2_job_id", std::uint64_t{0});
+      EXPECT_TRUE(jid > 0U);
+      // Immediately unlink caller-owned staged_bundle_path!
+      fs::remove(async_bundle);
+      EXPECT_TRUE(!fs::exists(async_bundle));
+
+      Json det;
+      EXPECT_TRUE(poll_sync2_journal(jid, det));
+      EXPECT_TRUE(det.value("ok", false));
+      EXPECT_TRUE(det.value("status_code", 0) == 200);
+      EXPECT_TRUE(det.value("error_code", "") == "APPLIED_U1");
+      EXPECT_TRUE(ResolveOnlineSha(idle_cond / "conditions.db", v3::PlanarTriggerLogic::kTypeId) ==
+                  async_tl_sha);
+
+      // Async failure: wrong staged_bundle_path SHA-256 records 400 SHA256_MISMATCH in Journal!
+      const fs::path bad_async = base / "async_bad_sha.cond.db.zst";
+      fs::copy_file(idle_bundle, bad_async, fs::copy_options::overwrite_existing);
+      muon::v1::ApplyConditionsBundleRequest breq;
+      breq.set_staged_bundle_path(bad_async.string());
+      breq.set_expected_sha256(std::string(64, 'a'));
+      breq.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_HOT_U1);
+      breq.set_issued_by("s3w9_async_bad");
+      const auto brep =
+          istation.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+              "instrument", "ApplyConditionsBundle", breq, ropts);
+      EXPECT_TRUE(brep.status.ok && brep.reply.accepted());
+      EXPECT_TRUE(brep.reply.state() == "SYNC2_QUEUED");
+      const Json bsum = Json::parse(brep.reply.action_summary());
+      const std::uint64_t bjid = bsum.value("sync2_job_id", std::uint64_t{0});
+      EXPECT_TRUE(bjid > jid);
+      fs::remove(bad_async);
+
+      Json bdet;
+      EXPECT_TRUE(poll_sync2_journal(bjid, bdet));
+      EXPECT_TRUE(!bdet.value("ok", true));
+      EXPECT_TRUE(bdet.value("status_code", 0) == 400);
+      EXPECT_TRUE(bdet.value("error_code", "") == "SHA256_MISMATCH");
+    }
+
+    // Real muon_gatewayd HTTP E2E verifying 200 & 400 & conditions.db mutation when binary exists!
+    const fs::path gw_bin = fs::path(MUON_WORKSPACE_ROOT).parent_path() / "gateway/build/dev/muon_gatewayd";
+    const fs::path gw_bin_alt = fs::path(MUON_WORKSPACE_ROOT) / "../gateway/build/dev/muon_gatewayd";
+    const fs::path gw_exe = fs::is_regular_file(gw_bin) ? gw_bin : gw_bin_alt;
+    if (fs::is_regular_file(gw_exe)) {
+      std::uint16_t gw_port = 0U;
+      {
+        asio::io_context pctx;
+        asio::ip::tcp::acceptor acc(pctx, asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0));
+        gw_port = acc.local_endpoint().port();
+        acc.close();
+      }
+      const pid_t gw_pid = [&]() {
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+          const std::string port_s = std::to_string(gw_port);
+          const std::string rpc_arg = "instrument=" + idle_host.rpc_endpoint();
+          std::vector<char*> argv = {
+              const_cast<char*>(gw_exe.c_str()),
+              const_cast<char*>("--host"),
+              const_cast<char*>("127.0.0.1"),
+              const_cast<char*>("--port"),
+              const_cast<char*>(port_s.c_str()),
+              const_cast<char*>("--rpc"),
+              const_cast<char*>(rpc_arg.c_str()),
+              const_cast<char*>("--insecure-dev"),
+              const_cast<char*>("--quiet"),
+              nullptr,
+          };
+          ::execv(gw_exe.c_str(), argv.data());
+          ::_exit(127);
+        }
+        return pid;
+      }();
+      EXPECT_TRUE(gw_pid > 0);
+      auto http_req = [&](const std::string& method,
+                          const std::string& target,
+                          const std::string& body,
+                          int& status_out,
+                          std::string& resp_body_out) -> bool {
+        try {
+          asio::io_context hctx;
+          asio::ip::tcp::socket sock(hctx);
+          sock.connect(asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), gw_port));
+          std::ostringstream reqs;
+          reqs << method << " " << target << " HTTP/1.1\r\n"
+               << "Host: 127.0.0.1:" << gw_port << "\r\n"
+               << "Content-Type: application/octet-stream\r\n"
+               << "Content-Length: " << body.size() << "\r\n"
+               << "Connection: close\r\n\r\n"
+               << body;
+          const std::string raw_req = reqs.str();
+          asio::write(sock, asio::buffer(raw_req));
+          std::string raw_resp;
+          std::array<char, 4096> buf{};
+          asio::error_code aec;
+          for (;;) {
+            const std::size_t n = sock.read_some(asio::buffer(buf), aec);
+            if (n > 0U) raw_resp.append(buf.data(), n);
+            if (aec) break;
+          }
+          const auto hdr_end = raw_resp.find("\r\n\r\n");
+          if (hdr_end == std::string::npos) return false;
+          const auto sp1 = raw_resp.find(' ');
+          if (sp1 == std::string::npos) return false;
+          status_out = std::stoi(raw_resp.substr(sp1 + 1U, 3U));
+          resp_body_out = raw_resp.substr(hdr_end + 4U);
+          return true;
+        } catch (...) {
+          return false;
+        }
+      };
+      EXPECT_TRUE(WaitUntil(
+          [&]() {
+            int st = 0;
+            std::string rb;
+            return http_req("GET", "/healthz", "", st, rb) && st == 200;
+          },
+          5000));
+
+      const fs::path gw_bundle = base / "gw_http_u1.cond.db.zst";
+      const std::string gw_tl_sha = make_bundle(
+          gw_bundle, v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1",
+          R"({"trigger_chambers_min":2,"fired_strips_min":2,"window_ticks":66,"deadtime_ticks":2})",
+          true, 24U, "hot_immediate");
+      std::ifstream gifs(gw_bundle, std::ios::binary);
+      const std::string graw((std::istreambuf_iterator<char>(gifs)),
+                             std::istreambuf_iterator<char>());
+      const std::string gsha = ConditionsBridge::ComputeSha256Hex(graw);
+
+      // 400 SHA256_MISMATCH via real HTTP POST /api/v1/conditions/bundle
+      int http_st = 0;
+      std::string http_body;
+      EXPECT_TRUE(http_req(
+          "POST",
+          "/api/v1/conditions/bundle?upgrade_mode=CONDITIONS_UPGRADE_MODE_HOT_U1&expected_sha256=" +
+              std::string(64, '0'),
+          graw, http_st, http_body));
+      EXPECT_TRUE(http_st == 400);
+
+      // 409 WRONG_LIFECYCLE_STATE via real HTTP POST /api/v1/conditions/bundle (IDLE_ONLY while DAQ running)
+      {
+        std::lock_guard<std::mutex> lk(world->mu);
+        world->daq_state = "running";
+      }
+      http_st = 0;
+      http_body.clear();
+      EXPECT_TRUE(http_req(
+          "POST",
+          "/api/v1/conditions/bundle?upgrade_mode=CONDITIONS_UPGRADE_MODE_IDLE_ONLY&expected_sha256=" +
+              gsha,
+          graw, http_st, http_body));
+      EXPECT_TRUE(http_st == 409);
+      {
+        std::lock_guard<std::mutex> lk(world->mu);
+        world->daq_state = "configured";
+      }
+
+      // 200 OK via real HTTP POST /api/v1/conditions/bundle -> updates conditions.db!
+      http_st = 0;
+      http_body.clear();
+      EXPECT_TRUE(http_req(
+          "POST",
+          "/api/v1/conditions/bundle?upgrade_mode=CONDITIONS_UPGRADE_MODE_HOT_U1&expected_sha256=" +
+              gsha,
+          graw, http_st, http_body));
+      EXPECT_TRUE(http_st == 200);
+      EXPECT_TRUE(ResolveOnlineSha(idle_cond / "conditions.db", v3::PlanarTriggerLogic::kTypeId) ==
+                  gw_tl_sha);
+
+      ::kill(gw_pid, SIGTERM);
+      int wst = 0;
+      for (int i = 0; i < 40; ++i) {
+        if (::waitpid(gw_pid, &wst, WNOHANG) == gw_pid) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+      ::kill(gw_pid, SIGKILL);
+      (void)::waitpid(gw_pid, &wst, 0);
+      std::cout << "  [PASS] Real muon_gatewayd HTTP POST /api/v1/conditions/bundle E2E verified 400 + 200 + conditions.db mutation\n";
+    }
+
+    istation.stop();
     isync2.stop();
     ictx.shutdown();
     idle_host.Stop();
-    std::cout << "  [PASS] Sync-2 IDLE_ONLY + valid staged_bundle_path expected_sha256 accepted when IDLE\n";
+    std::cout << "  [PASS] Sync-2 IDLE_ONLY, uppercase expected_sha256, async SYNC2_QUEUED ownership + Journal verified\n";
   }
 
   fs::remove_all(base);

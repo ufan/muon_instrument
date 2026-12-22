@@ -118,95 +118,43 @@ bool ReadFileBytes(const std::string& path, std::string& out, std::string& error
   return true;
 }
 
-bool LoadOrSynthesizePedestalDoc(const std::string& path,
-                                 const std::string& campaign_id,
-                                 const std::string& run_id,
-                                 double mean_adc,
-                                 double sigma_adc,
+bool LoadAndValidateCondEcsvDoc(const std::string& path,
+                                 std::string_view expected_condition_type,
                                  v3::ConditionDocument& doc_out,
                                  std::string& error_out) {
-  if (!path.empty()) {
-    if (!fs::exists(path)) {
-      error_out = "Pedestal condition file does not exist: " + path;
-      return false;
-    }
-    return v3::ParseCondEcsvFile(path, doc_out, error_out);
+  error_out.clear();
+  if (path.empty()) {
+    error_out = std::string(expected_condition_type) +
+                " condition file path must not be empty";
+    return false;
   }
-  std::ostringstream ecsv;
-  ecsv << "# %ECSV 1.0\n"
-       << "# ---\n"
-       << "# {\n"
-       << "#   \"datatype\": [\n"
-       << "#     {\"datatype\": \"uint8\", \"name\": \"adm\"},\n"
-       << "#     {\"datatype\": \"uint8\", \"name\": \"chip\"},\n"
-       << "#     {\"datatype\": \"uint8\", \"name\": \"ch\"},\n"
-       << "#     {\"datatype\": \"float64\", \"name\": \"mean_adc\"},\n"
-       << "#     {\"datatype\": \"float64\", \"name\": \"sigma_adc\"},\n"
-       << "#     {\"datatype\": \"string\", \"name\": \"status\"}\n"
-       << "#   ],\n"
-       << "#   \"meta\": {\n"
-       << "#     \"condition_type\": \"planar.pedestal\",\n"
-       << "#     \"format\": \"muon.condition.v1\",\n"
-       << "#     \"meta\": {\n"
-       << "#       \"author\": \"instrument_coordinator\",\n"
-       << "#       \"created_utc\": \"" << FormatUtcRfc3339(NowUtcNs()) << "\",\n"
-       << "#       \"detector_model\": \"shentie\",\n"
-       << "#       \"pedigree\": \"CALIBRATED\",\n"
-       << "#       \"label\": \"" << campaign_id << "-" << run_id << "-pedestal\"\n"
-       << "#     },\n"
-       << "#     \"params\": {\"polarity\": \"negative\"},\n"
-       << "#     \"schema_id\": \"planar.pedestal.v1\"\n"
-       << "#   }\n"
-       << "# }\n"
-       << "adm,chip,ch,mean_adc,sigma_adc,status\n"
-       << "0,0,0," << (mean_adc > 0.0 ? mean_adc : 16384.0) << ","
-       << (sigma_adc > 0.0 ? sigma_adc : 250.0) << ",ok\n";
-  return v3::ParseCondEcsv(ecsv.str(), doc_out, error_out);
-}
-
-bool LoadOrSynthesizeThresholdDoc(const std::string& path,
-                                  const std::string& campaign_id,
-                                  const std::string& run_id,
-                                  double mean_adc,
-                                  v3::ConditionDocument& doc_out,
-                                  std::string& error_out) {
-  if (!path.empty()) {
-    if (!fs::exists(path)) {
-      error_out = "Trigger threshold condition file does not exist: " + path;
-      return false;
-    }
-    return v3::ParseCondEcsvFile(path, doc_out, error_out);
+  if (!fs::exists(path)) {
+    error_out = std::string(expected_condition_type) +
+                " condition file does not exist: " + path;
+    return false;
   }
-  std::ostringstream ecsv;
-  ecsv << "# %ECSV 1.0\n"
-       << "# ---\n"
-       << "# {\n"
-       << "#   \"datatype\": [\n"
-       << "#     {\"datatype\": \"uint8\", \"name\": \"adm\"},\n"
-       << "#     {\"datatype\": \"uint8\", \"name\": \"chip\"},\n"
-       << "#     {\"datatype\": \"uint8\", \"name\": \"ch\"},\n"
-       << "#     {\"datatype\": \"float64\", \"name\": \"pedestal_mean_adc\"},\n"
-       << "#     {\"datatype\": \"float64\", \"name\": \"threshold_delta_adc\"},\n"
-       << "#     {\"datatype\": \"bool\", \"name\": \"masked\"},\n"
-       << "#     {\"datatype\": \"string\", \"name\": \"mask_reason\"}\n"
-       << "#   ],\n"
-       << "#   \"meta\": {\n"
-       << "#     \"condition_type\": \"planar.trigger_threshold\",\n"
-       << "#     \"format\": \"muon.condition.v1\",\n"
-       << "#     \"meta\": {\n"
-       << "#       \"author\": \"instrument_coordinator\",\n"
-       << "#       \"created_utc\": \"" << FormatUtcRfc3339(NowUtcNs()) << "\",\n"
-       << "#       \"detector_model\": \"shentie\",\n"
-       << "#       \"pedigree\": \"CALIBRATED\",\n"
-       << "#       \"label\": \"" << campaign_id << "-" << run_id << "-threshold\"\n"
-       << "#     },\n"
-       << "#     \"params\": {},\n"
-       << "#     \"schema_id\": \"planar.trigger_threshold.v1\"\n"
-       << "#   }\n"
-       << "# }\n"
-       << "adm,chip,ch,pedestal_mean_adc,threshold_delta_adc,masked,mask_reason\n"
-       << "0,0,0," << (mean_adc > 0.0 ? mean_adc : 16384.0) << ",128.0,false,\n";
-  return v3::ParseCondEcsv(ecsv.str(), doc_out, error_out);
+  if (!v3::ParseCondEcsvFile(path, doc_out, error_out)) {
+    return false;
+  }
+  if (doc_out.condition_type() != expected_condition_type) {
+    error_out = "Expected condition_type '" + std::string(expected_condition_type) +
+                "', got '" + doc_out.condition_type() + "' from " + path;
+    return false;
+  }
+  const auto codec = v3::ConditionTypeRegistry::Instance().FindCodec(expected_condition_type);
+  if (!codec) {
+    error_out = "No v3 condition codec registered for type '" +
+                std::string(expected_condition_type) + "'";
+    return false;
+  }
+  if (!codec->Validate(doc_out, error_out)) {
+    return false;
+  }
+  v3::CompiledPayloadPtr compiled;
+  if (!codec->Compile(doc_out, compiled, error_out)) {
+    return false;
+  }
+  return true;
 }
 
 std::string NormalizeConditionTypeName(const std::string& subsystem) {
@@ -1208,14 +1156,13 @@ bool ConditionsBridge::CommitCanaryPedestalAndThresholdOnline(
   }
 
   v3::ConditionDocument ped_doc;
-  if (!LoadOrSynthesizePedestalDoc(pedestal_path, campaign_id, run_id,
-                                   epoch_rec.median_mean_adc, epoch_rec.median_sigma_adc,
-                                   ped_doc, error_out)) {
+  if (!LoadAndValidateCondEcsvDoc(pedestal_path, v3::PlanarPedestal::kTypeId, ped_doc,
+                                  error_out)) {
     return false;
   }
   v3::ConditionDocument th_doc;
-  if (!LoadOrSynthesizeThresholdDoc(threshold_path, campaign_id, run_id,
-                                    epoch_rec.median_mean_adc, th_doc, error_out)) {
+  if (!LoadAndValidateCondEcsvDoc(threshold_path, v3::PlanarTriggerThreshold::kTypeId, th_doc,
+                                  error_out)) {
     return false;
   }
 
@@ -1356,6 +1303,45 @@ bool ConditionsBridge::CommitCanaryPedestalAndThresholdOnline(
     ofs.close();
     std::error_code ec;
     fs::rename(tmp_path, ledger_path, ec);
+  }
+  impl_->RefreshCachedSummaryUnlocked();
+  return true;
+}
+
+bool ConditionsBridge::RecordCanaryRollbackAudit(std::uint64_t lkg_epoch_id,
+                                                 const std::string& campaign_id,
+                                                 const std::string& run_id,
+                                                 const std::string& lkg_threshold_sha256,
+                                                 const std::string& reason,
+                                                 std::string& error_out) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  error_out.clear();
+  if (!impl_->store) {
+    error_out = "ConditionsBridge is not open";
+    return false;
+  }
+  const std::int64_t ts = impl_->NextMonotonicUtcNsUnlocked(NowUtcNs());
+  v3::PromotionRecord promo{};
+  promo.promotion_id = "promo-canary-rb-" + (run_id.empty() ? std::string("run") : run_id) + "-" +
+                       std::to_string(lkg_epoch_id) + "-" + std::to_string(++g_promo_seq);
+  promo.target_timeline = v3::kTimelineOnline;
+  promo.source_kind = "hardware_rollback_lkg";
+  promo.source_bundle_sha256 = lkg_threshold_sha256;
+  promo.quality_grade = "AUTO_REVERT_LKG";
+  promo.author = "instrument_coordinator";
+  promo.reason =
+      reason.empty() ? "0x04 canary failed; restored LKG TriggerThresholdConfig" : reason;
+  if (!campaign_id.empty()) {
+    promo.reason += " (campaign=" + campaign_id + ", lkg_epoch=" +
+                    std::to_string(lkg_epoch_id) + ")";
+  }
+  promo.committed_utc_ns = ts;
+
+  if (!impl_->store->RecordPromotionAndWindows(promo, {}, error_out)) {
+    return false;
+  }
+  if (!impl_->store->CheckpointWal(false, error_out)) {
+    return false;
   }
   impl_->RefreshCachedSummaryUnlocked();
   return true;
