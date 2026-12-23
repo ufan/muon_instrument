@@ -1525,13 +1525,18 @@ bool ConditionsBridge::InspectCandidateBundle(
     std::string& incoming_channel_map_sha_out,
     std::string& incoming_geometry_sha_out,
     std::uint64_t& bundle_seq_out,
-    std::string& error_out) const {
+    std::string& error_out,
+    bool* is_conflict_out,
+    bool force_downgrade) const {
   std::lock_guard<std::mutex> lk(impl_->mu);
   channel_map_changed_out = false;
   incoming_channel_map_sha_out.clear();
   incoming_geometry_sha_out.clear();
   bundle_seq_out = 0U;
   error_out.clear();
+  if (is_conflict_out != nullptr) {
+    *is_conflict_out = false;
+  }
   if (!impl_->store) {
     error_out = "ConditionsBridge is not open";
     return false;
@@ -1554,9 +1559,35 @@ bool ConditionsBridge::InspectCandidateBundle(
     return false;
   }
 
+  if (!ValidateCandidateBundlePayloads(*bundle, error_out)) {
+    return false;
+  }
+
+  v3::StationMetaRecord our_meta{};
+  (void)impl_->store->ReadStationMeta(our_meta, error_out);
   std::optional<v3::BundleMetaRecord> bmeta;
   if (bundle->ReadBundleMeta(bmeta, error_out) && bmeta.has_value()) {
     bundle_seq_out = bmeta->bundle_seq;
+    if (!bmeta->target_station_id.empty() && !our_meta.station_id.empty() &&
+        our_meta.station_id != "station-default" &&
+        bmeta->target_station_id != our_meta.station_id) {
+      if (is_conflict_out != nullptr) {
+        *is_conflict_out = true;
+      }
+      error_out = "bundle target_station_id mismatch: expected '" + our_meta.station_id +
+                  "', got '" + bmeta->target_station_id + "'";
+      return false;
+    }
+    if (bmeta->bundle_seq > 0U && !force_downgrade &&
+        bmeta->bundle_seq <= our_meta.last_applied_bundle_seq) {
+      if (is_conflict_out != nullptr) {
+        *is_conflict_out = true;
+      }
+      error_out = "anti-rollback rejected bundle_seq=" + std::to_string(bmeta->bundle_seq) +
+                  " <= last_applied_bundle_seq=" +
+                  std::to_string(our_meta.last_applied_bundle_seq);
+      return false;
+    }
     if (bmeta->activation_policy == "controlled_quiesce_now") {
       channel_map_changed_out = true;
     }
@@ -1582,7 +1613,7 @@ bool ConditionsBridge::InspectCandidateBundle(
   if (!incoming_channel_map_sha_out.empty() && incoming_channel_map_sha_out != cur_ch_sha) {
     channel_map_changed_out = true;
   }
-  return ValidateCandidateBundlePayloads(*bundle, error_out);
+  return true;
 }
 
 bool ConditionsBridge::ApplySync2Bundle(

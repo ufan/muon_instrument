@@ -755,6 +755,8 @@ void RunS3W9CoordinatorTests() {
              {"topo_site_str.toml", "schema_version = 1\nmachine_id = \"t\"\nsite = \"bad\"\n"},
              {"topo_origin_int.toml", "schema_version = 1\nmachine_id = \"t\"\nsite_origin_id = 123\n"},
              {"topo_domains_str.toml", "schema_version = 1\nmachine_id = \"t\"\ndomains = \"bad\"\n"},
+             {"topo_domains_env_str.toml", "schema_version = 1\nmachine_id = \"t\"\n[domains]\nenv = \"bad\"\n"},
+             {"topo_domains_vib_int.toml", "schema_version = 1\nmachine_id = \"t\"\n[domains]\nvibration = 123\n"},
          }) {
       const fs::path tp = base / name;
       std::ofstream tofs(tp, std::ios::trunc);
@@ -2397,6 +2399,104 @@ void RunSecS3Round3HardwareLifecycleTests() {
   }
   EXPECT_TRUE(sec02_ok);
   std::cout << "  [PASS] [SEC-S3-02] U2 channel_map change during cosmic_run executed mandatory 0x0F ExtractBaseline\n";
+
+  // [P1-R5] U2 (CONTROLLED_QUIESCE_NOW) MUST validate target_station_id & anti-rollback
+  // BEFORE stopping live campaign / muon_daqd!
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        return host.coordinator()->SnapshotStatus().lifecycle == CampaignLifecycleState::kIdle;
+      },
+      15000));
+  {
+    muon::v1::StartRecipeRequest creq;
+    creq.set_recipe_id("cosmic_run");
+    creq.set_reason("sec_r5_u2_preflight_guard");
+    const auto crep = inst_rpc.call<muon::v1::StartRecipeRequest, muon::v1::CommandResponse>(
+        "instrument", "StartRecipe", creq, ropts);
+    EXPECT_TRUE(crep.status.ok && crep.reply.accepted());
+  }
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        return query_daq_proto().state() == muon::v1::DAQ_STATE_RUNNING &&
+               host.coordinator()->SnapshotStatus().lifecycle ==
+                   CampaignLifecycleState::kRunningPhysics;
+      },
+      15000));
+  auto make_u2_json_bundle = [&](const fs::path& zst_out,
+                                  const std::string& target_station,
+                                  std::uint64_t bseq) {
+    const fs::path tmp_db = zst_out.string() + ".tmp.db";
+    fs::copy_file(cond_db, tmp_db, fs::copy_options::overwrite_existing);
+    std::unique_ptr<v3::SqliteConditionsStoreV3> bstore;
+    std::string berr;
+    EXPECT_TRUE(v3::SqliteConditionsStoreV3::OpenWriter(tmp_db.string(), bstore, berr));
+    v3::ConditionMeta meta{};
+    meta.author = "sec_r5_u2";
+    meta.created_utc = "2026-12-23T00:00:00Z";
+    meta.detector_model = "shentie";
+    meta.pedigree = "CALIBRATED";
+    v3::ConditionDocument doc;
+    EXPECT_TRUE(v3::ConditionDocument::FromJsonTreeString(
+        v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1", meta, std::nullopt,
+        R"({"trigger_chambers_min":2,"fired_strips_min":2,"window_ticks":52,"deadtime_ticks":0})",
+        doc, berr));
+    const std::int64_t ts = 2200000000000000000LL + static_cast<std::int64_t>(bseq) * 1000000LL;
+    std::string sha;
+    EXPECT_TRUE(bstore->PutPayload(doc, v3::PayloadFormat::kJsonZst, ts, sha, berr));
+    v3::WindowInsertSpec w{};
+    w.condition_type = v3::PlanarTriggerLogic::kTypeId;
+    w.timeline = v3::kTimelineOnline;
+    w.valid_from_ns = ts;
+    w.is_epoch_promotion = true;
+    w.epoch_id = bseq;
+    w.payload_sha256 = sha;
+    w.committed_utc_ns = ts;
+    w.author = "sec_r5_u2";
+    std::uint64_t oseq = 0, lseq = 0;
+    EXPECT_TRUE(bstore->InsertWindow(w, oseq, lseq, berr));
+    v3::BundleMetaRecord bm{};
+    bm.bundle_seq = bseq;
+    bm.target_station_id = target_station;
+    bm.activation_policy = "controlled_quiesce_now";
+    bm.created_utc_ns = ts;
+    EXPECT_TRUE(bstore->ExportZstdBundleToFile(zst_out.string(), berr, bm));
+    bstore.reset();
+    fs::remove(tmp_db);
+  };
+  const std::string cur_run_before_u2 = query_daq_proto().run_id();
+  {
+    const fs::path wrong_station_bundle = base / "sec_r5_wrong_station_u2.cond.db.zst";
+    make_u2_json_bundle(wrong_station_bundle, "OTHER-STATION", 35U);
+    muon::v1::ApplyConditionsBundleRequest u2req;
+    u2req.set_staged_bundle_path(wrong_station_bundle.string());
+    u2req.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_CONTROLLED_QUIESCE_NOW);
+    u2req.set_issued_by("sec_r5_u2");
+    const auto u2rep =
+        sync2_rpc.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+            "instrument", "ApplyConditionsBundle", u2req, ropts);
+    EXPECT_TRUE(!u2rep.status.ok && u2rep.status.status == 409);
+    EXPECT_TRUE(query_daq_proto().state() == muon::v1::DAQ_STATE_RUNNING);
+    EXPECT_TRUE(query_daq_proto().run_id() == cur_run_before_u2);
+    EXPECT_TRUE(host.coordinator()->SnapshotStatus().lifecycle ==
+                CampaignLifecycleState::kRunningPhysics);
+  }
+  {
+    const fs::path stale_seq_bundle = base / "sec_r5_stale_seq_u2.cond.db.zst";
+    make_u2_json_bundle(stale_seq_bundle, "shentie-sec-r3", 1U);
+    muon::v1::ApplyConditionsBundleRequest u2req;
+    u2req.set_staged_bundle_path(stale_seq_bundle.string());
+    u2req.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_CONTROLLED_QUIESCE_NOW);
+    u2req.set_issued_by("sec_r5_u2");
+    const auto u2rep =
+        sync2_rpc.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+            "instrument", "ApplyConditionsBundle", u2req, ropts);
+    EXPECT_TRUE(!u2rep.status.ok && u2rep.status.status == 409);
+    EXPECT_TRUE(query_daq_proto().state() == muon::v1::DAQ_STATE_RUNNING);
+    EXPECT_TRUE(query_daq_proto().run_id() == cur_run_before_u2);
+    EXPECT_TRUE(host.coordinator()->SnapshotStatus().lifecycle ==
+                CampaignLifecycleState::kRunningPhysics);
+  }
+  std::cout << "  [PASS] [P1-R5] U2 CONTROLLED_QUIESCE_NOW rejects wrong target_station_id & stale bundle_seq (409) without stopping live DAQ/physics\n";
 
   inst_rpc.stop();
   sync2_rpc.stop();

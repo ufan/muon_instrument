@@ -212,7 +212,9 @@ class ConditionsBridge {
                                             std::string& incoming_channel_map_sha_out,
                                             std::string& incoming_geometry_sha_out,
                                             std::uint64_t& bundle_seq_out,
-                                            std::string& error_out) const;
+                                            std::string& error_out,
+                                            bool* is_conflict_out = nullptr,
+                                            bool force_downgrade = false) const;
 
   [[nodiscard]] bool ApplySync2Bundle(const std::string& staged_bundle_path,
                                       const std::vector<std::uint8_t>& inline_zstd_bytes,

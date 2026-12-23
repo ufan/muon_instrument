@@ -1981,15 +1981,17 @@ ControlActionResult InstrumentCoordinator::ExecuteSync2Apply(const Sync2Job& job
   }
 
   bool chmap_changed = false;
+  bool inspect_conflict = false;
   std::string in_cm_sha, in_geom_sha, err;
   std::uint64_t bseq = 0U;
   if (!conditions_bridge_.InspectCandidateBundle(
           job.staged_bundle_path, job.inline_zstd_bytes, chmap_changed, in_cm_sha, in_geom_sha,
-          bseq, err)) {
+          bseq, err, &inspect_conflict)) {
     res.ok = false;
-    res.status_code = 400;
-    res.error_code = "INVALID_BUNDLE";
+    res.status_code = inspect_conflict ? 409 : 400;
+    res.error_code = inspect_conflict ? "SYNC2_APPLY_FAILED" : "INVALID_BUNDLE";
     res.detail = err;
+    res.snapshot = SnapshotStatus();
     return res;
   }
 

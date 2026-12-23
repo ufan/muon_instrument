@@ -231,8 +231,24 @@ bool LoadStationTopologyFromTomlFile(const std::string& path,
       topo.history_rpc_endpoint = hist_slot.effective_rpc_endpoint();
     }
 
+    // Reject non-table / non-string values inside [domains] and require table for grouped domains.
+    if (doms != nullptr) {
+      for (const auto& [k, v] : *doms) {
+        if (!v.is_table() && !v.is_string()) {
+          error_out = "domain entry 'domains." + std::string(k.str()) +
+                      "' must be a table or presence string";
+          return false;
+        }
+      }
+    }
+
     // Support nested tables [domains.env.internal] / [domains.vibration.internal] as well.
-    if (const auto* env_tbl = lookup["env"].as_table()) {
+    if (const auto* env_node = lookup.get("env")) {
+      const auto* env_tbl = env_node->as_table();
+      if (env_tbl == nullptr) {
+        error_out = "domain entry 'env' must be a table";
+        return false;
+      }
       if (!ParseSlotNode(env_tbl->get("internal"), "env.internal", topo.env_internal, error_out)) {
         return false;
       }
@@ -240,7 +256,12 @@ bool LoadStationTopologyFromTomlFile(const std::string& path,
         return false;
       }
     }
-    if (const auto* vib_tbl = lookup["vibration"].as_table()) {
+    if (const auto* vib_node = lookup.get("vibration")) {
+      const auto* vib_tbl = vib_node->as_table();
+      if (vib_tbl == nullptr) {
+        error_out = "domain entry 'vibration' must be a table";
+        return false;
+      }
       if (!ParseSlotNode(vib_tbl->get("internal"), "vibration.internal", topo.vibration_internal,
                          error_out)) {
         return false;
