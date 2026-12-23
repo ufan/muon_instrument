@@ -40,6 +40,9 @@ struct StationConfigServiceOptions {
   /// Optional callback returning live ConditionsStatusSummary from station runtime.
   std::function<muon::v1::ConditionsStatusSummary()> conditions_status_callback{};
 
+  /// Optional callback invoked after StationConfigService mutates conditions.db (e.g. Day-0 genesis).
+  std::function<void()> on_conditions_mutated_callback{};
+
   /// Invoked after atomic Apply/Rollback changes T2 deployment_profile or active_recipe
   /// (when safety lock is idle).
   std::function<void(const std::string& deployment_profile,

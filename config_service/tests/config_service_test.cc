@@ -17,6 +17,8 @@
 #include <utility>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #define EXPECT_TRUE(cond)                                                          \
   do {                                                                             \
     if (!(cond)) {                                                                 \
@@ -401,6 +403,40 @@ void TestStationHostConfigServiceRpcWiring() {
       "muon.v1.ConfigService", "GetStationConfig", greq);
   EXPECT_TRUE(gres_fq.status.ok);
   EXPECT_TRUE(gres_fq.reply.station_id() == "stationd-cfg-host");
+
+  // [P0-1] Live StationHost boots with empty Day-0 conditions.db (bootstrap_required == true).
+  // Calling ConfigService/InitConditionsGenesis with package_id must commission it cleanly!
+  {
+    muon::v1::GetStatusRequest st_req;
+    const auto st0 = cli.call<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
+        "instrument", "GetStatus", st_req);
+    EXPECT_TRUE(st0.status.ok);
+    EXPECT_TRUE(st0.reply.conditions_status().bootstrap_required());
+
+    muon::v1::InitConditionsGenesisRequest gen_req;
+    gen_req.set_package_id("shentie");
+    gen_req.set_station_id("stationd-cfg-host");
+    gen_req.set_author("day0_wizard");
+    const auto gen_res =
+        cli.call<muon::v1::InitConditionsGenesisRequest, muon::v1::InitConditionsGenesisResponse>(
+            "config", "InitConditionsGenesis", gen_req);
+    EXPECT_TRUE(gen_res.status.ok);
+    EXPECT_TRUE(gen_res.reply.ok());
+    EXPECT_TRUE(!gen_res.reply.conditions_status().bootstrap_required());
+
+    const auto st1 = cli.call<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
+        "instrument", "GetStatus", st_req);
+    EXPECT_TRUE(st1.status.ok);
+    EXPECT_TRUE(!st1.reply.conditions_status().bootstrap_required());
+
+    // Calling InitConditionsGenesis a second time on already-commissioned store MUST fail!
+    const auto gen_dup =
+        cli.call<muon::v1::InitConditionsGenesisRequest, muon::v1::InitConditionsGenesisResponse>(
+            "config", "InitConditionsGenesis", gen_req);
+    EXPECT_TRUE(gen_dup.status.ok);
+    EXPECT_TRUE(!gen_dup.reply.ok());
+    EXPECT_TRUE(gen_dup.reply.code() == muon::v1::ERROR_CODE_WRONG_LIFECYCLE_STATE);
+  }
   cli.stop();
 
   host.Stop();
@@ -615,6 +651,57 @@ void TestConditionsV3ConfigServiceRpcsAndLegacySiteRejection() {
     svc.DiffConditionPayloads(dreq, dresp);
     EXPECT_TRUE(dresp.ok());
     EXPECT_TRUE(dresp.total_changed_rows() == 0U);
+  }
+
+  // 4b. [P2-1] GetConditionPayload pagination (`row_offset` + `row_limit`) on ArrowTable (`planar.pedestal`)
+  {
+    muon::v1::GetConditionPayloadRequest p1;
+    p1.set_condition_type("planar.pedestal");
+    p1.set_condition_set("LIVE_ONLINE");
+    p1.set_include_rows(true);
+    p1.set_row_offset(0U);
+    p1.set_row_limit(5U);
+    muon::v1::GetConditionPayloadResponse r1;
+    svc.GetConditionPayload(p1, r1);
+    EXPECT_TRUE(r1.ok());
+    EXPECT_TRUE(r1.total_rows() > 15U);
+    const auto j1 = nlohmann::json::parse(r1.rows_json(), nullptr, false);
+    EXPECT_TRUE(j1.is_object() && j1.contains("rows") && j1["rows"].is_array());
+    EXPECT_TRUE(j1["rows"].size() == 5U);
+
+    muon::v1::GetConditionPayloadRequest p2 = p1;
+    p2.set_row_offset(10U);
+    p2.set_row_limit(5U);
+    muon::v1::GetConditionPayloadResponse r2;
+    svc.GetConditionPayload(p2, r2);
+    EXPECT_TRUE(r2.ok());
+    const auto j2 = nlohmann::json::parse(r2.rows_json(), nullptr, false);
+    EXPECT_TRUE(j2.is_object() && j2.contains("rows") && j2["rows"].is_array());
+    EXPECT_TRUE(j2["rows"].size() == 5U);
+    EXPECT_TRUE(j2.value("row_offset", 999U) == 10U);
+    EXPECT_TRUE(j1["rows"].dump() != j2["rows"].dump());
+  }
+
+  // 4c. [P1-2] Confine `package_id` in InitConditionsGenesis & `overlay_path` in QueryConditionsSwimlanes
+  {
+    for (const char* bad_pkg : {"../../etc", "/etc/passwd", "foo/bar", "a\\b"}) {
+      muon::v1::InitConditionsGenesisRequest breq;
+      breq.set_package_id(bad_pkg);
+      breq.set_station_id("shentie-v3-rpc");
+      muon::v1::InitConditionsGenesisResponse bresp;
+      svc.InitConditionsGenesis(breq, bresp);
+      EXPECT_TRUE(!bresp.ok());
+      EXPECT_TRUE(bresp.code() == muon::v1::ERROR_CODE_INVALID_ARGUMENT);
+    }
+    for (const char* bad_ov : {"/etc/passwd", "/tmp/../etc/passwd"}) {
+      muon::v1::QueryConditionsSwimlanesRequest qbad;
+      qbad.set_condition_set("LIVE_ONLINE");
+      qbad.add_condition_types("planar.geometry");
+      qbad.set_overlay_path(bad_ov);
+      muon::v1::QueryConditionsSwimlanesResponse qrbad;
+      svc.QueryConditionsSwimlanes(qbad, qrbad);
+      EXPECT_TRUE(!qrbad.ok());
+    }
   }
 
   // 5. ExportConditionsBundle -> returns valid zstd bundle readable via OpenInMemoryFromZstd

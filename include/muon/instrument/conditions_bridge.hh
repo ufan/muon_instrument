@@ -232,6 +232,13 @@ class ConditionsBridge {
 
   [[nodiscard]] bool QuerySummary(ConditionsSummaryDto& out, std::string& error_out) const;
   void QuerySummaryFast(ConditionsSummaryDto& out) const noexcept;
+  void RefreshSummary();
+
+  void SetAllowedStageRoots(std::vector<std::string> roots);
+  [[nodiscard]] bool IsStagedBundlePathAllowed(const std::string& staged_bundle_path,
+                                               std::string& error_out) const;
+  [[nodiscard]] bool UpdateUncommissionedStationId(const std::string& station_id,
+                                                   std::string& error_out);
 
   [[nodiscard]] std::uint64_t gas_gain_iovs_written() const noexcept;
   [[nodiscard]] std::uint64_t attitude_iovs_written() const noexcept;

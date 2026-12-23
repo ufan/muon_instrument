@@ -1,5 +1,7 @@
 #include "muon/instrument/conditions_bridge.hh"
 
+#include <sqlite3.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -296,6 +298,75 @@ std::string NormalizeTimelineName(const std::string& tag) {
   return tag.empty() ? std::string(v3::kTimelineStaged) : tag;
 }
 
+bool HasDotDotComponent(const fs::path& p) {
+  for (const auto& part : p) {
+    if (part == "..") {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsSubpathOfCanonicalRoot(const fs::path& canon_root, const fs::path& canon_child) {
+  if (canon_root.empty() || canon_child.empty()) {
+    return false;
+  }
+  auto r_it = canon_root.begin();
+  auto c_it = canon_child.begin();
+  for (; r_it != canon_root.end(); ++r_it, ++c_it) {
+    if (r_it->empty()) break;
+    if (c_it == canon_child.end() || *r_it != *c_it) {
+      return false;
+    }
+  }
+  return c_it != canon_child.end();
+}
+
+bool ValidateStagedBundlePathUnlocked(const std::string& raw_path,
+                                      const std::vector<std::string>& allowed_roots,
+                                      std::string& error_out) {
+  error_out.clear();
+  if (raw_path.empty()) {
+    error_out = "staged_bundle_path must not be empty";
+    return false;
+  }
+  const fs::path cand(raw_path);
+  if (HasDotDotComponent(cand)) {
+    error_out = "staged_bundle_path must not contain '..': " + raw_path;
+    return false;
+  }
+  std::error_code ec;
+  const fs::file_status st = fs::symlink_status(cand, ec);
+  if (ec || fs::is_symlink(st) || !fs::is_regular_file(st)) {
+    error_out = "staged_bundle_path must be an existing non-symlink regular file: " + raw_path;
+    return false;
+  }
+  const fs::path canon_cand = fs::weakly_canonical(cand, ec);
+  if (ec || canon_cand.empty()) {
+    error_out = "failed to canonicalize staged_bundle_path: " + raw_path;
+    return false;
+  }
+  for (const auto& root_str : allowed_roots) {
+    if (root_str.empty()) continue;
+    std::error_code rec;
+    const fs::path canon_root = fs::weakly_canonical(fs::path(root_str), rec);
+    if (!rec && IsSubpathOfCanonicalRoot(canon_root, canon_cand)) {
+      return true;
+    }
+  }
+  // Allow EdgeGateway's direct default temp staging uploads (`muon_cond_upload_*`).
+  std::error_code tec;
+  const fs::path tmp_dir = fs::weakly_canonical(fs::temp_directory_path(tec), tec);
+  if (!tec && !tmp_dir.empty() && canon_cand.parent_path() == tmp_dir) {
+    const std::string fname = canon_cand.filename().string();
+    if (fname.rfind("muon_cond_upload_", 0U) == 0U) {
+      return true;
+    }
+  }
+  error_out = "staged_bundle_path outside allowed staging directories: " + raw_path;
+  return false;
+}
+
 }  // namespace
 
 struct ConditionsBridge::Impl {
@@ -306,6 +377,7 @@ struct ConditionsBridge::Impl {
   std::string store_dir{};
   std::string db_path{};
   std::string station_id{"station-default"};
+  std::vector<std::string> allowed_stage_roots{};
   std::unique_ptr<v3::SqliteConditionsStoreV3> store{};
   v3::BootSessionRecord boot_session{};
 
@@ -510,6 +582,12 @@ bool ConditionsBridge::Open(const std::string& store_dir,
 
   impl_->store_dir = store_dir;
   impl_->db_path = (fs::path(store_dir) / "conditions.db").string();
+  if (impl_->allowed_stage_roots.empty()) {
+    impl_->allowed_stage_roots.push_back(store_dir);
+  } else if (std::find(impl_->allowed_stage_roots.begin(), impl_->allowed_stage_roots.end(),
+                       store_dir) == impl_->allowed_stage_roots.end()) {
+    impl_->allowed_stage_roots.push_back(store_dir);
+  }
   if (!station_id.empty()) {
     impl_->station_id = station_id;
   }
@@ -1550,6 +1628,9 @@ bool ConditionsBridge::InspectCandidateBundle(
       return false;
     }
   } else if (!staged_bundle_path.empty()) {
+    if (!ValidateStagedBundlePathUnlocked(staged_bundle_path, impl_->allowed_stage_roots, error_out)) {
+      return false;
+    }
     std::string zstd_storage;
     if (!OpenBundleFromStagedFile(staged_bundle_path, zstd_storage, bundle, error_out)) {
       return false;
@@ -1564,33 +1645,42 @@ bool ConditionsBridge::InspectCandidateBundle(
   }
 
   v3::StationMetaRecord our_meta{};
-  (void)impl_->store->ReadStationMeta(our_meta, error_out);
+  if (!impl_->store->ReadStationMeta(our_meta, error_out)) {
+    if (error_out.empty()) error_out = "failed to read local cond_station_meta";
+    return false;
+  }
   std::optional<v3::BundleMetaRecord> bmeta;
-  if (bundle->ReadBundleMeta(bmeta, error_out) && bmeta.has_value()) {
-    bundle_seq_out = bmeta->bundle_seq;
-    if (!bmeta->target_station_id.empty() && !our_meta.station_id.empty() &&
-        our_meta.station_id != "station-default" &&
-        bmeta->target_station_id != our_meta.station_id) {
-      if (is_conflict_out != nullptr) {
-        *is_conflict_out = true;
-      }
-      error_out = "bundle target_station_id mismatch: expected '" + our_meta.station_id +
-                  "', got '" + bmeta->target_station_id + "'";
-      return false;
+  if (!bundle->ReadBundleMeta(bmeta, error_out) || !bmeta.has_value()) {
+    if (is_conflict_out != nullptr) {
+      *is_conflict_out = true;
     }
-    if (bmeta->bundle_seq > 0U && !force_downgrade &&
-        bmeta->bundle_seq <= our_meta.last_applied_bundle_seq) {
-      if (is_conflict_out != nullptr) {
-        *is_conflict_out = true;
-      }
-      error_out = "anti-rollback rejected bundle_seq=" + std::to_string(bmeta->bundle_seq) +
-                  " <= last_applied_bundle_seq=" +
-                  std::to_string(our_meta.last_applied_bundle_seq);
-      return false;
+    if (error_out.empty()) {
+      error_out = "bundle missing required cond_bundle_meta";
     }
-    if (bmeta->activation_policy == "controlled_quiesce_now") {
-      channel_map_changed_out = true;
+    return false;
+  }
+  bundle_seq_out = bmeta->bundle_seq;
+  if (bmeta->target_station_id.empty() || our_meta.station_id.empty() ||
+      bmeta->target_station_id != our_meta.station_id) {
+    if (is_conflict_out != nullptr) {
+      *is_conflict_out = true;
     }
+    error_out = "bundle target_station_id mismatch: expected '" + our_meta.station_id +
+                "', got '" + bmeta->target_station_id + "'";
+    return false;
+  }
+  if (!force_downgrade &&
+      (bmeta->bundle_seq == 0U || bmeta->bundle_seq <= our_meta.last_applied_bundle_seq)) {
+    if (is_conflict_out != nullptr) {
+      *is_conflict_out = true;
+    }
+    error_out = "anti-rollback rejected bundle_seq=" + std::to_string(bmeta->bundle_seq) +
+                " <= last_applied_bundle_seq=" +
+                std::to_string(our_meta.last_applied_bundle_seq);
+    return false;
+  }
+  if (bmeta->activation_policy == "controlled_quiesce_now") {
+    channel_map_changed_out = true;
   }
 
   auto resolve_incoming = [&](std::string_view ct) -> std::string {
@@ -1641,6 +1731,9 @@ bool ConditionsBridge::ApplySync2Bundle(
       return false;
     }
   } else if (!staged_bundle_path.empty()) {
+    if (!ValidateStagedBundlePathUnlocked(staged_bundle_path, impl_->allowed_stage_roots, error_out)) {
+      return false;
+    }
     if (!OpenBundleFromStagedFile(staged_bundle_path, zstd_storage, bundle, error_out)) {
       return false;
     }
@@ -1654,25 +1747,28 @@ bool ConditionsBridge::ApplySync2Bundle(
   }
 
   v3::StationMetaRecord our_meta{};
-  (void)impl_->store->ReadStationMeta(our_meta, error_out);
+  if (!impl_->store->ReadStationMeta(our_meta, error_out)) {
+    if (error_out.empty()) error_out = "failed to read local cond_station_meta";
+    return false;
+  }
   std::optional<v3::BundleMetaRecord> bmeta;
-  (void)bundle->ReadBundleMeta(bmeta, error_out);
-  if (bmeta.has_value()) {
-    out.bundle_seq = bmeta->bundle_seq;
-    if (!bmeta->target_station_id.empty() && !our_meta.station_id.empty() &&
-        our_meta.station_id != "station-default" &&
-        bmeta->target_station_id != our_meta.station_id) {
-      error_out = "bundle target_station_id mismatch: expected '" + our_meta.station_id +
-                  "', got '" + bmeta->target_station_id + "'";
-      return false;
-    }
-    if (bmeta->bundle_seq > 0U && !force_downgrade &&
-        bmeta->bundle_seq <= our_meta.last_applied_bundle_seq) {
-      error_out = "anti-rollback rejected bundle_seq=" + std::to_string(bmeta->bundle_seq) +
-                  " <= last_applied_bundle_seq=" +
-                  std::to_string(our_meta.last_applied_bundle_seq);
-      return false;
-    }
+  if (!bundle->ReadBundleMeta(bmeta, error_out) || !bmeta.has_value()) {
+    if (error_out.empty()) error_out = "bundle missing required cond_bundle_meta";
+    return false;
+  }
+  out.bundle_seq = bmeta->bundle_seq;
+  if (bmeta->target_station_id.empty() || our_meta.station_id.empty() ||
+      bmeta->target_station_id != our_meta.station_id) {
+    error_out = "bundle target_station_id mismatch: expected '" + our_meta.station_id +
+                "', got '" + bmeta->target_station_id + "'";
+    return false;
+  }
+  if (!force_downgrade &&
+      (bmeta->bundle_seq == 0U || bmeta->bundle_seq <= our_meta.last_applied_bundle_seq)) {
+    error_out = "anti-rollback rejected bundle_seq=" + std::to_string(bmeta->bundle_seq) +
+                " <= last_applied_bundle_seq=" +
+                std::to_string(our_meta.last_applied_bundle_seq);
+    return false;
   }
 
   // Export exact LKG snapshot before mutation so probation auto-revert or rollback restores cleanly.
@@ -2065,6 +2161,96 @@ bool ConditionsBridge::QuerySummary(ConditionsSummaryDto& out, std::string& erro
 void ConditionsBridge::QuerySummaryFast(ConditionsSummaryDto& out) const noexcept {
   std::lock_guard<std::mutex> clk(impl_->summary_cache_mu);
   out = impl_->cached_summary;
+}
+
+void ConditionsBridge::RefreshSummary() {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  if (impl_->store) {
+    impl_->RefreshCachedSummaryUnlocked();
+  }
+}
+
+void ConditionsBridge::SetAllowedStageRoots(std::vector<std::string> roots) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  impl_->allowed_stage_roots.clear();
+  for (auto& r : roots) {
+    if (!r.empty() && std::find(impl_->allowed_stage_roots.begin(),
+                                impl_->allowed_stage_roots.end(), r) ==
+                          impl_->allowed_stage_roots.end()) {
+      impl_->allowed_stage_roots.push_back(std::move(r));
+    }
+  }
+  if (!impl_->store_dir.empty() &&
+      std::find(impl_->allowed_stage_roots.begin(), impl_->allowed_stage_roots.end(),
+                impl_->store_dir) == impl_->allowed_stage_roots.end()) {
+    impl_->allowed_stage_roots.push_back(impl_->store_dir);
+  }
+}
+
+bool ConditionsBridge::IsStagedBundlePathAllowed(const std::string& staged_bundle_path,
+                                                 std::string& error_out) const {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  return ValidateStagedBundlePathUnlocked(staged_bundle_path, impl_->allowed_stage_roots,
+                                          error_out);
+}
+
+bool ConditionsBridge::UpdateUncommissionedStationId(const std::string& station_id,
+                                                     std::string& error_out) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  error_out.clear();
+  if (!impl_->store || impl_->db_path.empty()) {
+    error_out = "ConditionsBridge is not open";
+    return false;
+  }
+  if (station_id.empty()) {
+    error_out = "station_id must not be empty";
+    return false;
+  }
+  ConditionsSummaryDto cur{};
+  impl_->PopulateSummaryUnlocked(cur);
+  v3::StationMetaRecord sm{};
+  if (!impl_->store->ReadStationMeta(sm, error_out)) {
+    return false;
+  }
+  if (cur.online_window_count > 0U || sm.last_applied_bundle_seq > 0U) {
+    if (sm.station_id == station_id) {
+      return true;
+    }
+    error_out = "cannot update station_id on already-commissioned conditions store";
+    return false;
+  }
+  if (sm.station_id == station_id) {
+    impl_->station_id = station_id;
+    return true;
+  }
+  sqlite3* raw_db = nullptr;
+  if (sqlite3_open_v2(impl_->db_path.c_str(), &raw_db, SQLITE_OPEN_READWRITE, nullptr) !=
+          SQLITE_OK ||
+      raw_db == nullptr) {
+    error_out = std::string("sqlite3_open_v2 failed: ") + (raw_db ? sqlite3_errmsg(raw_db) : "oom");
+    if (raw_db) sqlite3_close(raw_db);
+    return false;
+  }
+  sqlite3_busy_timeout(raw_db, 5000);
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(raw_db, "UPDATE cond_station_meta SET station_id = ?1;", -1, &stmt,
+                         nullptr) != SQLITE_OK) {
+    error_out = std::string("sqlite3_prepare_v2 failed: ") + sqlite3_errmsg(raw_db);
+    sqlite3_close(raw_db);
+    return false;
+  }
+  sqlite3_bind_text(stmt, 1, station_id.c_str(), static_cast<int>(station_id.size()),
+                    SQLITE_TRANSIENT);
+  const int step_rc = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+  if (step_rc != SQLITE_DONE) {
+    error_out = std::string("sqlite3_step failed: ") + sqlite3_errmsg(raw_db);
+    sqlite3_close(raw_db);
+    return false;
+  }
+  sqlite3_close(raw_db);
+  impl_->station_id = station_id;
+  return true;
 }
 
 std::uint64_t ConditionsBridge::gas_gain_iovs_written() const noexcept {

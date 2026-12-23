@@ -2442,11 +2442,142 @@ void StationConfigService::InitConditionsGenesis(
   const std::string author = req.author().empty() ? "commissioner" : req.author();
   std::string err;
 
+  auto is_safe_pkg_id = [](std::string_view id) -> bool {
+    if (id.empty() || id.size() > 64U || id == "." || id == "..") return false;
+    for (const char ch : id) {
+      const unsigned char u = static_cast<unsigned char>(ch);
+      const bool ok = (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') ||
+                      (u >= '0' && u <= '9') || ch == '_' || ch == '-' || ch == '.';
+      if (!ok) return false;
+    }
+    return true;
+  };
+  if (req.inline_package_zstd_bytes().empty() && req.package_toml().empty() &&
+      !req.package_id().empty() && !is_safe_pkg_id(req.package_id())) {
+    resp.set_ok(false);
+    resp.set_code(muon::v1::ERROR_CODE_INVALID_ARGUMENT);
+    resp.set_message("Invalid package_id (allowed characters: [A-Za-z0-9._-]+): " +
+                     req.package_id());
+    return;
+  }
+
+  auto check_existing_commissioned = [&](bool& exists_out,
+                                         bool& commissioned_out,
+                                         std::string& existing_station_out,
+                                         std::string& check_err) -> bool {
+    exists_out = fs::exists(db_path, ec);
+    commissioned_out = false;
+    existing_station_out.clear();
+    if (!exists_out) return true;
+    std::unique_ptr<v3::SqliteConditionsStoreV3> est;
+    if (!v3::SqliteConditionsStoreV3::OpenReadOnly(db_path.string(), est, check_err)) {
+      return false;
+    }
+    v3::StationMetaRecord sm{};
+    if (est->ReadStationMeta(sm, check_err)) {
+      existing_station_out = sm.station_id;
+      if (sm.last_applied_bundle_seq > 0U) {
+        commissioned_out = true;
+      }
+    }
+    if (!commissioned_out) {
+      for (const char* ct : {v3::PlanarChannelMap::kTypeId, v3::PlanarGeometry::kTypeId,
+                             v3::PlanarPedestal::kTypeId, v3::PlanarTriggerThreshold::kTypeId,
+                             v3::PlanarAlignment::kTypeId, v3::PlanarTriggerLogic::kTypeId}) {
+        std::vector<v3::EffectiveWindow> wins;
+        std::string werr;
+        if (est->ListWindowsInRange(ct, v3::kTimelineOnline, 0, v3::kOpenEndedValidToNs, nullptr,
+                                    wins, werr) &&
+            !wins.empty()) {
+          commissioned_out = true;
+          break;
+        }
+      }
+    }
+    return true;
+  };
+
+  bool db_exists = false;
+  bool already_commissioned = false;
+  std::string existing_station_id;
+  if (!check_existing_commissioned(db_exists, already_commissioned, existing_station_id, err)) {
+    resp.set_ok(false);
+    resp.set_code(muon::v1::ERROR_CODE_INTERNAL);
+    resp.set_message(err);
+    return;
+  }
+  if (already_commissioned) {
+    resp.set_ok(false);
+    resp.set_code(muon::v1::ERROR_CODE_WRONG_LIFECYCLE_STATE);
+    resp.set_message("Conditions store is already commissioned; use Sync-2 bundle upgrade");
+    return;
+  }
+
+  auto apply_genesis_from_pkg_dir = [&](const fs::path& pkg_dir, std::string& gerr) -> bool {
+    if (!db_exists) {
+      return v3::ConditionsEditor::InitStore(db_path.string(), pkg_dir.string(), station_id,
+                                             author, gerr, "standalone");
+    }
+    const fs::path tmp_gen =
+        impl_->conditions_dir /
+        ("tmp_genesis_" + std::to_string(NowUtcMs()) + "_" + std::to_string(::getpid()) + ".db");
+    struct TmpGuard {
+      fs::path p;
+      ~TmpGuard() {
+        std::error_code rm_ec;
+        fs::remove(p, rm_ec);
+      }
+    } tmp_guard{tmp_gen};
+    if (!v3::ConditionsEditor::InitStore(tmp_gen.string(), pkg_dir.string(), station_id, author,
+                                         gerr, "standalone")) {
+      return false;
+    }
+    std::unique_ptr<v3::SqliteConditionsStoreV3> tmp_st;
+    if (!v3::SqliteConditionsStoreV3::OpenReadOnly(tmp_gen.string(), tmp_st, gerr)) {
+      return false;
+    }
+    v3::BundleMetaRecord bm{};
+    bm.bundle_seq = 1U;
+    bm.target_station_id = station_id;
+    bm.activation_policy = "auto";
+    bm.created_utc_ns = NowUtcMs() * 1000000LL;
+    std::vector<std::uint8_t> zbytes;
+    if (!tmp_st->ExportZstdBundle(zbytes, gerr, bm)) {
+      return false;
+    }
+    tmp_st.reset();
+
+    muon::instrument::ConditionsBridge bridge;
+    if (!bridge.Open(impl_->conditions_dir.string(), station_id, gerr)) {
+      return false;
+    }
+    if (!bridge.UpdateUncommissionedStationId(station_id, gerr)) {
+      bridge.Close();
+      return false;
+    }
+    muon::instrument::Sync2ApplySummary sum{};
+    if (!bridge.ApplySync2Bundle("", zbytes, author,
+                                 req.reason().empty() ? "InitConditionsGenesis" : req.reason(),
+                                 true, sum, gerr)) {
+      bridge.Close();
+      return false;
+    }
+    bridge.Close();
+    return true;
+  };
+
   if (!req.inline_package_zstd_bytes().empty()) {
     muon::instrument::ConditionsBridge bridge;
     if (!bridge.Open(impl_->conditions_dir.string(), station_id, err)) {
       resp.set_ok(false);
       resp.set_code(muon::v1::ERROR_CODE_INTERNAL);
+      resp.set_message(err);
+      return;
+    }
+    if (!bridge.UpdateUncommissionedStationId(station_id, err)) {
+      bridge.Close();
+      resp.set_ok(false);
+      resp.set_code(muon::v1::ERROR_CODE_INVALID_ARGUMENT);
       resp.set_message(err);
       return;
     }
@@ -2466,8 +2597,7 @@ void StationConfigService::InitConditionsGenesis(
     const fs::path tmp_pkg = impl_->conditions_dir / ("genesis_pkg_" + std::to_string(NowUtcMs()));
     fs::create_directories(tmp_pkg, ec);
     if (!AtomicWriteFile(tmp_pkg / "condition_package.toml", req.package_toml(), err) ||
-        !v3::ConditionsEditor::InitStore(db_path.string(), tmp_pkg.string(), station_id, author,
-                                         err, "standalone")) {
+        !apply_genesis_from_pkg_dir(tmp_pkg, err)) {
       fs::remove_all(tmp_pkg, ec);
       resp.set_ok(false);
       resp.set_code(muon::v1::ERROR_CODE_INVALID_ARGUMENT);
@@ -2477,6 +2607,12 @@ void StationConfigService::InitConditionsGenesis(
     fs::remove_all(tmp_pkg, ec);
   } else {
     const std::string pkg_id = req.package_id().empty() ? "shentie" : req.package_id();
+    if (!is_safe_pkg_id(pkg_id)) {
+      resp.set_ok(false);
+      resp.set_code(muon::v1::ERROR_CODE_INVALID_ARGUMENT);
+      resp.set_message("Invalid package_id (allowed characters: [A-Za-z0-9._-]+): " + pkg_id);
+      return;
+    }
     fs::path pkg_dir;
     auto probe = [&](fs::path root) {
       for (int d = 0; d < 8 && !root.empty(); ++d) {
@@ -2490,13 +2626,17 @@ void StationConfigService::InitConditionsGenesis(
       return false;
     };
     if (!probe(impl_->config_dir) && !probe(fs::current_path(ec))) {
-      pkg_dir = fs::path(pkg_id);
+      if (pkg_id == "shentie") {
+        pkg_dir = fs::path(ResolveOrBuildFallbackV3PackageDir(impl_->config_dir.string()));
+      }
     }
-    if (!fs::is_regular_file(pkg_dir / "condition_package.toml", ec)) {
-      pkg_dir = fs::path(ResolveOrBuildFallbackV3PackageDir(impl_->config_dir.string()));
+    if (pkg_dir.empty() || !fs::is_regular_file(pkg_dir / "condition_package.toml", ec)) {
+      resp.set_ok(false);
+      resp.set_code(muon::v1::ERROR_CODE_INVALID_ARGUMENT);
+      resp.set_message("Unknown conditions package_id: " + pkg_id);
+      return;
     }
-    if (!v3::ConditionsEditor::InitStore(db_path.string(), pkg_dir.string(), station_id, author,
-                                         err, "standalone")) {
+    if (!apply_genesis_from_pkg_dir(pkg_dir, err)) {
       resp.set_ok(false);
       resp.set_code(muon::v1::ERROR_CODE_INVALID_ARGUMENT);
       resp.set_message(err);
@@ -2504,6 +2644,9 @@ void StationConfigService::InitConditionsGenesis(
     }
   }
 
+  if (impl_->opts.on_conditions_mutated_callback) {
+    impl_->opts.on_conditions_mutated_callback();
+  }
   resp.set_ok(true);
   resp.set_code(muon::v1::ERROR_CODE_UNSPECIFIED);
   resp.set_message("Conditions v3 store initialized at " + db_path.string());
@@ -2534,10 +2677,41 @@ void StationConfigService::QueryConditionsSwimlanes(
   }
   std::shared_ptr<const v3::IConditionsStore> overlay;
   if (!req.overlay_path().empty()) {
-    std::unique_ptr<v3::SqliteConditionsStoreV3> ov_store;
-    if (v3::SqliteConditionsStoreV3::OpenReadOnly(req.overlay_path(), ov_store, err)) {
-      overlay = std::shared_ptr<v3::SqliteConditionsStoreV3>(std::move(ov_store));
+    const fs::path ov_cand(req.overlay_path());
+    bool has_dotdot = false;
+    for (const auto& part : ov_cand) {
+      if (part == "..") {
+        has_dotdot = true;
+        break;
+      }
     }
+    std::error_code ec;
+    const fs::file_status fst = fs::symlink_status(ov_cand, ec);
+    const fs::path canon_root = fs::weakly_canonical(impl_->conditions_dir, ec);
+    const fs::path canon_ov = fs::weakly_canonical(ov_cand, ec);
+    auto is_inside = [&](const fs::path& root, const fs::path& child) {
+      if (root.empty() || child.empty()) return false;
+      auto r_it = root.begin();
+      auto c_it = child.begin();
+      for (; r_it != root.end(); ++r_it, ++c_it) {
+        if (r_it->empty()) break;
+        if (c_it == child.end() || *r_it != *c_it) return false;
+      }
+      return c_it != child.end();
+    };
+    if (has_dotdot || ec || fs::is_symlink(fst) || !fs::is_regular_file(fst) ||
+        !is_inside(canon_root, canon_ov)) {
+      resp.set_ok(false);
+      resp.set_message("overlay_path must be a non-symlink regular file inside conditions_dir");
+      return;
+    }
+    std::unique_ptr<v3::SqliteConditionsStoreV3> ov_store;
+    if (!v3::SqliteConditionsStoreV3::OpenReadOnly(canon_ov.string(), ov_store, err)) {
+      resp.set_ok(false);
+      resp.set_message("failed to open overlay_path: " + err);
+      return;
+    }
+    overlay = std::shared_ptr<v3::SqliteConditionsStoreV3>(std::move(ov_store));
   }
 
   v3::ConditionsInspector inspector(std::shared_ptr<v3::SqliteConditionsStoreV3>(std::move(store)));
@@ -2642,11 +2816,125 @@ void StationConfigService::GetConditionPayload(
   resp.set_calibration_json(cal_j.empty() ? calib_json : cal_j);
   resp.set_params_json(params_j);
   if (doc.repr_kind() == v3::ConditionReprKind::kArrowTable) {
-    resp.set_total_rows(static_cast<std::uint32_t>(doc.ArrowRowCount()));
+    const std::size_t total_rows = doc.ArrowRowCount();
+    resp.set_total_rows(static_cast<std::uint32_t>(total_rows));
     if (req.include_rows()) {
-      std::string env_json;
-      if (doc.ExportJsonTreeString(env_json, err)) {
-        resp.set_rows_json(env_json);
+      const std::size_t offset = static_cast<std::size_t>(req.row_offset());
+      const std::size_t eff_limit =
+          (req.row_limit() > 0U) ? std::min<std::size_t>(req.row_limit(), 2000U) : 500U;
+      std::string ecsv_text;
+      if (v3::FormatCondEcsv(doc, ecsv_text, err)) {
+        auto split_csv = [](std::string_view line) -> std::vector<std::string> {
+          std::vector<std::string> fields;
+          std::string cur;
+          bool in_quotes = false;
+          for (std::size_t i = 0; i < line.size(); ++i) {
+            const char c = line[i];
+            if (in_quotes) {
+              if (c == '"' && i + 1 < line.size() && line[i + 1] == '"') {
+                cur.push_back('"');
+                ++i;
+              } else if (c == '"') {
+                in_quotes = false;
+              } else {
+                cur.push_back(c);
+              }
+            } else {
+              if (c == '"') {
+                in_quotes = true;
+              } else if (c == ',') {
+                fields.push_back(std::move(cur));
+                cur.clear();
+              } else {
+                cur.push_back(c);
+              }
+            }
+          }
+          fields.push_back(std::move(cur));
+          return fields;
+        };
+
+        std::istringstream iss(ecsv_text);
+        std::string line;
+        std::map<std::string, std::string> col_types;
+        std::vector<std::string> headers;
+        Json rows_j = Json::array();
+        std::size_t row_idx = 0U;
+        while (std::getline(iss, line)) {
+          if (!line.empty() && line.back() == '\r') line.pop_back();
+          if (line.empty()) continue;
+          if (line[0] == '#') {
+            std::string_view sv(line);
+            sv.remove_prefix(1U);
+            while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1U);
+            if (!sv.empty() && sv.front() == '{') {
+              const auto hdr_j = Json::parse(sv, nullptr, false);
+              if (hdr_j.is_object() && hdr_j.contains("datatype") && hdr_j["datatype"].is_array()) {
+                for (const auto& dt : hdr_j["datatype"]) {
+                  if (dt.is_object()) {
+                    const std::string cname = dt.value("name", "");
+                    const std::string ctype = dt.value("datatype", "string");
+                    if (!cname.empty()) col_types[cname] = ctype;
+                  }
+                }
+              }
+            }
+            continue;
+          }
+          if (headers.empty()) {
+            headers = split_csv(line);
+            continue;
+          }
+          if (row_idx < offset) {
+            ++row_idx;
+            continue;
+          }
+          if (rows_j.size() >= eff_limit) {
+            break;
+          }
+          const auto vals = split_csv(line);
+          Json row_obj = Json::object();
+          for (std::size_t ci = 0; ci < headers.size() && ci < vals.size(); ++ci) {
+            const std::string& hname = headers[ci];
+            const std::string& val = vals[ci];
+            const auto it = col_types.find(hname);
+            const std::string& dt = (it != col_types.end()) ? it->second : std::string("string");
+            if (dt == "bool") {
+              row_obj[hname] = (val == "true" || val == "1");
+            } else if (dt.rfind("int", 0U) == 0U || dt.rfind("uint", 0U) == 0U) {
+              try {
+                row_obj[hname] = std::stoll(val);
+              } catch (...) {
+                row_obj[hname] = val;
+              }
+            } else if (dt.rfind("float", 0U) == 0U) {
+              try {
+                row_obj[hname] = std::stod(val);
+              } catch (...) {
+                row_obj[hname] = val;
+              }
+            } else {
+              row_obj[hname] = val;
+            }
+          }
+          rows_j.push_back(std::move(row_obj));
+          ++row_idx;
+        }
+        Json cols_j = Json::array();
+        for (const auto& h : headers) cols_j.push_back(h);
+        const Json out_j = {
+            {"columns", std::move(cols_j)},
+            {"rows", std::move(rows_j)},
+            {"row_offset", offset},
+            {"row_limit", eff_limit},
+            {"total_rows", total_rows},
+        };
+        resp.set_rows_json(out_j.dump());
+      } else {
+        std::string env_json;
+        if (doc.ExportJsonTreeString(env_json, err)) {
+          resp.set_rows_json(env_json);
+        }
       }
     }
   }

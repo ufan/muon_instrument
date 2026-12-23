@@ -2675,7 +2675,6 @@ int main(int argc, char** argv) {
     } else if (*sc_cond_apply) {
       muon::bb::RpcClient rpc(ctx, target_ep);
       muon::v1::ApplyConditionsBundleRequest req;
-      req.set_staged_bundle_path(cond_apply_path);
       req.set_expected_sha256(cond_apply_sha);
       req.set_issued_by(cond_apply_by);
       if (cond_apply_mode == "hot_immediate" || cond_apply_mode == "hot_u1") {
@@ -2687,15 +2686,30 @@ int main(int argc, char** argv) {
       } else {
         req.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_UNSPECIFIED);
       }
-      if (cond_apply_inline) {
-        std::ifstream ifs(cond_apply_path, std::ios::binary);
+      {
+        (void)cond_apply_inline;  // Always stream bytes over RPC rather than sending unconfined host paths.
+        std::ifstream ifs(cond_apply_path, std::ios::binary | std::ios::ate);
         if (!ifs) {
           PrintRpcFailure(muon::bb::RpcStatus::Error(400, "FILE_ERROR", "Cannot open bundle"), as_json);
           exit_code = 1;
         } else {
-          std::ostringstream oss;
-          oss << ifs.rdbuf();
-          req.set_inline_zstd_bytes(oss.str());
+          const auto sz = ifs.tellg();
+          if (sz <= 0 || sz > static_cast<std::streamoff>(16ULL * 1024ULL * 1024ULL)) {
+            PrintRpcFailure(muon::bb::RpcStatus::Error(400, "FILE_ERROR",
+                                                       "Bundle file empty or exceeds 16 MiB limit"),
+                            as_json);
+            exit_code = 1;
+          } else {
+            ifs.seekg(0, std::ios::beg);
+            std::string raw(static_cast<std::size_t>(sz), '\0');
+            if (!ifs.read(raw.data(), sz)) {
+              PrintRpcFailure(muon::bb::RpcStatus::Error(400, "FILE_ERROR", "Failed reading bundle"),
+                              as_json);
+              exit_code = 1;
+            } else {
+              req.set_inline_zstd_bytes(raw);
+            }
+          }
         }
       }
       if (exit_code == 0) {

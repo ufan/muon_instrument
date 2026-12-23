@@ -37,6 +37,7 @@ struct CoordinatorOptions {
   std::string daq_output_dir{};
   std::string channel_map_path{};
   std::string conditions_db_dir{};
+  std::string bundle_stage_dir{};
   std::string contracts_dir{};
   std::string campaign_config_path{};
   StationTopology topology{};
@@ -102,6 +103,7 @@ class InstrumentCoordinator {
   ControlActionResult RequestRollbackConditionsEpoch(
       const std::string& reason,
       const std::string& issued_by);
+  void RefreshConditionsSummary();
   ConditionsSummaryDto QueryConditionsSummary() const;
 
   [[nodiscard]] muon::instrument_core::InstrumentCore& core() noexcept { return *core_; }

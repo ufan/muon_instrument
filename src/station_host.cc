@@ -810,6 +810,7 @@ bool StationHost::Start(std::string& error_out) {
     coord_opts.channel_map_path = c.channel_map_path;
     coord_opts.contracts_dir = c.contracts_dir;
     coord_opts.work_dir = c.work_dir.empty() ? (c.db_dir + "/work") : c.work_dir;
+    coord_opts.bundle_stage_dir = c.bundle_stage_dir;
     coord_opts.conditions_db_dir =
         !c.conditions_db_dir.empty() ? c.conditions_db_dir : (c.db_dir + "/conditions");
     coord_opts.journal_db_path =
@@ -1260,6 +1261,11 @@ bool StationHost::Start(std::string& error_out) {
           cs.set_pending_u2_upgrade(st.conditions_pending_u2_upgrade);
         }
         return cs;
+      };
+      cs_opts.on_conditions_mutated_callback = [safe_coord]() {
+        if (auto* p = safe_coord()) {
+          p->RefreshConditionsSummary();
+        }
       };
       cs_opts.topology_path = c.topology_path;
       cs_opts.device_map_path = c.device_map_path;

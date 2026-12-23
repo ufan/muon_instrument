@@ -80,6 +80,7 @@ struct StationHostConfig {
 
   std::string db_dir{"/tmp/muon_stationd"};
   std::string work_dir{};
+  std::string bundle_stage_dir{};
   std::string daq_output_dir{};
   std::string channel_map_path{};
   std::string contracts_dir{};

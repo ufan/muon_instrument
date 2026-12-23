@@ -369,10 +369,12 @@ void RunS3W9CoordinatorTests() {
   const fs::path cfg_dir = base / "cfg";
   const fs::path cond_dir = base / "cond";
   const fs::path work_dir = base / "work";
+  const fs::path stage_dir = base / "stage";
   const fs::path daq_out = base / "daq_runs";
   const fs::path db_dir = base / "station_db";
   fs::create_directories(cond_dir);
   fs::create_directories(work_dir);
+  fs::create_directories(stage_dir);
   fs::create_directories(daq_out);
   fs::create_directories(db_dir);
   WriteStationBundleConfigs(cfg_dir);
@@ -422,6 +424,7 @@ void RunS3W9CoordinatorTests() {
   hcfg.config_dir = cfg_dir.string();
   hcfg.conditions_db_dir = cond_dir.string();
   hcfg.work_dir = work_dir.string();
+  hcfg.bundle_stage_dir = stage_dir.string();
   hcfg.daq_output_dir = daq_out.string();
   hcfg.db_dir = db_dir.string();
   hcfg.campaign_config_path = camp_path;
@@ -685,13 +688,14 @@ void RunS3W9CoordinatorTests() {
 
   // [P1] Corrupt/schema-invalid condition payload in Sync-2 bundle MUST be rejected by BOTH
   // InspectCandidateBundle AND ApplySync2Bundle before touching `online`!
-  const fs::path bad_align_bundle = base / "bad_align_schema.cond.db.zst";
+  const fs::path bad_align_bundle = stage_dir / "bad_align_schema.cond.db.zst";
   {
     const std::string bad_align_sha = make_bundle(
         bad_align_bundle, v3::PlanarAlignment::kTypeId, "planar.alignment.v1",
         R"({"bad_field": 123})", true, 99U, "hot_immediate");
     EXPECT_TRUE(!bad_align_sha.empty());
     ConditionsBridge v_bridge;
+    v_bridge.SetAllowedStageRoots({stage_dir.string()});
     const fs::path v_dir = base / "validate_bundle_dir";
     std::string verr;
     EXPECT_TRUE(v_bridge.Open(v_dir.string(), "shentie-s3w9-test", verr));
@@ -718,11 +722,106 @@ void RunS3W9CoordinatorTests() {
     std::cout << "  [PASS] [P1] InspectCandidateBundle + ApplySync2Bundle reject schema-invalid planar.alignment with 0 online mutations\n";
   }
 
+  // [P1-1] Sync-2 anti-rollback & target_station_id bypass hardening (including "station-default"):
+  // Reject missing cond_bundle_meta, bundle_seq == 0, empty target_station_id, and cross-station bundles!
+  {
+    const fs::path p1_dir = base / "p1_1_station_default_guard";
+    std::string perr;
+    ConditionsBridge def_bridge;
+    def_bridge.SetAllowedStageRoots({stage_dir.string()});
+    EXPECT_TRUE(def_bridge.Open(p1_dir.string(), "station-default", perr));
+    EXPECT_TRUE(def_bridge.EnsureInitGenesis(pkg_src.string(), "station-default", "p1_1", perr));
+    const std::string pre_tl_sha =
+        ResolveOnlineSha(p1_dir / "conditions.db", v3::PlanarTriggerLogic::kTypeId);
+
+    auto write_meta_case = [&](const fs::path& zst_out,
+                               std::optional<v3::BundleMetaRecord> bm_opt) {
+      const fs::path tmp_db = zst_out.string() + ".tmp.db";
+      fs::copy_file(p1_dir / "conditions.db", tmp_db, fs::copy_options::overwrite_existing);
+      std::unique_ptr<v3::SqliteConditionsStoreV3> bstore;
+      std::string serr;
+      EXPECT_TRUE(v3::SqliteConditionsStoreV3::OpenWriter(tmp_db.string(), bstore, serr));
+      v3::ConditionMeta meta{};
+      meta.author = "p1_1";
+      meta.created_utc = "2026-12-23T00:00:00Z";
+      meta.detector_model = "shentie";
+      meta.pedigree = "CALIBRATED";
+      v3::ConditionDocument doc;
+      EXPECT_TRUE(v3::ConditionDocument::FromJsonTreeString(
+          v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1", meta, std::nullopt,
+          R"({"trigger_chambers_min":3,"fired_strips_min":2,"window_ticks":55,"deadtime_ticks":0})",
+          doc, serr));
+      const std::int64_t ts = 2300000000000000000LL;
+      std::string sha;
+      EXPECT_TRUE(bstore->PutPayload(doc, v3::PayloadFormat::kJsonZst, ts, sha, serr));
+      v3::WindowInsertSpec w{};
+      w.condition_type = v3::PlanarTriggerLogic::kTypeId;
+      w.timeline = v3::kTimelineOnline;
+      w.valid_from_ns = ts;
+      w.is_epoch_promotion = true;
+      w.epoch_id = 5U;
+      w.payload_sha256 = sha;
+      w.committed_utc_ns = ts;
+      w.author = "p1_1";
+      std::uint64_t oseq = 0, lseq = 0;
+      EXPECT_TRUE(bstore->InsertWindow(w, oseq, lseq, serr));
+      EXPECT_TRUE(bstore->ExportZstdBundleToFile(zst_out.string(), serr, bm_opt));
+      bstore.reset();
+      fs::remove(tmp_db);
+    };
+
+    const fs::path no_meta = stage_dir / "p1_1_no_meta.cond.db.zst";
+    write_meta_case(no_meta, std::nullopt);
+    const fs::path zero_seq = stage_dir / "p1_1_zero_seq.cond.db.zst";
+    {
+      v3::BundleMetaRecord bm{};
+      bm.bundle_seq = 0U;
+      bm.target_station_id = "station-default";
+      bm.activation_policy = "auto";
+      write_meta_case(zero_seq, bm);
+    }
+    const fs::path empty_station = stage_dir / "p1_1_empty_station.cond.db.zst";
+    {
+      v3::BundleMetaRecord bm{};
+      bm.bundle_seq = 5U;
+      bm.target_station_id = "";
+      bm.activation_policy = "auto";
+      write_meta_case(empty_station, bm);
+    }
+    const fs::path cross_station = stage_dir / "p1_1_cross_station.cond.db.zst";
+    {
+      v3::BundleMetaRecord bm{};
+      bm.bundle_seq = 5U;
+      bm.target_station_id = "other-station";
+      bm.activation_policy = "auto";
+      write_meta_case(cross_station, bm);
+    }
+
+    for (const fs::path& bad_p : {no_meta, zero_seq, empty_station, cross_station}) {
+      bool ch_changed = false;
+      std::string in_ch, in_geo, ierr;
+      std::uint64_t bseq = 0U;
+      EXPECT_TRUE(!def_bridge.InspectCandidateBundle(bad_p.string(), {}, ch_changed, in_ch, in_geo,
+                                                    bseq, ierr));
+      EXPECT_TRUE(!ierr.empty());
+      Sync2ApplySummary ssum{};
+      std::string aerr;
+      EXPECT_TRUE(!def_bridge.ApplySync2Bundle(bad_p.string(), {}, "p1_1", "bypass_probe", false,
+                                               ssum, aerr));
+      EXPECT_TRUE(!aerr.empty());
+      EXPECT_TRUE(ResolveOnlineSha(p1_dir / "conditions.db", v3::PlanarTriggerLogic::kTypeId) ==
+                  pre_tl_sha);
+    }
+    def_bridge.Close();
+    std::cout << "  [PASS] [P1-1] Sync-2 rejects missing bundle_meta, bundle_seq==0, empty/cross target_station_id (incl. station-default)\n";
+  }
+
   // [P2-1] Fallback LKG directory scan MUST sort numeric epoch IDs (epoch_10 > epoch_9), not strings!
   {
     const fs::path rb_dir = base / "rb_numeric_sort";
     std::string rerr;
     ConditionsBridge rb_setup;
+    rb_setup.SetAllowedStageRoots({stage_dir.string()});
     EXPECT_TRUE(rb_setup.Open(rb_dir.string(), "shentie-s3w9-test", rerr));
     EXPECT_TRUE(rb_setup.EnsureInitGenesis(pkg_src.string(), "shentie-s3w9-test", "rb_test", rerr));
 
@@ -757,7 +856,12 @@ void RunS3W9CoordinatorTests() {
       w.author = "rb_test";
       std::uint64_t oseq = 0, lseq = 0;
       EXPECT_TRUE(st->InsertWindow(w, oseq, lseq, serr));
-      EXPECT_TRUE(st->ExportZstdBundleToFile(zst_path.string(), serr));
+      v3::BundleMetaRecord bm{};
+      bm.bundle_seq = ep;
+      bm.target_station_id = "shentie-s3w9-test";
+      bm.activation_policy = "auto";
+      bm.created_utc_ns = ts;
+      EXPECT_TRUE(st->ExportZstdBundleToFile(zst_path.string(), serr, bm));
       st.reset();
       fs::remove(tmp_snap);
       return sha;
@@ -766,7 +870,7 @@ void RunS3W9CoordinatorTests() {
     (void)write_tl_snap(rb_dir / "lkg_rollback_epoch_9.cond.db.zst", 1, 9U);
     const std::string ep10_sha =
         write_tl_snap(rb_dir / "lkg_rollback_epoch_10.cond.db.zst", 3, 10U);
-    const fs::path ep11_bundle = base / "ep11_override.cond.db.zst";
+    const fs::path ep11_bundle = stage_dir / "ep11_override.cond.db.zst";
     const std::string ep11_sha =
         write_tl_snap(ep11_bundle, 4, 11U);
     Sync2ApplySummary s11{};
@@ -809,7 +913,7 @@ void RunS3W9CoordinatorTests() {
 
   // 4. Sync-2 U1 hot apply + PROBATION persistence + watchdog_auto_revert + explicit Rollback!
   const std::string pre_u1_tl_sha = ResolveOnlineSha(cond_db, v3::PlanarTriggerLogic::kTypeId);
-  const fs::path u1_bundle = base / "u1_hot.cond.db.zst";
+  const fs::path u1_bundle = stage_dir / "u1_hot.cond.db.zst";
   const std::string u1_tl_sha = make_bundle(
       u1_bundle, v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1",
       R"({"trigger_chambers_min":3,"fired_strips_min":2,"window_ticks":48,"deadtime_ticks":0})",
@@ -842,7 +946,26 @@ void RunS3W9CoordinatorTests() {
     EXPECT_TRUE(irep.status.error_code == "ERROR_CODE_WRONG_LIFECYCLE_STATE");
     EXPECT_TRUE(ResolveOnlineSha(cond_db, v3::PlanarTriggerLogic::kTypeId) == pre_u1_tl_sha);
   }
-  std::cout << "  [PASS] Sync-2 rejected bad staged_bundle_path expected_sha256 and active IDLE_ONLY\n";
+  // (c) [P1-2] ApplyConditionsBundle MUST reject staged_bundle_path outside allowed staging roots!
+  {
+    const fs::path outside_bundle = base / "outside_evil_stage.cond.db.zst";
+    fs::copy_file(u1_bundle, outside_bundle, fs::copy_options::overwrite_existing);
+    for (const std::string& bad_path :
+         {std::string("/etc/passwd"), outside_bundle.string(),
+          (cond_dir / "sync2_inbox" / "../../etc/passwd").string()}) {
+      muon::v1::ApplyConditionsBundleRequest bad_p_req;
+      bad_p_req.set_staged_bundle_path(bad_path);
+      bad_p_req.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_HOT_U1);
+      bad_p_req.set_issued_by("s3w9_sec");
+      const auto brep =
+          sync2_rpc.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+              "instrument", "ApplyConditionsBundle", bad_p_req, ropts);
+      EXPECT_TRUE(!brep.status.ok);
+      EXPECT_TRUE(brep.status.status == 400);
+      EXPECT_TRUE(ResolveOnlineSha(cond_db, v3::PlanarTriggerLogic::kTypeId) == pre_u1_tl_sha);
+    }
+  }
+  std::cout << "  [PASS] Sync-2 rejected bad staged_bundle_path expected_sha256, unconfined staged paths, and active IDLE_ONLY\n";
 
   {
     muon::v1::ApplyConditionsBundleRequest areq;
@@ -903,7 +1026,7 @@ void RunS3W9CoordinatorTests() {
             "instrument", "ApplyConditionsBundle", stale_req, ropts);
     EXPECT_TRUE(!stale_rep.status.ok || !stale_rep.reply.accepted());
 
-    const fs::path u1_bundle_2 = base / "u1_hot_2.cond.db.zst";
+    const fs::path u1_bundle_2 = stage_dir / "u1_hot_2.cond.db.zst";
     const std::string u1_tl_sha_2 = make_bundle(
         u1_bundle_2, v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1",
         R"({"trigger_chambers_min":3,"fired_strips_min":2,"window_ticks":52,"deadtime_ticks":0})",
@@ -958,7 +1081,7 @@ void RunS3W9CoordinatorTests() {
       }
     }
   }
-  const fs::path u2_bundle = base / "u2_cmap.cond.db.zst";
+  const fs::path u2_bundle = stage_dir / "u2_cmap.cond.db.zst";
   const std::string u2_cmap_sha = make_bundle(
       u2_bundle, v3::PlanarChannelMap::kTypeId, "planar.channel_map.v1",
       cmap_ecsv.str(), false, 12U, "controlled_quiesce_now");
@@ -1065,7 +1188,7 @@ void RunS3W9CoordinatorTests() {
 
   // 7. SafetyPreempt < 25 ms while Sync-2 worker is importing a ~16 MiB bundle!
   {
-    const fs::path big_bundle = base / "big_16mib.cond.db.zst";
+    const fs::path big_bundle = stage_dir / "big_16mib.cond.db.zst";
     const std::string pad_reason(6500U, 'x');
     std::ostringstream big_th;
     big_th
@@ -1147,6 +1270,7 @@ void RunS3W9CoordinatorTests() {
     icfg.config_dir = cfg_dir.string();
     icfg.conditions_db_dir = idle_cond.string();
     icfg.work_dir = (base / "idle_work").string();
+    icfg.bundle_stage_dir = stage_dir.string();
     icfg.daq_output_dir = (base / "idle_daq").string();
     icfg.db_dir = (base / "idle_db").string();
     icfg.campaign_config_path = camp_path;
@@ -1161,7 +1285,7 @@ void RunS3W9CoordinatorTests() {
     StationHost idle_host(icfg);
     EXPECT_TRUE(idle_host.Start(err));
 
-    const fs::path idle_bundle = base / "idle_u1.cond.db.zst";
+    const fs::path idle_bundle = stage_dir / "idle_u1.cond.db.zst";
     const std::string idle_tl_sha = make_bundle(
         idle_bundle, v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1",
         R"({"trigger_chambers_min":2,"fired_strips_min":2,"window_ticks":60,"deadtime_ticks":2})",
@@ -1184,10 +1308,10 @@ void RunS3W9CoordinatorTests() {
     EXPECT_TRUE(ResolveOnlineSha(idle_cond / "conditions.db", v3::PlanarTriggerLogic::kTypeId) ==
                 idle_tl_sha);
 
-    // [F-01] Suffix-less Zstd bundle (`muon_cond_upload_XXXXXX`, as staged by EdgeGateway)
+    // [F-01] Suffix-less Zstd bundle (`muon_cond_upload_nosuffix`, staged inside stage_dir)
     // MUST be detected by Zstd magic bytes on sync2 (NOT rejected as non-SQLite due to missing `.zst` suffix)!
     {
-      const fs::path nosuf_bundle = base / "muon_cond_upload_nosuffix";
+      const fs::path nosuf_bundle = stage_dir / "muon_cond_upload_nosuffix";
       const std::string nosuf_sha = make_bundle(
           nosuf_bundle, v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1",
           R"({"trigger_chambers_min":2,"fired_strips_min":2,"window_ticks":61,"deadtime_ticks":2})",
@@ -1259,7 +1383,7 @@ void RunS3W9CoordinatorTests() {
     };
 
     {
-      const fs::path async_bundle = base / "async_unlink_u1.cond.db.zst";
+      const fs::path async_bundle = stage_dir / "async_unlink_u1.cond.db.zst";
       const std::string async_tl_sha = make_bundle(
           async_bundle, v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1",
           R"({"trigger_chambers_min":2,"fired_strips_min":2,"window_ticks":64,"deadtime_ticks":2})",
@@ -1296,7 +1420,7 @@ void RunS3W9CoordinatorTests() {
                   async_tl_sha);
 
       // Async failure: wrong staged_bundle_path SHA-256 records 400 SHA256_MISMATCH in Journal!
-      const fs::path bad_async = base / "async_bad_sha.cond.db.zst";
+      const fs::path bad_async = stage_dir / "async_bad_sha.cond.db.zst";
       fs::copy_file(idle_bundle, bad_async, fs::copy_options::overwrite_existing);
       muon::v1::ApplyConditionsBundleRequest breq;
       breq.set_staged_bundle_path(bad_async.string());
@@ -2109,6 +2233,7 @@ void RunSecS3Round3HardwareLifecycleTests() {
   hcfg.config_dir = cfg_dir.string();
   hcfg.conditions_db_dir = cond_dir.string();
   hcfg.work_dir = work_dir.string();
+  hcfg.bundle_stage_dir = base.string();
   hcfg.daq_output_dir = daq_out.string();
   hcfg.channel_map_path = (fs::path(ws) / "legacy/config/shentie").string();
   hcfg.contracts_dir = (fs::path(ws) / "core/contracts").string();

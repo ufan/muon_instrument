@@ -1096,6 +1096,7 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     muon_station_host
     muon_config_service_lib
     $<BUILD_INTERFACE:Muon::Asio>
+    $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>
     SQLite3::SQLite3
   )
   target_compile_definitions(instrument_config_service_test PRIVATE

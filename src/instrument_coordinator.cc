@@ -724,6 +724,17 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
       extrinsics_synth_(options_.topology.site) {
   EnsureDir(options_.work_dir);
   if (!options_.conditions_db_dir.empty()) {
+    std::vector<std::string> stage_roots;
+    stage_roots.push_back(options_.conditions_db_dir);
+    if (!options_.work_dir.empty()) stage_roots.push_back(options_.work_dir);
+    if (!options_.bundle_stage_dir.empty()) stage_roots.push_back(options_.bundle_stage_dir);
+    if (const char* env_b = std::getenv("MUON_BUNDLE_STAGE_DIR"); env_b != nullptr && env_b[0] != '\0') {
+      stage_roots.emplace_back(env_b);
+    }
+    if (const char* env_s = std::getenv("MUON_SCRATCH_DIR"); env_s != nullptr && env_s[0] != '\0') {
+      stage_roots.emplace_back(env_s);
+    }
+    conditions_bridge_.SetAllowedStageRoots(std::move(stage_roots));
     std::string cb_err;
     if (conditions_bridge_.Open(options_.conditions_db_dir, options_.topology.machine_id, cb_err)) {
       std::uint64_t restored_geom_epoch = 1U;
@@ -2299,6 +2310,16 @@ ControlActionResult InstrumentCoordinator::RequestApplyConditionsBundle(
     res.detail = "ApplyConditionsBundle requires staged_bundle_path or inline_zstd_bytes";
     return res;
   }
+  if (!staged_bundle_path.empty() && conditions_bridge_.IsOpen()) {
+    std::string path_err;
+    if (!conditions_bridge_.IsStagedBundlePathAllowed(staged_bundle_path, path_err)) {
+      res.ok = false;
+      res.status_code = 400;
+      res.error_code = "INVALID_ARGUMENT";
+      res.detail = path_err;
+      return res;
+    }
+  }
   auto normalize_hex_lower = [](std::string s) {
     for (char& ch : s) {
       ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -2626,6 +2647,13 @@ ConditionsSummaryDto InstrumentCoordinator::QueryConditionsSummary() const {
   dto.probation_tracks_required = probation_.required_tracks;
   dto.probation_required_s = probation_.required_duration_s;
   return dto;
+}
+
+void InstrumentCoordinator::RefreshConditionsSummary() {
+  if (conditions_bridge_.IsOpen()) {
+    conditions_bridge_.RefreshSummary();
+    RefreshSnapshot();
+  }
 }
 
 void InstrumentCoordinator::EmitEvent(const std::string& type,
