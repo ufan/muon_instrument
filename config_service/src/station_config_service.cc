@@ -3085,23 +3085,34 @@ void StationConfigService::ExportConditionsBundle(
     return;
   }
 
+  v3::StationMetaRecord sm{};
+  if (!store->ReadStationMeta(sm, err)) {
+    resp.set_ok(false);
+    resp.set_message(err);
+    return;
+  }
+  const std::int64_t now_ns = NowUtcMs() * 1000000LL;
+  const std::string eff_station_id =
+      sm.station_id.empty() ? impl_->opts.default_station_id : sm.station_id;
+  const std::uint64_t export_bundle_seq =
+      std::max<std::uint64_t>(1U, sm.last_applied_bundle_seq + 1U);
+
   std::vector<std::uint8_t> zbytes;
   const bool has_filter =
       !req.condition_set().empty() || !req.timeline().empty() || req.since_commit_seq() > 0;
   if (!has_filter) {
-    if (!store->ExportZstdBundle(zbytes, err)) {
+    v3::BundleMetaRecord bmeta{};
+    bmeta.bundle_seq = export_bundle_seq;
+    bmeta.target_station_id = eff_station_id;
+    bmeta.activation_policy = "auto";
+    bmeta.created_utc_ns = now_ns;
+    if (!store->ExportZstdBundle(zbytes, err, bmeta)) {
       resp.set_ok(false);
       resp.set_message(err);
       return;
     }
   } else {
     v3::RegisterBuiltinConditionTypes();
-    v3::StationMetaRecord sm{};
-    if (!store->ReadStationMeta(sm, err)) {
-      resp.set_ok(false);
-      resp.set_message(err);
-      return;
-    }
     sm.deployment_tier = "portable_bundle";
 
     std::optional<v3::ConditionSetRecord> requested_cs;
@@ -3128,7 +3139,6 @@ void StationConfigService::ExportConditionsBundle(
       resp.set_message(err);
       return;
     }
-    const std::int64_t now_ns = NowUtcMs() * 1000000LL;
     for (const auto& t : all_types) {
       if (!filtered->EnsureTypeRegistered(t, t.schema_json.empty() ? "{}" : t.schema_json,
                                           now_ns, err)) {
@@ -3286,7 +3296,8 @@ void StationConfigService::ExportConditionsBundle(
     }
 
     v3::BundleMetaRecord bmeta{};
-    bmeta.target_station_id = sm.station_id;
+    bmeta.bundle_seq = export_bundle_seq;
+    bmeta.target_station_id = eff_station_id;
     bmeta.activation_policy = "auto";
     bmeta.created_utc_ns = now_ns;
     if (!filtered->ExportZstdBundle(zbytes, err, bmeta)) {

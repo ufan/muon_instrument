@@ -1,6 +1,8 @@
 #include "muon/conditions/v3/inspector_editor.hh"
+#include "muon/conditions/v3/registry.hh"
 #include "muon/conditions/v3/store.hh"
 #include "muon/config_service/station_config_service.hh"
+#include "muon/instrument/conditions_bridge.hh"
 #include "muon/instrument/station_host.hh"
 
 #include <unistd.h>
@@ -450,6 +452,7 @@ void TestShippedGatewayTomlConfigs() {
   };
   const ExpectedBundle kBundles[] = {
       {"shentie_device_3", "config = \"ipc:///tmp/muon_station_rpc.ipc\""},
+      {"shentie_device_4", "config = \"ipc:///tmp/muon_station_rpc.ipc\""},
       {"muon_150test", "config = \"ipc:///tmp/muon_station_rpc.ipc\""},
       {"ok3568_replay_bench", "config = \"tcp://127.0.0.1:5570\""},
   };
@@ -469,6 +472,42 @@ void TestShippedGatewayTomlConfigs() {
     EXPECT_TRUE(gw_toml.find(
                     "enabled_apps = [\"monitor\", \"operator\", \"workbench\", \"lab\"]") !=
                 std::string::npos);
+
+    if (std::string_view(b.name) == "shentie_device_3" ||
+        std::string_view(b.name) == "shentie_device_4") {
+      // [SYS-04] Field configs enforce OD-04 5-service RPC perimeter (no legacy domain keys).
+      const std::set<std::string> kOd04Allowed = {
+          "instrument", "config", "pipeline", "workbench_replay", "telemetry_history"};
+      std::istringstream iss(gw_toml);
+      std::string line;
+      bool in_rpcs = false;
+      while (std::getline(iss, line)) {
+        const auto hash = line.find('#');
+        if (hash != std::string::npos) line.resize(hash);
+        auto trim = [](std::string s) {
+          const auto a = s.find_first_not_of(" \t\r\n");
+          if (a == std::string::npos) return std::string{};
+          const auto z = s.find_last_not_of(" \t\r\n");
+          return s.substr(a, z - a + 1);
+        };
+        line = trim(line);
+        if (line.empty()) continue;
+        if (line.front() == '[') {
+          in_rpcs = (line == "[backbone.rpc_endpoints]");
+          continue;
+        }
+        if (in_rpcs) {
+          const auto eq = line.find('=');
+          if (eq != std::string::npos) {
+            std::string key = trim(line.substr(0, eq));
+            if (key.size() >= 2 && key.front() == '"' && key.back() == '"') {
+              key = key.substr(1, key.size() - 2);
+            }
+            EXPECT_TRUE(kOd04Allowed.count(key) == 1U);
+          }
+        }
+      }
+    }
 
     muon::config_service::StationConfigServiceOptions opts{};
     opts.config_dir = bundle_dir.string();
@@ -748,6 +787,11 @@ void TestConditionsV3ConfigServiceRpcsAndLegacySiteRejection() {
     std::string merr;
     EXPECT_TRUE(muon::conditions::v3::SqliteConditionsStoreV3::OpenInMemoryFromZstd(
         eresp.inline_zstd_bytes(), mem, merr));
+    std::optional<muon::conditions::v3::BundleMetaRecord> bmeta;
+    EXPECT_TRUE(mem->ReadBundleMeta(bmeta, merr));
+    EXPECT_TRUE(bmeta.has_value());
+    EXPECT_TRUE(bmeta->bundle_seq >= 1U);
+    EXPECT_TRUE(bmeta->target_station_id == "shentie-v3-rpc");
   }
 
   // 6. Concurrent ExportConditionsBundle across 8 threads -> 8 unique files, zero collision.
@@ -857,6 +901,182 @@ void TestConditionsV3ConfigServiceRpcsAndLegacySiteRejection() {
                                  muon::conditions::v3::kOpenEndedValidToNs, nullptr, d_geom,
                                  werr)) {
       EXPECT_TRUE(d_geom.empty());
+    }
+    std::optional<muon::conditions::v3::BundleMetaRecord> dmeta;
+    EXPECT_TRUE(dmem->ReadBundleMeta(dmeta, werr));
+    EXPECT_TRUE(dmeta.has_value());
+    EXPECT_TRUE(dmeta->bundle_seq >= 1U);
+    EXPECT_TRUE(dmeta->target_station_id == "shentie-v3-rpc");
+  }
+
+  // 8. [SYS-01] + [SYS-02] Round 11 regression:
+  //    (a) Day-0 uncommissioned DB with continuous stream rows (gas/attitude/extrinsics/context)
+  //        MUST still allow InitConditionsGenesis with non-default station_id ([SYS-02]).
+  //    (b) All stream/canary ConditionDocuments MUST carry non-empty meta.detector_model
+  //        passing Draft 2020-12 envelope schema, AND ExportConditionsBundle (both unfiltered
+  //        and filtered) MUST attach valid cond_bundle_meta (bundle_seq >= 1, target_station_id)
+  //        so re-upload via InspectCandidateBundle + ApplySync2Bundle round-trips cleanly ([SYS-01]).
+  {
+    namespace v3 = muon::conditions::v3;
+    const fs::path stream_cond = tmp.path / "cond_sys01_sys02";
+    fs::create_directories(stream_cond);
+    std::string berr;
+    {
+      muon::instrument::ConditionsBridge br;
+      EXPECT_TRUE(br.Open(stream_cond.string(), "station-default", berr));
+
+      muon::instrument::GasGainBridgeSample g{};
+      g.observed_utc_ns = 1790001000000000000LL;
+      g.box_temperature_c = 23.0;
+      g.ambient_baro_kpa = 101.2;
+      g.drift_voltage_v = 975.0;
+      g.mesh_voltages_v = {495.0, 495.0, 495.0};
+      bool emitted = false;
+      std::string sha;
+      EXPECT_TRUE(br.MaybeRecordGasGainEnv(g, "camp-r11", "run-r11", emitted, sha, berr));
+      EXPECT_TRUE(emitted);
+
+      muon::instrument::AttitudeInput att{};
+      att.observed_utc_ns = 1790001001000000000LL;
+      att.roll_deg = 0.2;
+      att.pitch_deg = -0.1;
+      att.yaw_deg = 12.0;
+      EXPECT_TRUE(br.MaybeRecordDetectorAttitude(att, "camp-r11", "run-r11", emitted, sha, berr));
+      EXPECT_TRUE(emitted);
+
+      muon::instrument::SynthesizedExtrinsics ext{};
+      ext.valid_from_utc_ns = 1790001002000000000LL;
+      ext.site_origin_id = "r11-site";
+      ext.x_m = 1.0;
+      ext.y_m = 2.0;
+      ext.z_m = 3.0;
+      EXPECT_TRUE(
+          br.MaybeRecordStationExtrinsics(ext, "camp-r11", "run-r11", true, emitted, sha, berr));
+      EXPECT_TRUE(emitted);
+
+      muon::instrument::ContextIntervalBridgeRecord ctx{};
+      ctx.campaign_id = "camp-r11";
+      ctx.start_utc_ns = 1790001003000000000LL;
+      ctx.noise_level = "quiet";
+      ctx.motion_state = "stationary";
+      ctx.regime_label = "nominal";
+      EXPECT_TRUE(br.RecordContextInterval(ctx, "run-r11", sha, berr));
+      br.Close();
+    }
+
+    // [SYS-02]: Commissioning with non-default station_id AFTER stream rows must succeed!
+    muon::config_service::StationConfigServiceOptions r11_opts{};
+    r11_opts.config_dir = cfg_dir.string();
+    r11_opts.conditions_dir = stream_cond.string();
+    r11_opts.default_station_id = "shentie-r11-day0";
+    muon::config_service::StationConfigService r11_svc(std::move(r11_opts));
+
+    muon::v1::InitConditionsGenesisRequest greq;
+    greq.set_package_id("shentie");
+    greq.set_station_id("shentie-r11-day0");
+    greq.set_author("r11_test");
+    muon::v1::InitConditionsGenesisResponse gresp;
+    r11_svc.InitConditionsGenesis(greq, gresp);
+    if (!gresp.ok()) {
+      std::cerr << "[SYS-02] InitConditionsGenesis error: " << gresp.message() << "\n";
+    }
+    EXPECT_TRUE(gresp.ok());
+    EXPECT_TRUE(!gresp.conditions_status().bootstrap_required());
+
+    // Write valid 0x04 canary pedestal + threshold commit too (tests line 1400 detector_model).
+    const fs::path ped_ecsv = tmp.path / "r11_ped.cond.ecsv";
+    WriteText(ped_ecsv,
+              "# %ECSV 1.0\n# ---\n# {\"datatype\": ["
+              "{\"datatype\": \"uint8\", \"name\": \"adm\"},"
+              "{\"datatype\": \"uint8\", \"name\": \"chip\"},"
+              "{\"datatype\": \"uint8\", \"name\": \"ch\"},"
+              "{\"datatype\": \"float64\", \"name\": \"mean_adc\"},"
+              "{\"datatype\": \"float64\", \"name\": \"sigma_adc\"},"
+              "{\"datatype\": \"string\", \"name\": \"status\"}], "
+              "\"meta\": {\"condition_type\": \"planar.pedestal\", \"format\": \"muon.condition.v1\", "
+              "\"meta\": {\"author\": \"r11\", \"created_utc\": \"2026-12-23T00:00:00Z\", "
+              "\"detector_model\": \"shentie\", \"pedigree\": \"CALIBRATED\"}, "
+              "\"params\": {\"polarity\": \"negative\"}, \"schema_id\": \"planar.pedestal.v1\"}}\n"
+              "adm,chip,ch,mean_adc,sigma_adc,status\n0,0,0,16384.0,250.0,ok\n");
+    const fs::path th_ecsv = tmp.path / "r11_th.cond.ecsv";
+    WriteText(th_ecsv,
+              "# %ECSV 1.0\n# ---\n# {\"datatype\": ["
+              "{\"datatype\": \"uint8\", \"name\": \"adm\"},"
+              "{\"datatype\": \"uint8\", \"name\": \"chip\"},"
+              "{\"datatype\": \"uint8\", \"name\": \"ch\"},"
+              "{\"datatype\": \"float64\", \"name\": \"pedestal_mean_adc\"},"
+              "{\"datatype\": \"float64\", \"name\": \"threshold_delta_adc\"},"
+              "{\"datatype\": \"bool\", \"name\": \"masked\"},"
+              "{\"datatype\": \"string\", \"name\": \"mask_reason\"}], "
+              "\"meta\": {\"condition_type\": \"planar.trigger_threshold\", \"format\": \"muon.condition.v1\", "
+              "\"meta\": {\"author\": \"r11\", \"created_utc\": \"2026-12-23T00:00:00Z\", "
+              "\"detector_model\": \"shentie\", \"pedigree\": \"CALIBRATED\"}, "
+              "\"params\": {}, \"schema_id\": \"planar.trigger_threshold.v1\"}}\n"
+              "adm,chip,ch,pedestal_mean_adc,threshold_delta_adc,masked,mask_reason\n"
+              "0,0,0,16384.0,128.0,false,\n");
+    {
+      muon::instrument::ConditionsBridge br;
+      EXPECT_TRUE(br.Open(stream_cond.string(), "shentie-r11-day0", berr));
+      muon::instrument::ThresholdEpochRecord ep_rec{};
+      ep_rec.campaign_id = "camp-r11";
+      ep_rec.threshold_epoch_id = 2U;
+      ep_rec.observed_utc_ns = 1790001004000000000LL;
+      std::string ped_sha, th_sha;
+      EXPECT_TRUE(br.CommitCanaryPedestalAndThresholdOnline(
+          2U, "camp-r11", "run-r11-canary", ped_ecsv.string(), th_ecsv.string(), "frozen",
+          ep_rec, ped_sha, th_sha, berr));
+      br.Close();
+    }
+
+    // [SYS-01] Bug A check: EVERY stream & canary payload must have non-empty detector_model
+    // and pass ValidateDocumentAgainstEmbeddedSchema.
+    {
+      std::unique_ptr<v3::SqliteConditionsStoreV3> st;
+      EXPECT_TRUE(v3::SqliteConditionsStoreV3::OpenReadOnly(
+          (stream_cond / "conditions.db").string(), st, berr));
+      for (const char* ct : {v3::GasOperatingState::kTypeId, v3::StationAttitude::kTypeId,
+                             v3::StationExtrinsics::kTypeId, v3::StationContext::kTypeId}) {
+        std::vector<v3::EffectiveWindow> wins;
+        EXPECT_TRUE(st->ListWindowsInRange(ct, v3::kTimelineOnline, 0, v3::kOpenEndedValidToNs,
+                                           nullptr, wins, berr));
+        EXPECT_TRUE(!wins.empty());
+        v3::ConditionDocument doc;
+        EXPECT_TRUE(st->LoadDocument(wins.back().payload_sha256, "{}", doc, berr));
+        EXPECT_TRUE(!doc.meta().detector_model.empty());
+        EXPECT_TRUE(v3::ValidateDocumentAgainstEmbeddedSchema(doc, berr));
+      }
+    }
+
+    // [SYS-01] Bug B + Sync-2 re-upload round-trip (unfiltered GET /conditions/bundle equivalent).
+    muon::v1::ExportConditionsBundleRequest xreq;
+    xreq.set_inline_bytes(true);
+    muon::v1::ExportConditionsBundleResponse xresp;
+    r11_svc.ExportConditionsBundle(xreq, xresp);
+    EXPECT_TRUE(xresp.ok());
+    const std::vector<std::uint8_t> xbytes(xresp.inline_zstd_bytes().begin(),
+                                           xresp.inline_zstd_bytes().end());
+    {
+      std::unique_ptr<v3::SqliteConditionsStoreV3> xmem;
+      EXPECT_TRUE(v3::SqliteConditionsStoreV3::OpenInMemoryFromZstd(
+          xresp.inline_zstd_bytes(), xmem, berr));
+      std::optional<v3::BundleMetaRecord> xbmeta;
+      EXPECT_TRUE(xmem->ReadBundleMeta(xbmeta, berr));
+      EXPECT_TRUE(xbmeta.has_value());
+      EXPECT_TRUE(xbmeta->bundle_seq >= 1U);
+      EXPECT_TRUE(xbmeta->target_station_id == "shentie-r11-day0");
+    }
+    {
+      muon::instrument::ConditionsBridge br;
+      EXPECT_TRUE(br.Open(stream_cond.string(), "shentie-r11-day0", berr));
+      bool ch_changed = false;
+      std::string in_ch, in_geo;
+      std::uint64_t bseq = 0U;
+      EXPECT_TRUE(br.InspectCandidateBundle("", xbytes, ch_changed, in_ch, in_geo, bseq, berr));
+      muon::instrument::Sync2ApplySummary asum{};
+      EXPECT_TRUE(br.ApplySync2Bundle("", xbytes, "r11_roundtrip", "sys01_roundtrip", false,
+                                      asum, berr));
+      EXPECT_TRUE(asum.ok);
+      br.Close();
     }
   }
 }

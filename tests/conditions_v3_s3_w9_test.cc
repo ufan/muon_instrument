@@ -2732,6 +2732,168 @@ void RunSecS3Round3HardwareLifecycleTests() {
   fs::remove_all(base, ec);
 }
 
+void RunSys03BundleStageDirCliTest() {
+  std::cout << "  [TEST] [SYS-03] muon_stationd --bundle-stage-dir CLI parity...\n";
+  const fs::path ctl_hint(MUON_CTL_BIN_HINT);
+  const fs::path stationd_exe = ctl_hint.parent_path() / "muon_stationd";
+  EXPECT_TRUE(fs::is_regular_file(stationd_exe));
+
+  const fs::path base =
+      fs::path("/tmp") / ("muon_sys03_cli_" + std::to_string(static_cast<long>(::getpid())));
+  std::error_code ec;
+  fs::remove_all(base, ec);
+  const fs::path pkg_src = fs::path(MUON_WORKSPACE_ROOT) / "core/configs/conditions/shentie";
+  const fs::path cfg_dir = base / "cfg";
+  const fs::path cond_dir = base / "cond";
+  const fs::path work_dir = base / "work";
+  const fs::path db_dir = base / "db";
+  const fs::path ipc_dir = base / "ipc";
+  const fs::path daq_dir = base / "daq_out";
+  const fs::path custom_stage_dir = base / "custom_bundle_stage_dir";
+  fs::create_directories(cond_dir);
+  fs::create_directories(work_dir);
+  fs::create_directories(db_dir);
+  fs::create_directories(ipc_dir);
+  fs::create_directories(daq_dir);
+  fs::create_directories(custom_stage_dir);
+  WriteStationBundleConfigs(cfg_dir);
+  {
+    std::ofstream tofs(cfg_dir / "station_topology.toml", std::ios::trunc);
+    tofs << "schema_version = 1\nmachine_id = \"shentie-sys03-cli\"\n"
+         << "[domains.daq]\npresence = \"disabled\"\nrpc_endpoint = \"none\"\n"
+         << "[domains.dqm]\npresence = \"disabled\"\nrpc_endpoint = \"none\"\n";
+  }
+
+  std::string err;
+  EXPECT_TRUE(v3::ConditionsEditor::InitStore((cond_dir / "conditions.db").string(),
+                                              pkg_src.string(), "shentie-sys03-cli",
+                                              "sys03_init", err, "standalone"));
+
+  const fs::path staged_bundle = custom_stage_dir / "sys03_custom_stage_u1.cond.db.zst";
+  const fs::path tmp_db = base / "sys03_src.db";
+  fs::copy_file(cond_dir / "conditions.db", tmp_db, fs::copy_options::overwrite_existing);
+  std::string expected_tl_sha;
+  {
+    std::unique_ptr<v3::SqliteConditionsStoreV3> bstore;
+    EXPECT_TRUE(v3::SqliteConditionsStoreV3::OpenWriter(tmp_db.string(), bstore, err));
+    v3::ConditionMeta meta{};
+    meta.author = "sys03_test";
+    meta.created_utc = "2026-12-23T00:00:00Z";
+    meta.detector_model = "shentie";
+    meta.pedigree = "CALIBRATED";
+    v3::ConditionDocument doc;
+    EXPECT_TRUE(v3::ConditionDocument::FromJsonTreeString(
+        v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1", meta, std::nullopt,
+        R"({"trigger_chambers_min":2,"fired_strips_min":2,"window_ticks":77,"deadtime_ticks":3})",
+        doc, err));
+    const std::int64_t ts = 2300000000000000000LL;
+    EXPECT_TRUE(bstore->PutPayload(doc, v3::PayloadFormat::kJsonZst, ts, expected_tl_sha, err));
+    v3::WindowInsertSpec w{};
+    w.condition_type = v3::PlanarTriggerLogic::kTypeId;
+    w.timeline = v3::kTimelineOnline;
+    w.valid_from_ns = ts;
+    w.is_epoch_promotion = true;
+    w.epoch_id = 12U;
+    w.payload_sha256 = expected_tl_sha;
+    w.committed_utc_ns = ts;
+    w.author = "sys03_test";
+    std::uint64_t oseq = 0, lseq = 0;
+    EXPECT_TRUE(bstore->InsertWindow(w, oseq, lseq, err));
+    v3::BundleMetaRecord bm{};
+    bm.bundle_seq = 12U;
+    bm.target_station_id = "shentie-sys03-cli";
+    bm.activation_policy = "auto";
+    bm.created_utc_ns = ts;
+    EXPECT_TRUE(bstore->ExportZstdBundleToFile(staged_bundle.string(), err, bm));
+    bstore.reset();
+    fs::remove(tmp_db, ec);
+  }
+  std::ifstream sifs(staged_bundle, std::ios::binary);
+  const std::string sraw((std::istreambuf_iterator<char>(sifs)), std::istreambuf_iterator<char>());
+  const std::string bundle_sha = ConditionsBridge::ComputeSha256Hex(sraw);
+
+  const fs::path camp_path = base / "sys03_campaign.toml";
+  {
+    std::ofstream cofs(camp_path, std::ios::trunc);
+    cofs << "schema_version = 1\nstartup_baseline_enabled = false\n";
+  }
+
+  const pid_t spid = SpawnProcessArgs({
+      stationd_exe.string(),
+      "--mode",
+      "sim",
+      "--role",
+      "coordinator",
+      "--ipc-dir",
+      ipc_dir.string(),
+      "--config-dir",
+      cfg_dir.string(),
+      "--topology",
+      (cfg_dir / "station_topology.toml").string(),
+      "--config",
+      camp_path.string(),
+      "--conditions-db",
+      cond_dir.string(),
+      "--work-dir",
+      work_dir.string(),
+      "--db-dir",
+      db_dir.string(),
+      "--daq-output-dir",
+      daq_dir.string(),
+      "--bundle-stage-dir",
+      custom_stage_dir.string(),
+      "--daq-rpc",
+      "none",
+      "--pipe-rpc",
+      "none",
+      "--no-require-lease",
+      "--no-startup-baseline",
+      "--quiet",
+  });
+  EXPECT_TRUE(spid > 0);
+  ScopedChildProc sguard(spid);
+
+  const std::string station_ep = "ipc://" + (ipc_dir / "station_rpc.ipc").string();
+  const std::string sync2_ep = "ipc://" + (ipc_dir / "station_sync2_rpc.ipc").string();
+  muon::bb::BackboneContext cctx(1);
+  muon::bb::RpcClient station_cli(cctx, station_ep);
+  muon::bb::RpcClient sync2_cli(cctx, sync2_ep);
+  muon::bb::RpcCallOptions ropts{};
+  ropts.timeout = std::chrono::milliseconds(5000);
+
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        int st = 0;
+        const pid_t w = ::waitpid(spid, &st, WNOHANG);
+        if (w == spid) return false;
+        if (!fs::exists(ipc_dir / "station_sync2_rpc.ipc")) return false;
+        muon::v1::GetStatusRequest q;
+        const auto r = station_cli.call<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
+            "instrument", "GetStatus", q, ropts);
+        return r.status.ok;
+      },
+      6000));
+
+  muon::v1::ApplyConditionsBundleRequest areq;
+  areq.set_staged_bundle_path(staged_bundle.string());
+  areq.set_expected_sha256(bundle_sha);
+  areq.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_HOT_U1);
+  areq.set_issued_by("sys03_cli_test");
+  const auto arep = sync2_cli.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+      "instrument", "ApplyConditionsBundle", areq, ropts);
+  EXPECT_TRUE(arep.status.ok && arep.reply.accepted());
+  EXPECT_TRUE(ResolveOnlineSha(cond_dir / "conditions.db", v3::PlanarTriggerLogic::kTypeId) ==
+              expected_tl_sha);
+
+  station_cli.stop();
+  sync2_cli.stop();
+  cctx.shutdown();
+  KillProcessWait(sguard.pid);
+  sguard.pid = -1;
+  fs::remove_all(base, ec);
+  std::cout << "  [PASS] [SYS-03] muon_stationd --bundle-stage-dir CLI parity verified\n";
+}
+
 }  // namespace
 
 int main() {
@@ -2740,6 +2902,7 @@ int main() {
   RunS3W9CoordinatorTests();
   RunCrossModuleRealDaqWireThresholdTests();
   RunSecS3Round3HardwareLifecycleTests();
+  RunSys03BundleStageDirCliTest();
   std::cout << "instrument.conditions_v3_s3_w9_test PASS\n";
   return 0;
 }

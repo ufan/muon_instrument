@@ -96,6 +96,9 @@ int main(int argc, char** argv) {
   app.add_option("--conditions-db", cfg.conditions_db_dir,
                  "Conditions SQLite WAL directory (default <db-dir>/conditions)")
       ->envname("MUON_CONDITIONS_DB");
+  app.add_option("--bundle-stage-dir", cfg.bundle_stage_dir,
+                 "Allowed staging directory for Sync-2 .cond.db.zst bundle paths")
+      ->envname("MUON_BUNDLE_STAGE_DIR");
   app.add_option("--journal-db", cfg.journal_db_path,
                  "Instrument Journal SQLite WAL path (default <db-dir>/instrument_journal.db)")
       ->envname("MUON_JOURNAL_DB");

@@ -377,6 +377,7 @@ struct ConditionsBridge::Impl {
   std::string store_dir{};
   std::string db_path{};
   std::string station_id{"station-default"};
+  std::string detector_model{};
   std::vector<std::string> allowed_stage_roots{};
   std::unique_ptr<v3::SqliteConditionsStoreV3> store{};
   v3::BootSessionRecord boot_session{};
@@ -559,6 +560,34 @@ struct ConditionsBridge::Impl {
     if (store->ListPromotions(1U, promos, err) && !promos.empty()) {
       out.last_promotion_utc_ns = promos.front().committed_utc_ns;
     }
+  }
+
+  std::string DetectorModelUnlocked() const {
+    if (!detector_model.empty()) {
+      return detector_model;
+    }
+    if (store) {
+      v3::StationMetaRecord sm{};
+      std::string err;
+      if (store->ReadStationMeta(sm, err) && !sm.detector_serial.empty()) {
+        return sm.detector_serial;
+      }
+      for (const char* ct : {v3::PlanarGeometry::kTypeId, v3::PlanarChannelMap::kTypeId}) {
+        std::optional<v3::EffectiveWindow> w;
+        if (store->Resolve(ct, v3::kTimelineOnline, false, v3::kOpenEndedValidToNs - 1, w, err) &&
+            w.has_value() && !w->payload_sha256.empty()) {
+          v3::ConditionDocument doc;
+          if (store->LoadDocument(w->payload_sha256, "{}", doc, err) &&
+              !doc.meta().detector_model.empty()) {
+            return doc.meta().detector_model;
+          }
+        }
+      }
+    }
+    if (station_id.find("150") != std::string::npos) {
+      return "muon_150test";
+    }
+    return "shentie";
   }
 
   void RefreshCachedSummaryUnlocked() {
@@ -777,6 +806,7 @@ bool ConditionsBridge::MaybeRecordGasGainEnv(const GasGainBridgeSample& sample,
   v3::ConditionMeta meta{};
   meta.author = "conditions_bridge";
   meta.created_utc = FormatUtcRfc3339(utc_ns);
+  meta.detector_model = impl_->DetectorModelUnlocked();
   meta.pedigree = "LIVE_TELEMETRY";
   meta.label = campaign_id;
 
@@ -852,6 +882,7 @@ bool ConditionsBridge::MaybeRecordDetectorAttitude(const AttitudeInput& attitude
   v3::ConditionMeta meta{};
   meta.author = "conditions_bridge";
   meta.created_utc = FormatUtcRfc3339(utc_ns);
+  meta.detector_model = impl_->DetectorModelUnlocked();
   meta.pedigree = "LIVE_TELEMETRY";
   meta.label = campaign_id;
 
@@ -951,6 +982,7 @@ bool ConditionsBridge::MaybeRecordStationExtrinsics(const SynthesizedExtrinsics&
   v3::ConditionMeta meta{};
   meta.author = "extrinsics_synthesizer";
   meta.created_utc = FormatUtcRfc3339(utc_ns);
+  meta.detector_model = impl_->DetectorModelUnlocked();
   meta.pedigree = (ext.revision > 1 || ext.valid_to_utc_ns > utc_ns) ? "SURVEY" : "LIVE_TELEMETRY";
   meta.label = campaign_id;
 
@@ -1048,6 +1080,7 @@ bool ConditionsBridge::RecordContextInterval(const ContextIntervalBridgeRecord& 
   v3::ConditionMeta meta{};
   meta.author = "conditions_bridge";
   meta.created_utc = FormatUtcRfc3339(from_ns);
+  meta.detector_model = impl_->DetectorModelUnlocked();
   meta.pedigree = "LIVE_TELEMETRY";
   meta.label = rec.campaign_id;
 
@@ -1400,6 +1433,7 @@ bool ConditionsBridge::CommitCanaryPedestalAndThresholdOnline(
     v3::ConditionMeta meta{};
     meta.author = "instrument_coordinator";
     meta.created_utc = FormatUtcRfc3339(ts);
+    meta.detector_model = impl_->DetectorModelUnlocked();
     meta.pedigree = "CALIBRATED";
     meta.label = campaign_id;
     v3::ConditionDocument ep_doc;
@@ -1597,8 +1631,13 @@ bool ConditionsBridge::ExportBundleZstdBytes(std::vector<std::uint8_t>& zstd_byt
     error_out = "ConditionsBridge is not open";
     return false;
   }
+  v3::StationMetaRecord sm{};
+  if (!impl_->store->ReadStationMeta(sm, error_out)) {
+    return false;
+  }
   v3::BundleMetaRecord bmeta{};
-  bmeta.target_station_id = impl_->station_id;
+  bmeta.bundle_seq = std::max<std::uint64_t>(1U, sm.last_applied_bundle_seq + 1U);
+  bmeta.target_station_id = sm.station_id.empty() ? impl_->station_id : sm.station_id;
   bmeta.expected_channel_map_sha256 =
       impl_->ResolveOnlineShaUnlocked(v3::PlanarChannelMap::kTypeId);
   bmeta.expected_geometry_sha256 =
@@ -1794,6 +1833,7 @@ bool ConditionsBridge::ApplySync2Bundle(
           .string();
   {
     v3::BundleMetaRecord lkg_meta{};
+    lkg_meta.bundle_seq = std::max<std::uint64_t>(1U, our_meta.last_applied_bundle_seq);
     lkg_meta.target_station_id = our_meta.station_id;
     lkg_meta.activation_policy = "auto";
     lkg_meta.created_utc_ns = NowUtcNs();
@@ -2224,8 +2264,9 @@ bool ConditionsBridge::UpdateUncommissionedStationId(const std::string& station_
   if (!impl_->store->ReadStationMeta(sm, error_out)) {
     return false;
   }
-  if (cur.online_window_count > 0U || sm.last_applied_bundle_seq > 0U) {
+  if (cur.planar_online_window_count > 0U || sm.last_applied_bundle_seq > 0U) {
     if (sm.station_id == station_id) {
+      impl_->station_id = station_id;
       return true;
     }
     error_out = "cannot update station_id on already-commissioned conditions store";

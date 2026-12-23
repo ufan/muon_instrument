@@ -29,17 +29,7 @@ state_endpoints = [
 instrument = "ipc:///tmp/muon_station_rpc.ipc"
 config = "ipc:///tmp/muon_station_rpc.ipc"
 pipeline = "ipc:///tmp/muon_pipe_rpc.ipc"
-daq = "ipc:///tmp/muon_daq_rpc.ipc"
 telemetry_history = "ipc:///tmp/muon_telem_history_rpc.ipc"
-lv = "ipc:///tmp/muon_station_rpc.ipc"
-hv = "ipc:///tmp/muon_station_rpc.ipc"
-gas = "ipc:///tmp/muon_station_rpc.ipc"
-"env/internal" = "ipc:///tmp/muon_station_rpc.ipc"
-"env/external" = "ipc:///tmp/muon_station_rpc.ipc"
-"vibration/internal" = "ipc:///tmp/muon_station_rpc.ipc"
-"vibration/external" = "ipc:///tmp/muon_station_rpc.ipc"
-pose = "ipc:///tmp/muon_station_rpc.ipc"
-regime = "ipc:///tmp/muon_station_rpc.ipc"
 
 [logging]
 log_level = "INFO"
