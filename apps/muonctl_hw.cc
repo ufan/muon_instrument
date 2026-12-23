@@ -466,27 +466,46 @@ Json InspectHwModbus(const HwModbusOptions& opts) {
       std::string component_id;
       std::uint8_t unit_id;
       bool use_input_regs;
+      std::uint16_t reg_addr;
     };
     std::vector<ProbeTarget> targets;
     if (opts.explicit_unit_id > 0) {
       std::string chosen_bus = opts.filter_bus_id;
+      std::string chosen_driver;
       if (chosen_bus.empty()) {
         for (const auto& d : dmap.devices) {
           if (d.unit_id == static_cast<std::uint8_t>(opts.explicit_unit_id)) {
             chosen_bus = d.bus_id;
+            chosen_driver = d.driver_model;
             break;
           }
         }
         if (chosen_bus.empty() && !dmap.buses.empty()) {
           chosen_bus = dmap.buses.begin()->first;
         }
+      } else {
+        for (const auto& d : dmap.devices) {
+          if (d.bus_id == chosen_bus &&
+              d.unit_id == static_cast<std::uint8_t>(opts.explicit_unit_id)) {
+            chosen_driver = d.driver_model;
+            break;
+          }
+        }
       }
+      const bool use_fc04 = opts.explicit_register_bank
+                                ? opts.read_input_regs
+                                : (opts.read_input_regs || chosen_driver == "gen1_gas_usrio");
       targets.push_back({chosen_bus, "manual_unit_" + std::to_string(opts.explicit_unit_id),
-                         static_cast<std::uint8_t>(opts.explicit_unit_id), opts.read_input_regs});
+                         static_cast<std::uint8_t>(opts.explicit_unit_id), use_fc04, opts.reg_addr});
     } else {
       for (const auto& d : dmap.devices) {
         if (!opts.filter_bus_id.empty() && d.bus_id != opts.filter_bus_id) continue;
-        targets.push_back({d.bus_id, d.component_id, d.unit_id, opts.read_input_regs});
+        // USR-IO424T (`gen1_gas_usrio`) exposes analog channels in FC04 input registers 0..3
+        // and throws Illegal data address on FC03 holding register 0 (verified on shentie-device-4).
+        const bool use_fc04 = opts.explicit_register_bank
+                                  ? opts.read_input_regs
+                                  : (opts.read_input_regs || d.driver_model == "gen1_gas_usrio");
+        targets.push_back({d.bus_id, d.component_id, d.unit_id, use_fc04, opts.reg_addr});
       }
     }
 
@@ -523,8 +542,8 @@ Json InspectHwModbus(const HwModbusOptions& opts) {
       std::vector<std::uint16_t> regs;
       std::string rerr;
       const bool rok =
-          t.use_input_regs ? cli->ReadInputRegisters(t.unit_id, opts.reg_addr, cnt, regs, rerr)
-                           : cli->ReadHoldingRegisters(t.unit_id, opts.reg_addr, cnt, regs, rerr);
+          t.use_input_regs ? cli->ReadInputRegisters(t.unit_id, t.reg_addr, cnt, regs, rerr)
+                           : cli->ReadHoldingRegisters(t.unit_id, t.reg_addr, cnt, regs, rerr);
       cli->Close();
 
       probes_arr.push_back({
@@ -533,7 +552,7 @@ Json InspectHwModbus(const HwModbusOptions& opts) {
           {"unit_id", t.unit_id},
           {"client_uri", uri_it->second},
           {"register_bank", t.use_input_regs ? "input" : "holding"},
-          {"addr", opts.reg_addr},
+          {"addr", t.reg_addr},
           {"count", cnt},
           {"ok", rok},
           {"skipped", false},

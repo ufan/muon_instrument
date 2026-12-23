@@ -339,6 +339,16 @@ struct StationHost::Impl {
       }
     }
 
+    for (auto& ds : *ov.mutable_snapshots()) {
+      const auto sit = domain_servers.find(ds.instance_id());
+      if (sit != domain_servers.end() && sit->second != nullptr) {
+        const std::string ct = sit->second->ReadCustomTelemetryJson();
+        if (!ct.empty()) {
+          ds.set_custom_telemetry_json(ct);
+        }
+      }
+    }
+
     std::string out;
     (void)ov.SerializeToString(&out);
     return out;
@@ -633,6 +643,9 @@ struct StationHost::Impl {
       }
     }
     FeedRegimeFromStationState(ref_utc_ns, cur_frame, std::move(due_tbm_obs));
+    if (inst_server) {
+      inst_server->PublishCurrentState();
+    }
     if (telem_tap) {
       telem_tap->PollOnce();
     }
@@ -865,6 +878,15 @@ bool StationHost::Start(std::string& error_out) {
 #endif
       for (const auto& m : domains::DomainBackendRegistry::Global().ListMetadata()) {
         out.push_back(muon::instrument_core::ToProtoComponentDescriptor(m, "domain_backend"));
+      }
+      return out;
+    };
+    coord_opts.domain_capabilities_provider = [this]() {
+      std::map<std::string, muon::v1::DomainBackendCapabilities> out;
+      for (const auto& [dom_id, srv] : impl_->domain_servers) {
+        if (srv != nullptr) {
+          out.emplace(dom_id, srv->DescribeBackendCapabilities());
+        }
       }
       return out;
     };

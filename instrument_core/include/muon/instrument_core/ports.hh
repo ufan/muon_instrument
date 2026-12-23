@@ -168,6 +168,7 @@ struct DomainPortCommandResult {
   std::string previous_state{};
   std::string state{};
   std::string action_summary{};
+  std::string result_json{};
 };
 
 /// Uniform proxy port for station domains (hv, lv, gas, env/*, vibration/*, pose, daq, regime).

@@ -94,17 +94,35 @@ struct BackendBuildContext {
 };
 
 // Base backend interface registered in Muon::Component (ComponentKind::kDomainBackend, ADR-030 §2).
+// Exposes a uniform lifecycle, capability-discovery, observation, and vendor-extension contract so
+// clients (StationHost, EdgeGateway, muonctl, Web/Desktop UI, OEM apps) adapt dynamically to
+// Gen-1 Modbus, PSB v4, CAN-FD custom boards, and COTS .so plugins without losing board-specific
+// customization.
 class IDomainBackend {
  public:
   virtual ~IDomainBackend() = default;
 
+  // --- 1. Common Identity & Lifecycle Interface ---
   [[nodiscard]] virtual DomainKind kind() const noexcept = 0;
   [[nodiscard]] virtual std::string backend_id() const = 0;
   [[nodiscard]] virtual std::string backend_version() const { return {}; }
+  [[nodiscard]] virtual std::string hardware_model() const { return {}; }
   [[nodiscard]] virtual bool is_simulated() const noexcept { return false; }
+  [[nodiscard]] virtual bool is_read_only() const noexcept { return false; }
 
+  // Optional deterministic open/close hooks for hardware sessions, sockets, or CAN-FD descriptors.
+  virtual bool Initialize(std::string& /*error_out*/) { return true; }
+  virtual void Shutdown() noexcept {}
   virtual void SetEventSink(IBackendEventSink* /*sink*/) noexcept {}
 
+  // --- 2. Common Capability-Discovery Interface ---
+  // Populates structured capability metadata: channel/rail topology, feature tokens, supported
+  // operating modes, measured/writable fields, numeric envelopes, and custom action / telemetry
+  // JSON Schemas. Base implementation fills identity fields (`domain_kind`, `backend_id`,
+  // `backend_version`, `hardware_model`, `is_simulated`, `read_only`).
+  virtual void DescribeCapabilities(muon::v1::DomainBackendCapabilities& out) const;
+
+  // --- 3. Common Cyclic Execution & Safety Interface ---
   // Polls / advances the backend by dt_s. Returns false if hardware I/O failed; implementations
   // MUST fail closed (HEALTH_FAULT, frozen observed_at) rather than simulating nominal telemetry.
   virtual bool Step(double dt_s,
@@ -116,14 +134,38 @@ class IDomainBackend {
                              std::string_view reason,
                              std::string& error_out) = 0;
 
+  // --- 4. Common Observation & Polymorphic Serialization Interface ---
   [[nodiscard]] virtual std::string state_summary() const = 0;
   [[nodiscard]] virtual DomainHealth health() const noexcept = 0;
+  virtual bool SerializeStatusProto(std::string& proto_bytes_out,
+                                    std::string& proto_type_name_out) const = 0;
+
+  // --- 5. Customization & Vendor Extension Escape Hatch ---
+  // Optional vendor/board-specific telemetry JSON object matching
+  // DomainBackendCapabilities.custom_telemetry_schema_json.
+  [[nodiscard]] virtual std::string ReadCustomTelemetryJson() const { return {}; }
+
+  // Executes a backend-declared custom action (advertised in DescribeCapabilities().custom_actions).
+  // BackboneDomainServer validates json_params against the action's params_schema_json and
+  // enforces mutating vs read-only lease/authority governance automatically before calling this.
+  virtual bool ExecuteCustomCommand(std::string_view command,
+                                    std::string_view json_params,
+                                    std::string& result_json_out,
+                                    std::string& error_code,
+                                    std::string& error_msg);
 };
 
 class ILvBackend : public IDomainBackend {
  public:
   [[nodiscard]] DomainKind kind() const noexcept final { return DomainKind::kLv; }
   virtual void FillStatus(muon::v1::LvStatus& out) const = 0;
+  bool SerializeStatusProto(std::string& proto_bytes_out,
+                            std::string& proto_type_name_out) const override {
+    muon::v1::LvStatus st;
+    FillStatus(st);
+    proto_type_name_out = "muon.v1.LvStatus";
+    return st.SerializeToString(&proto_bytes_out);
+  }
   virtual bool SetRail(std::string_view rail_id,
                        bool enable,
                        std::string& error_code,
@@ -138,6 +180,13 @@ class IHvBackend : public IDomainBackend {
   [[nodiscard]] DomainKind kind() const noexcept final { return DomainKind::kHv; }
   [[nodiscard]] virtual bool NeedsRemoteLocalEnv() const noexcept { return false; }
   virtual void FillStatus(muon::v1::HvStatus& out) const = 0;
+  bool SerializeStatusProto(std::string& proto_bytes_out,
+                            std::string& proto_type_name_out) const override {
+    muon::v1::HvStatus st;
+    FillStatus(st);
+    proto_type_name_out = "muon.v1.HvStatus";
+    return st.SerializeToString(&proto_bytes_out);
+  }
   virtual bool SetChannel(std::string_view channel_id,
                           std::optional<bool> enable,
                           const HvChannelConfigUpdate& update,
@@ -155,6 +204,13 @@ class IGasBackend : public IDomainBackend {
  public:
   [[nodiscard]] DomainKind kind() const noexcept final { return DomainKind::kGas; }
   virtual void FillStatus(muon::v1::GasStatus& out) const = 0;
+  bool SerializeStatusProto(std::string& proto_bytes_out,
+                            std::string& proto_type_name_out) const override {
+    muon::v1::GasStatus st;
+    FillStatus(st);
+    proto_type_name_out = "muon.v1.GasStatus";
+    return st.SerializeToString(&proto_bytes_out);
+  }
   virtual bool SetMode(std::string_view mode,
                        std::optional<double> cycle_on_minutes,
                        std::optional<double> cycle_off_minutes,
@@ -172,12 +228,26 @@ class IEnvBackend : public IDomainBackend {
  public:
   [[nodiscard]] DomainKind kind() const noexcept final { return DomainKind::kEnv; }
   virtual void FillStatus(muon::v1::EnvStatus& out) const = 0;
+  bool SerializeStatusProto(std::string& proto_bytes_out,
+                            std::string& proto_type_name_out) const override {
+    muon::v1::EnvStatus st;
+    FillStatus(st);
+    proto_type_name_out = "muon.v1.EnvStatus";
+    return st.SerializeToString(&proto_bytes_out);
+  }
 };
 
 class IVibrationBackend : public IDomainBackend {
  public:
   [[nodiscard]] DomainKind kind() const noexcept final { return DomainKind::kVibration; }
   virtual void FillStatus(muon::v1::VibrationStatus& out) const = 0;
+  bool SerializeStatusProto(std::string& proto_bytes_out,
+                            std::string& proto_type_name_out) const override {
+    muon::v1::VibrationStatus st;
+    FillStatus(st);
+    proto_type_name_out = "muon.v1.VibrationStatus";
+    return st.SerializeToString(&proto_bytes_out);
+  }
   virtual bool AckShock(std::string_view reason,
                         std::string& error_code,
                         std::string& error_msg) = 0;
@@ -187,6 +257,13 @@ class IPoseBackend : public IDomainBackend {
  public:
   [[nodiscard]] DomainKind kind() const noexcept final { return DomainKind::kPose; }
   virtual void FillStatus(muon::v1::PoseStatus& out) const = 0;
+  bool SerializeStatusProto(std::string& proto_bytes_out,
+                            std::string& proto_type_name_out) const override {
+    muon::v1::PoseStatus st;
+    FillStatus(st);
+    proto_type_name_out = "muon.v1.PoseStatus";
+    return st.SerializeToString(&proto_bytes_out);
+  }
   virtual void RefreshBypassState(bool maintenance_bypass_active) noexcept = 0;
   virtual bool ConfigureTare(bool maintenance_bypass_active,
                              bool clear_tare,

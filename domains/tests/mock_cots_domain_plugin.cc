@@ -29,6 +29,121 @@ class MockCotsGasBackend final : public muon::domains::IGasBackend {
 
   [[nodiscard]] std::string backend_id() const override { return "mock_cots_gas"; }
   [[nodiscard]] std::string backend_version() const override { return model_ + "@1.2.0"; }
+  [[nodiscard]] std::string hardware_model() const override { return model_; }
+  [[nodiscard]] bool is_read_only() const noexcept override { return read_only_; }
+
+  void DescribeCapabilities(muon::v1::DomainBackendCapabilities& out) const override {
+    IDomainBackend::DescribeCapabilities(out);
+    out.set_instance_id(identity_.instance_id);
+    out.set_channel_count(1U);
+    out.add_channel_ids("mfc0");
+    for (const char* f : {"set_flow", "stop_flow", "outlet_flow_meter", "gas_species_table",
+                          "safe_standby", "abort"}) {
+      out.add_features(f);
+    }
+    out.add_supported_modes("CONTINUOUS");
+    out.add_supported_modes("CLOSED");
+    for (const char* mf : {"flow_in_sccm", "flow_set_sccm", "flow_out_sccm",
+                           "flow_leak_diff_sccm", "box_pressure_kpa", "mfc_open"}) {
+      out.add_measured_fields(mf);
+    }
+    if (!read_only_) {
+      out.add_writable_fields("mode");
+      out.add_writable_fields("flow_set_sccm");
+    }
+    auto* lim = out.add_numeric_limits();
+    lim->set_key("flow_set_sccm");
+    lim->set_min_value(0.0);
+    lim->set_max_value(max_flow_sccm_);
+    lim->set_step(0.05);
+    lim->set_unit("sccm");
+
+    auto* sel_sp = out.add_custom_actions();
+    sel_sp->set_name("select_gas_species");
+    sel_sp->set_title("Select COTS MFC Gas Calibration Table");
+    sel_sp->set_summary("Switch onboard gas viscosity/density table without schema recompilation");
+    sel_sp->set_mutating(true);
+    sel_sp->set_required_role(muon::v1::ROLE_KIND_OPERATOR);
+    sel_sp->set_confirmation_level(muon::v1::CONFIRMATION_LEVEL_CONFIRM);
+    sel_sp->set_params_schema_json(R"json({
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["species"],
+      "properties": {
+        "species": { "type": "string", "enum": ["Ar/CO2-93/7", "Ar", "N2", "CO2"] }
+      }
+    })json");
+
+    auto* diag = out.add_custom_actions();
+    diag->set_name("read_mfc_diagnostics");
+    diag->set_title("Read COTS MFC Valve & Species Diagnostics");
+    diag->set_summary("Read vendor-specific MFC gas table, gas factor, and valve drive %");
+    diag->set_mutating(false);
+    diag->set_required_role(muon::v1::ROLE_KIND_MONITOR_RO);
+    diag->set_confirmation_level(muon::v1::CONFIRMATION_LEVEL_NONE);
+    diag->set_params_schema_json(R"({"type":"object","additionalProperties":false})");
+
+    out.set_custom_telemetry_schema_json(R"json({
+      "type": "object",
+      "properties": {
+        "gas_species": { "type": "string" },
+        "gas_factor": { "type": "number" },
+        "valve_drive_pct": { "type": "number" }
+      }
+    })json");
+  }
+
+  [[nodiscard]] std::string ReadCustomTelemetryJson() const override {
+    const double drive_pct =
+        (valve_open_ && max_flow_sccm_ > 0.0) ? (100.0 * flow_set_sccm_ / max_flow_sccm_) : 0.0;
+    return Json{
+        {"gas_species", gas_species_},
+        {"gas_factor", gas_factor_},
+        {"valve_drive_pct", drive_pct},
+    }
+        .dump();
+  }
+
+  bool ExecuteCustomCommand(std::string_view command,
+                            std::string_view json_params,
+                            std::string& result_json_out,
+                            std::string& error_code,
+                            std::string& error_msg) override {
+    if (command == "read_mfc_diagnostics") {
+      result_json_out = ReadCustomTelemetryJson();
+      return true;
+    }
+    if (command == "select_gas_species") {
+      if (read_only_) {
+        error_code = "READ_ONLY_MODE";
+        error_msg = "mock_cots_gas is read_only";
+        return false;
+      }
+      const Json p = Json::parse(json_params.empty() ? "{}" : std::string(json_params), nullptr,
+                                 false);
+      if (!p.is_object() || !p.contains("species") || !p["species"].is_string()) {
+        error_code = "INVALID_PARAMETERS";
+        error_msg = "select_gas_species requires string 'species'";
+        return false;
+      }
+      const std::string sp = p["species"].get<std::string>();
+      if (sp == "Ar/CO2-93/7") gas_factor_ = 1.39;
+      else if (sp == "Ar") gas_factor_ = 1.45;
+      else if (sp == "N2") gas_factor_ = 1.00;
+      else if (sp == "CO2") gas_factor_ = 0.74;
+      else {
+        error_code = "UNSUPPORTED_GAS_SPECIES";
+        error_msg = "unsupported species '" + sp + "'";
+        return false;
+      }
+      gas_species_ = sp;
+      observed_at_ = muon::domains::MakeCurrentHostTimestamp();
+      result_json_out = ReadCustomTelemetryJson();
+      return true;
+    }
+    return IDomainBackend::ExecuteCustomCommand(command, json_params, result_json_out, error_code,
+                                                error_msg);
+  }
 
   bool Step(double /*dt_s*/,
             bool /*maintenance_bypass_active*/,
@@ -145,6 +260,8 @@ class MockCotsGasBackend final : public muon::domains::IGasBackend {
   double flow_in_sccm_{0.0};
   double flow_out_sccm_{0.0};
   bool valve_open_{false};
+  std::string gas_species_{"Ar/CO2-93/7"};
+  double gas_factor_{1.39};
   muon::domains::HostTimestamp observed_at_{};
 };
 

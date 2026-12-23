@@ -726,9 +726,65 @@ void TestDynamicCotsDomainBackendPlugin() {
   assert(CallRpc(cli, "gas/aux", "GetStatus", muon::v1::GetStatusRequest{}, gst));
   assert(gst.identity().backend_id() == "mock_cots_gas");
   assert(gst.identity().backend_version() == "horiba-sec-z500@1.2.0");
+  assert(gst.identity().capabilities_size() > 0);
   assert(std::abs(gst.flow_in_sccm() - 42.5) < 1e-6);
 
+  // Verify GetCapabilities RPC + polymorphic custom actions & JSON-Schema parameter validation:
+  muon::v1::DomainBackendCapabilities bcaps;
+  assert(CallRpc(cli, "gas/aux", "GetCapabilities", muon::v1::GetStatusRequest{}, bcaps));
+  assert(bcaps.domain_kind() == "gas");
+  assert(bcaps.instance_id() == "gas/aux");
+  assert(bcaps.backend_id() == "mock_cots_gas");
+  assert(bcaps.hardware_model() == "horiba-sec-z500");
+  assert(bcaps.supported_modes_size() == 2);
+  assert(bcaps.numeric_limits_size() == 1);
+  assert(std::abs(bcaps.numeric_limits(0).max_value() - 150.0) < 1e-6);
+  assert(bcaps.custom_actions_size() == 2);
+
+  // Invalid custom action parameter (enum mismatch) MUST be rejected by JSON-Schema validator (400):
+  muon::v1::CommandRequest bad_sp;
+  bad_sp.set_command("select_gas_species");
+  bad_sp.set_json_params(R"({"species":"Xe-invalid"})");
+  const auto bad_sp_res =
+      cli.call<muon::v1::CommandRequest, muon::v1::CommandResponse>("gas/aux", "CustomCommand",
+                                                                     bad_sp, RpcOpts());
+  assert(!bad_sp_res.status.ok);
+  assert(bad_sp_res.status.status == 400);
+
+  // Valid mutating custom action updates species & returns structured result_json:
+  muon::v1::CommandRequest good_sp;
+  good_sp.set_command("select_gas_species");
+  good_sp.set_json_params(R"({"species":"Ar"})");
+  muon::v1::CommandResponse good_sp_resp;
+  assert(CallRpc(cli, "gas/aux", "CustomCommand", good_sp, good_sp_resp));
+  assert(good_sp_resp.accepted());
+  const auto sp_j = nlohmann::json::parse(good_sp_resp.result_json());
+  assert(sp_j["gas_species"] == "Ar");
+  assert(std::abs(sp_j["gas_factor"].get<double>() - 1.45) < 1e-6);
+
   srv->Stop();
+
+  // Verify read-only custom query (`mutating == false`) succeeds WITHOUT a ControlLease even when
+  // `require_lease_for_commands = true`, while mutating custom action requires a lease!
+  cfg.require_lease_for_commands = true;
+  auto leased_srv = muon::domains::MakeBackboneDomainServer(cfg);
+  assert(leased_srv->Start(err));
+  muon::bb::RpcClient lcli(ctx, cfg.rpc_endpoint);
+
+  muon::v1::CommandRequest ro_diag;
+  ro_diag.set_command("read_mfc_diagnostics");
+  ro_diag.set_json_params("{}");
+  muon::v1::CommandResponse ro_resp;
+  assert(CallRpc(lcli, "gas/aux", "CustomCommand", ro_diag, ro_resp));
+  assert(ro_resp.accepted());
+  assert(nlohmann::json::parse(ro_resp.result_json())["gas_species"] == "Ar/CO2-93/7");
+
+  const auto unleased_mut = lcli.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+      "gas/aux", "CustomCommand", good_sp, RpcOpts());
+  assert(!unleased_mut.status.ok);
+  assert(unleased_mut.status.status == 423);
+
+  leased_srv->Stop();
 }
 
 // ---------------------------------------------------------------------------

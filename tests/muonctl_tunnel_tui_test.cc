@@ -1278,6 +1278,8 @@ void TestDualPlaneHwAndConfigCli() {
   auto sim_bus = std::make_shared<muon::hal::SimModbusBus>(0);
   sim_bus->SetHoldingRegister(8U, 0U, 0x1234U);
   sim_bus->SetHoldingRegister(8U, 1U, 0x5678U);
+  // USR-IO424T (`gen1_gas_usrio`) exposes FC04 input registers 0..3 (no holding register 0).
+  sim_bus->SetInputRegisters(10U, 0U, {0x0FA0U, 0x03E8U});
   muon::hal::MbusdConfig mcfg{};
   mcfg.listen_host = "127.0.0.1";
   mcfg.listen_port = 0;
@@ -1307,6 +1309,12 @@ void TestDualPlaneHwAndConfigCli() {
               "unit_id = 8\n"
               "driver_model = \"gen1_hv_4ch\"\n"
               "[[devices]]\n"
+              "component_id = \"gas_usrio\"\n"
+              "domain_instance = \"gas\"\n"
+              "bus_id = \"bus_mux\"\n"
+              "unit_id = 10\n"
+              "driver_model = \"gen1_gas_usrio\"\n"
+              "[[devices]]\n"
               "component_id = \"gas_mfc\"\n"
               "domain_instance = \"gas\"\n"
               "bus_id = \"bus_raw_rtu\"\n"
@@ -1318,10 +1326,14 @@ void TestDualPlaneHwAndConfigCli() {
   EXPECT_TRUE(mb_cap.exit_code == 0);
   const auto mb_j = Json::parse(mb_cap.out);
   EXPECT_TRUE(mb_j["ok"].get<bool>());
-  EXPECT_TRUE(mb_j["probes"].size() == 2U);
+  EXPECT_TRUE(mb_j["probes"].size() == 3U);
   EXPECT_TRUE(mb_j["probes"][0]["ok"].get<bool>());
+  EXPECT_TRUE(mb_j["probes"][0]["register_bank"] == "holding");
   EXPECT_TRUE(mb_j["probes"][0]["registers"][0] == 0x1234U);
-  EXPECT_TRUE(mb_j["probes"][1]["skipped"].get<bool>());  // RTU collision guard active!
+  EXPECT_TRUE(mb_j["probes"][1]["ok"].get<bool>());
+  EXPECT_TRUE(mb_j["probes"][1]["register_bank"] == "input");
+  EXPECT_TRUE(mb_j["probes"][1]["registers"][0] == 0x0FA0U);
+  EXPECT_TRUE(mb_j["probes"][2]["skipped"].get<bool>());  // RTU collision guard active!
   mbusd.Stop();
 
   // 3. SQLite WAL read-only quick_check + table counts

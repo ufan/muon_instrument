@@ -24,6 +24,8 @@ struct HwModbusOptions {
   std::string filter_bus_id{};
   int explicit_unit_id{0};  // 1..247 when > 0
   bool read_input_regs{false};
+  bool explicit_register_bank{false};
+  bool explicit_reg_addr{false};
   std::uint16_t reg_addr{0};
   std::uint16_t reg_count{4};
   int timeout_ms{300};

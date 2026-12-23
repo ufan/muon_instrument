@@ -203,6 +203,7 @@ struct DomainCommandOutcomeDto {
   std::string previous_state{};
   std::string state{};
   std::string action_summary{};
+  std::string result_json{};
 };
 
 struct LvRailDto {

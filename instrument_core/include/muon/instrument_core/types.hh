@@ -184,6 +184,7 @@ struct ControlActionOutcome {
   std::string message{};
   std::string hint{};
   std::string authority_token{};
+  std::string result_json{};
   muon::v1::InstrumentStatus status{};
   bool has_transition{false};
   muon::v1::TransitionRecord transition{};

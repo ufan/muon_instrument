@@ -110,6 +110,80 @@ class PsbHvBackend final : public IHvBackend {
 
   [[nodiscard]] std::string backend_id() const override { return "psb_hv"; }
   [[nodiscard]] std::string backend_version() const override { return fw_summary_; }
+  [[nodiscard]] std::string hardware_model() const override { return "jw_hvb_neg"; }
+  [[nodiscard]] bool is_read_only() const noexcept override { return read_only_; }
+
+  void DescribeCapabilities(muon::v1::DomainBackendCapabilities& out) const override {
+    IDomainBackend::DescribeCapabilities(out);
+    out.set_instance_id(identity_.instance_id);
+    out.set_channel_count(static_cast<std::uint32_t>(channels_.size()));
+    for (const auto& mc : channels_) {
+      out.add_channel_ids(mc.channel_id);
+    }
+    for (const auto& f : identity_.capabilities) {
+      out.add_features(f);
+    }
+    out.add_features("shared_board_session");
+    for (const char* mf : {"voltage_v", "current_na", "setpoint_v", "ramp_up_v_per_s",
+                           "ramp_down_v_per_s", "current_limit_na", "tripped", "polarity"}) {
+      out.add_measured_fields(mf);
+    }
+    if (!read_only_) {
+      for (const char* wf : {"enable", "setpoint_v", "ramp_up_v_per_s", "ramp_down_v_per_s",
+                             "current_limit_na", "current_limit_enabled"}) {
+        out.add_writable_fields(wf);
+      }
+    }
+    auto add_lim = [&](const char* k, double mn, double mx, double st, const char* u) {
+      auto* l = out.add_numeric_limits();
+      l->set_key(k);
+      l->set_min_value(mn);
+      l->set_max_value(mx);
+      l->set_step(st);
+      l->set_unit(u);
+    };
+    add_lim("setpoint_v", 0.0, 1500.0, 0.1, "V");
+    add_lim("ramp_up_v_per_s", 1.0, 500.0, 0.5, "V/s");
+    add_lim("ramp_down_v_per_s", 1.0, 1000.0, 0.5, "V/s");
+
+    auto* diag = out.add_custom_actions();
+    diag->set_name("read_psb_diagnostics");
+    diag->set_title("Read PSB Board Diagnostics");
+    diag->set_summary("Return per-board MCU firmware, fault mask, and cooldown diagnostics");
+    diag->set_mutating(false);
+    diag->set_required_role(muon::v1::ROLE_KIND_MONITOR_RO);
+    diag->set_confirmation_level(muon::v1::CONFIRMATION_LEVEL_NONE);
+    diag->set_params_schema_json(R"({"type":"object","additionalProperties":false})");
+    out.set_custom_telemetry_schema_json(
+        R"({"type":"object","properties":{"boards":{"type":"object"}}})");
+  }
+
+  [[nodiscard]] std::string ReadCustomTelemetryJson() const override {
+    Json boards = Json::object();
+    for (const auto& [bid, snap] : board_snapshots_) {
+      if (!snap) continue;
+      boards[bid] = {
+          {"variant", snap->poll.board.variantName},
+          {"firmware", snap->poll.board.fwVersionString},
+          {"fault_cause", snap->poll.board.faultCause},
+          {"uptime_s", snap->poll.board.uptimeSec},
+      };
+    }
+    return Json{{"boards", std::move(boards)}}.dump();
+  }
+
+  bool ExecuteCustomCommand(std::string_view command,
+                            std::string_view /*json_params*/,
+                            std::string& result_json_out,
+                            std::string& error_code,
+                            std::string& error_msg) override {
+    if (command == "read_psb_diagnostics") {
+      result_json_out = ReadCustomTelemetryJson();
+      return true;
+    }
+    return IDomainBackend::ExecuteCustomCommand(command, {}, result_json_out, error_code,
+                                                error_msg);
+  }
 
   bool Step(double /*dt_s*/,
             bool /*maintenance_bypass_active*/,
@@ -631,6 +705,67 @@ class PsbLvBackend final : public ILvBackend {
 
   [[nodiscard]] std::string backend_id() const override { return "psb_lv"; }
   [[nodiscard]] std::string backend_version() const override { return fw_summary_; }
+  [[nodiscard]] std::string hardware_model() const override { return "jw_lvb"; }
+  [[nodiscard]] bool is_read_only() const noexcept override { return read_only_; }
+
+  void DescribeCapabilities(muon::v1::DomainBackendCapabilities& out) const override {
+    IDomainBackend::DescribeCapabilities(out);
+    out.set_instance_id(identity_.instance_id);
+    out.set_channel_count(static_cast<std::uint32_t>(rails_.size()));
+    for (const auto& mr : rails_) {
+      out.add_channel_ids(mr.rail_id);
+      const bool hw_locked =
+          snapshot_ != nullptr &&
+          mr.hw_channel < static_cast<int>(snapshot_->poll.channels.size()) &&
+          !snapshot_->poll.channels[static_cast<std::size_t>(mr.hw_channel)].hasOutputEnable;
+      if (mr.policy_protected_on || hw_locked) {
+        out.add_protected_channel_ids(mr.rail_id);
+      }
+    }
+    for (const auto& f : identity_.capabilities) {
+      out.add_features(f);
+    }
+    out.add_features("shared_board_session");
+    for (const char* mf : {"enabled", "voltage_v", "current_a", "tripped", "current_limit_a"}) {
+      out.add_measured_fields(mf);
+    }
+    if (!read_only_) {
+      out.add_writable_fields("enable");
+    }
+    auto* diag = out.add_custom_actions();
+    diag->set_name("read_psb_diagnostics");
+    diag->set_title("Read PSB LV Board Diagnostics");
+    diag->set_summary("Return PSB LV board firmware, uptime, and fault cause diagnostics");
+    diag->set_mutating(false);
+    diag->set_required_role(muon::v1::ROLE_KIND_MONITOR_RO);
+    diag->set_confirmation_level(muon::v1::CONFIRMATION_LEVEL_NONE);
+    diag->set_params_schema_json(R"({"type":"object","additionalProperties":false})");
+  }
+
+  [[nodiscard]] std::string ReadCustomTelemetryJson() const override {
+    if (!snapshot_) return "{}";
+    return Json{
+        {"board_id", board_id_},
+        {"variant", snapshot_->poll.board.variantName},
+        {"firmware", snapshot_->poll.board.fwVersionString},
+        {"fault_cause", snapshot_->poll.board.faultCause},
+        {"uptime_s", snapshot_->poll.board.uptimeSec},
+    }
+        .dump();
+  }
+
+  bool ExecuteCustomCommand(std::string_view command,
+                            std::string_view /*json_params*/,
+                            std::string& result_json_out,
+                            std::string& error_code,
+                            std::string& error_msg) override {
+    if (command == "read_psb_diagnostics") {
+      result_json_out = ReadCustomTelemetryJson();
+      return true;
+    }
+    return IDomainBackend::ExecuteCustomCommand(command, {}, result_json_out, error_code,
+                                                error_msg);
+  }
 
   bool Step(double /*dt_s*/,
             bool /*maintenance_bypass_active*/,
@@ -951,6 +1086,23 @@ class PsbExtEnvBackend final : public IEnvBackend {
 
   [[nodiscard]] std::string backend_id() const override { return "psb_ext_env"; }
   [[nodiscard]] std::string backend_version() const override { return fw_summary_; }
+  [[nodiscard]] std::string hardware_model() const override { return "jw_hvb_ext_env_bme280"; }
+
+  void DescribeCapabilities(muon::v1::DomainBackendCapabilities& out) const override {
+    IDomainBackend::DescribeCapabilities(out);
+    out.set_instance_id(identity_.instance_id);
+    out.set_channel_count(1U);
+    out.add_channel_ids(zone_);
+    for (const auto& f : identity_.capabilities) {
+      out.add_features(f);
+    }
+    for (const char* mf : {"temperature_c", "humidity_rh", "dewpoint_c"}) {
+      out.add_measured_fields(mf);
+    }
+    if (pressure_kpa_.has_value()) {
+      out.add_measured_fields("pressure_kpa");
+    }
+  }
 
   bool Step(double /*dt_s*/,
             bool /*maintenance_bypass_active*/,

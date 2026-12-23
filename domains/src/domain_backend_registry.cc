@@ -184,8 +184,40 @@ class HostLvBackend final : public ILvBackend {
 
   [[nodiscard]] std::string backend_id() const override { return FlavorBackendId(flavor_); }
   [[nodiscard]] std::string backend_version() const override { return "1.0"; }
+  [[nodiscard]] std::string hardware_model() const override {
+    return (flavor_ == HostControllerFlavor::kGen1Modbus) ? "gen1_lv_10ch" : FlavorBackendId(flavor_);
+  }
   [[nodiscard]] bool is_simulated() const noexcept override {
     return flavor_ == HostControllerFlavor::kSim;
+  }
+  [[nodiscard]] bool is_read_only() const noexcept override { return read_only_; }
+
+  void DescribeCapabilities(muon::v1::DomainBackendCapabilities& out) const override {
+    IDomainBackend::DescribeCapabilities(out);
+    out.set_instance_id(domain_instance_);
+    out.set_channel_count(static_cast<std::uint32_t>(ctrl_.rails().size()));
+    for (const auto& r : ctrl_.rails()) {
+      out.add_channel_ids(r.rail_id);
+      if (r.protected_on) {
+        out.add_protected_channel_ids(r.rail_id);
+      }
+    }
+    for (const char* f :
+         {"set_rail", "all_off", "protected_rails", "rail_vi_telemetry", "safe_standby", "abort"}) {
+      out.add_features(f);
+    }
+    for (const char* mf : {"enabled", "voltage_v", "current_a", "nominal_voltage_v"}) {
+      out.add_measured_fields(mf);
+    }
+    if (!read_only_) {
+      out.add_writable_fields("enable");
+    }
+    auto* lim = out.add_numeric_limits();
+    lim->set_key("voltage_v");
+    lim->set_min_value(0.0);
+    lim->set_max_value(15.0);
+    lim->set_step(0.001);
+    lim->set_unit("V");
   }
 
   bool Step(double dt_s,
@@ -384,11 +416,50 @@ class HostHvBackend final : public IHvBackend {
 
   [[nodiscard]] std::string backend_id() const override { return FlavorBackendId(flavor_); }
   [[nodiscard]] std::string backend_version() const override { return "1.0"; }
+  [[nodiscard]] std::string hardware_model() const override {
+    return (flavor_ == HostControllerFlavor::kGen1Modbus) ? "gen1_hv_4ch" : FlavorBackendId(flavor_);
+  }
   [[nodiscard]] bool is_simulated() const noexcept override {
     return flavor_ == HostControllerFlavor::kSim;
   }
+  [[nodiscard]] bool is_read_only() const noexcept override { return read_only_; }
   [[nodiscard]] bool NeedsRemoteLocalEnv() const noexcept override {
     return local_env_modbus_ == nullptr;
+  }
+
+  void DescribeCapabilities(muon::v1::DomainBackendCapabilities& out) const override {
+    IDomainBackend::DescribeCapabilities(out);
+    out.set_instance_id(domain_instance_);
+    out.set_channel_count(static_cast<std::uint32_t>(ctrl_.channels().size()));
+    for (const auto& ch : ctrl_.channels()) {
+      out.add_channel_ids(ch.channel_id);
+    }
+    for (const char* f : {"set_channel", "ramp_control", "current_limit", "trip_reset",
+                          "local_env_interlock", "polarity:positive", "safe_standby", "abort"}) {
+      out.add_features(f);
+    }
+    for (const char* mf : {"voltage_v", "current_na", "setpoint_v", "ramp_up_v_per_s",
+                           "ramp_down_v_per_s", "current_limit_na", "tripped", "polarity"}) {
+      out.add_measured_fields(mf);
+    }
+    if (!read_only_) {
+      for (const char* wf : {"enable", "setpoint_v", "ramp_up_v_per_s", "ramp_down_v_per_s",
+                             "current_limit_na", "current_limit_enabled"}) {
+        out.add_writable_fields(wf);
+      }
+    }
+    auto add_lim = [&](const char* k, double mn, double mx, double st, const char* u) {
+      auto* l = out.add_numeric_limits();
+      l->set_key(k);
+      l->set_min_value(mn);
+      l->set_max_value(mx);
+      l->set_step(st);
+      l->set_unit(u);
+    };
+    add_lim("setpoint_v", 0.0, 2000.0, 0.1, "V");
+    add_lim("ramp_up_v_per_s", 0.1, 500.0, 0.1, "V/s");
+    add_lim("ramp_down_v_per_s", 0.1, 1000.0, 0.1, "V/s");
+    add_lim("current_limit_na", 0.0, 200000000.0, 1.0, "nA");
   }
 
   bool Step(double dt_s,
@@ -640,8 +711,55 @@ class HostGasBackend final : public IGasBackend {
 
   [[nodiscard]] std::string backend_id() const override { return FlavorBackendId(flavor_); }
   [[nodiscard]] std::string backend_version() const override { return "1.0"; }
+  [[nodiscard]] std::string hardware_model() const override {
+    return (flavor_ == HostControllerFlavor::kGen1Modbus) ? "gen1_gas_mfc+usrio"
+                                                          : FlavorBackendId(flavor_);
+  }
   [[nodiscard]] bool is_simulated() const noexcept override {
     return flavor_ == HostControllerFlavor::kSim;
+  }
+  [[nodiscard]] bool is_read_only() const noexcept override { return read_only_; }
+
+  void DescribeCapabilities(muon::v1::DomainBackendCapabilities& out) const override {
+    IDomainBackend::DescribeCapabilities(out);
+    out.set_instance_id(domain_instance_);
+    out.set_channel_count(1U);
+    out.add_channel_ids("mfc0");
+    const bool has_pressure =
+        (flavor_ != HostControllerFlavor::kGen1Modbus) ||
+        (modbus_ != nullptr && modbus_->pressure_sensor_installed());
+    for (const char* f : {"set_flow", "stop_flow", "auto_cycle", "outlet_flow_meter",
+                          "safe_standby", "abort"}) {
+      out.add_features(f);
+    }
+    if (has_pressure) {
+      out.add_features("box_pressure_sensor");
+    }
+    out.add_supported_modes("CONTINUOUS");
+    out.add_supported_modes("AUTO_CYCLE");
+    out.add_supported_modes("CLOSED");
+    if (flavor_ != HostControllerFlavor::kGen1Modbus) {
+      out.add_supported_modes("PURGE");
+    }
+    for (const char* mf : {"flow_in_sccm", "flow_set_sccm", "flow_out_sccm",
+                           "flow_leak_diff_sccm", "flow_sum_sccm", "mfc_open",
+                           "outlet_valve_open"}) {
+      out.add_measured_fields(mf);
+    }
+    if (has_pressure) {
+      out.add_measured_fields("box_pressure_kpa");
+    }
+    if (!read_only_) {
+      for (const char* wf : {"mode", "flow_set_sccm", "cycle_on_minutes", "cycle_off_minutes"}) {
+        out.add_writable_fields(wf);
+      }
+    }
+    auto* lim = out.add_numeric_limits();
+    lim->set_key("flow_set_sccm");
+    lim->set_min_value(0.0);
+    lim->set_max_value(100.0);
+    lim->set_step(0.1);
+    lim->set_unit("sccm");
   }
 
   bool Step(double dt_s,
@@ -813,8 +931,30 @@ class HostEnvBackend final : public IEnvBackend {
 
   [[nodiscard]] std::string backend_id() const override { return FlavorBackendId(flavor_); }
   [[nodiscard]] std::string backend_version() const override { return "1.0"; }
+  [[nodiscard]] std::string hardware_model() const override {
+    if (flavor_ == HostControllerFlavor::kGen1Modbus && modbus_ != nullptr) {
+      return modbus_->driver_model();
+    }
+    return FlavorBackendId(flavor_);
+  }
   [[nodiscard]] bool is_simulated() const noexcept override {
     return flavor_ == HostControllerFlavor::kSim;
+  }
+
+  void DescribeCapabilities(muon::v1::DomainBackendCapabilities& out) const override {
+    IDomainBackend::DescribeCapabilities(out);
+    out.set_instance_id(domain_instance_);
+    out.set_channel_count(1U);
+    out.add_channel_ids(ctrl_.zone());
+    out.add_features("temperature_humidity");
+    out.add_features("magnus_dewpoint");
+    for (const char* mf : {"temperature_c", "humidity_rh", "dewpoint_c"}) {
+      out.add_measured_fields(mf);
+    }
+    if (ctrl_.pressure_kpa().has_value()) {
+      out.add_features("barometric_pressure");
+      out.add_measured_fields("pressure_kpa");
+    }
   }
 
   bool Step(double dt_s,
@@ -915,8 +1055,24 @@ class HostVibrationBackend final : public IVibrationBackend {
 
   [[nodiscard]] std::string backend_id() const override { return FlavorBackendId(flavor_); }
   [[nodiscard]] std::string backend_version() const override { return "1.0"; }
+  [[nodiscard]] std::string hardware_model() const override {
+    return (flavor_ == HostControllerFlavor::kGen1Modbus) ? "gen1_vib_witsensor"
+                                                          : FlavorBackendId(flavor_);
+  }
   [[nodiscard]] bool is_simulated() const noexcept override {
     return flavor_ == HostControllerFlavor::kSim;
+  }
+
+  void DescribeCapabilities(muon::v1::DomainBackendCapabilities& out) const override {
+    IDomainBackend::DescribeCapabilities(out);
+    out.set_instance_id(domain_instance_);
+    out.set_channel_count(3U);
+    for (const char* ax : {"x", "y", "z"}) out.add_channel_ids(ax);
+    for (const char* f : {"rms_3axis", "shock_latch", "ack_shock"}) out.add_features(f);
+    for (const char* mf : {"accel_g", "dynamic_rms_g", "vel_mm_s", "vel_norm_mm_s", "disp_um",
+                           "dom_freq_hz", "sensor_temp_c", "shock_detected"}) {
+      out.add_measured_fields(mf);
+    }
   }
 
   bool Step(double dt_s,
@@ -1038,8 +1194,30 @@ class HostPoseBackend final : public IPoseBackend {
 
   [[nodiscard]] std::string backend_id() const override { return FlavorBackendId(flavor_); }
   [[nodiscard]] std::string backend_version() const override { return "1.0"; }
+  [[nodiscard]] std::string hardware_model() const override {
+    return (flavor_ == HostControllerFlavor::kGen1Modbus) ? "gen1_pose_inclinometer"
+                                                          : FlavorBackendId(flavor_);
+  }
   [[nodiscard]] bool is_simulated() const noexcept override {
     return flavor_ == HostControllerFlavor::kSim;
+  }
+  [[nodiscard]] bool is_read_only() const noexcept override { return read_only_; }
+
+  void DescribeCapabilities(muon::v1::DomainBackendCapabilities& out) const override {
+    IDomainBackend::DescribeCapabilities(out);
+    out.set_instance_id(domain_instance_);
+    out.set_channel_count(3U);
+    for (const char* ax : {"roll", "pitch", "yaw"}) out.add_channel_ids(ax);
+    for (const char* f : {"so3_mount_transform", "tilt_alarm", "guarded_tare"}) {
+      out.add_features(f);
+    }
+    for (const char* mf : {"roll_deg", "pitch_deg", "yaw_deg", "sensor_temp_c", "tare_locked",
+                           "tilt_shifted"}) {
+      out.add_measured_fields(mf);
+    }
+    if (!read_only_) {
+      out.add_writable_fields("tare");
+    }
   }
 
   bool Step(double dt_s,
@@ -1206,6 +1384,26 @@ std::unique_ptr<IDomainBackend> MakeHostFlavorBackend(const BackendBuildContext&
 }
 
 }  // namespace
+
+void IDomainBackend::DescribeCapabilities(muon::v1::DomainBackendCapabilities& out) const {
+  out.set_domain_kind(DomainKindName(kind()));
+  out.set_backend_id(backend_id());
+  out.set_backend_version(backend_version());
+  out.set_hardware_model(hardware_model());
+  out.set_is_simulated(is_simulated());
+  out.set_read_only(is_read_only());
+}
+
+bool IDomainBackend::ExecuteCustomCommand(std::string_view command,
+                                          std::string_view /*json_params*/,
+                                          std::string& /*result_json_out*/,
+                                          std::string& error_code,
+                                          std::string& error_msg) {
+  error_code = "UNSUPPORTED_CUSTOM_COMMAND";
+  error_msg = "Backend '" + backend_id() + "' does not implement custom action '" +
+              std::string(command) + "'";
+  return false;
+}
 
 DomainKind ClassifyDomainKind(std::string_view domain_instance) noexcept {
   const auto slash = domain_instance.find('/');

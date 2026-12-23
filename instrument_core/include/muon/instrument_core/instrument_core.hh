@@ -83,6 +83,8 @@ struct InstrumentCorePorts {
   std::map<std::string, std::shared_ptr<IDomainPort>> extra_domains{};
   std::shared_ptr<ICalibrationPort> calib{};
   std::function<std::vector<muon::v1::ComponentDescriptor>()> external_components_provider{};
+  std::function<std::map<std::string, muon::v1::DomainBackendCapabilities>()>
+      domain_capabilities_provider{};
 };
 
 /// Shared pure C++17 instrument control runtime embedded identically into both

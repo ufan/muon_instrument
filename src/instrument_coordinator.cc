@@ -80,6 +80,7 @@ muon::instrument_core::DomainPortCommandResult ToCoreDomResult(const DomainComma
   r.previous_state = d.previous_state;
   r.state = d.state;
   r.action_summary = d.action_summary;
+  r.result_json = d.result_json;
   return r;
 }
 
@@ -881,6 +882,7 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
     cports.calib = std::make_shared<CalibPortAdapter>(calib_runner_.get(), &conditions_bridge_);
   }
   cports.external_components_provider = options_.external_components_provider;
+  cports.domain_capabilities_provider = options_.domain_capabilities_provider;
 
   core_ = std::make_unique<muon::instrument_core::InstrumentCore>(std::move(copts),
                                                                     std::move(cports));

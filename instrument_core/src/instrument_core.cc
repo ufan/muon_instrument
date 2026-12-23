@@ -2845,6 +2845,11 @@ muon::v1::CapabilityDescriptor InstrumentCore::GetCapabilities() const {
     }
   }
 
+  std::map<std::string, muon::v1::DomainBackendCapabilities> dom_bcaps;
+  if (impl_->ports.domain_capabilities_provider) {
+    dom_bcaps = impl_->ports.domain_capabilities_provider();
+  }
+
   std::lock_guard<std::mutex> lk(impl_->state_mu);
   out.set_station_id(impl_->opts.identity.station_id);
   out.set_station_label(impl_->active_profile.label);
@@ -2857,6 +2862,12 @@ muon::v1::CapabilityDescriptor InstrumentCore::GetCapabilities() const {
   std::set<std::string> known = {"daq", "dqm", "regime", "lv", "hv", "gas",
                                  "env/internal", "env/external",
                                  "vibration/internal", "vibration/external", "pose"};
+  for (const auto& [ek, _] : impl_->ports.extra_domains) {
+    known.insert(ek);
+  }
+  for (const auto& [bk, _] : dom_bcaps) {
+    known.insert(bk);
+  }
   for (const auto& dn : known) {
     const bool en = impl_->IsDomainEnabledInProfileLocked(dn);
     if (en) {
@@ -2866,11 +2877,19 @@ muon::v1::CapabilityDescriptor InstrumentCore::GetCapabilities() const {
     }
     auto* dc = out.add_domains();
     dc->set_instance_id(dn);
-    dc->set_kind(dn);
+    const auto slash = dn.find('/');
+    dc->set_kind(slash == std::string::npos ? dn : dn.substr(0, slash));
     dc->set_service(dn);
     dc->set_presence(en ? muon::v1::DOMAIN_PRESENCE_OPTIONAL : muon::v1::DOMAIN_PRESENCE_DISABLED);
     dc->set_equipped(en);
     dc->set_online(en);
+    const auto bc_it = dom_bcaps.find(dn);
+    if (bc_it != dom_bcaps.end()) {
+      if (!bc_it->second.backend_id().empty()) {
+        dc->set_driver(bc_it->second.backend_id());
+      }
+      *dc->mutable_backend_capabilities() = bc_it->second;
+    }
   }
   for (auto& c : comps) {
     *out.add_registered_components() = std::move(c);
@@ -3725,6 +3744,7 @@ ControlActionOutcome InstrumentCore::DomainCommand(
                      : (dres.locked_by_other ? muon::v1::ERROR_CODE_LEASE_REQUIRED
                                              : muon::v1::ERROR_CODE_GUARD_REJECTED);
   out.message = dres.message;
+  out.result_json = dres.result_json;
   out.status = impl_->BuildStatus();
   return out;
 }

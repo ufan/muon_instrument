@@ -339,6 +339,30 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
     return cfg_.domain_instance;
   }
 
+  [[nodiscard]] muon::v1::DomainBackendCapabilities DescribeBackendCapabilities() const override {
+    std::lock_guard<std::mutex> lk(mu_);
+    muon::v1::DomainBackendCapabilities out;
+    if (backend_) {
+      backend_->DescribeCapabilities(out);
+      if (out.instance_id().empty()) {
+        out.set_instance_id(cfg_.domain_instance);
+      }
+      if (cfg_.read_only) {
+        out.set_read_only(true);
+      }
+    } else {
+      out.set_domain_kind(DomainKindName(ClassifyDomainKind(cfg_.domain_instance)));
+      out.set_instance_id(cfg_.domain_instance);
+      out.set_read_only(cfg_.read_only);
+    }
+    return out;
+  }
+
+  [[nodiscard]] std::string ReadCustomTelemetryJson() const override {
+    std::lock_guard<std::mutex> lk(mu_);
+    return backend_ ? backend_->ReadCustomTelemetryJson() : std::string{};
+  }
+
   bool TickOnce(double dt_s, std::string& error_out) override {
     // Poll optional remote local_env RPC outside mutex so network I/O never stalls RPC handlers.
     LocalEnvFeed remote_env{};
@@ -453,6 +477,11 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
       return false;
     }
 
+    if (!backend_->Initialize(error_out)) {
+      backend_.reset();
+      return false;
+    }
+
     lv_ = dynamic_cast<ILvBackend*>(backend_.get());
     hv_ = dynamic_cast<IHvBackend*>(backend_.get());
     gas_ = dynamic_cast<IGasBackend*>(backend_.get());
@@ -470,6 +499,7 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
     }
     if (backend_) {
       backend_->SetEventSink(nullptr);
+      backend_->Shutdown();
     }
     if (local_env_rpc_client_) {
       local_env_rpc_client_->stop();
@@ -524,6 +554,13 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
 
   template <typename ProtoStatusT>
   void StampGovernanceEnvelopeLocked(ProtoStatusT& out) const {
+    if (backend_ && out.identity().capabilities_size() == 0) {
+      muon::v1::DomainBackendCapabilities bcaps;
+      backend_->DescribeCapabilities(bcaps);
+      for (const auto& feat : bcaps.features()) {
+        out.mutable_identity()->add_capabilities(feat);
+      }
+    }
     FillProtoLease(lease_.GetSnapshot(), out.mutable_lease(), /*include_token=*/false);
     FillProtoBypass(bypass_.GetSnapshot(), out.mutable_maintenance_bypass());
   }
@@ -833,6 +870,81 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
       return ExecuteSafetyVerbLocked(muon::v1::SAFETY_PREEMPTION_ABORT, req_id,
                                      subp.value("reason", std::string{"abort"}), rep);
     }
+    if (cmd == "get_custom_telemetry") {
+      rep.set_request_id(req_id);
+      rep.set_accepted(true);
+      rep.set_previous_state(CurrentStateSummaryLocked());
+      rep.set_state(CurrentStateSummaryLocked());
+      rep.set_health(ToDomainProtoHealth(CurrentHealthLocked()));
+      rep.set_action_summary("get_custom_telemetry");
+      const std::string ct = backend_ ? backend_->ReadCustomTelemetryJson() : std::string{};
+      rep.set_result_json(ct.empty() ? "{}" : ct);
+      return muon::bb::RpcStatus::Ok();
+    }
+
+    // Check if `cmd` matches a backend-advertised custom action (DescribeCapabilities().custom_actions)
+    // so read-only custom queries (`mutating == false`) execute without a mutating lease and
+    // JSON Schema parameter validation runs before backend dispatch.
+    std::optional<muon::v1::DomainCustomActionSpec> matched_custom;
+    if (backend_) {
+      muon::v1::DomainBackendCapabilities bcaps;
+      backend_->DescribeCapabilities(bcaps);
+      for (const auto& ca : bcaps.custom_actions()) {
+        if (ca.name() == cmd) {
+          matched_custom = ca;
+          break;
+        }
+      }
+    }
+
+    if (matched_custom.has_value()) {
+      if (matched_custom->mutating()) {
+        muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+        if (!AuthorizeMutationLocked(tok, /*bypass_lease=*/false, req_id, err_st, &rctx)) {
+          rep.set_request_id(req_id);
+          rep.set_accepted(false);
+          rep.set_error_code(err_st.error_code);
+          rep.set_message(err_st.detail);
+          return err_st;
+        }
+      }
+      const std::string subp_json = subp.dump();
+      if (!matched_custom->params_schema_json().empty()) {
+        std::vector<muon::component::Diagnostic> diags;
+        if (!muon::component::ValidateJsonParams(
+                matched_custom->params_schema_json(), subp_json, cmd, diags)) {
+          const std::string msg =
+              diags.empty() ? ("Invalid parameters for custom action '" + cmd + "'")
+                            : diags.front().message;
+          return MakeRpcError(400, "INVALID_PARAMETERS", msg, "Invalid Parameters", req_id);
+        }
+      }
+      const std::string prev = CurrentStateSummaryLocked();
+      std::string res_json;
+      std::string ec;
+      std::string em;
+      const bool ok = backend_->ExecuteCustomCommand(cmd, subp_json, res_json, ec, em);
+      rep.set_request_id(req_id);
+      rep.set_accepted(ok);
+      rep.set_previous_state(prev);
+      rep.set_state(CurrentStateSummaryLocked());
+      rep.set_health(ToDomainProtoHealth(CurrentHealthLocked()));
+      rep.set_action_summary(cmd);
+      rep.set_error_code(ec);
+      rep.set_message(em);
+      if (!res_json.empty()) {
+        rep.set_result_json(res_json);
+      }
+      if (matched_custom->mutating()) {
+        PublishCurrentStateLocked();
+      }
+      if (!ok) {
+        const int st_code = (ec == "READ_ONLY_MODE") ? 409 : 400;
+        return MakeRpcError(st_code, ec.empty() ? "CUSTOM_COMMAND_FAILED" : ec, em,
+                            ec.empty() ? "CUSTOM_COMMAND_FAILED" : ec, req_id);
+      }
+      return muon::bb::RpcStatus::Ok();
+    }
 
     muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
     if (!AuthorizeMutationLocked(tok, /*bypass_lease=*/false, req_id, err_st, &rctx)) {
@@ -846,6 +958,7 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
     const std::string prev = CurrentStateSummaryLocked();
     std::string ec;
     std::string em;
+    std::string custom_res_json;
     bool ok = false;
 
     try {
@@ -939,7 +1052,13 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
       } else if (pose_ && cmd == "tare") {
         ok = pose_->ConfigureTare(bypass_.IsActive(), false, std::nullopt, std::nullopt,
                                   std::nullopt, ec, em);
+      } else if (backend_ &&
+                 backend_->ExecuteCustomCommand(cmd, subp.dump(), custom_res_json, ec, em)) {
+        ok = true;
       } else {
+        if (!ec.empty() && ec != "UNSUPPORTED_CUSTOM_COMMAND") {
+          return MakeRpcError(ec == "READ_ONLY_MODE" ? 409 : 400, ec, em, ec, req_id);
+        }
         return MakeRpcError(400, "UNSUPPORTED_COMMAND",
                             "Unsupported command '" + cmd + "' for domain " + cfg_.domain_instance,
                             "Unsupported Command", req_id);
@@ -956,6 +1075,9 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
     rep.set_action_summary(cmd);
     rep.set_error_code(ec);
     rep.set_message(em);
+    if (!custom_res_json.empty()) {
+      rep.set_result_json(custom_res_json);
+    }
 
     if (!ok) {
       const int http_st =
@@ -996,12 +1118,29 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
     }
 
     for (const auto& svc : services) {
+      ep.register_handler<muon::v1::GetStatusRequest, muon::v1::DomainBackendCapabilities>(
+          svc, "GetCapabilities",
+          [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+                 muon::v1::DomainBackendCapabilities& rep) {
+            rep = DescribeBackendCapabilities();
+            return muon::bb::RpcStatus::Ok();
+          });
+
       ep.register_handler<muon::v1::CommandRequest, muon::v1::CommandResponse>(
-          svc, "Command",
+          svc, "CustomCommand",
           [this](const muon::bb::RpcContext& rctx, const muon::v1::CommandRequest& req,
                  muon::v1::CommandResponse& rep) {
             return HandleCommandRequest(rctx, req, rep);
           });
+
+      if (!gas_) {
+        ep.register_handler<muon::v1::CommandRequest, muon::v1::CommandResponse>(
+            svc, "Command",
+            [this](const muon::bb::RpcContext& rctx, const muon::v1::CommandRequest& req,
+                   muon::v1::CommandResponse& rep) {
+              return HandleCommandRequest(rctx, req, rep);
+            });
+      }
 
       ep.register_handler<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>(
           svc, "ManageLease",
@@ -1760,6 +1899,17 @@ std::vector<std::string> StationDomainBundle::DomainInstances() const {
   out.reserve(servers_.size());
   for (const auto& kv : servers_) {
     out.push_back(kv.first);
+  }
+  return out;
+}
+
+std::map<std::string, muon::v1::DomainBackendCapabilities>
+StationDomainBundle::CollectBackendCapabilities() const {
+  std::map<std::string, muon::v1::DomainBackendCapabilities> out;
+  for (const auto& kv : servers_) {
+    if (kv.second) {
+      out.emplace(kv.first, kv.second->DescribeBackendCapabilities());
+    }
   }
   return out;
 }

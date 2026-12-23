@@ -97,6 +97,8 @@ class IDomainServer {
   [[nodiscard]] virtual const std::string& rpc_endpoint() const noexcept = 0;
   [[nodiscard]] virtual const std::string& state_endpoint() const noexcept = 0;
   [[nodiscard]] virtual const std::string& domain_instance() const noexcept = 0;
+  [[nodiscard]] virtual muon::v1::DomainBackendCapabilities DescribeBackendCapabilities() const = 0;
+  [[nodiscard]] virtual std::string ReadCustomTelemetryJson() const = 0;
 
   // Deterministic step hook for tests (polls bound backend/trace if present, steps backend,
   // publishes latest proto status to StatePublisher).
@@ -143,6 +145,8 @@ class StationDomainBundle {
   [[nodiscard]] const std::string& rpc_endpoint() const noexcept { return rpc_endpoint_; }
   [[nodiscard]] const std::string& state_endpoint() const noexcept { return state_endpoint_; }
   [[nodiscard]] std::vector<std::string> DomainInstances() const;
+  [[nodiscard]] std::map<std::string, muon::v1::DomainBackendCapabilities>
+  CollectBackendCapabilities() const;
   [[nodiscard]] std::shared_ptr<BoardSessionRegistry> board_sessions() const noexcept {
     return board_sessions_;
   }
