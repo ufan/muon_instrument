@@ -18,7 +18,7 @@ Iteration: `platform/iterations/2026-12-instrument-control-iteration-1/` (`M1` b
 
 - [ ] 3.1 Embed `Muon::InstrumentCore` inside `InstrumentRuntime` (retiring stub FSM, supporting `daq_only`), add optional `Muon::InstrumentSdk::Fx3` `.so`, evolvable C ABI v1 (`struct_size`, `SOVERSION 1`), and typed `InstrumentClient`/`DomainClient` facades (`FR-009`, `ADR-019`, `ADR-023`).
 - [ ] 3.2 Vendor `platform/third_party/nanobind/` and build `P1` `nanobind` `abi3` Python bindings with GIL-release wrappers across all locking `IClientSession` calls + destructor (`x86_64` + `aarch64` wheel verification, `FR-009`).
-- [ ] 3.3 Extract slow-control HAL interfaces (`IHvDriver`..`IPoseDriver`) + versioned `.so` plugin registry (`MuonPluginInfo`) + N-instance topology support (`FR-005`).
+- [ ] 3.3 Extract backend-agnostic `IDomainBackend` interfaces (`ILvBackend`..`IPoseBackend`, `COMPONENT_KIND_DOMAIN_BACKEND`) + versioned `.so` plugin registry (`MuonPluginInfo`), quarantine Gen-1 Node-RED logic in `gen1_modbus` with fail-closed comm-loss liveness, add `device_map.toml` v2 (`[boards.*]` + `[[bindings]]` lossless `params` round-trip) + `BoardSessionRegistry` + in-process `PsbDomainBackend` (`Psb::Sdk`), and enforce topology-driven spawning + N-instance safety preemption (`FR-001`, `FR-004`, `FR-005`, `ADR-030`).
 
 ## Verification
 

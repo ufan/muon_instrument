@@ -57,6 +57,7 @@ template <typename Dto>
 struct TypedSlot final : StationPoller::Slot {
   std::function<Dto()> fetch{};
   DomainView<Dto> StationSnapshot::*field{nullptr};
+  std::map<std::string, DomainView<Dto>> StationSnapshot::*map_field{nullptr};
   Dto last_good{};
   Dto last_dto{};
 
@@ -88,7 +89,7 @@ struct TypedSlot final : StationPoller::Slot {
                   std::int64_t now_utc_ns,
                   const StationSafetyConfig& safety,
                   bool replay_frozen) const override {
-    DomainView<Dto>& v = snap.*field;
+    DomainView<Dto>& v = (map_field != nullptr) ? (snap.*map_field)[name] : (snap.*field);
     v.configured = true;
     v.required = required;
     v.reachable = last_ok;
@@ -141,6 +142,22 @@ std::unique_ptr<StationPoller::Slot> MakeSlot(const std::string& name,
   s->max_age_s = (cfg.max_age_s > 0.0) ? cfg.max_age_s : safety.default_max_age_s;
   s->fetch = std::move(fetch);
   s->field = field;
+  return s;
+}
+
+template <typename Dto>
+std::unique_ptr<StationPoller::Slot> MakeMapSlot(
+    const std::string& name,
+    const DomainEndpointSlot& cfg,
+    const StationSafetyConfig& safety,
+    std::function<Dto()> fetch,
+    std::map<std::string, DomainView<Dto>> StationSnapshot::*map_field) {
+  auto s = std::make_unique<TypedSlot<Dto>>();
+  s->name = name;
+  s->required = (cfg.presence == DomainPresence::kRequired);
+  s->max_age_s = (cfg.max_age_s > 0.0) ? cfg.max_age_s : safety.default_max_age_s;
+  s->fetch = std::move(fetch);
+  s->map_field = map_field;
   return s;
 }
 
@@ -215,6 +232,56 @@ StationPoller::StationPoller(const StationTopology& topology,
     slots_.push_back(MakeSlot<PoseStatusDto>(
         "pose", topology.pose, safety_, [c = d.pose.get()]() { return c->GetStatus(); },
         &StationSnapshot::pose));
+  }
+  auto slot_cfg_for = [&topology](const std::string& key) {
+    if (const auto* sc = topology.FindSlot(key)) {
+      return *sc;
+    }
+    DomainEndpointSlot def{};
+    def.presence = DomainPresence::kOptional;
+    return def;
+  };
+  for (const auto& [k, cli] : d.extra_lv) {
+    if (cli) {
+      slots_.push_back(MakeMapSlot<LvStatusDto>(
+          k, slot_cfg_for(k), safety_, [c = cli.get()]() { return c->GetStatus(); },
+          &StationSnapshot::extra_lv));
+    }
+  }
+  for (const auto& [k, cli] : d.extra_hv) {
+    if (cli) {
+      slots_.push_back(MakeMapSlot<HvStatusDto>(
+          k, slot_cfg_for(k), safety_, [c = cli.get()]() { return c->GetStatus(); },
+          &StationSnapshot::extra_hv));
+    }
+  }
+  for (const auto& [k, cli] : d.extra_gas) {
+    if (cli) {
+      slots_.push_back(MakeMapSlot<GasStatusDto>(
+          k, slot_cfg_for(k), safety_, [c = cli.get()]() { return c->GetStatus(); },
+          &StationSnapshot::extra_gas));
+    }
+  }
+  for (const auto& [k, cli] : d.extra_env) {
+    if (cli) {
+      slots_.push_back(MakeMapSlot<EnvStatusDto>(
+          k, slot_cfg_for(k), safety_, [c = cli.get()]() { return c->GetStatus(); },
+          &StationSnapshot::extra_env));
+    }
+  }
+  for (const auto& [k, cli] : d.extra_vibration) {
+    if (cli) {
+      slots_.push_back(MakeMapSlot<VibrationStatusDto>(
+          k, slot_cfg_for(k), safety_, [c = cli.get()]() { return c->GetStatus(); },
+          &StationSnapshot::extra_vibration));
+    }
+  }
+  for (const auto& [k, cli] : d.extra_pose) {
+    if (cli) {
+      slots_.push_back(MakeMapSlot<PoseStatusDto>(
+          k, slot_cfg_for(k), safety_, [c = cli.get()]() { return c->GetStatus(); },
+          &StationSnapshot::extra_pose));
+    }
   }
 }
 
@@ -377,6 +444,22 @@ void StationPoller::CommandLoop() {
     }
     cmd_cv_.notify_all();
   }
+}
+
+template <typename Dto>
+std::unique_ptr<StationPoller::Slot> MakeMapSlot(
+    const std::string& name,
+    const DomainEndpointSlot& cfg,
+    const StationSafetyConfig& safety,
+    std::function<Dto()> fetch,
+    std::map<std::string, DomainView<Dto>> StationSnapshot::*map_field) {
+  auto s = std::make_unique<TypedSlot<Dto>>();
+  s->name = name;
+  s->required = (cfg.presence == DomainPresence::kRequired);
+  s->max_age_s = (cfg.max_age_s > 0.0) ? cfg.max_age_s : safety.default_max_age_s;
+  s->fetch = std::move(fetch);
+  s->map_field = map_field;
+  return s;
 }
 
 }  // namespace muon::instrument

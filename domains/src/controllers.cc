@@ -171,6 +171,14 @@ LvPlantOutputs LvController::Step(double /*dt_s*/, const LvPlantInputs* plant_in
   return out;
 }
 
+LvPlantOutputs LvController::CurrentPlantOutputs() const noexcept {
+  LvPlantOutputs out{};
+  for (std::size_t i = 0; i < rails_.size() && i < kRailCount; ++i) {
+    out.coil_enable[i] = rails_[i].protected_on ? true : rails_[i].enabled;
+  }
+  return out;
+}
+
 const LvRailState* LvController::FindRail(std::string_view rail_id) const noexcept {
   for (const auto& r : rails_) {
     if (r.rail_id == rail_id) return &r;
@@ -911,6 +919,10 @@ GasPlantOutputs GasController::Step(double dt_s, const GasPlantInputs* plant_in)
   out.outlet_valve_open = outlet_valve_open_;
   out.flow_set_sccm = flow_set_sccm_;
   return out;
+}
+
+GasPlantOutputs GasController::CurrentPlantOutputs() const noexcept {
+  return GasPlantOutputs{mfc_open_, outlet_valve_open_, flow_set_sccm_};
 }
 
 std::string GasController::ToContractJsonString() const {

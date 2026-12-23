@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -495,6 +496,14 @@ struct StationDomainClients {
   std::unique_ptr<IVibrationDomainClient> vibration_internal{};
   std::unique_ptr<IVibrationDomainClient> vibration_external{};
   std::unique_ptr<IPoseDomainClient> pose{};
+
+  // Extra N-instance slow-control/sensor domain clients keyed by canonical domain_instance.
+  std::map<std::string, std::unique_ptr<ILvDomainClient>> extra_lv{};
+  std::map<std::string, std::unique_ptr<IHvDomainClient>> extra_hv{};
+  std::map<std::string, std::unique_ptr<IGasDomainClient>> extra_gas{};
+  std::map<std::string, std::unique_ptr<IEnvDomainClient>> extra_env{};
+  std::map<std::string, std::unique_ptr<IVibrationDomainClient>> extra_vibration{};
+  std::map<std::string, std::unique_ptr<IPoseDomainClient>> extra_pose{};
 };
 
 // ---------------- Calibration Runner ----------------

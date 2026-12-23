@@ -59,6 +59,7 @@ class LvController {
   void Abort();
 
   LvPlantOutputs Step(double dt_s, const LvPlantInputs* plant_in = nullptr);
+  [[nodiscard]] LvPlantOutputs CurrentPlantOutputs() const noexcept;
 
   [[nodiscard]] const std::vector<LvRailState>& rails() const noexcept { return rails_; }
   [[nodiscard]] const LvRailState* FindRail(std::string_view rail_id) const noexcept;
@@ -240,6 +241,7 @@ class GasController {
   void AdoptHardwareState(const GasPlantInputs& plant_in);
 
   GasPlantOutputs Step(double dt_s, const GasPlantInputs* plant_in = nullptr);
+  [[nodiscard]] GasPlantOutputs CurrentPlantOutputs() const noexcept;
 
   [[nodiscard]] const std::string& mode() const noexcept { return mode_; }
   [[nodiscard]] double flow_in_sccm() const noexcept { return flow_in_sccm_; }

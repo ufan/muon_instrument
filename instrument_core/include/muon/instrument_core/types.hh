@@ -97,6 +97,14 @@ namespace muon::instrument_core {
       return muon::v1::COMPONENT_KIND_HAL_DRIVER;
     case muon::component::ComponentKind::kBoardAdapter:
       return muon::v1::COMPONENT_KIND_BOARD_ADAPTER;
+    case muon::component::ComponentKind::kConditionType:
+      return muon::v1::COMPONENT_KIND_CONDITION_TYPE;
+    case muon::component::ComponentKind::kConditionDerivation:
+      return muon::v1::COMPONENT_KIND_CONDITION_DERIVATION;
+    case muon::component::ComponentKind::kAcceptanceModel:
+      return muon::v1::COMPONENT_KIND_ACCEPTANCE_MODEL;
+    case muon::component::ComponentKind::kDomainBackend:
+      return muon::v1::COMPONENT_KIND_DOMAIN_BACKEND;
     default:
       return muon::v1::COMPONENT_KIND_UNSPECIFIED;
   }

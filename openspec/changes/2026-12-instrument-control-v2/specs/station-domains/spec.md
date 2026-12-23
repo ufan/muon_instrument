@@ -20,9 +20,16 @@ Domain daemons and `muon_daqd` SHALL require `InstrumentCore` lease ownership (`
 - **WHEN** an engineer applies a modified T2 `recipe` or `deployment_profile` via `ConfigService` while `Lifecycle` is `Acquiring`
 - **THEN** `StationConfigService` rejects the hot-swap with a guard error and preserves the active revision
 
-### Requirement: Unified `InstrumentCore` host runtime, `Muon::InstrumentSdk::Fx3`, Python bindings, and HAL plugins
-`Muon::InstrumentSdk` (`InstrumentRuntime` + C ABI v1) SHALL embed `Muon::InstrumentCore` with `daq_only` support, export optional `Muon::InstrumentSdk::Fx3` (`libusb`) separately so base SDK stays `libusb`-free, provide GIL-safe `nanobind` `abi3` Python bindings, and load versioned `.so` HAL drivers (`MuonPluginInfo`) over N-instance topologies. Refines `FR-005`, `FR-009` (`ADR-019`, `ADR-023`).
+### Requirement: Unified `InstrumentCore` host runtime, `Muon::InstrumentSdk::Fx3`, and Python bindings
+`Muon::InstrumentSdk` (`InstrumentRuntime` + C ABI v1) SHALL embed `Muon::InstrumentCore` with `daq_only` support, export optional `Muon::InstrumentSdk::Fx3` (`libusb`) separately so base SDK stays `libusb`-free, and provide GIL-safe `nanobind` `abi3` Python bindings. Refines `FR-005`, `FR-009` (`ADR-019`, `ADR-023`).
 
 #### Scenario: Identical Python client controls inproc desktop FX3 and remote `shentie-device-3` without core changes
 - **WHEN** a user runs the same `nanobind` Python `InstrumentClient` script against local `InstrumentRuntime` (`Muon::InstrumentSdk::Fx3` + mock/USB driver plugin) and against remote `muon_stationd`
 - **THEN** both targets report compatible `InstrumentStatus`, `allowed_actions[]`, and non-blocking `asyncio` callbacks while base `libmuon_instrument_sdk.so` retains zero `libusb` linkage
+
+### Requirement: Pluggable backend-agnostic `IDomainBackend` registry, `BoardSessionRegistry`, and fail-closed hardware liveness
+`Muon::Domains` SHALL load versioned `.so` and builtin `IDomainBackend` components (`MuonPluginInfo`, `COMPONENT_KIND_DOMAIN_BACKEND`) over N-instance topologies and `device_map.toml` v1/v2 (`[boards.*]`, `[[bindings]]`, `BoardSessionRegistry`), and SHALL latch `HEALTH_FAULT` without invoking simulation steps or advancing `observed_at` when hardware communication fails. Refines `FR-001`, `FR-004`, `FR-005` (`ADR-030`).
+
+#### Scenario: Multi-board PSB aggregation, shared board session, and fail-closed hardware liveness
+- **WHEN** `device_map.toml` v2 binds one `hv` domain across multiple 2-channel `jw_hvb` boards, shares board 1's `EXT_ENV` sensor with `env/internal`, and a board communication poll fails
+- **THEN** `BoardSessionRegistry` serves both domains from one board poll while healthy, and upon communication loss `DomainServiceHost` latches `HEALTH_FAULT` without invoking simulated `Step(dt, nullptr)` or advancing `observed_at`

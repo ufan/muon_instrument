@@ -1,7 +1,9 @@
 #pragma once
 
 #include "muon/backbone/backbone.hh"
+#include "muon/domains/board_session_registry.hh"
 #include "muon/domains/controllers.hh"
+#include "muon/domains/domain_backend.hh"
 #include "muon/domains/domain_common.hh"
 #include "muon/domains/gen1_modbus_adapters.hh"
 #include "muon/hal/device_map.hh"
@@ -12,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -19,10 +22,26 @@
 namespace muon::domains {
 
 struct DomainServerConfig {
-  // One of: "lv", "hv", "gas", "env/internal", "env/external",
-  //         "vibration/internal", "vibration/external", "pose"
+  // Canonical or N-instance domain ID: "lv", "hv", "hv/dut", "gas", "env/internal",
+  // "env/external", "vibration/internal", "vibration/external", "pose", etc.
   std::string domain_instance{"lv"};
   std::string target_id{"shentie-device-3"};
+
+  // Optional explicit backend component ID ("sim", "trace_replay", "gen1_modbus",
+  // "psb_hv", "psb_lv", "psb_ext_env", or a dynamic plugin backend ID).
+  // When empty, resolved from device_map->FindBinding(domain_instance), legacy_adapters,
+  // or require_hardware (never falling back to "sim" when require_hardware is true!).
+  std::string backend_id{};
+  std::string backend_params_json{"{}"};
+  std::vector<std::string> plugin_paths{};
+
+  // When true (all non-sim station / gen1 hardware modes), unbound hardware or communication
+  // failures fail closed (HEALTH_FAULT, frozen observed_at) and never fall back to Sim ([P0-1]).
+  bool require_hardware{false};
+  const hal::DeviceMap* device_map{nullptr};
+  std::shared_ptr<BoardSessionRegistry> board_sessions;
+  std::shared_ptr<hal::SimModbusBus> sim_bus;
+  const std::map<std::string, std::shared_ptr<hal::SimModbusBus>>* sim_buses_by_id{nullptr};
 
   // Backbone endpoints (used when standalone; ignored if external endpoint/publisher attached).
   std::string rpc_endpoint{"ipc:///tmp/muon_domain_lv_rpc.ipc"};
@@ -54,23 +73,12 @@ struct DomainServerConfig {
   std::string local_env_rpc_service{"env/internal"};
 
   // Observe-only / shadow commissioning mode: polls hardware telemetry, adopts state, never
-  // writes Modbus actuator outputs, and rejects mutating commands with error_code=READ_ONLY_MODE.
+  // writes hardware actuator outputs, and rejects mutating commands with error_code=READ_ONLY_MODE.
   bool read_only{false};
   // When true (standalone domaind), TickOnce() advances adapters.trace_cursor on every tick.
   // StationDomainBundle disables per-server auto-advance so a shared cursor advances at most once
-  // per station tick instead of 8x across domains.
+  // per station tick instead of Nx across domains.
   bool advance_trace_cursor_on_tick{true};
-};
-
-struct DomainAdaptersBinding {
-  std::shared_ptr<Gen1LvModbusAdapter> lv_modbus;
-  std::shared_ptr<Gen1HvModbusAdapter> hv_modbus;
-  std::shared_ptr<Gen1EnvModbusAdapter> hv_local_env_modbus;
-  std::shared_ptr<Gen1GasModbusAdapter> gas_modbus;
-  std::shared_ptr<Gen1EnvModbusAdapter> env_modbus;
-  std::shared_ptr<Gen1VibrationModbusAdapter> vib_modbus;
-  std::shared_ptr<Gen1PoseModbusAdapter> pose_modbus;
-  std::shared_ptr<hal::TraceReplayCursor> trace_cursor;
 };
 
 [[nodiscard]] DomainAdaptersBinding BuildModbusAdaptersFromDeviceMap(
@@ -90,7 +98,7 @@ class IDomainServer {
   [[nodiscard]] virtual const std::string& state_endpoint() const noexcept = 0;
   [[nodiscard]] virtual const std::string& domain_instance() const noexcept = 0;
 
-  // Deterministic step hook for tests (polls bound adapter/trace if present, steps controller,
+  // Deterministic step hook for tests (polls bound backend/trace if present, steps backend,
   // publishes latest proto status to StatePublisher).
   virtual bool TickOnce(double dt_s, std::string& error_out) = 0;
   bool TickOnce(double dt_s) {
@@ -101,7 +109,8 @@ class IDomainServer {
 
 [[nodiscard]] std::unique_ptr<IDomainServer> MakeBackboneDomainServer(
     DomainServerConfig config,
-    DomainAdaptersBinding adapters = {});
+    DomainAdaptersBinding adapters = {},
+    std::unique_ptr<IDomainBackend> explicit_backend = nullptr);
 
 // Consolidated in-process host running slow-control/sensor domains on a single shared
 // BackboneContext (supports io_threads=0 inproc:// or ipc:// / tcp:// endpoints).
@@ -123,7 +132,9 @@ class StationDomainBundle {
                 const std::string& state_endpoint = "inproc://muon/station/domains/state",
                 bool enable_background_loop = false,
                 bool sim_only = false,
-                bool advance_cursor_on_tick_all = true);
+                bool advance_cursor_on_tick_all = true,
+                const std::vector<std::string>* enabled_domains = nullptr,
+                const std::vector<std::string>* plugin_paths = nullptr);
 
   void StopAll();
   void TickAll(double dt_s);
@@ -132,6 +143,9 @@ class StationDomainBundle {
   [[nodiscard]] const std::string& rpc_endpoint() const noexcept { return rpc_endpoint_; }
   [[nodiscard]] const std::string& state_endpoint() const noexcept { return state_endpoint_; }
   [[nodiscard]] std::vector<std::string> DomainInstances() const;
+  [[nodiscard]] std::shared_ptr<BoardSessionRegistry> board_sessions() const noexcept {
+    return board_sessions_;
+  }
 
  private:
   muon::bb::BackboneContext* external_ctx_{nullptr};
@@ -139,6 +153,7 @@ class StationDomainBundle {
   std::unique_ptr<muon::bb::NodeHost> node_host_;
   muon::bb::ServiceEndpoint* endpoint_{nullptr};
   std::unique_ptr<muon::bb::StatePublisher> state_pub_;
+  std::shared_ptr<BoardSessionRegistry> board_sessions_;
   std::string rpc_endpoint_;
   std::string state_endpoint_;
   std::map<std::string, std::unique_ptr<IDomainServer>> servers_;

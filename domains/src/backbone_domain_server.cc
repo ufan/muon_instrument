@@ -7,6 +7,7 @@
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <thread>
 #include <utility>
@@ -27,83 +28,6 @@ namespace {
 
 using Json = nlohmann::json;
 
-muon::v1::Health ToProtoHealth(DomainHealth h) noexcept {
-  switch (h) {
-    case DomainHealth::kOk:
-      return muon::v1::HEALTH_OK;
-    case DomainHealth::kDegraded:
-      return muon::v1::HEALTH_DEGRADED;
-    case DomainHealth::kFault:
-      return muon::v1::HEALTH_FAULT;
-  }
-  return muon::v1::HEALTH_UNSPECIFIED;
-}
-
-muon::v1::SyncState ToProtoSyncState(std::string_view s) noexcept {
-  if (s == "synced_ptp") return muon::v1::SYNC_STATE_PTP;
-  if (s == "synced_gnss") return muon::v1::SYNC_STATE_GNSS;
-  if (s == "holdover") return muon::v1::SYNC_STATE_HOLDOVER;
-  if (s == "unsynced") return muon::v1::SYNC_STATE_UNSYNCED;
-  return muon::v1::SYNC_STATE_NTP;
-}
-
-void FillProtoTimestamp(const HostTimestamp& src, muon::v1::Timestamp* dst) {
-  if (!dst) return;
-  dst->set_utc_ns(src.utc_ns);
-  dst->set_mono_ns(src.mono_ns);
-  dst->set_boot_id(src.boot_id);
-  const std::uint64_t clamped_unc =
-      std::min<std::uint64_t>(src.uncertainty_ns, std::numeric_limits<std::uint32_t>::max());
-  dst->set_uncertainty_ns(static_cast<std::uint32_t>(clamped_unc));
-  dst->set_sync_state(ToProtoSyncState(src.sync_state));
-}
-
-void FillProtoIdentity(const ServiceIdentity& src, muon::v1::ServiceIdentity* dst) {
-  if (!dst) return;
-  dst->set_domain(src.domain);
-  dst->set_instance_id(src.instance_id);
-  dst->set_target_id(src.target_id);
-  dst->set_git_sha(src.core_git_sha);
-  dst->set_contract_version(static_cast<std::uint32_t>(src.contract_version));
-  dst->clear_capabilities();
-  for (const auto& cap : src.capabilities) {
-    dst->add_capabilities(cap);
-  }
-}
-
-void FillProtoAlarms(const std::vector<AlarmRecord>& alarms,
-                     google::protobuf::RepeatedPtrField<muon::v1::AlarmRecord>* dst) {
-  if (!dst) return;
-  dst->Clear();
-  for (const auto& a : alarms) {
-    auto* rec = dst->Add();
-    rec->set_alarm_id(a.alarm_id);
-    rec->set_severity(ToProtoHealth(a.severity));
-    rec->set_code(a.code);
-    rec->set_message(a.message);
-    FillProtoTimestamp(a.raised_at, rec->mutable_raised_at());
-    rec->set_latched(a.latched);
-    rec->set_acknowledged(a.acknowledged);
-  }
-}
-
-muon::v1::HvChannelState ToProtoHvState(std::string_view st) noexcept {
-  if (st == "off") return muon::v1::HV_STATE_OFF;
-  if (st == "ramping_up") return muon::v1::HV_STATE_RAMPING_UP;
-  if (st == "on") return muon::v1::HV_STATE_ON;
-  if (st == "ramping_down") return muon::v1::HV_STATE_RAMPING_DOWN;
-  if (st == "tripped") return muon::v1::HV_STATE_TRIPPED;
-  return muon::v1::HV_STATE_UNSPECIFIED;
-}
-
-muon::v1::GasMode ToProtoGasMode(std::string_view m) noexcept {
-  if (m == "continuous") return muon::v1::GAS_MODE_CONTINUOUS;
-  if (m == "auto_cycle") return muon::v1::GAS_MODE_AUTO_CYCLE;
-  if (m == "closed") return muon::v1::GAS_MODE_CLOSED;
-  if (m == "purge") return muon::v1::GAS_MODE_PURGE;
-  return muon::v1::GAS_MODE_UNSPECIFIED;
-}
-
 std::string GasModeFromProto(muon::v1::GasMode m) {
   switch (m) {
     case muon::v1::GAS_MODE_CONTINUOUS:
@@ -117,14 +41,6 @@ std::string GasModeFromProto(muon::v1::GasMode m) {
     default:
       return {};
   }
-}
-
-muon::v1::PressureProtectionState ToProtoPressureState(std::string_view s) noexcept {
-  if (s == "normal") return muon::v1::PRESSURE_PROT_NORMAL;
-  if (s == "warn_high") return muon::v1::PRESSURE_PROT_WARN_HIGH;
-  if (s == "relief_valve_forced_open") return muon::v1::PRESSURE_PROT_RELIEF_VALVE_FORCED_OPEN;
-  if (s == "inlet_forced_closed") return muon::v1::PRESSURE_PROT_INLET_FORCED_CLOSED;
-  return muon::v1::PRESSURE_PROT_UNSPECIFIED;
 }
 
 bool IsInprocEndpoint(std::string_view ep) noexcept {
@@ -149,10 +65,10 @@ bool IsLocalBreakGlassRequest(const muon::bb::RpcContext* rctx) noexcept {
 }
 
 muon::bb::RpcStatus MakeRpcError(int status,
-                                  const std::string& code,
-                                  const std::string& detail,
-                                  const std::string& title = {},
-                                  const std::string& req_id = {}) {
+                                 const std::string& code,
+                                 const std::string& detail,
+                                 const std::string& title = {},
+                                 const std::string& req_id = {}) {
   muon::bb::RpcStatus st =
       muon::bb::RpcStatus::Error(status, code, detail, title.empty() ? code : title);
   st.request_id = req_id;
@@ -232,26 +148,29 @@ DomainAdaptersBinding BuildModbusAdaptersFromDeviceMap(
 
   auto find_dev = [&](std::string_view component_id, std::string_view dom)
       -> const hal::DeviceBinding* {
+    const auto vec = map.DevicesForDomain(dom);
+    if (!vec.empty()) {
+      return map.FindComponent(vec.front().component_id);
+    }
     if (!component_id.empty()) {
       if (const auto* b = map.FindComponent(component_id)) {
         return b;
       }
     }
-    const auto vec = map.DevicesForDomain(dom);
-    if (!vec.empty()) {
-      return map.FindComponent(vec.front().component_id);
-    }
     return nullptr;
   };
 
-  if (domain_instance == "lv") {
-    if (const auto* b = find_dev("lv_pdu", "lv")) {
+  const DomainKind kind = ClassifyDomainKind(domain_instance);
+  if (kind == DomainKind::kLv) {
+    const std::string_view comp = (domain_instance == "lv") ? "lv_pdu" : "";
+    if (const auto* b = find_dev(comp, domain_instance)) {
       if (auto cli = MakeClientForDeviceBinding(map, *b, sim_for(*b))) {
         out.lv_modbus = std::make_shared<Gen1LvModbusAdapter>(std::move(cli), b->unit_id);
       }
     }
-  } else if (domain_instance == "hv") {
-    if (const auto* b = find_dev("hv_bias_4ch", "hv")) {
+  } else if (kind == DomainKind::kHv) {
+    const std::string_view comp = (domain_instance == "hv") ? "hv_bias_4ch" : "";
+    if (const auto* b = find_dev(comp, domain_instance)) {
       if (auto cli = MakeClientForDeviceBinding(map, *b, sim_for(*b))) {
         out.hv_modbus = std::make_shared<Gen1HvModbusAdapter>(std::move(cli), b->unit_id);
       }
@@ -262,10 +181,12 @@ DomainAdaptersBinding BuildModbusAdaptersFromDeviceMap(
             std::move(env_cli), env_b->unit_id, env_b->driver_model);
       }
     }
-  } else if (domain_instance == "gas") {
-    const auto devs = map.DevicesForDomain("gas");
-    const hal::DeviceBinding* mfc_b = map.FindComponent("gas_mfc");
-    const hal::DeviceBinding* usrio_b = map.FindComponent("gas_usrio");
+  } else if (kind == DomainKind::kGas) {
+    const auto devs = map.DevicesForDomain(domain_instance);
+    const hal::DeviceBinding* mfc_b =
+        (domain_instance == "gas") ? map.FindComponent("gas_mfc") : nullptr;
+    const hal::DeviceBinding* usrio_b =
+        (domain_instance == "gas") ? map.FindComponent("gas_usrio") : nullptr;
     for (const auto& d : devs) {
       if (mfc_b == nullptr && d.driver_model == "gen1_gas_mfc") mfc_b = &d;
       if (usrio_b == nullptr && d.driver_model == "gen1_gas_usrio") usrio_b = &d;
@@ -279,8 +200,7 @@ DomainAdaptersBinding BuildModbusAdaptersFromDeviceMap(
             usrio_b->flow_out_gas_factor, usrio_b->pressure_sensor_installed);
       }
     }
-  } else if (domain_instance == "env/internal" || domain_instance == "env/external" ||
-             domain_instance == "env") {
+  } else if (kind == DomainKind::kEnv) {
     const std::string_view lookup =
         (domain_instance == "env") ? std::string_view("env/internal") : domain_instance;
     if (const auto* b = find_dev("", lookup)) {
@@ -289,9 +209,7 @@ DomainAdaptersBinding BuildModbusAdaptersFromDeviceMap(
             std::make_shared<Gen1EnvModbusAdapter>(std::move(cli), b->unit_id, b->driver_model);
       }
     }
-  } else if (domain_instance == "vibration/internal" ||
-             domain_instance == "vibration/external" ||
-             domain_instance == "vibration") {
+  } else if (kind == DomainKind::kVibration) {
     const std::string_view lookup =
         (domain_instance == "vibration") ? std::string_view("vibration/internal") : domain_instance;
     if (const auto* b = find_dev("", lookup)) {
@@ -300,8 +218,9 @@ DomainAdaptersBinding BuildModbusAdaptersFromDeviceMap(
             std::move(cli), b->unit_id, b->velocity_scale);
       }
     }
-  } else if (domain_instance == "pose") {
-    if (const auto* b = find_dev("box_inclinometer", "pose")) {
+  } else if (kind == DomainKind::kPose) {
+    const std::string_view comp = (domain_instance == "pose") ? "box_inclinometer" : "";
+    if (const auto* b = find_dev(comp, domain_instance)) {
       if (auto cli = MakeClientForDeviceBinding(map, *b, sim_for(*b))) {
         out.pose_modbus = std::make_shared<Gen1PoseModbusAdapter>(
             std::move(cli), b->unit_id, b->pose_axis_map, b->pose_axis_sign,
@@ -312,33 +231,14 @@ DomainAdaptersBinding BuildModbusAdaptersFromDeviceMap(
   return out;
 }
 
-class BackboneDomainServer final : public IDomainServer {
+class BackboneDomainServer final : public IDomainServer, private IBackendEventSink {
  public:
-  BackboneDomainServer(DomainServerConfig config, DomainAdaptersBinding adapters)
-      : cfg_(std::move(config)), adapters_(std::move(adapters)) {
-    if (cfg_.domain_instance == "lv") {
-      lv_ = std::make_unique<LvController>("lv", cfg_.target_id);
-    } else if (cfg_.domain_instance == "hv") {
-      hv_ = std::make_unique<HvController>("hv", cfg_.target_id);
-    } else if (cfg_.domain_instance == "gas") {
-      gas_ = std::make_unique<GasController>("gas", cfg_.target_id);
-    } else if (cfg_.domain_instance == "env/external") {
-      env_ = std::make_unique<EnvController>("external", "env/external", cfg_.target_id);
-    } else if (cfg_.domain_instance == "env/internal" || cfg_.domain_instance == "env") {
-      env_ = std::make_unique<EnvController>("internal", cfg_.domain_instance, cfg_.target_id);
-    } else if (cfg_.domain_instance == "vibration/external") {
-      vib_ = std::make_unique<VibrationController>(
-          "external", "vibration/external", cfg_.target_id);
-    } else if (cfg_.domain_instance == "vibration/internal" ||
-               cfg_.domain_instance == "vibration") {
-      vib_ = std::make_unique<VibrationController>(
-          "internal", cfg_.domain_instance, cfg_.target_id);
-    } else if (cfg_.domain_instance == "pose") {
-      pose_ = std::make_unique<PoseController>("pose", cfg_.target_id, cfg_.pose_tilt_warn_deg);
-      if (cfg_.pose_ref_roll_deg.has_value() && cfg_.pose_ref_pitch_deg.has_value()) {
-        pose_->SetReferenceAngles(*cfg_.pose_ref_roll_deg, *cfg_.pose_ref_pitch_deg);
-      }
-    }
+  BackboneDomainServer(DomainServerConfig config,
+                       DomainAdaptersBinding adapters,
+                       std::unique_ptr<IDomainBackend> explicit_backend)
+      : cfg_(std::move(config)),
+        adapters_(std::move(adapters)),
+        backend_(std::move(explicit_backend)) {
     state_topic_ = cfg_.state_topic.empty() ? DefaultStateTopic(cfg_.domain_instance)
                                             : cfg_.state_topic;
   }
@@ -350,10 +250,17 @@ class BackboneDomainServer final : public IDomainServer {
     if (running_.load(std::memory_order_acquire)) {
       return true;
     }
-    if (!lv_ && !hv_ && !gas_ && !env_ && !vib_ && !pose_) {
+
+    const DomainKind expected_kind = ClassifyDomainKind(cfg_.domain_instance);
+    if (expected_kind == DomainKind::kUnknown) {
       error_out = "unsupported domain_instance: " + cfg_.domain_instance;
       return false;
     }
+
+    if (!EnsureBackendInitialized(expected_kind, error_out)) {
+      return false;
+    }
+    backend_->SetEventSink(this);
 
     try {
       if (cfg_.shared_context != nullptr) {
@@ -391,10 +298,6 @@ class BackboneDomainServer final : public IDomainServer {
         owned_host_->start_all();
       }
 
-      if (adapters_.trace_cursor) {
-        std::lock_guard<std::mutex> lk(mu_);
-        PrimeTraceSnapshotLocked();
-      }
       PublishCurrentState();
       running_.store(true, std::memory_order_release);
 
@@ -438,15 +341,20 @@ class BackboneDomainServer final : public IDomainServer {
 
   bool TickOnce(double dt_s, std::string& error_out) override {
     // Poll optional remote local_env RPC outside mutex so network I/O never stalls RPC handlers.
-    bool have_remote_env = false;
-    double remote_temp_c = 25.0;
-    double remote_rh = 45.0;
-    if (hv_ && !adapters_.hv_local_env_modbus && !cfg_.local_env_rpc_endpoint.empty()) {
-      have_remote_env = PollRemoteLocalEnv(remote_temp_c, remote_rh);
+    LocalEnvFeed remote_env{};
+    if (hv_ != nullptr && hv_->NeedsRemoteLocalEnv() && !cfg_.local_env_rpc_endpoint.empty()) {
+      remote_env.valid = PollRemoteLocalEnv(remote_env.temperature_c, remote_env.humidity_rh);
+      if (remote_env.valid) {
+        remote_env.observed_utc_ns = MakeCurrentHostTimestamp().utc_ns;
+      }
     }
 
-    bool poll_ok = true;
     std::lock_guard<std::mutex> lk(mu_);
+    if (!backend_) {
+      error_out = "domain backend not initialized";
+      return false;
+    }
+
     const bool bypass_active = bypass_.IsActive();
     const double step_dt_s =
         (cfg_.advance_trace_cursor_on_tick && adapters_.trace_cursor)
@@ -458,207 +366,100 @@ class BackboneDomainServer final : public IDomainServer {
       (void)adapters_.trace_cursor->AdvanceFromMonotonic();
     }
 
-    if (lv_) {
-      LvPlantInputs in{};
-      const LvPlantInputs* pin = nullptr;
-      if (adapters_.lv_modbus) {
-        if (adapters_.lv_modbus->PollInputs(in, error_out)) {
-          pin = &in;
-          if (!adopted_initial_hw_) {
-            lv_->AdoptHardwareState(in);
-            adopted_initial_hw_ = true;
-          }
-        } else {
-          poll_ok = false;
-        }
-      } else if (adapters_.trace_cursor) {
-        hal::HistoricalStationFrame f{};
-        if (NextTraceFrame(f)) {
-          in = MakeLvInputsFromTrace(f, *lv_);
-          pin = &in;
-        }
-      }
-      const auto out = lv_->Step(step_dt_s, pin);
-      if (adapters_.lv_modbus && poll_ok && !cfg_.read_only) {
-        std::string werr;
-        if (!adapters_.lv_modbus->ApplyOutputs(out, werr)) {
-          error_out = werr;
-          poll_ok = false;
-        }
-      }
-    } else if (hv_) {
-      HvPlantInputs in{};
-      const HvPlantInputs* pin = nullptr;
-      if (adapters_.hv_modbus) {
-        if (!adopted_initial_hw_ && !adapters_.trace_cursor) {
-          HvPlantOutputs initial_cfg{};
-          if (adapters_.hv_modbus->PollInitialConfig(initial_cfg, error_out)) {
-            hv_->AdoptHardwareConfig(initial_cfg);
-            adopted_initial_hw_ = true;
-          } else {
-            poll_ok = false;
-          }
-        }
-        if (adapters_.hv_modbus->PollInputs(in, error_out)) {
-          pin = &in;
-        } else {
-          poll_ok = false;
-        }
-      } else if (adapters_.trace_cursor) {
-        hal::HistoricalStationFrame f{};
-        if (NextTraceFrame(f)) {
-          in = MakeHvInputsFromTrace(f);
-          pin = &in;
-        }
-      }
-
-      if (adapters_.hv_local_env_modbus) {
-        EnvPlantInputs ein{};
-        std::string eerr;
-        if (adapters_.hv_local_env_modbus->PollInputs(ein, eerr)) {
-          in.has_local_env = true;
-          in.local_temp_c = ein.temperature_c;
-          in.local_humidity_rh = ein.humidity_rh;
-          if (pin == nullptr) {
-            in.observed_utc_ns = ein.observed_utc_ns;
-            pin = &in;
-          }
-        }
-      } else if (have_remote_env) {
-        in.has_local_env = true;
-        in.local_temp_c = remote_temp_c;
-        in.local_humidity_rh = remote_rh;
-        if (pin == nullptr) {
-          in.observed_utc_ns = MakeCurrentHostTimestamp().utc_ns;
-          pin = &in;
-        }
-      }
-
-      const auto out = hv_->Step(step_dt_s, pin);
-      if (adapters_.hv_modbus && poll_ok && !cfg_.read_only) {
-        std::string werr;
-        if (!adapters_.hv_modbus->ApplyOutputs(out, werr)) {
-          error_out = werr;
-          poll_ok = false;
-        }
-      }
-    } else if (gas_) {
-      GasPlantInputs in{};
-      const GasPlantInputs* pin = nullptr;
-      if (adapters_.gas_modbus) {
-        if (adapters_.gas_modbus->PollInputs(in, error_out)) {
-          pin = &in;
-          if (!adopted_initial_hw_) {
-            gas_->AdoptHardwareState(in);
-            adopted_initial_hw_ = true;
-          }
-        } else {
-          poll_ok = false;
-        }
-      } else if (adapters_.trace_cursor) {
-        hal::HistoricalStationFrame f{};
-        if (NextTraceFrame(f)) {
-          in = MakeGasInputsFromTrace(f);
-          pin = &in;
-        }
-      }
-      const auto out = gas_->Step(step_dt_s, pin);
-      if (adapters_.gas_modbus && poll_ok && !cfg_.read_only) {
-        std::string werr;
-        if (!adapters_.gas_modbus->ApplyOutputs(out, werr)) {
-          error_out = werr;
-          poll_ok = false;
-        }
-      }
-    } else if (env_) {
-      EnvPlantInputs in{};
-      const EnvPlantInputs* pin = nullptr;
-      if (adapters_.env_modbus) {
-        if (adapters_.env_modbus->PollInputs(in, error_out)) {
-          pin = &in;
-        } else {
-          poll_ok = false;
-        }
-      } else if (adapters_.trace_cursor) {
-        hal::HistoricalStationFrame f{};
-        if (NextTraceFrame(f)) {
-          in = MakeEnvInputsFromTrace(f, env_->zone());
-          pin = &in;
-        }
-      }
-      env_->Step(step_dt_s, pin);
-    } else if (vib_) {
-      VibrationPlantInputs in{};
-      const VibrationPlantInputs* pin = nullptr;
-      if (adapters_.vib_modbus) {
-        if (adapters_.vib_modbus->PollInputs(in, error_out)) {
-          pin = &in;
-        } else {
-          poll_ok = false;
-        }
-      } else if (adapters_.trace_cursor) {
-        hal::HistoricalStationFrame f{};
-        if (NextTraceFrame(f)) {
-          in = MakeVibrationInputsFromTrace(f, vib_->zone());
-          pin = &in;
-        }
-      }
-      vib_->Step(step_dt_s, pin);
-    } else if (pose_) {
-      PosePlantInputs in{};
-      const PosePlantInputs* pin = nullptr;
-      if (adapters_.pose_modbus) {
-        if (adapters_.pose_modbus->PollInputs(in, error_out)) {
-          pin = &in;
-        } else {
-          poll_ok = false;
-        }
-      } else if (adapters_.trace_cursor) {
-        hal::HistoricalStationFrame f{};
-        if (NextTraceFrame(f)) {
-          in = MakePoseInputsFromTrace(f);
-          pin = &in;
-        }
-      }
-      const auto out = pose_->Step(step_dt_s, pin, bypass_active);
-      if (adapters_.pose_modbus && out.trigger_hw_tare && !cfg_.read_only) {
-        std::string werr;
-        if (!adapters_.pose_modbus->ApplyOutputs(out, werr)) {
-          error_out = werr;
-          poll_ok = false;
-        }
-      }
-    }
-
+    const bool poll_ok =
+        backend_->Step(step_dt_s, bypass_active, remote_env.valid ? &remote_env : nullptr,
+                       error_out);
     PublishCurrentStateLocked();
     return poll_ok;
   }
 
  private:
-  void PrimeTraceSnapshotLocked() {
-    hal::HistoricalStationFrame f{};
-    if (!NextTraceFrame(f)) {
+  void OnBackendStateChanged() override {
+    if (!running_.load(std::memory_order_acquire)) {
       return;
     }
-    if (lv_) {
-      const auto in = MakeLvInputsFromTrace(f, *lv_);
-      (void)lv_->Step(0.0, &in);
-    } else if (hv_) {
-      const auto in = MakeHvInputsFromTrace(f);
-      (void)hv_->Step(0.0, &in);
-    } else if (gas_) {
-      const auto in = MakeGasInputsFromTrace(f);
-      (void)gas_->Step(0.0, &in);
-    } else if (env_) {
-      const auto in = MakeEnvInputsFromTrace(f, env_->zone());
-      env_->Step(0.0, &in);
-    } else if (vib_) {
-      const auto in = MakeVibrationInputsFromTrace(f, vib_->zone());
-      vib_->Step(0.0, &in);
-    } else if (pose_) {
-      const auto in = MakePoseInputsFromTrace(f);
-      (void)pose_->Step(0.0, &in, bypass_.IsActive());
+    PublishCurrentState();
+  }
+
+  bool EnsureBackendInitialized(DomainKind expected_kind, std::string& error_out) {
+    if (!backend_) {
+      for (const auto& so_path : cfg_.plugin_paths) {
+        if (!DomainBackendRegistry::Global().LoadPlugin(so_path, error_out)) {
+          return false;
+        }
+      }
+
+      std::string chosen_backend = cfg_.backend_id;
+      std::string chosen_params = cfg_.backend_params_json.empty() ? "{}" : cfg_.backend_params_json;
+
+      if (chosen_backend.empty()) {
+        if (adapters_.trace_cursor != nullptr) {
+          chosen_backend = "trace_replay";
+        } else if (adapters_.HasAnyHardwareAdapter()) {
+          chosen_backend = "gen1_modbus";
+        } else if (cfg_.device_map != nullptr) {
+          const std::string_view lookup =
+              (cfg_.domain_instance == "env")
+                  ? std::string_view("env/internal")
+                  : ((cfg_.domain_instance == "vibration")
+                         ? std::string_view("vibration/internal")
+                         : std::string_view(cfg_.domain_instance));
+          if (const auto* bnd = cfg_.device_map->FindBinding(lookup)) {
+            chosen_backend = bnd->backend;
+            if ((chosen_params.empty() || chosen_params == "{}") && !bnd->params_json.empty()) {
+              chosen_params = bnd->params_json;
+            }
+          } else if (cfg_.require_hardware) {
+            // Hardware mode without a binding in device_map MUST fail closed via gen1_modbus
+            // unbound fault ([P0-1]), never silently running Sim!
+            chosen_backend = "gen1_modbus";
+          } else {
+            chosen_backend = "sim";
+          }
+        } else if (cfg_.require_hardware) {
+          chosen_backend = "gen1_modbus";
+        } else {
+          chosen_backend = "sim";
+        }
+      }
+
+      BackendBuildContext bctx{};
+      bctx.domain_instance = cfg_.domain_instance;
+      bctx.target_id = cfg_.target_id;
+      bctx.params_json = chosen_params;
+      bctx.read_only = cfg_.read_only;
+      bctx.require_hardware = cfg_.require_hardware;
+      bctx.device_map = cfg_.device_map;
+      bctx.board_sessions = cfg_.board_sessions;
+      bctx.sim_bus = cfg_.sim_bus;
+      bctx.sim_buses_by_id = cfg_.sim_buses_by_id;
+      bctx.trace_cursor = adapters_.trace_cursor;
+      bctx.pose_ref_roll_deg = cfg_.pose_ref_roll_deg;
+      bctx.pose_ref_pitch_deg = cfg_.pose_ref_pitch_deg;
+      bctx.pose_tilt_warn_deg = cfg_.pose_tilt_warn_deg;
+      bctx.legacy_adapters = adapters_;
+
+      backend_ = DomainBackendRegistry::Global().Create(chosen_backend, bctx, error_out);
+      if (!backend_) {
+        return false;
+      }
     }
+
+    if (backend_->kind() != expected_kind) {
+      error_out = "backend '" + backend_->backend_id() + "' kind '" +
+                  DomainKindName(backend_->kind()) + "' mismatches domain '" +
+                  cfg_.domain_instance + "' (" + DomainKindName(expected_kind) + ")";
+      backend_.reset();
+      return false;
+    }
+
+    lv_ = dynamic_cast<ILvBackend*>(backend_.get());
+    hv_ = dynamic_cast<IHvBackend*>(backend_.get());
+    gas_ = dynamic_cast<IGasBackend*>(backend_.get());
+    env_ = dynamic_cast<IEnvBackend*>(backend_.get());
+    vib_ = dynamic_cast<IVibrationBackend*>(backend_.get());
+    pose_ = dynamic_cast<IPoseBackend*>(backend_.get());
+    return true;
   }
 
   void StopLocked() {
@@ -666,6 +467,9 @@ class BackboneDomainServer final : public IDomainServer {
     stop_bg_.store(true, std::memory_order_release);
     if (bg_thread_.joinable()) {
       bg_thread_.join();
+    }
+    if (backend_) {
+      backend_->SetEventSink(nullptr);
     }
     if (local_env_rpc_client_) {
       local_env_rpc_client_->stop();
@@ -711,187 +515,58 @@ class BackboneDomainServer final : public IDomainServer {
   }
 
   std::string CurrentStateSummaryLocked() const {
-    if (lv_) return lv_->state_summary();
-    if (hv_) return hv_->state_summary();
-    if (gas_) return gas_->state_summary();
-    if (env_) return env_->state_summary();
-    if (vib_) return vib_->state_summary();
-    if (pose_) return pose_->state_summary();
-    return {};
+    return backend_ ? backend_->state_summary() : std::string{};
   }
 
   DomainHealth CurrentHealthLocked() const noexcept {
-    if (lv_) return lv_->health();
-    if (hv_) return hv_->health();
-    if (gas_) return gas_->health();
-    if (env_) return env_->health();
-    if (vib_) return vib_->health();
-    if (pose_) return pose_->health();
-    return DomainHealth::kOk;
+    return backend_ ? backend_->health() : DomainHealth::kFault;
+  }
+
+  template <typename ProtoStatusT>
+  void StampGovernanceEnvelopeLocked(ProtoStatusT& out) const {
+    FillProtoLease(lease_.GetSnapshot(), out.mutable_lease(), /*include_token=*/false);
+    FillProtoBypass(bypass_.GetSnapshot(), out.mutable_maintenance_bypass());
   }
 
   muon::v1::LvStatus BuildLvStatusLocked() const {
     muon::v1::LvStatus out;
-    FillProtoIdentity(lv_->identity(), out.mutable_identity());
-    out.set_health(ToProtoHealth(lv_->health()));
-    FillProtoTimestamp(lv_->observed_at(), out.mutable_observed_at());
-    for (const auto& r : lv_->rails()) {
-      auto* pr = out.add_rails();
-      pr->set_rail_id(r.rail_id);
-      pr->set_label(r.label);
-      pr->set_protected_on(r.protected_on);
-      pr->set_enabled(r.enabled);
-      pr->set_voltage_v(r.voltage_v);
-      pr->set_current_a(r.current_a);
-    }
-    FillProtoAlarms(lv_->alarms(), out.mutable_alarms());
+    if (lv_) lv_->FillStatus(out);
+    StampGovernanceEnvelopeLocked(out);
     return out;
   }
 
   muon::v1::HvStatus BuildHvStatusLocked() const {
     muon::v1::HvStatus out;
-    FillProtoIdentity(hv_->identity(), out.mutable_identity());
-    out.set_health(ToProtoHealth(hv_->health()));
-    FillProtoTimestamp(hv_->observed_at(), out.mutable_observed_at());
-    for (const auto& ch : hv_->channels()) {
-      auto* pc = out.add_channels();
-      pc->set_channel_id(ch.channel_id);
-      pc->set_role(ch.role);
-      pc->set_state(ToProtoHvState(ch.state));
-      pc->set_setpoint_v(ch.setpoint_v);
-      pc->set_voltage_v(ch.voltage_v);
-      pc->set_current_na(ch.current_na);
-      pc->set_ramp_up_v_per_s(ch.ramp_up_v_per_s);
-      pc->set_ramp_down_v_per_s(ch.ramp_down_v_per_s);
-      pc->set_current_limit_na(ch.current_limit_na);
-      pc->set_current_limit_enabled(ch.current_limit_enabled);
-      pc->set_tripped(ch.tripped);
-    }
-    FillProtoAlarms(hv_->alarms(), out.mutable_alarms());
-    out.set_local_env_interlocked(hv_->local_env_interlocked());
-    FillProtoLease(lease_.GetSnapshot(), out.mutable_lease(), /*include_token=*/false);
-    FillProtoBypass(bypass_.GetSnapshot(), out.mutable_maintenance_bypass());
+    if (hv_) hv_->FillStatus(out);
+    StampGovernanceEnvelopeLocked(out);
     return out;
   }
 
   muon::v1::GasStatus BuildGasStatusLocked() const {
     muon::v1::GasStatus out;
-    FillProtoIdentity(gas_->identity(), out.mutable_identity());
-    out.set_health(ToProtoHealth(gas_->health()));
-    FillProtoTimestamp(gas_->observed_at(), out.mutable_observed_at());
-    out.set_mode(ToProtoGasMode(gas_->mode()));
-    out.set_flow_in_sccm(gas_->flow_in_sccm());
-    out.set_flow_set_sccm(gas_->flow_set_sccm());
-    out.set_flow_out_sccm(gas_->flow_out_sccm());
-    out.set_flow_leak_diff_sccm(gas_->flow_leak_diff_sccm());
-    out.set_flow_sum_sccm(gas_->flow_sum_sccm());
-    out.set_box_pressure_kpa(gas_->box_pressure_kpa());
-    out.set_mfc_open(gas_->mfc_open());
-    out.set_outlet_valve_open(gas_->outlet_valve_open());
-    out.set_cycle_on_minutes(gas_->cycle_on_minutes());
-    out.set_cycle_off_minutes(gas_->cycle_off_minutes());
-    out.set_cycle_remaining_s(gas_->cycle_remaining_s());
-    out.set_pressure_protection_state(ToProtoPressureState(gas_->pressure_protection_state()));
-    FillProtoAlarms(gas_->alarms(), out.mutable_alarms());
+    if (gas_) gas_->FillStatus(out);
+    StampGovernanceEnvelopeLocked(out);
     return out;
   }
 
   muon::v1::EnvStatus BuildEnvStatusLocked() const {
     muon::v1::EnvStatus out;
-    FillProtoIdentity(env_->identity(), out.mutable_identity());
-    out.set_health(ToProtoHealth(env_->health()));
-    FillProtoTimestamp(env_->observed_at(), out.mutable_observed_at());
-    out.set_zone(env_->zone());
-    out.set_temperature_c(env_->temperature_c());
-    out.set_humidity_rh(env_->humidity_rh());
-    out.set_dewpoint_c(env_->dewpoint_c());
-    if (env_->pressure_kpa().has_value()) {
-      out.set_pressure_kpa(*env_->pressure_kpa());
-    }
-    if (env_->hvac_running().has_value()) {
-      out.set_hvac_running(*env_->hvac_running());
-    }
-    if (env_->hvac_set_temp_c().has_value()) {
-      out.set_hvac_set_temp_c(*env_->hvac_set_temp_c());
-    }
-    if (env_->hvac_fault_code().has_value()) {
-      out.set_hvac_fault_code(*env_->hvac_fault_code());
-    }
-    FillProtoAlarms(env_->alarms(), out.mutable_alarms());
+    if (env_) env_->FillStatus(out);
+    StampGovernanceEnvelopeLocked(out);
     return out;
   }
 
   muon::v1::VibrationStatus BuildVibStatusLocked() const {
     muon::v1::VibrationStatus out;
-    FillProtoIdentity(vib_->identity(), out.mutable_identity());
-    out.set_health(ToProtoHealth(vib_->health()));
-    auto* s = out.mutable_sample();
-    s->set_instance_id(vib_->identity().instance_id);
-    s->set_zone(vib_->zone());
-    FillProtoTimestamp(vib_->observed_at(), s->mutable_observed_at());
-    s->mutable_accel_g()->set_x(vib_->accel_g().x);
-    s->mutable_accel_g()->set_y(vib_->accel_g().y);
-    s->mutable_accel_g()->set_z(vib_->accel_g().z);
-    s->set_dynamic_rms_g(vib_->dynamic_rms_g());
-    s->set_peak_g(vib_->peak_g());
-    s->mutable_vel_mm_s()->set_x(vib_->vel_mm_s().x);
-    s->mutable_vel_mm_s()->set_y(vib_->vel_mm_s().y);
-    s->mutable_vel_mm_s()->set_z(vib_->vel_mm_s().z);
-    s->set_vel_norm_mm_s(vib_->vel_norm_mm_s());
-    s->mutable_disp_um()->set_x(vib_->disp_um().x);
-    s->mutable_disp_um()->set_y(vib_->disp_um().y);
-    s->mutable_disp_um()->set_z(vib_->disp_um().z);
-    s->mutable_dom_freq_hz()->set_x(vib_->dom_freq_hz().x);
-    s->mutable_dom_freq_hz()->set_y(vib_->dom_freq_hz().y);
-    s->mutable_dom_freq_hz()->set_z(vib_->dom_freq_hz().z);
-    s->set_sensor_temp_c(vib_->sensor_temp_c());
-    s->set_shock_detected(vib_->shock_detected());
-    FillProtoAlarms(vib_->alarms(), out.mutable_alarms());
+    if (vib_) vib_->FillStatus(out);
+    StampGovernanceEnvelopeLocked(out);
     return out;
   }
 
   muon::v1::PoseStatus BuildPoseStatusLocked() const {
     muon::v1::PoseStatus out;
-    FillProtoIdentity(pose_->identity(), out.mutable_identity());
-    out.set_health(ToProtoHealth(pose_->health()));
-    auto* att = out.mutable_attitude();
-    FillProtoTimestamp(pose_->observed_at(), att->mutable_observed_at());
-    att->set_roll_deg(pose_->roll_deg());
-    att->set_pitch_deg(pose_->pitch_deg());
-    att->set_yaw_deg(pose_->yaw_deg());
-    att->set_sensor_temp_c(pose_->sensor_temp_c());
-    att->set_tare_locked(pose_->tare_locked());
-    att->set_tilt_shifted(pose_->tilt_shifted());
-    for (double c : pose_->cov_3x3_deg2()) {
-      att->add_cov_3x3_deg2(c);
-    }
-    if (pose_->outdoor_extrinsics().has_value()) {
-      const auto& ex = *pose_->outdoor_extrinsics();
-      auto* px = out.mutable_outdoor_extrinsics();
-      px->set_site_origin_id(ex.site_origin_id);
-      px->set_geometry_epoch_id(static_cast<std::uint64_t>(ex.geometry_epoch_id));
-      px->set_revision(static_cast<std::uint32_t>(ex.revision));
-      px->set_position_source(ex.position_source);
-      if (ex.ring_no.has_value()) px->set_ring_no(*ex.ring_no);
-      if (ex.chainage_m.has_value()) px->set_chainage_m(*ex.chainage_m);
-      if (ex.wgs84.has_value()) {
-        px->mutable_wgs84()->set_lat_deg(ex.wgs84->lat_deg);
-        px->mutable_wgs84()->set_lon_deg(ex.wgs84->lon_deg);
-        px->mutable_wgs84()->set_height_m(ex.wgs84->height_m);
-      }
-      px->mutable_site_pose_6dof()->set_x_m(ex.site_pose_6dof.x_m);
-      px->mutable_site_pose_6dof()->set_y_m(ex.site_pose_6dof.y_m);
-      px->mutable_site_pose_6dof()->set_z_m(ex.site_pose_6dof.z_m);
-      px->mutable_site_pose_6dof()->set_roll_deg(ex.site_pose_6dof.roll_deg);
-      px->mutable_site_pose_6dof()->set_pitch_deg(ex.site_pose_6dof.pitch_deg);
-      px->mutable_site_pose_6dof()->set_yaw_deg(ex.site_pose_6dof.yaw_deg);
-      for (double c : ex.cov_6x6) {
-        px->add_cov_6x6(c);
-      }
-      px->set_valid_from_utc_ns(ex.valid_from_utc_ns);
-      if (ex.valid_to_utc_ns.has_value()) px->set_valid_to_utc_ns(*ex.valid_to_utc_ns);
-    }
-    FillProtoAlarms(pose_->alarms(), out.mutable_alarms());
+    if (pose_) pose_->FillStatus(out);
+    StampGovernanceEnvelopeLocked(out);
     return out;
   }
 
@@ -969,23 +644,6 @@ class BackboneDomainServer final : public IDomainServer {
     return true;
   }
 
-  void PushOutputsToHardwareLocked() {
-    if (cfg_.read_only) return;
-    std::string err;
-    if (lv_ && adapters_.lv_modbus) {
-      (void)adapters_.lv_modbus->ApplyOutputs(lv_->Step(0.0, nullptr), err);
-    } else if (hv_ && adapters_.hv_modbus) {
-      (void)adapters_.hv_modbus->ApplyOutputs(hv_->CurrentPlantOutputs(), err);
-    } else if (gas_ && adapters_.gas_modbus) {
-      (void)adapters_.gas_modbus->ApplyOutputs(gas_->Step(0.0, nullptr), err);
-    } else if (pose_ && adapters_.pose_modbus) {
-      const auto out = pose_->ConsumePendingOutputs();
-      if (out.trigger_hw_tare) {
-        (void)adapters_.pose_modbus->ApplyOutputs(out, err);
-      }
-    }
-  }
-
   muon::bb::RpcStatus ExecuteSafetyVerbLocked(muon::v1::SafetyPreemptionVerb verb,
                                               const std::string& req_id,
                                               const std::string& reason,
@@ -1001,25 +659,21 @@ class BackboneDomainServer final : public IDomainServer {
 
     const std::string prev = CurrentStateSummaryLocked();
     const bool is_abort = (verb == muon::v1::SAFETY_PREEMPTION_ABORT);
-    if (lv_) {
-      if (is_abort) lv_->Abort();
-      else lv_->SafeStandby();
-    } else if (hv_) {
-      if (is_abort) hv_->Abort();
-      else hv_->SafeStandby();
-    } else if (gas_) {
-      if (is_abort) gas_->Abort();
-      else gas_->SafeStandby();
-    }
-    PushOutputsToHardwareLocked();
+    std::string hw_err;
+    const bool ok = backend_ ? backend_->SafetyPreempt(verb, reason, hw_err) : false;
     PublishCurrentStateLocked();
 
     rep.set_request_id(req_id);
-    rep.set_accepted(true);
+    rep.set_accepted(ok);
     rep.set_previous_state(prev);
     rep.set_state(CurrentStateSummaryLocked());
-    rep.set_health(ToProtoHealth(CurrentHealthLocked()));
+    rep.set_health(ToDomainProtoHealth(CurrentHealthLocked()));
     rep.set_action_summary(is_abort ? "abort" : "safe_standby");
+    if (!ok) {
+      rep.set_error_code("SAFETY_PREEMPT_FAILED");
+      rep.set_message(hw_err);
+      return MakeRpcError(500, "SAFETY_PREEMPT_FAILED", hw_err, "Safety Preempt Failed", req_id);
+    }
     rep.set_message(reason);
     return muon::bb::RpcStatus::Ok();
   }
@@ -1068,7 +722,7 @@ class BackboneDomainServer final : public IDomainServer {
     rep.set_accepted(res.ok);
     rep.set_previous_state(CurrentStateSummaryLocked());
     rep.set_state(CurrentStateSummaryLocked());
-    rep.set_health(ToProtoHealth(CurrentHealthLocked()));
+    rep.set_health(ToDomainProtoHealth(CurrentHealthLocked()));
     const bool include_tok = res.ok && action != "status" && action != "get" && action != "release";
     rep.set_action_summary(LeaseSnapshotToJson(res.snapshot, include_tok).dump());
     rep.set_error_code(res.error_code);
@@ -1118,7 +772,6 @@ class BackboneDomainServer final : public IDomainServer {
     }
 
     if (pose_) {
-      // Preserves existing observed_at without overwriting trace replay UTC timestamp.
       pose_->RefreshBypassState(bypass_.IsActive());
     }
     PublishCurrentStateLocked();
@@ -1126,7 +779,7 @@ class BackboneDomainServer final : public IDomainServer {
     rep.set_accepted(true);
     rep.set_previous_state(CurrentStateSummaryLocked());
     rep.set_state(CurrentStateSummaryLocked());
-    rep.set_health(ToProtoHealth(CurrentHealthLocked()));
+    rep.set_health(ToDomainProtoHealth(CurrentHealthLocked()));
     rep.set_action_summary(BypassSnapshotToJson(bypass_.GetSnapshot()).dump());
     rep.set_message("maintenance_bypass updated");
     return muon::bb::RpcStatus::Ok();
@@ -1151,7 +804,6 @@ class BackboneDomainServer final : public IDomainServer {
       }
     }
 
-    // Normalize command verb from req.command or params["action"]/params["command"].
     std::string cmd = req.command();
     if (cmd.empty() || cmd == "Command" || cmd == "command") {
       cmd = params.value("command", params.value("action", cmd));
@@ -1210,10 +862,16 @@ class BackboneDomainServer final : public IDomainServer {
           return MakeRpcError(400, "INVALID_PARAMETERS", "set_channel requires string channel_id",
                               "Invalid Parameters", req_id);
         }
+        std::optional<bool> enable_opt;
+        if (subp.contains("enable")) {
+          if (!subp["enable"].is_boolean()) {
+            return MakeRpcError(400, "INVALID_PARAMETERS", "enable must be boolean",
+                                "Invalid Parameters", req_id);
+          }
+          enable_opt = subp["enable"].get<bool>();
+        }
         HvChannelConfigUpdate upd{};
-        if (subp.contains("enable") && subp["enable"].is_boolean() && !subp["enable"].get<bool>()) {
-          upd.setpoint_v = 0.0;
-        } else if (subp.contains("setpoint_v")) {
+        if (subp.contains("setpoint_v")) {
           if (!subp["setpoint_v"].is_number()) {
             return MakeRpcError(400, "INVALID_PARAMETERS", "setpoint_v must be a number",
                                 "Invalid Parameters", req_id);
@@ -1249,7 +907,7 @@ class BackboneDomainServer final : public IDomainServer {
           }
           upd.current_limit_enabled = subp["current_limit_enabled"].get<bool>();
         }
-        ok = hv_->SetChannel(subp["channel_id"].get<std::string>(), upd, ec, em);
+        ok = hv_->SetChannel(subp["channel_id"].get<std::string>(), enable_opt, upd, ec, em);
       } else if (hv_ && cmd == "clear_trip") {
         ok = hv_->ClearTrip(subp.value("channel_id", std::string{"all"}), ec, em);
       } else if (gas_ && (cmd == "set_mode" || cmd == "set_flow")) {
@@ -1277,10 +935,10 @@ class BackboneDomainServer final : public IDomainServer {
           ok = gas_->SetFlow(subp["flow_set_sccm"].get<double>(), ec, em);
         }
       } else if (vib_ && cmd == "ack_shock") {
-        vib_->AckShock();
-        ok = true;
+        ok = vib_->AckShock(subp.value("reason", std::string{"ack_shock"}), ec, em);
       } else if (pose_ && cmd == "tare") {
-        ok = pose_->Tare(bypass_.IsActive(), ec, em);
+        ok = pose_->ConfigureTare(bypass_.IsActive(), false, std::nullopt, std::nullopt,
+                                  std::nullopt, ec, em);
       } else {
         return MakeRpcError(400, "UNSUPPORTED_COMMAND",
                             "Unsupported command '" + cmd + "' for domain " + cfg_.domain_instance,
@@ -1294,7 +952,7 @@ class BackboneDomainServer final : public IDomainServer {
     rep.set_accepted(ok);
     rep.set_previous_state(prev);
     rep.set_state(CurrentStateSummaryLocked());
-    rep.set_health(ToProtoHealth(CurrentHealthLocked()));
+    rep.set_health(ToDomainProtoHealth(CurrentHealthLocked()));
     rep.set_action_summary(cmd);
     rep.set_error_code(ec);
     rep.set_message(em);
@@ -1306,10 +964,10 @@ class BackboneDomainServer final : public IDomainServer {
            ec == "HV_EMERGENCY_CUT_LATCHED" || ec == "PROTECTED_RAIL_IMMUTABLE")
               ? 409
               : 400;
+      PublishCurrentStateLocked();
       return MakeRpcError(http_st, ec, em, ec, req_id);
     }
 
-    PushOutputsToHardwareLocked();
     PublishCurrentStateLocked();
     return muon::bb::RpcStatus::Ok();
   }
@@ -1338,7 +996,6 @@ class BackboneDomainServer final : public IDomainServer {
     }
 
     for (const auto& svc : services) {
-      // Common lease/bypass/command/safety handlers across all domains
       ep.register_handler<muon::v1::CommandRequest, muon::v1::CommandResponse>(
           svc, "Command",
           [this](const muon::bb::RpcContext& rctx, const muon::v1::CommandRequest& req,
@@ -1498,15 +1155,15 @@ class BackboneDomainServer final : public IDomainServer {
               rep.set_accepted(ok);
               rep.set_previous_state(prev);
               rep.set_state(lv_->state_summary());
-              rep.set_health(ToProtoHealth(lv_->health()));
+              rep.set_health(ToDomainProtoHealth(lv_->health()));
               rep.set_action_summary(req.rail_id());
               rep.set_error_code(ec);
               rep.set_message(em);
-              if (!ok) {
-                return MakeRpcError(ec == "PROTECTED_RAIL_IMMUTABLE" ? 409 : 400, ec, em, ec, req_id);
-              }
-              PushOutputsToHardwareLocked();
               PublishCurrentStateLocked();
+              if (!ok) {
+                return MakeRpcError(ec == "PROTECTED_RAIL_IMMUTABLE" ? 409 : 400, ec, em, ec,
+                                    req_id);
+              }
               return muon::bb::RpcStatus::Ok();
             });
         ep.register_handler<muon::v1::LvAllOffRequest, muon::v1::CommandResponse>(
@@ -1522,16 +1179,20 @@ class BackboneDomainServer final : public IDomainServer {
                 return err_st;
               }
               const std::string prev = lv_->state_summary();
-              lv_->SafeStandby();
+              std::string ec, em;
+              const bool ok = lv_->AllOff(req.reason(), ec, em);
               rep.set_request_id(req_id);
-              rep.set_accepted(true);
+              rep.set_accepted(ok);
               rep.set_previous_state(prev);
               rep.set_state(lv_->state_summary());
-              rep.set_health(ToProtoHealth(lv_->health()));
+              rep.set_health(ToDomainProtoHealth(lv_->health()));
               rep.set_action_summary("all_off");
-              rep.set_message(req.reason());
-              PushOutputsToHardwareLocked();
+              rep.set_error_code(ec);
+              rep.set_message(ok ? req.reason() : em);
               PublishCurrentStateLocked();
+              if (!ok) {
+                return MakeRpcError(400, ec, em, ec, req_id);
+              }
               return muon::bb::RpcStatus::Ok();
             });
       } else if (hv_) {
@@ -1555,10 +1216,12 @@ class BackboneDomainServer final : public IDomainServer {
               if (!AuthorizeMutationLocked(tok, false, req_id, err_st, &rctx)) {
                 return err_st;
               }
+              std::optional<bool> enable_opt;
+              if (req.has_enable()) {
+                enable_opt = req.enable();
+              }
               HvChannelConfigUpdate upd{};
-              if (req.has_enable() && !req.enable()) {
-                upd.setpoint_v = 0.0;
-              } else if (req.has_setpoint_v()) {
+              if (req.has_setpoint_v()) {
                 upd.setpoint_v = req.setpoint_v();
               }
               if (req.has_ramp_v_per_s()) {
@@ -1579,15 +1242,16 @@ class BackboneDomainServer final : public IDomainServer {
               }
               const std::string prev = hv_->state_summary();
               std::string ec, em;
-              const bool ok = hv_->SetChannel(req.channel_id(), upd, ec, em);
+              const bool ok = hv_->SetChannel(req.channel_id(), enable_opt, upd, ec, em);
               rep.set_request_id(req_id);
               rep.set_accepted(ok);
               rep.set_previous_state(prev);
               rep.set_state(hv_->state_summary());
-              rep.set_health(ToProtoHealth(hv_->health()));
+              rep.set_health(ToDomainProtoHealth(hv_->health()));
               rep.set_action_summary(req.channel_id());
               rep.set_error_code(ec);
               rep.set_message(em);
+              PublishCurrentStateLocked();
               if (!ok) {
                 const int st_code =
                     (ec == "HV_CHANNEL_TRIPPED" || ec == "HV_LOCAL_ENV_INTERLOCKED" ||
@@ -1596,8 +1260,6 @@ class BackboneDomainServer final : public IDomainServer {
                         : 400;
                 return MakeRpcError(st_code, ec, em, ec, req_id);
               }
-              PushOutputsToHardwareLocked();
-              PublishCurrentStateLocked();
               return muon::bb::RpcStatus::Ok();
             });
         ep.register_handler<muon::v1::HvRampAllOffRequest, muon::v1::CommandResponse>(
@@ -1613,16 +1275,20 @@ class BackboneDomainServer final : public IDomainServer {
                 return err_st;
               }
               const std::string prev = hv_->state_summary();
-              hv_->SafeStandby();
+              std::string ec, em;
+              const bool ok = hv_->RampAllOff(req.reason(), ec, em);
               rep.set_request_id(req_id);
-              rep.set_accepted(true);
+              rep.set_accepted(ok);
               rep.set_previous_state(prev);
               rep.set_state(hv_->state_summary());
-              rep.set_health(ToProtoHealth(hv_->health()));
+              rep.set_health(ToDomainProtoHealth(hv_->health()));
               rep.set_action_summary("ramp_all_off");
-              rep.set_message(req.reason());
-              PushOutputsToHardwareLocked();
+              rep.set_error_code(ec);
+              rep.set_message(ok ? req.reason() : em);
               PublishCurrentStateLocked();
+              if (!ok) {
+                return MakeRpcError(400, ec, em, ec, req_id);
+              }
               return muon::bb::RpcStatus::Ok();
             });
         ep.register_handler<muon::v1::HvClearTripRequest, muon::v1::CommandResponse>(
@@ -1646,18 +1312,17 @@ class BackboneDomainServer final : public IDomainServer {
               rep.set_accepted(ok);
               rep.set_previous_state(prev);
               rep.set_state(hv_->state_summary());
-              rep.set_health(ToProtoHealth(hv_->health()));
+              rep.set_health(ToDomainProtoHealth(hv_->health()));
               rep.set_action_summary("clear_trip:" + ch);
               rep.set_error_code(ec);
               rep.set_message(em);
+              PublishCurrentStateLocked();
               if (!ok) {
                 const int st_code =
                     (ec == "HV_LOCAL_ENV_HAZARD_ACTIVE" || ec == "HV_LOCAL_ENV_INTERLOCKED") ? 409
                                                                                              : 400;
                 return MakeRpcError(st_code, ec, em, ec, req_id);
               }
-              PushOutputsToHardwareLocked();
-              PublishCurrentStateLocked();
               return muon::bb::RpcStatus::Ok();
             });
       } else if (gas_) {
@@ -1701,8 +1366,7 @@ class BackboneDomainServer final : public IDomainServer {
               req.has_cycle_off_minutes() ? std::optional<double>(req.cycle_off_minutes())
                                           : std::nullopt;
           if (ok && (!mstr.empty() || on_m.has_value() || off_m.has_value())) {
-            const std::string target_mode = !mstr.empty() ? mstr : gas_->mode();
-            ok = gas_->SetMode(target_mode, on_m, off_m, ec, em);
+            ok = gas_->SetMode(mstr, on_m, off_m, ec, em);
           }
           if (ok && req.has_flow_set_sccm()) {
             ok = gas_->SetFlow(req.flow_set_sccm(), ec, em);
@@ -1711,15 +1375,14 @@ class BackboneDomainServer final : public IDomainServer {
           rep.set_accepted(ok);
           rep.set_previous_state(prev);
           rep.set_state(gas_->state_summary());
-          rep.set_health(ToProtoHealth(gas_->health()));
-          rep.set_action_summary(gas_->mode());
+          rep.set_health(ToDomainProtoHealth(gas_->health()));
+          rep.set_action_summary(gas_->state_summary());
           rep.set_error_code(ec);
           rep.set_message(em);
+          PublishCurrentStateLocked();
           if (!ok) {
             return MakeRpcError(400, ec, em, ec, req_id);
           }
-          PushOutputsToHardwareLocked();
-          PublishCurrentStateLocked();
           return muon::bb::RpcStatus::Ok();
         };
         ep.register_handler<muon::v1::GasCommandRequest, muon::v1::CommandResponse>(
@@ -1753,15 +1416,14 @@ class BackboneDomainServer final : public IDomainServer {
               rep.set_accepted(ok);
               rep.set_previous_state(prev);
               rep.set_state(gas_->state_summary());
-              rep.set_health(ToProtoHealth(gas_->health()));
+              rep.set_health(ToDomainProtoHealth(gas_->health()));
               rep.set_action_summary("set_flow");
               rep.set_error_code(ec);
               rep.set_message(em);
+              PublishCurrentStateLocked();
               if (!ok) {
                 return MakeRpcError(400, ec, em, ec, req_id);
               }
-              PushOutputsToHardwareLocked();
-              PublishCurrentStateLocked();
               return muon::bb::RpcStatus::Ok();
             });
         ep.register_handler<muon::v1::GasStopFlowRequest, muon::v1::CommandResponse>(
@@ -1777,16 +1439,20 @@ class BackboneDomainServer final : public IDomainServer {
                 return err_st;
               }
               const std::string prev = gas_->state_summary();
-              gas_->SafeStandby();
+              std::string ec, em;
+              const bool ok = gas_->StopFlow(req.reason(), ec, em);
               rep.set_request_id(req_id);
-              rep.set_accepted(true);
+              rep.set_accepted(ok);
               rep.set_previous_state(prev);
               rep.set_state(gas_->state_summary());
-              rep.set_health(ToProtoHealth(gas_->health()));
+              rep.set_health(ToDomainProtoHealth(gas_->health()));
               rep.set_action_summary("stop_flow");
-              rep.set_message(req.reason());
-              PushOutputsToHardwareLocked();
+              rep.set_error_code(ec);
+              rep.set_message(ok ? req.reason() : em);
               PublishCurrentStateLocked();
+              if (!ok) {
+                return MakeRpcError(400, ec, em, ec, req_id);
+              }
               return muon::bb::RpcStatus::Ok();
             });
       } else if (env_) {
@@ -1820,15 +1486,20 @@ class BackboneDomainServer final : public IDomainServer {
                 return err_st;
               }
               const std::string prev = vib_->state_summary();
-              vib_->AckShock();
+              std::string ec, em;
+              const bool ok = vib_->AckShock(req.reason(), ec, em);
               rep.set_request_id(req_id);
-              rep.set_accepted(true);
+              rep.set_accepted(ok);
               rep.set_previous_state(prev);
               rep.set_state(vib_->state_summary());
-              rep.set_health(ToProtoHealth(vib_->health()));
+              rep.set_health(ToDomainProtoHealth(vib_->health()));
               rep.set_action_summary("ack_shock");
-              rep.set_message(req.reason());
+              rep.set_error_code(ec);
+              rep.set_message(ok ? req.reason() : em);
               PublishCurrentStateLocked();
+              if (!ok) {
+                return MakeRpcError(400, ec, em, ec, req_id);
+              }
               return muon::bb::RpcStatus::Ok();
             });
       } else if (pose_) {
@@ -1869,16 +1540,15 @@ class BackboneDomainServer final : public IDomainServer {
               rep.set_accepted(ok);
               rep.set_previous_state(prev);
               rep.set_state(pose_->state_summary());
-              rep.set_health(ToProtoHealth(pose_->health()));
+              rep.set_health(ToDomainProtoHealth(pose_->health()));
               rep.set_action_summary(clear_tare ? "clear_tare" : "tare");
               rep.set_error_code(ec);
               rep.set_message(em);
+              PublishCurrentStateLocked();
               if (!ok) {
                 const int http_st = (ec == "MAINTENANCE_BYPASS_REQUIRED") ? 409 : 400;
                 return MakeRpcError(http_st, ec, em, ec, req_id);
               }
-              PushOutputsToHardwareLocked();
-              PublishCurrentStateLocked();
               return muon::bb::RpcStatus::Ok();
             });
       }
@@ -1887,14 +1557,6 @@ class BackboneDomainServer final : public IDomainServer {
 
   DomainServerConfig cfg_;
   DomainAdaptersBinding adapters_;
-
-  bool NextTraceFrame(hal::HistoricalStationFrame& frame_out) const {
-    if (!adapters_.trace_cursor) return false;
-    const auto opt = adapters_.trace_cursor->CurrentFrame();
-    if (!opt.has_value()) return false;
-    frame_out = *opt;
-    return true;
-  }
 
   mutable std::mutex lifecycle_mu_;
   std::atomic<bool> running_{false};
@@ -1911,20 +1573,23 @@ class BackboneDomainServer final : public IDomainServer {
   std::unique_ptr<muon::bb::RpcClient> local_env_rpc_client_;
 
   mutable std::mutex mu_;
-  bool adopted_initial_hw_{false};
-  std::unique_ptr<LvController> lv_;
-  std::unique_ptr<HvController> hv_;
-  std::unique_ptr<GasController> gas_;
-  std::unique_ptr<EnvController> env_;
-  std::unique_ptr<VibrationController> vib_;
-  std::unique_ptr<PoseController> pose_;
+  std::unique_ptr<IDomainBackend> backend_;
+  ILvBackend* lv_{nullptr};
+  IHvBackend* hv_{nullptr};
+  IGasBackend* gas_{nullptr};
+  IEnvBackend* env_{nullptr};
+  IVibrationBackend* vib_{nullptr};
+  IPoseBackend* pose_{nullptr};
   LeaseManager lease_;
   MaintenanceBypassState bypass_;
 };
 
-std::unique_ptr<IDomainServer> MakeBackboneDomainServer(DomainServerConfig config,
-                                                        DomainAdaptersBinding adapters) {
-  return std::make_unique<BackboneDomainServer>(std::move(config), std::move(adapters));
+std::unique_ptr<IDomainServer> MakeBackboneDomainServer(
+    DomainServerConfig config,
+    DomainAdaptersBinding adapters,
+    std::unique_ptr<IDomainBackend> explicit_backend) {
+  return std::make_unique<BackboneDomainServer>(std::move(config), std::move(adapters),
+                                                std::move(explicit_backend));
 }
 
 StationDomainBundle::StationDomainBundle(muon::bb::BackboneContext* external_ctx)
@@ -1942,7 +1607,9 @@ bool StationDomainBundle::StartAll(const std::string& target_id,
                                    const std::string& state_endpoint,
                                    bool enable_background_loop,
                                    bool sim_only,
-                                   bool advance_cursor_on_tick_all) {
+                                   bool advance_cursor_on_tick_all,
+                                   const std::vector<std::string>* enabled_domains,
+                                   const std::vector<std::string>* plugin_paths) {
   StopAll();
   rpc_endpoint_ = rpc_endpoint;
   state_endpoint_ = state_endpoint;
@@ -1964,10 +1631,28 @@ bool StationDomainBundle::StartAll(const std::string& target_id,
       state_pub_ = std::make_unique<muon::bb::StatePublisher>(*ctx, state_endpoint_);
     }
 
-    const std::vector<std::string> domains = {
-        "lv",           "hv",           "gas",          "env/internal",
-        "env/external", "vibration/internal", "vibration/external", "pose",
-    };
+    if (device_map != nullptr && !sim_only) {
+      board_sessions_ = std::make_shared<BoardSessionRegistry>(device_map, sim_bus);
+    }
+
+    std::vector<std::string> domains;
+    if (enabled_domains != nullptr) {
+      domains = *enabled_domains;
+    } else {
+      domains = {
+          "lv",           "hv",           "gas",          "env/internal",
+          "env/external", "vibration/internal", "vibration/external", "pose",
+      };
+      if (device_map != nullptr) {
+        std::set<std::string> existing(domains.begin(), domains.end());
+        for (const auto& bnd : device_map->bindings) {
+          if (ClassifyDomainKind(bnd.domain_instance) != DomainKind::kUnknown &&
+              existing.insert(bnd.domain_instance).second) {
+            domains.push_back(bnd.domain_instance);
+          }
+        }
+      }
+    }
 
     for (const auto& dom : domains) {
       DomainServerConfig cfg{};
@@ -1982,13 +1667,20 @@ bool StationDomainBundle::StartAll(const std::string& target_id,
       cfg.enable_background_loop = enable_background_loop;
       cfg.publish_base_topic_alias = (dom == "env/internal" || dom == "vibration/internal");
       cfg.advance_trace_cursor_on_tick = false;
+      cfg.device_map = sim_only ? nullptr : device_map;
+      cfg.board_sessions = board_sessions_;
+      cfg.sim_bus = sim_bus;
+      cfg.require_hardware = (device_map != nullptr && !sim_only && trace_cursor == nullptr);
+      if (sim_only && trace_cursor == nullptr) {
+        cfg.backend_id = "sim";
+      }
+      if (plugin_paths != nullptr) {
+        cfg.plugin_paths = *plugin_paths;
+      }
 
       DomainAdaptersBinding bind{};
-      if (device_map != nullptr && !sim_only) {
-        bind = BuildModbusAdaptersFromDeviceMap(*device_map, dom, sim_bus);
-      }
-      if (device_map != nullptr && dom == "pose") {
-        const auto devs = device_map->DevicesForDomain("pose");
+      if (device_map != nullptr && ClassifyDomainKind(dom) == DomainKind::kPose) {
+        const auto devs = device_map->DevicesForDomain(dom);
         if (!devs.empty()) {
           cfg.pose_ref_roll_deg = devs.front().pose_ref_roll_deg;
           cfg.pose_ref_pitch_deg = devs.front().pose_ref_pitch_deg;
@@ -2029,6 +1721,7 @@ void StationDomainBundle::StopAll() {
     if (kv.second) kv.second->Stop();
   }
   servers_.clear();
+  board_sessions_.reset();
   if (node_host_) {
     node_host_->stop_all();
     node_host_.reset();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -40,6 +41,9 @@ struct StationSafetyConfig {
   double max_clock_skew_s{2.0};
   std::uint32_t domain_connect_timeout_ms{500};
   std::uint32_t domain_read_timeout_ms{1500};
+  // Minimum expected |mesh voltage| during cosmic acquisition before raising low-gain warning
+  // (<= 0 disables the voltage-floor warning for custom low-bias detectors/mixtures).
+  double min_gain_mesh_voltage_v{700.0};
 };
 
 struct TunnelAlignmentWaypoint {
@@ -94,8 +98,15 @@ struct StationTopology {
   DomainEndpointSlot vibration_external{DomainPresence::kDisabled, "", "", ""};
   DomainEndpointSlot pose{DomainPresence::kDisabled, "", "", ""};
 
+  // Additional N-instance slow-control/sensor domains keyed by canonical domain_instance
+  // (e.g. "hv/dut", "gas/aux", "lv/rack2", "env/cabinet"; ADR-030 §5).
+  std::map<std::string, DomainEndpointSlot> extra_domains{};
+
   // Optional Backbone RPC endpoint serving muon.v1.TelemetryHistoryService (QueryRollups).
   std::string history_rpc_endpoint{};
+
+  [[nodiscard]] const DomainEndpointSlot* FindSlot(std::string_view domain_instance) const noexcept;
+  [[nodiscard]] std::vector<std::string> EnabledSlowControlDomains() const;
 };
 
 [[nodiscard]] const char* ToString(DomainPresence p) noexcept;

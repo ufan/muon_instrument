@@ -266,6 +266,7 @@ muon_provide_cli11()
 muon_provide_libmodbus()
 muon_provide_sqlite3()
 muon_provide_ftxui()
+muon_provide_psb_sdk()
 
 # Inject build-time git SHA for service identity / provenance.
 find_package(Git QUIET)
@@ -327,6 +328,9 @@ add_library(muon_domains SHARED
   domains/src/domain_common.cc
   domains/src/controllers.cc
   domains/src/gen1_modbus_adapters.cc
+  domains/src/board_session_registry.cc
+  domains/src/domain_backend_registry.cc
+  domains/src/psb_domain_backends.cc
   domains/src/backbone_domain_server.cc
 )
 add_library(Muon::Domains ALIAS muon_domains)
@@ -339,10 +343,13 @@ target_include_directories(muon_domains
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/domains/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  PRIVATE
+    ${MUON_VENDOR_DIR}/psb_sdk/include
 )
 target_link_libraries(muon_domains
   PUBLIC
     muon_hal
+    Muon::Component
     Muon::Backbone
     Muon::ContractsLv
     Muon::ContractsHv
@@ -353,8 +360,12 @@ target_link_libraries(muon_domains
     Muon::ContractsCommon
     Threads::Threads
   PRIVATE
+    $<BUILD_INTERFACE:Muon::PsbSdk>
     $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>
 )
+if(UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_link_options(muon_domains PRIVATE -Wl,--exclude-libs,libmuon_dep_psb_sdk.a)
+endif()
 target_compile_definitions(muon_domains PUBLIC
   MUON_INSTRUMENT_GIT_SHA="${MUON_INSTRUMENT_GIT_SHA}"
 )
@@ -1031,6 +1042,41 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     MUON_INSTRUMENT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
   )
   add_test(NAME instrument.domains_controllers_test COMMAND domains_controllers_test)
+
+  add_library(mock_cots_domain_plugin MODULE
+    domains/tests/mock_cots_domain_plugin.cc
+  )
+  target_link_libraries(mock_cots_domain_plugin PRIVATE
+    muon_domains
+    nlohmann_json::nlohmann_json
+  )
+  muon_apply_compile_options(mock_cots_domain_plugin PEDANTIC)
+
+  add_executable(instrument_domain_backends_test
+    tests/domain_backends_test.cc
+  )
+  target_include_directories(instrument_domain_backends_test PRIVATE
+    ${MUON_VENDOR_DIR}/psb_sdk/include
+  )
+  target_link_libraries(instrument_domain_backends_test PRIVATE
+    muon_station_host
+    muon_config_service_lib
+    $<BUILD_INTERFACE:Muon::PsbSdk>
+    $<BUILD_INTERFACE:Muon::Asio>
+    SQLite3::SQLite3
+    nlohmann_json::nlohmann_json
+    Threads::Threads
+  )
+  muon_apply_compile_options(instrument_domain_backends_test PEDANTIC)
+  target_compile_definitions(instrument_domain_backends_test PRIVATE
+    MUON_INSTRUMENT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    MUON_MOCK_COTS_DOMAIN_PLUGIN_PATH="$<TARGET_FILE:mock_cots_domain_plugin>"
+  )
+  add_dependencies(instrument_domain_backends_test mock_cots_domain_plugin)
+  add_test(NAME instrument.domain_backends_test COMMAND instrument_domain_backends_test)
+  set_tests_properties(instrument.domain_backends_test PROPERTIES
+    LABELS "instrument:FR-001;instrument:FR-004;instrument:FR-005;ADR-030"
+  )
 
   add_executable(instrument_regime_engine_test
     regime/tests/regime_engine_test.cc

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -79,6 +80,7 @@ struct InstrumentCorePorts {
   std::shared_ptr<IDomainPort> vibration_external{};
   std::shared_ptr<IDomainPort> pose{};
   std::shared_ptr<IDomainPort> regime{};
+  std::map<std::string, std::shared_ptr<IDomainPort>> extra_domains{};
   std::shared_ptr<ICalibrationPort> calib{};
   std::function<std::vector<muon::v1::ComponentDescriptor>()> external_components_provider{};
 };

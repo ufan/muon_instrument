@@ -837,6 +837,42 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
     cports.pose = std::make_shared<GenericDomainPortAdapter>(
         "pose", nullptr, nullptr, nullptr, nullptr, nullptr, domains_.pose.get(), nullptr);
   }
+  for (const auto& [k, cli] : domains_.extra_hv) {
+    if (cli) {
+      cports.extra_domains[k] = std::make_shared<GenericDomainPortAdapter>(
+          k, cli.get(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    }
+  }
+  for (const auto& [k, cli] : domains_.extra_lv) {
+    if (cli) {
+      cports.extra_domains[k] = std::make_shared<GenericDomainPortAdapter>(
+          k, nullptr, cli.get(), nullptr, nullptr, nullptr, nullptr, nullptr);
+    }
+  }
+  for (const auto& [k, cli] : domains_.extra_gas) {
+    if (cli) {
+      cports.extra_domains[k] = std::make_shared<GenericDomainPortAdapter>(
+          k, nullptr, nullptr, cli.get(), nullptr, nullptr, nullptr, nullptr);
+    }
+  }
+  for (const auto& [k, cli] : domains_.extra_env) {
+    if (cli) {
+      cports.extra_domains[k] = std::make_shared<GenericDomainPortAdapter>(
+          k, nullptr, nullptr, nullptr, cli.get(), nullptr, nullptr, nullptr);
+    }
+  }
+  for (const auto& [k, cli] : domains_.extra_vibration) {
+    if (cli) {
+      cports.extra_domains[k] = std::make_shared<GenericDomainPortAdapter>(
+          k, nullptr, nullptr, nullptr, nullptr, cli.get(), nullptr, nullptr);
+    }
+  }
+  for (const auto& [k, cli] : domains_.extra_pose) {
+    if (cli) {
+      cports.extra_domains[k] = std::make_shared<GenericDomainPortAdapter>(
+          k, nullptr, nullptr, nullptr, nullptr, nullptr, cli.get(), nullptr);
+    }
+  }
   if (domains_.context) {
     cports.regime = std::make_shared<GenericDomainPortAdapter>(
         "regime", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, domains_.context.get());
