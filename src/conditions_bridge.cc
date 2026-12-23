@@ -1846,7 +1846,7 @@ bool ConditionsBridge::ApplySync2Bundle(
 
   if (!zstd_storage.empty()) {
     (void)v3::Sha256Hex(zstd_storage, out.bundle_sha256);
-    if (!impl_->store->AttachAndMergeBundleZstd(zstd_storage, error_out)) {
+    if (!impl_->store->AttachAndMergeBundleZstd(zstd_storage, error_out, force_downgrade)) {
       return false;
     }
   } else {
@@ -1854,7 +1854,7 @@ bool ConditionsBridge::ApplySync2Bundle(
     if (ReadFileBytes(staged_bundle_path, raw, error_out)) {
       (void)v3::Sha256Hex(raw, out.bundle_sha256);
     }
-    if (!impl_->store->AttachAndMergeBundle(staged_bundle_path, error_out)) {
+    if (!impl_->store->AttachAndMergeBundle(staged_bundle_path, error_out, force_downgrade)) {
       return false;
     }
   }
@@ -2056,7 +2056,7 @@ bool ConditionsBridge::RollbackToLastKnownGood(const std::string& author,
   const std::int64_t mono_now = NowMonoNs();
   const std::string eff_author = author.empty() ? "sync2_rollback" : author;
 
-  if (!impl_->store->AttachAndMergeBundleZstd(bytes, error_out)) {
+  if (!impl_->store->AttachAndMergeBundleZstd(bytes, error_out, /*ignore_anti_rollback=*/true)) {
     return false;
   }
 
