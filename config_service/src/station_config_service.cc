@@ -2526,6 +2526,9 @@ void StationConfigService::InitConditionsGenesis(
       ~TmpGuard() {
         std::error_code rm_ec;
         fs::remove(p, rm_ec);
+        fs::remove(fs::path(p.string() + "-shm"), rm_ec);
+        fs::remove(fs::path(p.string() + "-wal"), rm_ec);
+        fs::remove(fs::path(p.string() + "-journal"), rm_ec);
       }
     } tmp_guard{tmp_gen};
     if (!v3::ConditionsEditor::InitStore(tmp_gen.string(), pkg_dir.string(), station_id, author,

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -46,6 +47,66 @@ using Json = nlohmann::json;
 
 bool IsInprocEndpoint(std::string_view ep) noexcept {
   return ep.empty() || ep == "none" || ep.rfind("inproc://", 0U) == 0U;
+}
+
+std::string ResolveSync2CallerRole(const muon::bb::RpcContext& rctx,
+                                   std::string_view server_endpoint) {
+  if (!rctx.role.empty()) {
+    return rctx.role;
+  }
+  if (rctx.auth_source.rfind("gateway", 0U) == 0U) {
+    return "monitor_ro";
+  }
+  if (server_endpoint.rfind("inproc://", 0U) == 0U || muon::bb::IsLocalKernelPeer(rctx)) {
+    return "engineer";
+  }
+  return "monitor_ro";
+}
+
+bool BuildSync2RpcAuth(const muon::bb::RpcContext& rctx,
+                       std::string_view server_endpoint,
+                       std::string_view req_lease_token,
+                       ConditionsRpcAuth& auth_out,
+                       muon::bb::RpcStatus& err_out) {
+  auth_out = ConditionsRpcAuth{};
+  auto is_bg_role = [](std::string_view r) noexcept {
+    std::string low;
+    low.reserve(r.size());
+    for (char ch : r) {
+      low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return low == "break_glass" || low == "role_kind_break_glass";
+  };
+  const bool bg_claimed = (rctx.auth_source == "local_break_glass") || is_bg_role(rctx.role);
+  if (bg_claimed) {
+    std::string bg_deny;
+    const bool inproc_ep = server_endpoint.rfind("inproc://", 0U) == 0U;
+    const bool local_ok =
+        (rctx.auth_source == "local_break_glass") &&
+        (inproc_ep ? muon::bb::IsLocalKernelPeer(rctx)
+                   : muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx, &bg_deny));
+    if (!local_ok) {
+      err_out = muon::bb::RpcStatus::FromErrorCode(
+          muon::v1::ERROR_CODE_BREAK_GLASS_LOCAL_ONLY,
+          !bg_deny.empty() ? bg_deny
+                           : "BREAK_GLASS is restricted to local ipc:// kernel peers");
+      err_out.request_id = rctx.request_id;
+      return false;
+    }
+    auth_out.is_break_glass_local = true;
+  }
+  auth_out.caller_role = ResolveSync2CallerRole(rctx, server_endpoint);
+  if (!req_lease_token.empty() && !rctx.lease_token.empty() &&
+      !muon::bb::ConstantTimeTokenEquals(req_lease_token, rctx.lease_token)) {
+    err_out = muon::bb::RpcStatus::FromErrorCode(
+        muon::v1::ERROR_CODE_AUTHORITY_REQUIRED,
+        "Conflicting lease_token between request payload and RPC envelope");
+    err_out.request_id = rctx.request_id;
+    return false;
+  }
+  auth_out.lease_token =
+      !req_lease_token.empty() ? std::string(req_lease_token) : rctx.lease_token;
+  return true;
 }
 
 regime::SignalObservation VibProtoToObs(const muon::v1::VibrationStatus& vs,
@@ -1180,31 +1241,46 @@ bool StationHost::Start(std::string& error_out) {
                                                const std::string& expected_sha256,
                                                int upgrade_mode,
                                                const std::string& issued_by,
-                                               bool async_queue) {
+                                               bool async_queue,
+                                               const ConditionsRpcAuth& auth) {
       auto* p = safe_coord();
       return p ? p->RequestApplyConditionsBundle(staged_path, inline_zstd, expected_sha256,
-                                                 upgrade_mode, issued_by, async_queue)
-               : ControlActionResult{false, 503, "STARTING", "coordinator starting", {}};
+                                                 upgrade_mode, issued_by, async_queue, auth)
+               : ControlActionResult{false, 503, "STARTING", "coordinator starting", {}, 0U, {}, {},
+                                     muon::v1::ERROR_CODE_UNAVAILABLE};
     };
     icb.rollback_conditions_epoch = [safe_coord](const std::string& reason,
-                                                 const std::string& issued_by) {
+                                                 const std::string& issued_by,
+                                                 const ConditionsRpcAuth& auth) {
       auto* p = safe_coord();
-      return p ? p->RequestRollbackConditionsEpoch(reason, issued_by)
-               : ControlActionResult{false, 503, "STARTING", "coordinator starting", {}};
+      return p ? p->RequestRollbackConditionsEpoch(reason, issued_by, auth)
+               : ControlActionResult{false, 503, "STARTING", "coordinator starting", {}, 0U, {}, {},
+                                     muon::v1::ERROR_CODE_UNAVAILABLE};
     };
 
     // Register dedicated worker ServiceEndpoint `Sync-2` for synchronous bundle imports & exports
     // without ever blocking `station` RPC / SafetyPreempt!
+    const std::string sync2_ep_copy = impl_->sync2_rpc_ep;
     for (const char* sname : {"sync2", "instrument", "muon.v1.InstrumentControlService"}) {
       impl_->sync2_endpoint_ptr
           ->register_handler<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
               sname, "ApplyConditionsBundle",
-              [safe_coord](const muon::bb::RpcContext& rctx,
-                           const muon::v1::ApplyConditionsBundleRequest& req,
-                           muon::v1::CommandResponse& rep) {
+              [safe_coord, sync2_ep_copy](const muon::bb::RpcContext& rctx,
+                                          const muon::v1::ApplyConditionsBundleRequest& req,
+                                          muon::v1::CommandResponse& rep) {
                 auto* p = safe_coord();
                 if (p == nullptr) {
                   return muon::bb::RpcStatus::Error(503, "STARTING", "coordinator starting");
+                }
+                ConditionsRpcAuth auth{};
+                muon::bb::RpcStatus auth_err;
+                if (!BuildSync2RpcAuth(rctx, sync2_ep_copy, req.lease_token(), auth, auth_err)) {
+                  rep.set_request_id(rctx.request_id);
+                  rep.set_accepted(false);
+                  rep.set_code(auth_err.code);
+                  rep.set_error_code(auth_err.error_code);
+                  rep.set_message(auth_err.detail);
+                  return auth_err;
                 }
                 const std::string actor =
                     !req.issued_by().empty()
@@ -1214,37 +1290,73 @@ bool StationHost::Start(std::string& error_out) {
                                                       req.inline_zstd_bytes().end());
                 const auto r = p->RequestApplyConditionsBundle(
                     req.staged_bundle_path(), bytes, req.expected_sha256(),
-                    static_cast<int>(req.upgrade_mode()), actor, /*async_queue=*/false);
+                    static_cast<int>(req.upgrade_mode()), actor, /*async_queue=*/false, auth);
                 rep.set_request_id(rctx.request_id);
                 rep.set_accepted(r.ok);
+                if (r.code != muon::v1::ERROR_CODE_UNSPECIFIED) {
+                  rep.set_code(r.code);
+                }
                 rep.set_error_code(r.error_code);
                 rep.set_message(r.detail);
                 rep.set_state(r.error_code.empty() ? "SYNC2_DONE" : r.error_code);
-                return r.ok ? muon::bb::RpcStatus::Ok()
-                            : muon::bb::RpcStatus::Error(r.status_code, r.error_code, r.detail);
+                if (r.ok) {
+                  return muon::bb::RpcStatus::Ok();
+                }
+                if (r.code != muon::v1::ERROR_CODE_UNSPECIFIED) {
+                  auto st = muon::bb::RpcStatus::FromErrorCode(r.code, r.detail);
+                  if (r.status_code >= 400 && r.status_code < 600) {
+                    st.status = r.status_code;
+                  }
+                  st.request_id = rctx.request_id;
+                  return st;
+                }
+                return muon::bb::RpcStatus::Error(r.status_code, r.error_code, r.detail);
               });
       impl_->sync2_endpoint_ptr
           ->register_handler<muon::v1::RollbackConditionsEpochRequest, muon::v1::CommandResponse>(
               sname, "RollbackConditionsEpoch",
-              [safe_coord](const muon::bb::RpcContext& rctx,
-                           const muon::v1::RollbackConditionsEpochRequest& req,
-                           muon::v1::CommandResponse& rep) {
+              [safe_coord, sync2_ep_copy](const muon::bb::RpcContext& rctx,
+                                          const muon::v1::RollbackConditionsEpochRequest& req,
+                                          muon::v1::CommandResponse& rep) {
                 auto* p = safe_coord();
                 if (p == nullptr) {
                   return muon::bb::RpcStatus::Error(503, "STARTING", "coordinator starting");
+                }
+                ConditionsRpcAuth auth{};
+                muon::bb::RpcStatus auth_err;
+                if (!BuildSync2RpcAuth(rctx, sync2_ep_copy, req.lease_token(), auth, auth_err)) {
+                  rep.set_request_id(rctx.request_id);
+                  rep.set_accepted(false);
+                  rep.set_code(auth_err.code);
+                  rep.set_error_code(auth_err.error_code);
+                  rep.set_message(auth_err.detail);
+                  return auth_err;
                 }
                 const std::string actor =
                     !req.issued_by().empty()
                         ? req.issued_by()
                         : (!rctx.principal.empty() ? rctx.principal : rctx.caller);
-                const auto r = p->RequestRollbackConditionsEpoch(req.reason(), actor);
+                const auto r = p->RequestRollbackConditionsEpoch(req.reason(), actor, auth);
                 rep.set_request_id(rctx.request_id);
                 rep.set_accepted(r.ok);
+                if (r.code != muon::v1::ERROR_CODE_UNSPECIFIED) {
+                  rep.set_code(r.code);
+                }
                 rep.set_error_code(r.error_code);
                 rep.set_message(r.detail);
                 rep.set_state(r.error_code.empty() ? "ROLLED_BACK_LKG" : r.error_code);
-                return r.ok ? muon::bb::RpcStatus::Ok()
-                            : muon::bb::RpcStatus::Error(r.status_code, r.error_code, r.detail);
+                if (r.ok) {
+                  return muon::bb::RpcStatus::Ok();
+                }
+                if (r.code != muon::v1::ERROR_CODE_UNSPECIFIED) {
+                  auto st = muon::bb::RpcStatus::FromErrorCode(r.code, r.detail);
+                  if (r.status_code >= 400 && r.status_code < 600) {
+                    st.status = r.status_code;
+                  }
+                  st.request_id = rctx.request_id;
+                  return st;
+                }
+                return muon::bb::RpcStatus::Error(r.status_code, r.error_code, r.detail);
               });
     }
 

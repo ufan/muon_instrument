@@ -1011,6 +1011,7 @@ int main(int argc, char** argv) {
   std::string cond_apply_sha;
   std::string cond_apply_mode = "auto";
   std::string cond_apply_by = "operator";
+  std::string cond_apply_token;
   bool cond_apply_inline = false;
   auto* sc_cond_apply = sc_cond->add_subcommand("apply", "Apply .cond.db.zst bundle via Sync-2");
   sc_cond_apply->fallthrough();
@@ -1018,14 +1019,17 @@ int main(int argc, char** argv) {
   sc_cond_apply->add_option("--sha256", cond_apply_sha, "Expected bundle SHA-256");
   sc_cond_apply->add_option("--mode", cond_apply_mode, "auto | hot_immediate | controlled_quiesce_now");
   sc_cond_apply->add_option("--issued-by", cond_apply_by, "Issuer principal");
+  sc_cond_apply->add_option("--token,--lease-token", cond_apply_token, "Authority / lease token");
   sc_cond_apply->add_flag("--inline", cond_apply_inline, "Send bundle bytes inline");
 
   std::string cond_rb_reason = "operator_rollback";
   std::string cond_rb_by = "operator";
+  std::string cond_rb_token;
   auto* sc_cond_rb = sc_cond->add_subcommand("rollback", "Rollback online conditions to Last Known Good");
   sc_cond_rb->fallthrough();
   sc_cond_rb->add_option("--reason", cond_rb_reason, "Rollback reason");
   sc_cond_rb->add_option("--issued-by", cond_rb_by, "Issuer principal");
+  sc_cond_rb->add_option("--token,--lease-token", cond_rb_token, "Authority / lease token");
 
   std::string cond_exp_out;
   std::string cond_exp_set = "LIVE_ONLINE";
@@ -2713,8 +2717,15 @@ int main(int argc, char** argv) {
         }
       }
       if (exit_code == 0) {
+        if (!cond_apply_token.empty()) {
+          req.set_lease_token(cond_apply_token);
+        }
+        auto copts = make_opts();
+        if (!cond_apply_token.empty()) {
+          copts.lease_token = cond_apply_token;
+        }
         const auto res = rpc.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
-            "instrument", "ApplyConditionsBundle", req, make_opts());
+            "instrument", "ApplyConditionsBundle", req, copts);
         handle_cmd_res(res, "instrument", "apply_conditions_bundle");
       }
       rpc.stop();
@@ -2723,8 +2734,15 @@ int main(int argc, char** argv) {
       muon::v1::RollbackConditionsEpochRequest req;
       req.set_reason(cond_rb_reason);
       req.set_issued_by(cond_rb_by);
+      if (!cond_rb_token.empty()) {
+        req.set_lease_token(cond_rb_token);
+      }
+      auto copts = make_opts();
+      if (!cond_rb_token.empty()) {
+        copts.lease_token = cond_rb_token;
+      }
       const auto res = rpc.call<muon::v1::RollbackConditionsEpochRequest, muon::v1::CommandResponse>(
-          "instrument", "RollbackConditionsEpoch", req, make_opts());
+          "instrument", "RollbackConditionsEpoch", req, copts);
       handle_cmd_res(res, "instrument", "rollback_conditions_epoch");
       rpc.stop();
     } else if (*sc_cond_exp) {

@@ -1,6 +1,7 @@
 #include "muon/instrument/instrument_server.hh"
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <mutex>
 #include <string>
@@ -41,6 +42,51 @@ std::string ResolveRpcCallerRole(const muon::bb::RpcContext& rctx,
     return "engineer";
   }
   return "monitor_ro";
+}
+
+bool BuildConditionsRpcAuth(const muon::bb::RpcContext& rctx,
+                            std::string_view server_endpoint,
+                            std::string_view req_lease_token,
+                            ConditionsRpcAuth& auth_out,
+                            muon::bb::RpcStatus& err_out) {
+  auth_out = ConditionsRpcAuth{};
+  auto is_bg_role = [](std::string_view r) noexcept {
+    std::string low;
+    low.reserve(r.size());
+    for (char ch : r) {
+      low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return low == "break_glass" || low == "role_kind_break_glass";
+  };
+  const bool bg_claimed = (rctx.auth_source == "local_break_glass") || is_bg_role(rctx.role);
+  if (bg_claimed) {
+    std::string bg_deny;
+    const bool local_ok =
+        (rctx.auth_source == "local_break_glass") &&
+        (IsInprocEndpoint(server_endpoint) ? muon::bb::IsLocalKernelPeer(rctx)
+                                           : muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx, &bg_deny));
+    if (!local_ok) {
+      err_out = muon::bb::RpcStatus::FromErrorCode(
+          muon::v1::ERROR_CODE_BREAK_GLASS_LOCAL_ONLY,
+          !bg_deny.empty() ? bg_deny
+                           : "BREAK_GLASS is restricted to local ipc:// kernel peers");
+      err_out.request_id = rctx.request_id;
+      return false;
+    }
+    auth_out.is_break_glass_local = true;
+  }
+  auth_out.caller_role = ResolveRpcCallerRole(rctx, server_endpoint);
+  if (!req_lease_token.empty() && !rctx.lease_token.empty() &&
+      !muon::bb::ConstantTimeTokenEquals(req_lease_token, rctx.lease_token)) {
+    err_out = muon::bb::RpcStatus::FromErrorCode(
+        muon::v1::ERROR_CODE_AUTHORITY_REQUIRED,
+        "Conflicting lease_token between request payload and RPC envelope");
+    err_out.request_id = rctx.request_id;
+    return false;
+  }
+  auth_out.lease_token =
+      !req_lease_token.empty() ? std::string(req_lease_token) : rctx.lease_token;
+  return true;
 }
 
 std::uint64_t NowUtcNs() noexcept {
@@ -306,6 +352,9 @@ void FillControlReply(const std::string& req_id,
                                           : std::string(ToString(r.snapshot.lifecycle)));
   rep.set_health(ToProtoHealth(r.snapshot.health));
   rep.set_error_code(r.error_code);
+  if (r.code != muon::v1::ERROR_CODE_UNSPECIFIED) {
+    rep.set_code(r.code);
+  }
   rep.set_message(r.detail);
   if (!r.action_summary_json.empty()) {
     rep.set_action_summary(r.action_summary_json);
@@ -329,6 +378,14 @@ muon::bb::RpcStatus StatusFromControlAction(const ControlActionResult& r,
                                            const std::string& req_id) {
   if (r.ok) {
     return muon::bb::RpcStatus::Ok();
+  }
+  if (r.code != muon::v1::ERROR_CODE_UNSPECIFIED) {
+    auto st = muon::bb::RpcStatus::FromErrorCode(r.code, r.detail);
+    if (r.status_code >= 400 && r.status_code < 600) {
+      st.status = r.status_code;
+    }
+    st.request_id = req_id;
+    return st;
   }
   const int st = (r.status_code >= 400 && r.status_code < 600) ? r.status_code : 409;
   return MakeRpcError(st, r.error_code.empty() ? "REJECTED" : r.error_code, r.detail, req_id);
@@ -1065,6 +1122,17 @@ class BackboneInstrumentServer final : public IInstrumentServer {
               return MakeRpcError(501, "NOT_CONFIGURED", "apply_conditions_bundle callback missing",
                                   rctx.request_id);
             }
+            ConditionsRpcAuth auth{};
+            muon::bb::RpcStatus auth_err;
+            if (!BuildConditionsRpcAuth(rctx, cfg_.rpc_endpoint, req.lease_token(), auth,
+                                        auth_err)) {
+              rep.set_request_id(rctx.request_id);
+              rep.set_accepted(false);
+              rep.set_code(auth_err.code);
+              rep.set_error_code(auth_err.error_code);
+              rep.set_message(auth_err.detail);
+              return auth_err;
+            }
             const std::string actor = !req.issued_by().empty()
                                           ? req.issued_by()
                                           : (!rctx.principal.empty() ? rctx.principal : rctx.caller);
@@ -1074,7 +1142,7 @@ class BackboneInstrumentServer final : public IInstrumentServer {
             // the station ServiceEndpoint is NEVER blocked (< 25 ms SLA even for 16 MiB imports!).
             const auto r = cb_.apply_conditions_bundle(
                 req.staged_bundle_path(), bytes, req.expected_sha256(),
-                static_cast<int>(req.upgrade_mode()), actor, /*async_queue=*/true);
+                static_cast<int>(req.upgrade_mode()), actor, /*async_queue=*/true, auth);
             FillControlReply(rctx.request_id, r, rep);
             return StatusFromControlAction(r, rctx.request_id);
           });
@@ -1088,10 +1156,21 @@ class BackboneInstrumentServer final : public IInstrumentServer {
               return MakeRpcError(501, "NOT_CONFIGURED",
                                   "rollback_conditions_epoch callback missing", rctx.request_id);
             }
+            ConditionsRpcAuth auth{};
+            muon::bb::RpcStatus auth_err;
+            if (!BuildConditionsRpcAuth(rctx, cfg_.rpc_endpoint, req.lease_token(), auth,
+                                        auth_err)) {
+              rep.set_request_id(rctx.request_id);
+              rep.set_accepted(false);
+              rep.set_code(auth_err.code);
+              rep.set_error_code(auth_err.error_code);
+              rep.set_message(auth_err.detail);
+              return auth_err;
+            }
             const std::string actor = !req.issued_by().empty()
                                           ? req.issued_by()
                                           : (!rctx.principal.empty() ? rctx.principal : rctx.caller);
-            const auto r = cb_.rollback_conditions_epoch(req.reason(), actor);
+            const auto r = cb_.rollback_conditions_epoch(req.reason(), actor, auth);
             PublishCurrentState();
             FillControlReply(rctx.request_id, r, rep);
             return StatusFromControlAction(r, rctx.request_id);

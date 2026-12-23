@@ -3769,6 +3769,58 @@ muon::v1::SignOffQcResponse InstrumentCore::SignOffQc(
   return rep;
 }
 
+ControlActionOutcome InstrumentCore::AuthorizeAndAuditConditionsMutation(
+    const ConditionsAuthContext& ctx) {
+  ControlActionOutcome out{};
+  if (!ctx.bypass_auth) {
+    GuardEvaluationContext gctx{};
+    gctx.fsm = impl_->fsm.Snapshot();
+    gctx.caller_role = ctx.caller_role;
+    // Genuine local kernel break_glass is allowed by RollbackConditionsEpoch
+    // (AUTHORITY_KIND_BREAK_GLASS) to bypass authority_holder_check while still enforcing
+    // ROLE_KIND_ENGINEER + allowed_authorities. ApplyConditionsBundle NEVER bypasses it.
+    if (ctx.is_break_glass_local && ctx.method == "RollbackConditionsEpoch") {
+      gctx.authority_token = gctx.fsm.authority_detail.authority_token;
+    } else {
+      gctx.authority_token = ctx.authority_token;
+    }
+    const auto gdec = impl_->guards.Evaluate(ctx.method, gctx);
+    if (!gdec.allowed) {
+      out.ok = false;
+      out.status_code = gdec.http_status;
+      out.code = gdec.error_code;
+      out.error_code = muon::v1::ErrorCode_Name(gdec.error_code);
+      out.message = gdec.reason;
+      out.status = impl_->BuildStatus();
+      return out;
+    }
+  }
+
+  const auto snap = impl_->fsm.Snapshot();
+  muon::v1::JournalEntry je;
+  je.set_kind((ctx.is_break_glass_local && ctx.method == "RollbackConditionsEpoch")
+                  ? muon::v1::JOURNAL_ENTRY_KIND_BREAK_GLASS
+                  : muon::v1::JOURNAL_ENTRY_KIND_CONFIG_CHANGE);
+  je.set_principal(!ctx.actor.empty()
+                       ? ctx.actor
+                       : (!snap.authority_detail.principal.empty()
+                              ? snap.authority_detail.principal
+                              : std::string("engineer")));
+  je.set_role(muon::v1::ROLE_KIND_ENGINEER);
+  je.set_verb(ctx.method == "ApplyConditionsBundle" ? "apply_conditions_bundle"
+                                                    : "rollback_conditions_epoch");
+  je.set_target(ctx.target.empty() ? std::string("conditions") : ctx.target);
+  je.set_accepted(true);
+  je.set_summary(ctx.reason);
+  (void)impl_->journal.Append(std::move(je));
+
+  out.ok = true;
+  out.status_code = 200;
+  out.code = muon::v1::ERROR_CODE_UNSPECIFIED;
+  out.status = impl_->BuildStatus();
+  return out;
+}
+
 bool InstrumentCore::SetDeploymentProfile(const std::string& profile_id,
                                           const std::string& recipe_id,
                                           const std::string& actor,

@@ -192,6 +192,13 @@ struct ScenarioReplayCommand {
   bool loop{false};
 };
 
+struct ConditionsRpcAuth {
+  std::string caller_role{"engineer"};
+  std::string lease_token{};
+  bool is_break_glass_local{false};
+  bool bypass_auth{false};
+};
+
 struct ControlActionResult {
   bool ok{false};
   int status_code{200};
@@ -201,6 +208,7 @@ struct ControlActionResult {
   std::uint64_t sync2_job_id{0};
   std::string state_override{};
   std::string action_summary_json{};
+  muon::v1::ErrorCode code{muon::v1::ERROR_CODE_UNSPECIFIED};
 };
 
 struct InstrumentServerCallbacks {
@@ -224,10 +232,12 @@ struct InstrumentServerCallbacks {
                                     const std::string& expected_sha256,
                                     int upgrade_mode,
                                     const std::string& issued_by,
-                                    bool async_queue)>
+                                    bool async_queue,
+                                    const ConditionsRpcAuth& auth)>
       apply_conditions_bundle;
   std::function<ControlActionResult(const std::string& reason,
-                                    const std::string& issued_by)>
+                                    const std::string& issued_by,
+                                    const ConditionsRpcAuth& auth)>
       rollback_conditions_epoch;
 };
 

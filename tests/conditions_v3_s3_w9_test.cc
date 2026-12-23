@@ -685,6 +685,15 @@ void RunS3W9CoordinatorTests() {
                 init_ped_sha);
     EXPECT_TRUE(ResolveOnlineSha(neg_dir / "conditions.db", v3::PlanarTriggerThreshold::kTypeId) ==
                 init_th_sha);
+    // [P2-2] Uniform outside-allowed-roots error (no existence oracle across /etc/passwd vs nonexistent)!
+    {
+      std::string err_exist, err_missing;
+      EXPECT_TRUE(!neg_bridge.IsStagedBundlePathAllowed("/etc/passwd", err_exist));
+      EXPECT_TRUE(!neg_bridge.IsStagedBundlePathAllowed("/etc/nonexistent_audit_probe_xyz_999",
+                                                        err_missing));
+      EXPECT_TRUE(err_exist.find("outside allowed staging directories") != std::string::npos);
+      EXPECT_TRUE(err_missing.find("outside allowed staging directories") != std::string::npos);
+    }
     neg_bridge.Close();
     std::cout << "  [PASS] CommitCanaryPedestalAndThresholdOnline rejects empty/missing/malformed/wrong-type ECSV with 0 online mutations\n";
   }
@@ -1723,6 +1732,289 @@ void RunS3W9CoordinatorTests() {
       }
 
       std::cout << "  [PASS] Real muon_gatewayd HTTP POST /api/v1/conditions/bundle E2E verified 400 (SHA256 + schema) + 409 + 200 + conditions.db mutation\n";
+    }
+
+    // [P1-1] Round 13 RBAC, AuthorityKind, authority_holder_check, break_glass, and Journal audit
+    // across BOTH `station` (`istation`) and `sync2` (`isync2`) endpoints!
+    {
+      const fs::path rbac_bundle = stage_dir / "rbac_p1_1.cond.db.zst";
+      const std::string rbac_tl_sha = make_bundle(
+          rbac_bundle, v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1",
+          R"({"trigger_chambers_min":2,"fired_strips_min":2,"window_ticks":68,"deadtime_ticks":2})",
+          true, 27U, "hot_immediate");
+      const fs::path rbac_bundle_2 = stage_dir / "rbac_p1_1_2.cond.db.zst";
+      const std::string rbac_tl_sha_2 = make_bundle(
+          rbac_bundle_2, v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1",
+          R"({"trigger_chambers_min":2,"fired_strips_min":2,"window_ticks":69,"deadtime_ticks":2})",
+          true, 28U, "hot_immediate");
+      const std::string pre_rbac_sha =
+          ResolveOnlineSha(idle_cond / "conditions.db", v3::PlanarTriggerLogic::kTypeId);
+
+      // 1) Insufficient roles ("operator", "monitor_ro", or gateway with empty role) MUST fail 403.
+      for (const char* bad_role : {"operator", "monitor_ro", ""}) {
+        muon::bb::RpcCallOptions bopts = ropts;
+        bopts.role = bad_role;
+        if (std::string_view(bad_role).empty()) {
+          bopts.auth_source = "gateway";
+        }
+        for (muon::bb::RpcClient* cli : {&istation, &isync2}) {
+          muon::v1::ApplyConditionsBundleRequest areq;
+          areq.set_staged_bundle_path(rbac_bundle.string());
+          areq.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_HOT_U1);
+          areq.set_issued_by("bad_role_probe");
+          const auto ar =
+              cli->call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+                  "instrument", "ApplyConditionsBundle", areq, bopts);
+          EXPECT_TRUE(!ar.status.ok && ar.status.status == 403);
+
+          muon::v1::RollbackConditionsEpochRequest rreq;
+          rreq.set_reason("bad_role_rb");
+          rreq.set_issued_by("bad_role_probe");
+          const auto rr =
+              cli->call<muon::v1::RollbackConditionsEpochRequest, muon::v1::CommandResponse>(
+                  "instrument", "RollbackConditionsEpoch", rreq, bopts);
+          EXPECT_TRUE(!rr.status.ok && rr.status.status == 403);
+        }
+      }
+
+      // 2) Spoofed break_glass (gateway + break_glass role, or local_break_glass + operator role) -> 403.
+      {
+        muon::bb::RpcCallOptions spoof_gw = ropts;
+        spoof_gw.auth_source = "gateway";
+        spoof_gw.role = "break_glass";
+        muon::v1::RollbackConditionsEpochRequest rreq;
+        rreq.set_reason("spoof_gw_bg");
+        rreq.set_issued_by("attacker");
+        const auto rr1 =
+            isync2.call<muon::v1::RollbackConditionsEpochRequest, muon::v1::CommandResponse>(
+                "instrument", "RollbackConditionsEpoch", rreq, spoof_gw);
+        EXPECT_TRUE(!rr1.status.ok && rr1.status.status == 403);
+
+        muon::bb::RpcCallOptions bad_bg_role = ropts;
+        bad_bg_role.auth_source = "local_break_glass";
+        bad_bg_role.role = "operator";
+        const auto rr2 =
+            istation.call<muon::v1::RollbackConditionsEpochRequest, muon::v1::CommandResponse>(
+                "instrument", "RollbackConditionsEpoch", rreq, bad_bg_role);
+        EXPECT_TRUE(!rr2.status.ok && rr2.status.status == 403);
+      }
+
+      EXPECT_TRUE(ResolveOnlineSha(idle_cond / "conditions.db", v3::PlanarTriggerLogic::kTypeId) ==
+                  pre_rbac_sha);
+
+      // 3) Acquire exclusive OPERATOR authority lease -> missing/wrong lease_token MUST fail 403!
+      muon::v1::RequestAuthorityRequest areq_auth;
+      areq_auth.set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
+      areq_auth.set_principal("op_holder");
+      areq_auth.set_reason("p1_1_auth_holder_test");
+      areq_auth.set_ttl_seconds(60U);
+      const auto auth_rep =
+          istation.call<muon::v1::RequestAuthorityRequest, muon::v1::RequestAuthorityResponse>(
+              "instrument", "RequestAuthority", areq_auth, ropts);
+      EXPECT_TRUE(auth_rep.status.ok && auth_rep.reply.granted());
+      const std::string op_tok = auth_rep.reply.authority_token();
+      EXPECT_TRUE(!op_tok.empty());
+
+      const std::uint64_t stops_before = [&]() {
+        std::lock_guard<std::mutex> lk(idle_world->mu);
+        return idle_world->daq_stop_calls;
+      }();
+
+      for (muon::bb::RpcClient* cli : {&istation, &isync2}) {
+        // Without lease_token (including CONTROLLED_QUIESCE_NOW!) -> 403 AUTHORITY_REQUIRED
+        muon::v1::ApplyConditionsBundleRequest u2_no_tok;
+        u2_no_tok.set_staged_bundle_path(rbac_bundle.string());
+        u2_no_tok.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_CONTROLLED_QUIESCE_NOW);
+        u2_no_tok.set_issued_by("eng_no_tok");
+        const auto ar_no =
+            cli->call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+                "instrument", "ApplyConditionsBundle", u2_no_tok, ropts);
+        EXPECT_TRUE(!ar_no.status.ok && ar_no.status.status == 403);
+        EXPECT_TRUE(ar_no.status.code == muon::v1::ERROR_CODE_AUTHORITY_REQUIRED);
+
+        // Wrong lease_token -> 403 AUTHORITY_REQUIRED
+        muon::v1::ApplyConditionsBundleRequest u1_bad_tok;
+        u1_bad_tok.set_staged_bundle_path(rbac_bundle.string());
+        u1_bad_tok.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_HOT_U1);
+        u1_bad_tok.set_lease_token("wrong-token-123");
+        u1_bad_tok.set_issued_by("eng_bad_tok");
+        const auto ar_bad =
+            cli->call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+                "instrument", "ApplyConditionsBundle", u1_bad_tok, ropts);
+        EXPECT_TRUE(!ar_bad.status.ok && ar_bad.status.status == 403);
+        EXPECT_TRUE(ar_bad.status.code == muon::v1::ERROR_CODE_AUTHORITY_REQUIRED);
+
+        // Mismatched req.lease_token() vs rctx.lease_token -> 403 AUTHORITY_REQUIRED
+        muon::bb::RpcCallOptions mis_opts = ropts;
+        mis_opts.lease_token = op_tok;
+        const auto ar_mis =
+            cli->call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+                "instrument", "ApplyConditionsBundle", u1_bad_tok, mis_opts);
+        EXPECT_TRUE(!ar_mis.status.ok && ar_mis.status.status == 403);
+        EXPECT_TRUE(ar_mis.status.code == muon::v1::ERROR_CODE_AUTHORITY_REQUIRED);
+
+        // Rollback without lease_token -> 403 AUTHORITY_REQUIRED
+        muon::v1::RollbackConditionsEpochRequest rb_no_tok;
+        rb_no_tok.set_reason("rb_no_tok");
+        rb_no_tok.set_issued_by("eng_no_tok");
+        const auto rr_no =
+            cli->call<muon::v1::RollbackConditionsEpochRequest, muon::v1::CommandResponse>(
+                "instrument", "RollbackConditionsEpoch", rb_no_tok, ropts);
+        EXPECT_TRUE(!rr_no.status.ok && rr_no.status.status == 403);
+        EXPECT_TRUE(rr_no.status.code == muon::v1::ERROR_CODE_AUTHORITY_REQUIRED);
+      }
+
+      // Confirm zero bundle/DAQ mutation happened during 403 rejections!
+      EXPECT_TRUE(ResolveOnlineSha(idle_cond / "conditions.db", v3::PlanarTriggerLogic::kTypeId) ==
+                  pre_rbac_sha);
+      {
+        std::lock_guard<std::mutex> lk(idle_world->mu);
+        EXPECT_TRUE(idle_world->daq_stop_calls == stops_before);
+      }
+
+      // 4) With matching lease_token + engineer role -> Apply & Rollback SUCCEED + Journal audited!
+      {
+        muon::v1::ApplyConditionsBundleRequest ok_apply;
+        ok_apply.set_staged_bundle_path(rbac_bundle.string());
+        ok_apply.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_HOT_U1);
+        ok_apply.set_lease_token(op_tok);
+        ok_apply.set_issued_by("eng_holder");
+        const auto ar_ok =
+            isync2.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+                "instrument", "ApplyConditionsBundle", ok_apply, ropts);
+        EXPECT_TRUE(ar_ok.status.ok && ar_ok.reply.accepted());
+        EXPECT_TRUE(ResolveOnlineSha(idle_cond / "conditions.db", v3::PlanarTriggerLogic::kTypeId) ==
+                    rbac_tl_sha);
+
+        muon::v1::RollbackConditionsEpochRequest ok_rb;
+        ok_rb.set_reason("eng_with_tok_rb");
+        ok_rb.set_lease_token(op_tok);
+        ok_rb.set_issued_by("eng_holder");
+        const auto rr_ok =
+            isync2.call<muon::v1::RollbackConditionsEpochRequest, muon::v1::CommandResponse>(
+                "instrument", "RollbackConditionsEpoch", ok_rb, ropts);
+        EXPECT_TRUE(rr_ok.status.ok && rr_ok.reply.accepted());
+        EXPECT_TRUE(ResolveOnlineSha(idle_cond / "conditions.db", v3::PlanarTriggerLogic::kTypeId) ==
+                    pre_rbac_sha);
+      }
+
+      // 5) muonctl conditions apply/rollback --token <op_tok> works while OPERATOR lease is held!
+      const std::string muonctl_bin_r13 = MUON_CTL_BIN_HINT;
+      if (!muonctl_bin_r13.empty() && ::access(muonctl_bin_r13.c_str(), X_OK) == 0) {
+        auto run_idle_ctl = [&](const std::vector<std::string>& extra) -> int {
+          const pid_t pid = ::fork();
+          if (pid == 0) {
+            std::vector<std::string> args = {muonctl_bin_r13, "--station-rpc",
+                                             idle_host.rpc_endpoint(), "--json"};
+            args.insert(args.end(), extra.begin(), extra.end());
+            std::vector<char*> argv;
+            for (auto& s : args) argv.push_back(s.data());
+            argv.push_back(nullptr);
+            ::execv(muonctl_bin_r13.c_str(), argv.data());
+            ::_exit(127);
+          }
+          int st = 0;
+          ::waitpid(pid, &st, 0);
+          return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        };
+        EXPECT_TRUE(run_idle_ctl({"conditions", "--rpc", idle_host.sync2_rpc_endpoint(), "apply",
+                                  rbac_bundle_2.string(), "--mode", "hot_immediate", "--token",
+                                  op_tok}) == 0);
+        EXPECT_TRUE(ResolveOnlineSha(idle_cond / "conditions.db", v3::PlanarTriggerLogic::kTypeId) ==
+                    rbac_tl_sha_2);
+        EXPECT_TRUE(run_idle_ctl({"conditions", "--rpc", idle_host.sync2_rpc_endpoint(),
+                                  "rollback", "--reason", "muonctl_tok_rb", "--token",
+                                  op_tok}) == 0);
+        EXPECT_TRUE(ResolveOnlineSha(idle_cond / "conditions.db", v3::PlanarTriggerLogic::kTypeId) ==
+                    pre_rbac_sha);
+      }
+
+      // 6) Genuine local ipc:// local_break_glass RollbackConditionsEpoch SUCCEEDS without lease_token
+      //    while OPERATOR lease is held AND logs JOURNAL_ENTRY_KIND_BREAK_GLASS!
+      {
+        const fs::path rbac_bundle_3 = stage_dir / "rbac_p1_1_3.cond.db.zst";
+        (void)make_bundle(
+            rbac_bundle_3, v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1",
+            R"({"trigger_chambers_min":2,"fired_strips_min":2,"window_ticks":70,"deadtime_ticks":2})",
+            true, 29U, "hot_immediate");
+        muon::v1::ApplyConditionsBundleRequest ok_apply2;
+        ok_apply2.set_staged_bundle_path(rbac_bundle_3.string());
+        ok_apply2.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_HOT_U1);
+        ok_apply2.set_lease_token(op_tok);
+        ok_apply2.set_issued_by("eng_holder");
+        const auto ar_ok2 =
+            isync2.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+                "instrument", "ApplyConditionsBundle", ok_apply2, ropts);
+        EXPECT_TRUE(ar_ok2.status.ok && ar_ok2.reply.accepted());
+
+        muon::bb::RpcCallOptions bg_opts = ropts;
+        bg_opts.auth_source = "local_break_glass";
+        bg_opts.role = "break_glass";
+        muon::v1::RollbackConditionsEpochRequest bg_rb;
+        bg_rb.set_reason("local_bg_emergency_rb");
+        bg_rb.set_issued_by("local_bg_eng");
+        const auto rr_bg =
+            istation.call<muon::v1::RollbackConditionsEpochRequest, muon::v1::CommandResponse>(
+                "instrument", "RollbackConditionsEpoch", bg_rb, bg_opts);
+        EXPECT_TRUE(rr_bg.status.ok && rr_bg.reply.accepted());
+        EXPECT_TRUE(ResolveOnlineSha(idle_cond / "conditions.db", v3::PlanarTriggerLogic::kTypeId) ==
+                    pre_rbac_sha);
+
+        muon::v1::QueryJournalRequest jq;
+        jq.set_limit(40U);
+        const auto jrep = istation.call<muon::v1::QueryJournalRequest, muon::v1::QueryJournalResponse>(
+            "instrument", "QueryJournal", jq, ropts);
+        EXPECT_TRUE(jrep.status.ok);
+        bool saw_apply_cfg = false;
+        bool saw_rb_bg = false;
+        for (const auto& e : jrep.reply.entries()) {
+          if (e.verb() == "apply_conditions_bundle" &&
+              e.kind() == muon::v1::JOURNAL_ENTRY_KIND_CONFIG_CHANGE && e.accepted()) {
+            saw_apply_cfg = true;
+          }
+          if (e.verb() == "rollback_conditions_epoch" &&
+              e.kind() == muon::v1::JOURNAL_ENTRY_KIND_BREAK_GLASS && e.accepted()) {
+            saw_rb_bg = true;
+          }
+        }
+        EXPECT_TRUE(saw_apply_cfg);
+        EXPECT_TRUE(saw_rb_bg);
+      }
+
+      // Release OPERATOR lease, acquire BREAK_GLASS authority, verify ApplyConditionsBundle is rejected
+      // (ApplyConditionsBundle proto excludes AUTHORITY_KIND_BREAK_GLASS).
+      {
+        muon::v1::ReleaseAuthorityRequest rel;
+        rel.set_authority_token(op_tok);
+        rel.set_reason("p1_1_done");
+        const auto rrep =
+            istation.call<muon::v1::ReleaseAuthorityRequest, muon::v1::ReleaseAuthorityResponse>(
+                "instrument", "ReleaseAuthority", rel, ropts);
+        EXPECT_TRUE(rrep.status.ok && rrep.reply.released());
+
+        muon::bb::RpcCallOptions bg_opts = ropts;
+        bg_opts.auth_source = "local_break_glass";
+        bg_opts.role = "break_glass";
+        muon::v1::RequestAuthorityRequest bg_req;
+        bg_req.set_kind(muon::v1::AUTHORITY_KIND_BREAK_GLASS);
+        bg_req.set_principal("bg_test");
+        bg_req.set_reason("bg_apply_forbidden_check");
+        const auto bg_auth =
+            istation.call<muon::v1::RequestAuthorityRequest, muon::v1::RequestAuthorityResponse>(
+                "instrument", "RequestAuthority", bg_req, bg_opts);
+        EXPECT_TRUE(bg_auth.status.ok && bg_auth.reply.granted());
+
+        muon::v1::ApplyConditionsBundleRequest forbidden_apply;
+        forbidden_apply.set_staged_bundle_path(rbac_bundle.string());
+        forbidden_apply.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_HOT_U1);
+        forbidden_apply.set_lease_token(bg_auth.reply.authority_token());
+        forbidden_apply.set_issued_by("bg_test");
+        const auto ar_bg =
+            isync2.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+                "instrument", "ApplyConditionsBundle", forbidden_apply, bg_opts);
+        EXPECT_TRUE(!ar_bg.status.ok && ar_bg.status.status == 403);
+      }
+      std::cout << "  [PASS] [P1-1] ApplyConditionsBundle + RollbackConditionsEpoch RBAC, authority_holder_check, break_glass & audit verified\n";
     }
 
     istation.stop();

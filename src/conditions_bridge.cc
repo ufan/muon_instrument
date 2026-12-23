@@ -336,35 +336,50 @@ bool ValidateStagedBundlePathUnlocked(const std::string& raw_path,
     return false;
   }
   std::error_code ec;
+  const fs::path abs_lex = fs::absolute(cand, ec).lexically_normal();
+  if (ec || abs_lex.empty() || HasDotDotComponent(abs_lex)) {
+    error_out = "staged_bundle_path outside allowed staging directories: " + raw_path;
+    return false;
+  }
+  auto is_under_any_allowed = [&](const fs::path& p, bool canonicalize_roots) -> bool {
+    for (const auto& root_str : allowed_roots) {
+      if (root_str.empty()) continue;
+      std::error_code rec;
+      const fs::path r = canonicalize_roots
+                             ? fs::weakly_canonical(fs::path(root_str), rec)
+                             : fs::absolute(fs::path(root_str), rec).lexically_normal();
+      if (!rec && IsSubpathOfCanonicalRoot(r, p)) {
+        return true;
+      }
+    }
+    // Allow EdgeGateway's direct default temp staging uploads (`muon_cond_upload_*`).
+    std::error_code tec;
+    const fs::path tmp_dir =
+        canonicalize_roots ? fs::weakly_canonical(fs::temp_directory_path(tec), tec)
+                           : fs::absolute(fs::temp_directory_path(tec), tec).lexically_normal();
+    if (!tec && !tmp_dir.empty() && p.parent_path() == tmp_dir) {
+      const std::string fname = p.filename().string();
+      if (fname.rfind("muon_cond_upload_", 0U) == 0U) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (!is_under_any_allowed(abs_lex, false)) {
+    error_out = "staged_bundle_path outside allowed staging directories: " + raw_path;
+    return false;
+  }
+  const fs::path canon_cand = fs::weakly_canonical(cand, ec);
+  if (ec || canon_cand.empty() || !is_under_any_allowed(canon_cand, true)) {
+    error_out = "staged_bundle_path outside allowed staging directories: " + raw_path;
+    return false;
+  }
   const fs::file_status st = fs::symlink_status(cand, ec);
   if (ec || fs::is_symlink(st) || !fs::is_regular_file(st)) {
     error_out = "staged_bundle_path must be an existing non-symlink regular file: " + raw_path;
     return false;
   }
-  const fs::path canon_cand = fs::weakly_canonical(cand, ec);
-  if (ec || canon_cand.empty()) {
-    error_out = "failed to canonicalize staged_bundle_path: " + raw_path;
-    return false;
-  }
-  for (const auto& root_str : allowed_roots) {
-    if (root_str.empty()) continue;
-    std::error_code rec;
-    const fs::path canon_root = fs::weakly_canonical(fs::path(root_str), rec);
-    if (!rec && IsSubpathOfCanonicalRoot(canon_root, canon_cand)) {
-      return true;
-    }
-  }
-  // Allow EdgeGateway's direct default temp staging uploads (`muon_cond_upload_*`).
-  std::error_code tec;
-  const fs::path tmp_dir = fs::weakly_canonical(fs::temp_directory_path(tec), tec);
-  if (!tec && !tmp_dir.empty() && canon_cand.parent_path() == tmp_dir) {
-    const std::string fname = canon_cand.filename().string();
-    if (fname.rfind("muon_cond_upload_", 0U) == 0U) {
-      return true;
-    }
-  }
-  error_out = "staged_bundle_path outside allowed staging directories: " + raw_path;
-  return false;
+  return true;
 }
 
 }  // namespace

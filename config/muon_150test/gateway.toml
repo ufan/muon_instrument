@@ -28,9 +28,6 @@ state_endpoints = [
 instrument = "ipc:///tmp/muon_station_rpc.ipc"
 config = "ipc:///tmp/muon_station_rpc.ipc"
 pipeline = "ipc:///tmp/muon_pipe_rpc.ipc"
-daq = "ipc:///tmp/muon_daq_rpc.ipc"
-lv = "ipc:///tmp/muon_station_rpc.ipc"
-hv = "ipc:///tmp/muon_station_rpc.ipc"
 
 [logging]
 log_level = "INFO"

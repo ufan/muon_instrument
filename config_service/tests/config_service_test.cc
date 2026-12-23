@@ -474,8 +474,10 @@ void TestShippedGatewayTomlConfigs() {
                 std::string::npos);
 
     if (std::string_view(b.name) == "shentie_device_3" ||
-        std::string_view(b.name) == "shentie_device_4") {
-      // [SYS-04] Field configs enforce OD-04 5-service RPC perimeter (no legacy domain keys).
+        std::string_view(b.name) == "shentie_device_4" ||
+        std::string_view(b.name) == "muon_150test" ||
+        std::string_view(b.name) == "ok3568_replay_bench") {
+      // [SYS-04] / [P2-3] Field & bench configs enforce OD-04 5-service RPC perimeter (no legacy domain keys).
       const std::set<std::string> kOd04Allowed = {
           "instrument", "config", "pipeline", "workbench_replay", "telemetry_history"};
       std::istringstream iss(gw_toml);
@@ -982,6 +984,13 @@ void TestConditionsV3ConfigServiceRpcsAndLegacySiteRejection() {
     }
     EXPECT_TRUE(gresp.ok());
     EXPECT_TRUE(!gresp.conditions_status().bootstrap_required());
+    {
+      std::error_code tec;
+      for (const auto& ent : fs::directory_iterator(stream_cond, tec)) {
+        const auto fn = ent.path().filename().string();
+        EXPECT_TRUE(fn.rfind("tmp_genesis_", 0U) != 0U);
+      }
+    }
 
     // Write valid 0x04 canary pedestal + threshold commit too (tests line 1400 detector_model).
     const fs::path ped_ecsv = tmp.path / "r11_ped.cond.ecsv";

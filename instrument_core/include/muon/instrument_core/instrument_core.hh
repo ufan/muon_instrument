@@ -193,6 +193,20 @@ class InstrumentCore {
       const std::string& actor = {},
       const std::string& caller_role = "engineer");
 
+  struct ConditionsAuthContext {
+    std::string method{};
+    std::string actor{};
+    std::string caller_role{"engineer"};
+    std::string authority_token{};
+    std::string reason{};
+    std::string target{"conditions"};
+    bool is_break_glass_local{false};
+    bool bypass_auth{false};
+  };
+
+  [[nodiscard]] ControlActionOutcome AuthorizeAndAuditConditionsMutation(
+      const ConditionsAuthContext& ctx);
+
   // ---------------- Operational Helpers for StationHost / ConfigService / Coordinator ----------------
   bool SetDeploymentProfile(const std::string& profile_id,
                             const std::string& recipe_id,

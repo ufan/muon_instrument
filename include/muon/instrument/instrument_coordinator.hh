@@ -85,7 +85,7 @@ class InstrumentCoordinator {
   InstrumentStatusSnapshot SnapshotStatus() const;
   std::string RenderOpenMetrics() const;
   ControlActionResult RequestStartCampaign();
-  ControlActionResult RequestStopCampaign();
+  ControlActionResult RequestStopCampaign(const std::string& authority_token_override = {});
   ControlActionResult RequestSetMode(const ModeChangeRequest& req);
   ControlActionResult RequestSafetyPreempt(const std::string& verb,
                                            const std::string& issued_by,
@@ -99,10 +99,12 @@ class InstrumentCoordinator {
       const std::string& expected_sha256,
       int upgrade_mode,
       const std::string& issued_by,
-      bool async_queue = false);
+      bool async_queue = false,
+      const ConditionsRpcAuth& auth = {});
   ControlActionResult RequestRollbackConditionsEpoch(
       const std::string& reason,
-      const std::string& issued_by);
+      const std::string& issued_by,
+      const ConditionsRpcAuth& auth = {});
   void RefreshConditionsSummary();
   ConditionsSummaryDto QueryConditionsSummary() const;
 
@@ -185,6 +187,7 @@ class InstrumentCoordinator {
     std::string expected_sha256{};
     int upgrade_mode{0};
     std::string issued_by{};
+    std::string authority_token{};
     std::shared_ptr<std::promise<ControlActionResult>> completion{};
   };
   struct ProbationState {

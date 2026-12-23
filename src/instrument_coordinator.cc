@@ -1147,7 +1147,8 @@ ControlActionResult InstrumentCoordinator::RequestStartCampaign() {
   return res;
 }
 
-ControlActionResult InstrumentCoordinator::RequestStopCampaign() {
+ControlActionResult InstrumentCoordinator::RequestStopCampaign(
+    const std::string& authority_token_override) {
   ControlActionResult res{};
   if (!core_) return res;
   muon::v1::StopRecipeRequest sreq;
@@ -1169,6 +1170,8 @@ ControlActionResult InstrumentCoordinator::RequestStopCampaign() {
     const auto a = core_->RequestAuthority(areq, "operator", true);
     temp_tok = a.authority_token;
     sreq.set_authority_token(temp_tok);
+  } else if (!authority_token_override.empty()) {
+    sreq.set_authority_token(authority_token_override);
   } else {
     std::lock_guard<std::mutex> lk(coord_auth_mu_);
     sreq.set_authority_token(coord_authority_token_);
@@ -2067,7 +2070,7 @@ ControlActionResult InstrumentCoordinator::ExecuteSync2Apply(const Sync2Job& job
     }
     bool stopped = false;
     if (was_running_recipe && core_) {
-      const auto sres = RequestStopCampaign();
+      const auto sres = RequestStopCampaign(job.authority_token);
       stopped = sres.ok;
     }
     if (daq_client_) {
@@ -2162,6 +2165,9 @@ ControlActionResult InstrumentCoordinator::ExecuteSync2Apply(const Sync2Job& job
       muon::v1::StartRecipeRequest preq;
       preq.set_recipe_id("pedestal");
       preq.set_reason("sync2_u2_0x0F_cascade");
+      if (!job.authority_token.empty()) {
+        preq.set_authority_token(job.authority_token);
+      }
       const auto sres = core_->StartRecipe(preq, "sync2", "operator");
       if (!sres.ok) {
         std::cerr << "[Sync2] U2 0x0F StartRecipe('pedestal') failed: " << sres.error_code << " "
@@ -2194,6 +2200,9 @@ ControlActionResult InstrumentCoordinator::ExecuteSync2Apply(const Sync2Job& job
         muon::v1::StartRecipeRequest rreq;
         rreq.set_recipe_id(prior_recipe_id);
         rreq.set_reason("sync2_u2_resume_after_quiesce");
+        if (!job.authority_token.empty()) {
+          rreq.set_authority_token(job.authority_token);
+        }
         const auto rres = core_->StartRecipe(rreq, "sync2", "operator");
         if (!rres.ok) {
           std::cerr << "[Sync2] U2 resume StartRecipe('" << prior_recipe_id
@@ -2284,7 +2293,10 @@ void InstrumentCoordinator::EvaluateProbationOnPoll(const StationSnapshot& snap)
     return;
   }
   if (!fault_reason.empty()) {
-    (void)RequestRollbackConditionsEpoch(fault_reason, "watchdog_auto_revert");
+    ConditionsRpcAuth wd_auth{};
+    wd_auth.caller_role = "service";
+    wd_auth.bypass_auth = true;
+    (void)RequestRollbackConditionsEpoch(fault_reason, "watchdog_auto_revert", wd_auth);
   }
 }
 
@@ -2294,7 +2306,8 @@ ControlActionResult InstrumentCoordinator::RequestApplyConditionsBundle(
     const std::string& expected_sha256,
     int upgrade_mode,
     const std::string& issued_by,
-    bool async_queue) {
+    bool async_queue,
+    const ConditionsRpcAuth& auth) {
   ControlActionResult res{};
   if (shutting_down_.load(std::memory_order_acquire)) {
     res.ok = false;
@@ -2302,6 +2315,26 @@ ControlActionResult InstrumentCoordinator::RequestApplyConditionsBundle(
     res.error_code = "SHUTTING_DOWN";
     res.detail = "Coordinator shutting down";
     return res;
+  }
+  if (!auth.bypass_auth && core_) {
+    muon::instrument_core::InstrumentCore::ConditionsAuthContext actx{};
+    actx.method = "ApplyConditionsBundle";
+    actx.actor = issued_by;
+    actx.caller_role = auth.caller_role;
+    actx.authority_token = auth.lease_token;
+    actx.reason = "ApplyConditionsBundle (mode=" + std::to_string(upgrade_mode) + ")";
+    actx.target = !staged_bundle_path.empty() ? staged_bundle_path : std::string("inline_bundle");
+    actx.is_break_glass_local = auth.is_break_glass_local;
+    const auto ares = core_->AuthorizeAndAuditConditionsMutation(actx);
+    if (!ares.ok) {
+      res.ok = false;
+      res.status_code = ares.status_code;
+      res.code = ares.code;
+      res.error_code = ares.error_code;
+      res.detail = ares.message;
+      res.snapshot = SnapshotStatus();
+      return res;
+    }
   }
   if (staged_bundle_path.empty() && inline_zstd_bytes.empty()) {
     res.ok = false;
@@ -2365,6 +2398,7 @@ ControlActionResult InstrumentCoordinator::RequestApplyConditionsBundle(
   job.expected_sha256 = expected_sha256;
   job.upgrade_mode = upgrade_mode;
   job.issued_by = issued_by;
+  job.authority_token = auth.lease_token;
 
   if (async_queue) {
     if (!staged_bundle_path.empty()) {
@@ -2569,8 +2603,29 @@ bool InstrumentCoordinator::PushOnlineTriggerThresholdsToDaq(std::uint64_t epoch
 
 ControlActionResult InstrumentCoordinator::RequestRollbackConditionsEpoch(
     const std::string& reason,
-    const std::string& issued_by) {
+    const std::string& issued_by,
+    const ConditionsRpcAuth& auth) {
   ControlActionResult res{};
+  if (!auth.bypass_auth && core_) {
+    muon::instrument_core::InstrumentCore::ConditionsAuthContext actx{};
+    actx.method = "RollbackConditionsEpoch";
+    actx.actor = issued_by;
+    actx.caller_role = auth.caller_role;
+    actx.authority_token = auth.lease_token;
+    actx.reason = reason.empty() ? std::string("rollback_conditions_epoch") : reason;
+    actx.target = "lkg_epoch";
+    actx.is_break_glass_local = auth.is_break_glass_local;
+    const auto ares = core_->AuthorizeAndAuditConditionsMutation(actx);
+    if (!ares.ok) {
+      res.ok = false;
+      res.status_code = ares.status_code;
+      res.code = ares.code;
+      res.error_code = ares.error_code;
+      res.detail = ares.message;
+      res.snapshot = SnapshotStatus();
+      return res;
+    }
+  }
   if (!conditions_bridge_.IsOpen()) {
     res.ok = false;
     res.status_code = 500;
