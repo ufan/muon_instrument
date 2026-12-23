@@ -1042,13 +1042,37 @@ void RunS3W9CoordinatorTests() {
     EXPECT_TRUE(ResolveOnlineSha(idle_cond / "conditions.db", v3::PlanarTriggerLogic::kTypeId) ==
                 idle_tl_sha);
 
+    // [F-01] Suffix-less Zstd bundle (`muon_cond_upload_XXXXXX`, as staged by EdgeGateway)
+    // MUST be detected by Zstd magic bytes on sync2 (NOT rejected as non-SQLite due to missing `.zst` suffix)!
+    {
+      const fs::path nosuf_bundle = base / "muon_cond_upload_nosuffix";
+      const std::string nosuf_sha = make_bundle(
+          nosuf_bundle, v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1",
+          R"({"trigger_chambers_min":2,"fired_strips_min":2,"window_ticks":61,"deadtime_ticks":2})",
+          true, 22U, "hot_immediate");
+      std::ifstream nifs(nosuf_bundle, std::ios::binary);
+      const std::string nraw((std::istreambuf_iterator<char>(nifs)),
+                             std::istreambuf_iterator<char>());
+      const std::string nsha = ConditionsBridge::ComputeSha256Hex(nraw);
+      muon::v1::ApplyConditionsBundleRequest nreq;
+      nreq.set_staged_bundle_path(nosuf_bundle.string());
+      nreq.set_expected_sha256(nsha);
+      nreq.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_HOT_U1);
+      nreq.set_issued_by("s3w9_nosuf_eng");
+      const auto nrep = isync2.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+          "instrument", "ApplyConditionsBundle", nreq, ropts);
+      EXPECT_TRUE(nrep.status.ok && nrep.reply.accepted());
+      EXPECT_TRUE(ResolveOnlineSha(idle_cond / "conditions.db", v3::PlanarTriggerLogic::kTypeId) ==
+                  nosuf_sha);
+    }
+
     // [P2-1] Uppercase hex expected_sha256 on inline_zstd_bytes MUST succeed!
     {
       const fs::path upper_bundle = base / "idle_upper_inline.cond.db.zst";
       const std::string upper_tl_sha = make_bundle(
           upper_bundle, v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1",
           R"({"trigger_chambers_min":2,"fired_strips_min":2,"window_ticks":62,"deadtime_ticks":2})",
-          true, 22U, "hot_immediate");
+          true, 23U, "hot_immediate");
       std::ifstream uifs(upper_bundle, std::ios::binary);
       const std::string uraw((std::istreambuf_iterator<char>(uifs)),
                              std::istreambuf_iterator<char>());
@@ -1097,7 +1121,7 @@ void RunS3W9CoordinatorTests() {
       const std::string async_tl_sha = make_bundle(
           async_bundle, v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1",
           R"({"trigger_chambers_min":2,"fired_strips_min":2,"window_ticks":64,"deadtime_ticks":2})",
-          true, 23U, "hot_immediate");
+          true, 24U, "hot_immediate");
       std::ifstream aifs(async_bundle, std::ios::binary);
       const std::string araw((std::istreambuf_iterator<char>(aifs)),
                              std::istreambuf_iterator<char>());
@@ -1154,10 +1178,10 @@ void RunS3W9CoordinatorTests() {
       EXPECT_TRUE(bdet.value("error_code", "") == "SHA256_MISMATCH");
     }
 
-    // Real muon_gatewayd HTTP E2E verifying 200 & 400 & conditions.db mutation when binary exists!
-    const fs::path gw_bin = fs::path(MUON_WORKSPACE_ROOT).parent_path() / "gateway/build/dev/muon_gatewayd";
-    const fs::path gw_bin_alt = fs::path(MUON_WORKSPACE_ROOT) / "../gateway/build/dev/muon_gatewayd";
-    const fs::path gw_exe = fs::is_regular_file(gw_bin) ? gw_bin : gw_bin_alt;
+    // Real muon_gatewayd HTTP E2E verifying auto-derived station_sync2_rpc.ipc (suffix-less upload)
+    // + 400 + 409 + 200 + conditions.db mutation!
+    const fs::path gw_exe = fs::path(MUON_WORKSPACE_ROOT) / "gateway/build/dev/muon_gatewayd";
+    EXPECT_TRUE(fs::is_regular_file(gw_exe));
     if (fs::is_regular_file(gw_exe)) {
       std::uint16_t gw_port = 0U;
       {
@@ -1189,6 +1213,20 @@ void RunS3W9CoordinatorTests() {
         return pid;
       }();
       EXPECT_TRUE(gw_pid > 0);
+      struct GwGuard {
+        pid_t pid{-1};
+        ~GwGuard() {
+          if (pid <= 0) return;
+          ::kill(pid, SIGTERM);
+          int st = 0;
+          for (int i = 0; i < 40; ++i) {
+            if (::waitpid(pid, &st, WNOHANG) == pid) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+          }
+          ::kill(pid, SIGKILL);
+          (void)::waitpid(pid, &st, 0);
+        }
+      } gw_guard{gw_pid};
       auto http_req = [&](const std::string& method,
                           const std::string& target,
                           const std::string& body,
@@ -1210,17 +1248,45 @@ void RunS3W9CoordinatorTests() {
           std::string raw_resp;
           std::array<char, 4096> buf{};
           asio::error_code aec;
+          std::size_t hdr_end = std::string::npos;
+          std::size_t content_len = std::string::npos;
           for (;;) {
             const std::size_t n = sock.read_some(asio::buffer(buf), aec);
-            if (n > 0U) raw_resp.append(buf.data(), n);
+            if (n > 0U) {
+              raw_resp.append(buf.data(), n);
+              if (hdr_end == std::string::npos) {
+                hdr_end = raw_resp.find("\r\n\r\n");
+                if (hdr_end != std::string::npos) {
+                  std::string hdr_lower = raw_resp.substr(0U, hdr_end);
+                  for (char& ch : hdr_lower) {
+                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                  }
+                  const auto cl_pos = hdr_lower.find("content-length:");
+                  if (cl_pos != std::string::npos) {
+                    const auto eol = hdr_lower.find("\r\n", cl_pos);
+                    const std::string v = hdr_lower.substr(
+                        cl_pos + 15U, eol == std::string::npos ? std::string::npos
+                                                               : eol - (cl_pos + 15U));
+                    content_len = static_cast<std::size_t>(std::stoul(v));
+                  }
+                }
+              }
+              if (hdr_end != std::string::npos && content_len != std::string::npos &&
+                  raw_resp.size() >= hdr_end + 4U + content_len) {
+                break;
+              }
+            }
             if (aec) break;
           }
-          const auto hdr_end = raw_resp.find("\r\n\r\n");
           if (hdr_end == std::string::npos) return false;
           const auto sp1 = raw_resp.find(' ');
           if (sp1 == std::string::npos) return false;
           status_out = std::stoi(raw_resp.substr(sp1 + 1U, 3U));
-          resp_body_out = raw_resp.substr(hdr_end + 4U);
+          if (content_len != std::string::npos && raw_resp.size() >= hdr_end + 4U + content_len) {
+            resp_body_out = raw_resp.substr(hdr_end + 4U, content_len);
+          } else {
+            resp_body_out = raw_resp.substr(hdr_end + 4U);
+          }
           return true;
         } catch (...) {
           return false;
@@ -1230,7 +1296,7 @@ void RunS3W9CoordinatorTests() {
           [&]() {
             int st = 0;
             std::string rb;
-            return http_req("GET", "/healthz", "", st, rb) && st == 200;
+            return http_req("GET", "/api/v1/health", "", st, rb) && st == 200;
           },
           5000));
 
@@ -1238,7 +1304,7 @@ void RunS3W9CoordinatorTests() {
       const std::string gw_tl_sha = make_bundle(
           gw_bundle, v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1",
           R"({"trigger_chambers_min":2,"fired_strips_min":2,"window_ticks":66,"deadtime_ticks":2})",
-          true, 24U, "hot_immediate");
+          true, 25U, "hot_immediate");
       std::ifstream gifs(gw_bundle, std::ios::binary);
       const std::string graw((std::istreambuf_iterator<char>(gifs)),
                              std::istreambuf_iterator<char>());
@@ -1283,16 +1349,7 @@ void RunS3W9CoordinatorTests() {
       EXPECT_TRUE(http_st == 200);
       EXPECT_TRUE(ResolveOnlineSha(idle_cond / "conditions.db", v3::PlanarTriggerLogic::kTypeId) ==
                   gw_tl_sha);
-
-      ::kill(gw_pid, SIGTERM);
-      int wst = 0;
-      for (int i = 0; i < 40; ++i) {
-        if (::waitpid(gw_pid, &wst, WNOHANG) == gw_pid) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-      }
-      ::kill(gw_pid, SIGKILL);
-      (void)::waitpid(gw_pid, &wst, 0);
-      std::cout << "  [PASS] Real muon_gatewayd HTTP POST /api/v1/conditions/bundle E2E verified 400 + 200 + conditions.db mutation\n";
+      std::cout << "  [PASS] Real muon_gatewayd HTTP POST /api/v1/conditions/bundle E2E verified 400 + 409 + 200 + conditions.db mutation\n";
     }
 
     istation.stop();
@@ -1534,6 +1591,16 @@ void RunCrossModuleRealDaqWireThresholdTests() {
       dreq.mutable_daq_set_thresholds()->set_thresholds_file(wire4_csv.string());
       const auto bad_st = daq->ExecuteDomainCommand(dreq, "");
       EXPECT_TRUE(!bad_st.ok);
+
+      // [F-03] ExecuteDomainCommand(kDaqConfigure) MUST ALSO reject 4-col wire CSV!
+      muon::v1::DomainCommandRequest creq_bad;
+      auto* dcfg_bad = creq_bad.mutable_daq_configure();
+      dcfg_bad->set_run_type("cosmic");
+      dcfg_bad->set_fired_strips(2U);
+      dcfg_bad->set_trigger_layers(3U);
+      dcfg_bad->set_thresholds_file(wire4_csv.string());
+      const auto bad_cfg_cmd = daq->ExecuteDomainCommand(creq_bad, "");
+      EXPECT_TRUE(!bad_cfg_cmd.ok);
     }
 
     // (b) Empty threshold_file WITH threshold_epoch_id > 0 MUST NOT attach 0-channel TriggerThresholdConfig!
@@ -1547,6 +1614,16 @@ void RunCrossModuleRealDaqWireThresholdTests() {
       empty_p.trigger_threshold_config_sha256 = std::string(64, 'a');
       const auto ok_empty = daq->Configure(empty_p, "");
       EXPECT_TRUE(ok_empty.ok);
+
+      // [F-03] ExecuteDomainCommand(kDaqConfigure) MUST normalize canonical .cond.ecsv cleanly!
+      muon::v1::DomainCommandRequest creq_good;
+      auto* dcfg_good = creq_good.mutable_daq_configure();
+      dcfg_good->set_run_type("cosmic");
+      dcfg_good->set_fired_strips(2U);
+      dcfg_good->set_trigger_layers(3U);
+      dcfg_good->set_thresholds_file(th_ecsv.string());
+      const auto good_cfg_cmd = daq->ExecuteDomainCommand(creq_good, "");
+      EXPECT_TRUE(good_cfg_cmd.ok);
     }
 
     // (c) Canonical .cond.ecsv via Configure AND SetThresholds produces 0 wire diff vs ComputeThresholdWireValue!

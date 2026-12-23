@@ -924,9 +924,44 @@ void WorkbenchReplayService::ListArchiveCatalog(
   }
 }
 
+bool IsSafeReplaySessionId(std::string_view sid) noexcept {
+  if (sid.empty() || sid.size() > 128U) return false;
+  if (sid.front() == '.') return false;
+  if (sid.find("..") != std::string_view::npos) return false;
+  for (const char ch : sid) {
+    const unsigned char u = static_cast<unsigned char>(ch);
+    const bool ok = (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') ||
+                    (u >= '0' && u <= '9') || ch == '_' || ch == '-' || ch == '.';
+    if (!ok) return false;
+  }
+  return true;
+}
+
+bool IsSubpathInsideRoot(const fs::path& root, const fs::path& child) {
+  std::error_code ec;
+  const fs::path root_c = fs::weakly_canonical(root, ec);
+  if (ec) return false;
+  const fs::path child_c = fs::weakly_canonical(child, ec);
+  if (ec) return false;
+  auto r_it = root_c.begin();
+  auto c_it = child_c.begin();
+  for (; r_it != root_c.end(); ++r_it, ++c_it) {
+    if (r_it->empty()) break;
+    if (c_it == child_c.end() || *r_it != *c_it) return false;
+  }
+  return c_it != child_c.end();
+}
+
 void WorkbenchReplayService::StartReplaySession(
     const muon::v1::StartReplaySessionRequest& req,
     muon::v1::ReplaySessionSnapshot& resp) {
+  if (!req.session_id().empty() && !IsSafeReplaySessionId(req.session_id())) {
+    resp.Clear();
+    resp.set_session_id(req.session_id());
+    resp.set_state("error");
+    resp.set_status_message("Invalid replay session_id: traversal or unsafe characters rejected");
+    return;
+  }
   auto sess = std::make_shared<ActiveReplaySession>();
   std::uint64_t seq = 0ULL;
   {
@@ -1100,6 +1135,17 @@ void WorkbenchReplayService::StartReplaySession(
     namespace v3 = muon::conditions::v3;
     v3::RegisterBuiltinConditionTypes();
     const fs::path sess_dir = impl_->scratch_root / ("session_" + sess->session_id);
+    if (!IsSubpathInsideRoot(impl_->scratch_root, sess_dir)) {
+      sess->state = "error";
+      sess->status_message = "Invalid replay session_id: escapes scratch root";
+      {
+        std::lock_guard<std::mutex> lk(impl_->sessions_mu);
+        impl_->sessions[sess->session_id] = sess;
+        impl_->latest_session_id = sess->session_id;
+      }
+      sess->FillSnapshot(resp);
+      return;
+    }
     std::error_code ec;
     fs::create_directories(sess_dir, ec);
     v3::ConditionsPatchSpec patch;

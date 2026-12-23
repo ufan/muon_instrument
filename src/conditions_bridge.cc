@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -155,6 +156,54 @@ bool LoadAndValidateCondEcsvDoc(const std::string& path,
     return false;
   }
   return true;
+}
+
+bool HasZstdSuffix(std::string_view p) noexcept {
+  return p.size() >= 4U && p.compare(p.size() - 4U, 4U, ".zst") == 0;
+}
+
+bool OpenBundleFromStagedFile(const std::string& path,
+                              std::string& zstd_storage_out,
+                              std::unique_ptr<v3::SqliteConditionsStoreV3>& bundle_out,
+                              std::string& error_out) {
+  error_out.clear();
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs.is_open()) {
+    error_out = "failed to open staged bundle '" + path + "'";
+    return false;
+  }
+  std::array<unsigned char, 16> hdr{};
+  ifs.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+  const std::streamsize n = ifs.gcount();
+  ifs.close();
+
+  bool is_zstd = false;
+  if (n >= 4) {
+    const std::uint32_t magic =
+        static_cast<std::uint32_t>(hdr[0]) |
+        (static_cast<std::uint32_t>(hdr[1]) << 8U) |
+        (static_cast<std::uint32_t>(hdr[2]) << 16U) |
+        (static_cast<std::uint32_t>(hdr[3]) << 24U);
+    if (magic == 0xFD2FB528U || (magic & 0xFFFFFFF0U) == 0x184D2A50U) {
+      is_zstd = true;
+    }
+  }
+  const bool is_sqlite =
+      (n >= 16 && std::memcmp(hdr.data(), "SQLite format 3\0", 16U) == 0);
+
+  if (is_zstd || (!is_sqlite && HasZstdSuffix(path))) {
+    if (!ReadFileBytes(path, zstd_storage_out, error_out)) {
+      return false;
+    }
+    return v3::SqliteConditionsStoreV3::OpenInMemoryFromZstd(
+        zstd_storage_out, bundle_out, error_out);
+  }
+  if (is_sqlite) {
+    return v3::SqliteConditionsStoreV3::OpenReadOnly(path, bundle_out, error_out, true);
+  }
+  error_out = "staged bundle '" + path +
+              "' is neither Zstd-compressed nor a valid SQLite v3 database";
+  return false;
 }
 
 std::string NormalizeConditionTypeName(const std::string& subsystem) {
@@ -1436,20 +1485,9 @@ bool ConditionsBridge::InspectCandidateBundle(
       return false;
     }
   } else if (!staged_bundle_path.empty()) {
-    if (staged_bundle_path.size() >= 4 &&
-        staged_bundle_path.compare(staged_bundle_path.size() - 4, 4, ".zst") == 0) {
-      std::string bytes;
-      if (!ReadFileBytes(staged_bundle_path, bytes, error_out)) {
-        return false;
-      }
-      if (!v3::SqliteConditionsStoreV3::OpenInMemoryFromZstd(bytes, bundle, error_out)) {
-        return false;
-      }
-    } else {
-      if (!v3::SqliteConditionsStoreV3::OpenReadOnly(staged_bundle_path, bundle, error_out,
-                                                     true)) {
-        return false;
-      }
+    std::string zstd_storage;
+    if (!OpenBundleFromStagedFile(staged_bundle_path, zstd_storage, bundle, error_out)) {
+      return false;
     }
   } else {
     error_out = "neither staged_bundle_path nor inline_zstd_bytes supplied";
@@ -1512,19 +1550,8 @@ bool ConditionsBridge::ApplySync2Bundle(
       return false;
     }
   } else if (!staged_bundle_path.empty()) {
-    if (staged_bundle_path.size() >= 4 &&
-        staged_bundle_path.compare(staged_bundle_path.size() - 4, 4, ".zst") == 0) {
-      if (!ReadFileBytes(staged_bundle_path, zstd_storage, error_out)) {
-        return false;
-      }
-      if (!v3::SqliteConditionsStoreV3::OpenInMemoryFromZstd(zstd_storage, bundle, error_out)) {
-        return false;
-      }
-    } else {
-      if (!v3::SqliteConditionsStoreV3::OpenReadOnly(staged_bundle_path, bundle, error_out,
-                                                     true)) {
-        return false;
-      }
+    if (!OpenBundleFromStagedFile(staged_bundle_path, zstd_storage, bundle, error_out)) {
+      return false;
     }
   } else {
     error_out = "ApplySync2Bundle requires staged_bundle_path or inline_zstd_bytes";

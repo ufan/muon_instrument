@@ -525,6 +525,21 @@ class BackboneDaqServiceClient final : public IDaqServiceClient, public RpcEndpo
         muon::v1::DaqConfigureRequest req = dreq.daq_configure();
         req.set_lease_token(lease_id);
         if (req.issued_by().empty()) req.set_issued_by("muon_instrument_core");
+        if (req.has_threshold_config() && req.threshold_config().channels_size() == 0) {
+          return {false, false, 400, "", "",
+                  "Configure rejected: TriggerThresholdConfig has 0 channels"};
+        }
+        if (!req.has_threshold_config() && req.has_thresholds_file() &&
+            !req.thresholds_file().empty()) {
+          muon::v1::TriggerThresholdConfig th_cfg;
+          std::string th_err;
+          if (!PopulateTriggerThresholdConfigProto(req.thresholds_file(), "", 0U, &th_cfg,
+                                                   th_err)) {
+            return {false, false, 400, "", "", th_err};
+          }
+          req.clear_thresholds_file();
+          *req.mutable_threshold_config() = std::move(th_cfg);
+        }
         return MapCommandReply(Call<muon::v1::DaqConfigureRequest, muon::v1::CommandResponse>(
             "daq", "Configure", req));
       }

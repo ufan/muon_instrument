@@ -401,6 +401,32 @@ int main() {
       EXPECT_TRUE(bres.status.ok);
       EXPECT_TRUE(bres.reply.state() == "error");
     }
+
+    // 7. [F-02] session_id traversal regression test: `x/../../escaped_pwn` and `../pwn`
+    //    MUST be rejected with state == "error" and leave ZERO escaped directories/files!
+    const fs::path escaped_pwn = base / "escaped_pwn";
+    const fs::path pwn_dir = base / "pwn";
+    fs::remove_all(escaped_pwn, ec);
+    fs::remove_all(pwn_dir, ec);
+    const std::string valid_rel_patch =
+        "[patch]\nstation_id = \"wb-replay-test\"\nauthor = \"wb_sec\"\n"
+        "reason = \"Session ID traversal check\"\n";
+    for (const std::string& bad_sid :
+         std::vector<std::string>{"x/../../escaped_pwn", "../pwn"}) {
+      muon::v1::StartReplaySessionRequest sbad;
+      sbad.set_session_id(bad_sid);
+      sbad.set_entry_id(target_entry_id);
+      sbad.set_conditions_mode("live_step_hold");
+      sbad.set_conditions_overlay_patch_toml(valid_rel_patch);
+      sbad.set_primary_topology_toml(base_t1);
+      const auto srep =
+          cli.call<muon::v1::StartReplaySessionRequest, muon::v1::ReplaySessionSnapshot>(
+              "workbench_replay", "StartReplaySession", sbad);
+      EXPECT_TRUE(srep.status.ok);
+      EXPECT_TRUE(srep.reply.state() == "error");
+      EXPECT_TRUE(!fs::exists(escaped_pwn));
+      EXPECT_TRUE(!fs::exists(pwn_dir));
+    }
   }
 
   // Verify zero bytes modified in archive_root!
