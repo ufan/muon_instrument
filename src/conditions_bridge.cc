@@ -1868,6 +1868,72 @@ bool ConditionsBridge::RollbackToLastKnownGood(const std::string& author,
   return true;
 }
 
+bool ConditionsBridge::ExportOnlineTypeToCondEcsv(std::string_view condition_type,
+                                                  const std::string& out_path,
+                                                  std::string& sha256_out,
+                                                  std::string& error_out) const {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  sha256_out.clear();
+  error_out.clear();
+  if (!impl_->store) {
+    error_out = "ConditionsBridge is not open";
+    return false;
+  }
+  if (out_path.empty()) {
+    error_out = "ExportOnlineTypeToCondEcsv out_path must not be empty";
+    return false;
+  }
+  std::optional<v3::EffectiveWindow> w;
+  if (!impl_->store->Resolve(condition_type, v3::kTimelineOnline, false,
+                             v3::kOpenEndedValidToNs - 1, w, error_out) ||
+      !w.has_value()) {
+    if (error_out.empty()) {
+      error_out = "no active online window for condition_type '" +
+                  std::string(condition_type) + "'";
+    }
+    return false;
+  }
+  v3::ConditionDocument doc;
+  if (!impl_->store->LoadDocument(w->payload_sha256, w->calibration_json, doc, error_out)) {
+    return false;
+  }
+  std::string ecsv_text;
+  if (!v3::FormatCondEcsv(doc, ecsv_text, error_out)) {
+    return false;
+  }
+  std::error_code ec;
+  const fs::path dst(out_path);
+  if (dst.has_parent_path()) {
+    fs::create_directories(dst.parent_path(), ec);
+    if (ec) {
+      error_out = "failed to create parent directory for ECSV export: " + ec.message();
+      return false;
+    }
+  }
+  const fs::path tmp = dst.string() + ".tmp." + std::to_string(++g_promo_seq);
+  {
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+      error_out = "failed to open ECSV export temp file: " + tmp.string();
+      return false;
+    }
+    ofs.write(ecsv_text.data(), static_cast<std::streamsize>(ecsv_text.size()));
+    ofs.flush();
+    if (!ofs.good()) {
+      error_out = "failed writing ECSV export temp file: " + tmp.string();
+      return false;
+    }
+  }
+  fs::rename(tmp, dst, ec);
+  if (ec) {
+    fs::remove(tmp, ec);
+    error_out = "failed committing ECSV export file: " + ec.message();
+    return false;
+  }
+  sha256_out = w->payload_sha256;
+  return true;
+}
+
 bool ConditionsBridge::QuerySummary(ConditionsSummaryDto& out, std::string& error_out) const {
   std::lock_guard<std::mutex> lk(impl_->mu);
   error_out.clear();

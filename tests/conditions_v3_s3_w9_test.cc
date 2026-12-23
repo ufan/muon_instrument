@@ -388,7 +388,7 @@ void RunS3W9CoordinatorTests() {
   hcfg.daq_output_dir = daq_out.string();
   hcfg.db_dir = db_dir.string();
   hcfg.campaign_config_path = camp_path;
-  hcfg.require_lease_for_domains = false;
+  hcfg.require_lease_for_domains = true;
   hcfg.probation_duration_s = 30.0;
   hcfg.probation_tracks_required = 5000U;
   hcfg.probation_stall_grace_s = 0.05;
@@ -1822,12 +1822,476 @@ void RunCrossModuleRealDaqWireThresholdTests() {
   fs::remove_all(base, ec);
 }
 
+void RunSecS3Round3HardwareLifecycleTests() {
+  const std::string ws = MUON_WORKSPACE_ROOT;
+  std::string daqd_bin;
+#ifdef MUON_DAQD_BIN_HINT
+  daqd_bin = MUON_DAQD_BIN_HINT;
+#endif
+  if (daqd_bin.empty() || ::access(daqd_bin.c_str(), X_OK) != 0) {
+    daqd_bin = ws + "/daq/build/dev/muon_daqd";
+  }
+  const fs::path fixture_dat = fs::path(ws) / "daq/tests/fixtures/f2_cosmic_t0.dat";
+  EXPECT_TRUE(::access(daqd_bin.c_str(), X_OK) == 0);
+  EXPECT_TRUE(fs::is_regular_file(fixture_dat));
+
+  v3::RegisterBuiltinConditionTypes();
+  const fs::path base =
+      fs::path("/tmp") / ("muon_sec_r3_" + std::to_string(static_cast<long>(::getpid())));
+  std::error_code ec;
+  fs::remove_all(base, ec);
+  const fs::path daq_dir = base / "daq";
+  const fs::path daq_out = base / "daq_runs";
+  const fs::path cond_dir = base / "cond";
+  const fs::path work_dir = base / "work";
+  const fs::path db_dir = base / "db";
+  const fs::path ipc_dir = base / "ipc";
+  const fs::path cfg_dir = base / "cfg";
+  const fs::path pkg_src = fs::path(ws) / "core/configs/conditions/shentie";
+  fs::create_directories(daq_dir, ec);
+  fs::create_directories(daq_out, ec);
+  fs::create_directories(cond_dir, ec);
+  fs::create_directories(work_dir, ec);
+  fs::create_directories(db_dir, ec);
+  fs::create_directories(ipc_dir, ec);
+  fs::create_directories(cfg_dir, ec);
+
+  const fs::path cond_db = cond_dir / "conditions.db";
+  std::string err;
+  EXPECT_TRUE(v3::ConditionsEditor::InitStore(cond_db.string(), pkg_src.string(),
+                                              "shentie-sec-r3", "sec_r3", err, "standalone"));
+
+  const std::string daq_rpc_ep = "ipc://" + daq_dir.string() + "/daq_rpc.ipc";
+  const std::string daq_state_ep = "ipc://" + daq_dir.string() + "/daq_state.ipc";
+  const std::string daq_slab_ep = "ipc://" + daq_dir.string() + "/daq_slab.ipc";
+
+  ScopedChildProc daqd_guard{SpawnProcessArgs({
+      daqd_bin,
+      "--mode=mock",
+      "--mock-fixture=" + fixture_dat.string(),
+      "--threshold-convention=field_relative",
+      "--rpc-endpoint=" + daq_rpc_ep,
+      "--state-endpoint=" + daq_state_ep,
+      "--slab-endpoint=" + daq_slab_ep,
+      "--pattern=pubsub",
+      "--output-dir=" + daq_out.string(),
+      "--quiet",
+  })};
+  EXPECT_TRUE(daqd_guard.pid > 0);
+
+  muon::bb::BackboneContext probe_ctx(1);
+  auto daq_probe = MakeBackboneDaqServiceClient(probe_ctx, daq_rpc_ep, 3000, daq_state_ep);
+  EXPECT_TRUE(WaitUntil([&]() { return daq_probe->GetStatus().ok; }, 8000));
+  daq_probe.reset();
+
+  muon::bb::RpcClient raw_daq_cli(probe_ctx, daq_rpc_ep);
+  auto query_daq_proto = [&]() -> muon::v1::DaqStatus {
+    muon::v1::GetStatusRequest q;
+    q.set_request_id("sec-r3-probe");
+    muon::bb::RpcCallOptions opts{};
+    opts.timeout = std::chrono::milliseconds(3000);
+    const auto rep =
+        raw_daq_cli.call<muon::v1::GetStatusRequest, muon::v1::DaqStatus>("daq", "GetStatus", q,
+                                                                          opts);
+    EXPECT_TRUE(rep.status.ok);
+    return rep.reply;
+  };
+
+  auto world = std::make_shared<SharedFakeWorld>();
+  world->daq_output_root = daq_out.string();
+  world->rate_hz = 45.0;
+  auto extract_calls = std::make_shared<std::atomic<std::uint64_t>>(0U);
+
+  struct CountingCalibRunner final : public ICalibrationRunner {
+    std::shared_ptr<SharedFakeWorld> w;
+    std::shared_ptr<std::atomic<std::uint64_t>> calls;
+    S3W9FakeCalib inner;
+    CountingCalibRunner(std::shared_ptr<SharedFakeWorld> world_in,
+                        std::shared_ptr<std::atomic<std::uint64_t>> c)
+        : w(std::move(world_in)), calls(std::move(c)), inner(w) {}
+    BaselineExtractResult ExtractBaseline(const BaselineExtractRequest& req) override {
+      calls->fetch_add(1U, std::memory_order_relaxed);
+      auto r = inner.ExtractBaseline(req);
+      r.sha256 = ConditionsBridge::ComputeSha256Hex(r.sha256 + "_" + std::to_string(calls->load()));
+      return r;
+    }
+    BuildThresholdsResult BuildThresholds(const BuildThresholdsRequest& req) override {
+      auto r = inner.BuildThresholds(req);
+      v3::ConditionDocument doc;
+      std::string perr;
+      std::string sha;
+      if (v3::ParseCondEcsvFile(r.out_csv, doc, perr) &&
+          doc.ComputeParamsCanonicalSha256(sha, perr) && !sha.empty()) {
+        r.sha256 = sha;
+      } else {
+        r.sha256 = ConditionsBridge::ComputeSha256Hex(r.sha256);
+      }
+      return r;
+    }
+  };
+
+  WriteStationBundleConfigs(cfg_dir);
+  const std::string camp_path = (cfg_dir / "campaign.toml").string();
+  {
+    std::ofstream ofs(camp_path, std::ios::trunc);
+    ofs << "schema_version = 1\nfirmware_convention = \"field_relative\"\n"
+        << "hardware_threshold_policy = \"adaptive_bounded\"\n"
+        << "[baseline]\nduration_seconds = 1\ninterval_seconds = 3600\n"
+        << "[rate_bands]\ncanary_duration_seconds = 5\nabs_min_hz = 5.0\n"
+        << "abs_max_hz = 200.0\nrunaway_hz = 500.0\nrunaway_hold_seconds = 5\n"
+        << "[trigger]\nfired_strips = 2\ntrigger_layers = 3\n";
+  }
+
+  StationHostConfig hcfg{};
+  hcfg.mode = StationMode::kSim;
+  hcfg.role = StationRole::kCoordinator;
+  hcfg.instance_id = "sec-r3-station-01";
+  hcfg.campaign_id = "camp-sec-r3";
+  hcfg.ipc_dir = ipc_dir.string();
+  hcfg.config_dir = cfg_dir.string();
+  hcfg.conditions_db_dir = cond_dir.string();
+  hcfg.work_dir = work_dir.string();
+  hcfg.daq_output_dir = daq_out.string();
+  hcfg.channel_map_path = (fs::path(ws) / "legacy/config/shentie").string();
+  hcfg.contracts_dir = (fs::path(ws) / "core/contracts").string();
+  hcfg.db_dir = db_dir.string();
+  hcfg.campaign_config_path = camp_path;
+  hcfg.daq_rpc_endpoint = daq_rpc_ep;
+  hcfg.daq_state_endpoint = daq_state_ep;
+  hcfg.domain_tick_ms = 100U;
+  hcfg.probation_duration_s = 25.0;
+  hcfg.probation_tracks_required = 5000U;
+  hcfg.probation_stall_grace_s = 0.2;
+  hcfg.probation_noise_storm_ratio = 10.0;
+  hcfg.require_lease_for_domains = true;
+  hcfg.dqm_client_factory = [world]() { return std::make_unique<S3W9FakeDqm>(world); };
+  hcfg.calib_runner_factory = [world, extract_calls]() {
+    return std::make_unique<CountingCalibRunner>(world, extract_calls);
+  };
+
+  StationHost host(hcfg);
+  if (!host.Start(err)) {
+    std::cerr << "RunSecS3Round3HardwareLifecycleTests host.Start failed: " << err << "\n";
+  }
+  EXPECT_TRUE(host.Start(err));
+
+  muon::bb::BackboneContext cctx(1);
+  muon::bb::RpcClient inst_rpc(cctx, host.rpc_endpoint());
+  muon::bb::RpcClient sync2_rpc(cctx, host.sync2_rpc_endpoint());
+  muon::bb::RpcCallOptions ropts{};
+  ropts.timeout = std::chrono::milliseconds(15000);
+
+  // Seed initial LKG thresholds cleanly via real muon_daqd Configure + cosmic_run!
+  auto make_th_ecsv = [](double delta_adc) {
+    std::ostringstream os;
+    os << "# %ECSV 1.0\n# ---\n# {\"datatype\": ["
+       << "{\"datatype\": \"uint8\", \"name\": \"adm\"},"
+       << "{\"datatype\": \"uint8\", \"name\": \"chip\"},"
+       << "{\"datatype\": \"uint8\", \"name\": \"ch\"},"
+       << "{\"datatype\": \"float64\", \"name\": \"pedestal_mean_adc\"},"
+       << "{\"datatype\": \"float64\", \"name\": \"threshold_delta_adc\"},"
+       << "{\"datatype\": \"bool\", \"name\": \"masked\"},"
+       << "{\"datatype\": \"string\", \"name\": \"mask_reason\"}], "
+       << "\"meta\": {\"condition_type\": \"planar.trigger_threshold\", \"format\": \"muon.condition.v1\", "
+       << "\"meta\": {\"author\": \"sec_r3\", \"created_utc\": \"2026-12-23T00:00:00Z\", "
+       << "\"detector_model\": \"shentie\", \"pedigree\": \"CALIBRATED\"}, "
+       << "\"params\": {}, \"schema_id\": \"planar.trigger_threshold.v1\"}}\n"
+       << "adm,chip,ch,pedestal_mean_adc,threshold_delta_adc,masked,mask_reason\n";
+    for (int adm = 0; adm < 3; ++adm) {
+      for (int chip = 0; chip < 6; ++chip) {
+        for (int ch = 0; ch < 128; ++ch) {
+          os << adm << "," << chip << "," << ch << ",16384.0," << delta_adc << ",false,\n";
+        }
+      }
+    }
+    return os.str();
+  };
+
+  auto make_bundle = [&](const fs::path& zst_out,
+                         std::string_view cond_type,
+                         std::string_view payload,
+                         std::uint64_t ep,
+                         const char* act_policy) {
+    const fs::path tmp_db = zst_out.string() + ".tmp.db";
+    fs::copy_file(cond_db, tmp_db, fs::copy_options::overwrite_existing);
+    std::unique_ptr<v3::SqliteConditionsStoreV3> bstore;
+    std::string berr;
+    EXPECT_TRUE(v3::SqliteConditionsStoreV3::OpenWriter(tmp_db.string(), bstore, berr));
+    v3::ConditionDocument doc;
+    EXPECT_TRUE(v3::ParseCondEcsv(payload, doc, berr));
+    const std::int64_t ts = 2100000000000000000LL + static_cast<std::int64_t>(ep) * 1000000LL;
+    std::string sha;
+    EXPECT_TRUE(bstore->PutPayload(doc, v3::PayloadFormat::kArrowZst, ts, sha, berr));
+    v3::WindowInsertSpec w{};
+    w.condition_type = std::string(cond_type);
+    w.timeline = v3::kTimelineOnline;
+    w.valid_from_ns = ts;
+    w.is_epoch_promotion = true;
+    w.epoch_id = ep;
+    w.payload_sha256 = sha;
+    w.committed_utc_ns = ts;
+    w.author = "sec_r3_bundle";
+    std::uint64_t oseq = 0, lseq = 0;
+    EXPECT_TRUE(bstore->InsertWindow(w, oseq, lseq, berr));
+    v3::BundleMetaRecord bm{};
+    bm.bundle_seq = ep;
+    bm.target_station_id = "shentie-sec-r3";
+    bm.activation_policy = act_policy;
+    bm.created_utc_ns = ts;
+    EXPECT_TRUE(bstore->ExportZstdBundleToFile(zst_out.string(), berr, bm));
+    bstore.reset();
+    fs::remove(tmp_db);
+    return sha;
+  };
+
+  // Initial baseline via continuous_campaign so LKG threshold + active_threshold_sha256 on daqd are populated!
+  {
+    muon::v1::StartRecipeRequest sreq;
+    sreq.set_recipe_id("continuous_campaign");
+    sreq.set_reason("sec_r3_initial_lkg");
+    const auto srep = inst_rpc.call<muon::v1::StartRecipeRequest, muon::v1::CommandResponse>(
+        "instrument", "StartRecipe", sreq, ropts);
+    EXPECT_TRUE(srep.status.ok && srep.reply.accepted());
+  }
+  const bool init_ok = WaitUntil(
+      [&]() {
+        const auto dst = query_daq_proto();
+        return host.coordinator()->SnapshotStatus().lifecycle == CampaignLifecycleState::kRunningPhysics &&
+               dst.state() == muon::v1::DAQ_STATE_RUNNING &&
+               !dst.active_threshold_sha256().empty();
+      },
+      20000);
+  if (!init_ok) {
+    const auto st = host.coordinator()->SnapshotStatus();
+    const auto dst = query_daq_proto();
+    std::cerr << "[SEC-R3 INIT FAIL] lifecycle=" << ToString(st.lifecycle)
+              << " safety=" << ToString(st.safety)
+              << " last_err=" << st.last_error
+              << " daq_state=" << muon::v1::DaqFsmState_Name(dst.state())
+              << " sha=" << dst.active_threshold_sha256() << "\n";
+  }
+  EXPECT_TRUE(init_ok);
+  const std::string lkg_cond_th_sha = ResolveOnlineSha(cond_db, v3::PlanarTriggerThreshold::kTypeId);
+  const std::string lkg_daq_th_sha = query_daq_proto().active_threshold_sha256();
+  EXPECT_TRUE(!lkg_cond_th_sha.empty() && !lkg_daq_th_sha.empty());
+
+  // Stop continuous_campaign and start cosmic_run (which does NOT run baseline!) for SEC-S3-03 / SEC-S3-01 / SEC-S3-02!
+  {
+    const auto sr = host.coordinator()->RequestStopCampaign();
+    EXPECT_TRUE(sr.ok);
+    EXPECT_TRUE(WaitUntil(
+        [&]() { return host.coordinator()->SnapshotStatus().lifecycle == CampaignLifecycleState::kIdle; },
+        10000));
+    muon::v1::StartRecipeRequest creq;
+    creq.set_recipe_id("cosmic_run");
+    creq.set_reason("sec_r3_cosmic_run");
+    const auto cr = inst_rpc.call<muon::v1::StartRecipeRequest, muon::v1::CommandResponse>(
+        "instrument", "StartRecipe", creq, ropts);
+    if (!cr.status.ok || !cr.reply.accepted()) {
+      std::cerr << "StartRecipe cosmic_run failed: status=" << cr.status.error_code
+                << " msg=" << cr.reply.message() << "\n";
+    }
+    EXPECT_TRUE(cr.status.ok && cr.reply.accepted());
+    EXPECT_TRUE(WaitUntil(
+        [&]() {
+          return host.coordinator()->SnapshotStatus().lifecycle == CampaignLifecycleState::kRunningPhysics &&
+                 query_daq_proto().state() == muon::v1::DAQ_STATE_RUNNING;
+        },
+        10000));
+  }
+
+  // [SEC-S3-03] Non-channel_map U2 (`CONTROLLED_QUIESCE_NOW`) updating `planar.trigger_threshold`:
+  // MUST upload new thresholds to real muon_daqd AND resume running `cosmic_run` with new active_threshold_sha256!
+  const fs::path u2_th_bundle = base / "sec_r3_u2_th.cond.db.zst";
+  const std::string u2_th_sha = make_bundle(
+      u2_th_bundle, v3::PlanarTriggerThreshold::kTypeId, make_th_ecsv(280.0), 30U,
+      "controlled_quiesce_now");
+  EXPECT_TRUE(u2_th_sha != lkg_cond_th_sha);
+  {
+    muon::v1::ApplyConditionsBundleRequest areq;
+    areq.set_staged_bundle_path(u2_th_bundle.string());
+    areq.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_CONTROLLED_QUIESCE_NOW);
+    areq.set_issued_by("sec_r3_eng");
+    const auto arep = sync2_rpc.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+        "instrument", "ApplyConditionsBundle", areq, ropts);
+    EXPECT_TRUE(arep.status.ok && arep.reply.accepted());
+    EXPECT_TRUE(arep.reply.error_code() == "APPLIED_U2");
+  }
+  EXPECT_TRUE(ResolveOnlineSha(cond_db, v3::PlanarTriggerThreshold::kTypeId) == u2_th_sha);
+  const bool sec03_ok = WaitUntil(
+      [&]() {
+        const auto dst = query_daq_proto();
+        return dst.state() == muon::v1::DAQ_STATE_RUNNING &&
+               !dst.active_threshold_sha256().empty() &&
+               dst.active_threshold_sha256() != lkg_daq_th_sha;
+      },
+      10000);
+  if (!sec03_ok) {
+    const auto dst = query_daq_proto();
+    std::cerr << "[SEC-S3-03 FAIL] daqd state=" << muon::v1::DaqFsmState_Name(dst.state())
+              << " active_threshold_sha256=" << dst.active_threshold_sha256()
+              << " lkg_daq_th_sha=" << lkg_daq_th_sha << "\n";
+  }
+  EXPECT_TRUE(sec03_ok);
+  std::cout << "  [PASS] [SEC-S3-03] Non-channel_map U2 quiesce uploaded new 0x04 thresholds & resumed running\n";
+
+  // [SEC-S3-01] `watchdog_auto_revert` during PROBATION MUST restore LKG `active_threshold_sha256` on real muon_daqd!
+  {
+    std::lock_guard<std::mutex> lk(world->mu);
+    world->rate_hz = 1200.0;
+  }
+  const fs::path prob_file = cond_dir / "probation_state.json";
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        if (!fs::is_regular_file(prob_file)) return false;
+        std::ifstream ifs(prob_file);
+        const auto pj = Json::parse(ifs, nullptr, false);
+        return pj.is_object() && pj.value("state", "") == "REVERTED";
+      },
+      8000));
+  {
+    std::lock_guard<std::mutex> lk(world->mu);
+    world->rate_hz = 45.0;
+  }
+  EXPECT_TRUE(ResolveOnlineSha(cond_db, v3::PlanarTriggerThreshold::kTypeId) == lkg_cond_th_sha);
+  const bool sec01_ok = WaitUntil(
+      [&]() {
+        const auto dst = query_daq_proto();
+        return dst.state() == muon::v1::DAQ_STATE_RUNNING &&
+               dst.active_threshold_sha256() == lkg_daq_th_sha;
+      },
+      10000);
+  if (!sec01_ok) {
+    const auto dst = query_daq_proto();
+    std::cerr << "[SEC-S3-01 FAIL] after watchdog_auto_revert: daqd state="
+              << muon::v1::DaqFsmState_Name(dst.state())
+              << " active_threshold_sha256=" << dst.active_threshold_sha256()
+              << " expected lkg_daq_th_sha=" << lkg_daq_th_sha << "\n";
+  }
+  EXPECT_TRUE(sec01_ok);
+  std::cout << "  [PASS] [SEC-S3-01] watchdog_auto_revert restored LKG 0x04 thresholds on real muon_daqd\n";
+
+  // Also check explicit RequestRollbackConditionsEpoch after a U1 threshold change restores LKG on daqd!
+  const fs::path u1_th_bundle = base / "sec_r3_u1_th.cond.db.zst";
+  const std::string u1_th_sha = make_bundle(
+      u1_th_bundle, v3::PlanarTriggerThreshold::kTypeId, make_th_ecsv(320.0), 31U,
+      "hot_immediate");
+  {
+    muon::v1::ApplyConditionsBundleRequest u1req;
+    u1req.set_staged_bundle_path(u1_th_bundle.string());
+    u1req.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_HOT_U1);
+    u1req.set_issued_by("sec_r3_u1");
+    const auto u1rep = sync2_rpc.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+        "instrument", "ApplyConditionsBundle", u1req, ropts);
+    EXPECT_TRUE(u1rep.status.ok && u1rep.reply.accepted());
+  }
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        const auto dst = query_daq_proto();
+        return dst.state() == muon::v1::DAQ_STATE_RUNNING &&
+               !dst.active_threshold_sha256().empty() &&
+               dst.active_threshold_sha256() != lkg_daq_th_sha;
+      },
+      10000));
+  {
+    muon::v1::RollbackConditionsEpochRequest rreq;
+    rreq.set_reason("sec_r3_explicit_rollback");
+    rreq.set_issued_by("sec_r3_eng");
+    const auto rrep = sync2_rpc.call<muon::v1::RollbackConditionsEpochRequest, muon::v1::CommandResponse>(
+        "instrument", "RollbackConditionsEpoch", rreq, ropts);
+    EXPECT_TRUE(rrep.status.ok && rrep.reply.accepted());
+  }
+  EXPECT_TRUE(WaitUntil(
+      [&]() {
+        const auto dst = query_daq_proto();
+        return dst.state() == muon::v1::DAQ_STATE_RUNNING &&
+               dst.active_threshold_sha256() == lkg_daq_th_sha;
+      },
+      10000));
+  std::cout << "  [PASS] [SEC-S3-01] Explicit RollbackConditionsEpoch restored LKG 0x04 thresholds on real muon_daqd\n";
+
+  // [SEC-S3-02] Running non-pedestal recipe (`cosmic_run`): U2 `channel_map` change MUST run 0x0F `ExtractBaseline`!
+  std::ostringstream cmap_ecsv;
+  cmap_ecsv
+      << "# %ECSV 1.0\n# ---\n# {\"datatype\": ["
+      << "{\"datatype\": \"uint8\", \"name\": \"adm\"},"
+      << "{\"datatype\": \"uint8\", \"name\": \"chip\"},"
+      << "{\"datatype\": \"uint8\", \"name\": \"ch\"},"
+      << "{\"datatype\": \"uint8\", \"name\": \"mux_idx\"},"
+      << "{\"datatype\": \"bool\", \"name\": \"connected\"},"
+      << "{\"datatype\": \"int8\", \"name\": \"chamber\"},"
+      << "{\"datatype\": \"string\", \"name\": \"view\"},"
+      << "{\"datatype\": \"int16\", \"name\": \"channel_idx\"}], "
+      << "\"meta\": {\"condition_type\": \"planar.channel_map\", \"format\": \"muon.condition.v1\", "
+      << "\"meta\": {\"author\": \"sec_r3_u2\", \"created_utc\": \"2026-12-23T00:00:00Z\", "
+      << "\"detector_model\": \"shentie\", \"pedigree\": \"COMMISSIONED\"}, "
+      << "\"params\": {\"adc_fc_per_lsb\": [0.0050, 0.0050, 0.0050], "
+      << "\"adm_count\": 3, \"channels_per_chip\": 128, \"chips_per_adm_list\": [6, 6, 6]}, "
+      << "\"schema_id\": \"planar.channel_map.v1\"}}\n"
+      << "adm,chip,ch,mux_idx,connected,chamber,view,channel_idx\n";
+  for (int adm = 0; adm < 3; ++adm) {
+    for (int chip = 0; chip < 6; ++chip) {
+      for (int ch = 0; ch < 128; ++ch) {
+        const bool is_y = (chip == 0 || chip == 1);
+        const bool is_x = (chip == 3 || chip == 4);
+        const bool conn = (is_y || is_x);
+        const int strip = is_y ? (chip * 128 + ch) : (is_x ? ((chip - 3) * 128 + ch) : -1);
+        cmap_ecsv << adm << "," << chip << "," << ch << ",0," << (conn ? "true" : "false") << ","
+                  << (conn ? adm : -1) << "," << (is_x ? "X" : (is_y ? "Y" : "")) << "," << strip
+                  << "\n";
+      }
+    }
+  }
+  const fs::path u2_cmap_bundle = base / "sec_r3_u2_cmap.cond.db.zst";
+  (void)make_bundle(u2_cmap_bundle, v3::PlanarChannelMap::kTypeId, cmap_ecsv.str(), 32U,
+                    "controlled_quiesce_now");
+  const std::uint64_t calls_before = extract_calls->load(std::memory_order_relaxed);
+  const std::uint64_t bl_before =
+      host.coordinator()->core().GetCalibrationTelemetry().baselines_completed;
+  {
+    muon::v1::ApplyConditionsBundleRequest cbreq;
+    cbreq.set_staged_bundle_path(u2_cmap_bundle.string());
+    cbreq.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_CONTROLLED_QUIESCE_NOW);
+    cbreq.set_issued_by("sec_r3_cmap");
+    const auto cbrep =
+        sync2_rpc.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+            "instrument", "ApplyConditionsBundle", cbreq, ropts);
+    EXPECT_TRUE(cbrep.status.ok && cbrep.reply.accepted());
+  }
+  const bool sec02_ok = WaitUntil(
+      [&]() {
+        return extract_calls->load(std::memory_order_relaxed) > calls_before &&
+               host.coordinator()->core().GetCalibrationTelemetry().baselines_completed > bl_before;
+      },
+      15000);
+  if (!sec02_ok) {
+    std::cerr << "[SEC-S3-02 FAIL] extract_calls before=" << calls_before
+              << " now=" << extract_calls->load(std::memory_order_relaxed)
+              << " baselines_before=" << bl_before
+              << " now=" << host.coordinator()->core().GetCalibrationTelemetry().baselines_completed
+              << "\n";
+  }
+  EXPECT_TRUE(sec02_ok);
+  std::cout << "  [PASS] [SEC-S3-02] U2 channel_map change during cosmic_run executed mandatory 0x0F ExtractBaseline\n";
+
+  inst_rpc.stop();
+  sync2_rpc.stop();
+  cctx.shutdown();
+  raw_daq_cli.stop();
+  probe_ctx.shutdown();
+  host.Stop();
+  KillProcessWait(daqd_guard.pid);
+  daqd_guard.pid = -1;
+  fs::remove_all(base, ec);
+}
+
 }  // namespace
 
 int main() {
   std::cout << "Running instrument.conditions_v3_s3_w9_test...\n";
   RunS3W9CoordinatorTests();
   RunCrossModuleRealDaqWireThresholdTests();
+  RunSecS3Round3HardwareLifecycleTests();
   std::cout << "instrument.conditions_v3_s3_w9_test PASS\n";
   return 0;
 }

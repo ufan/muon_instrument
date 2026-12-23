@@ -361,6 +361,7 @@ class BackboneDaqServiceClient final : public IDaqServiceClient, public RpcEndpo
     out.run_id = s.run_id();
     out.run_type = s.run_type();
     out.run_dir = ResolveRunDirFromProto(s);
+    out.active_threshold_sha256 = s.active_threshold_sha256();
 
     std::lock_guard<std::mutex> lk(cache_mu_);
     if (!s.run_id().empty()) {

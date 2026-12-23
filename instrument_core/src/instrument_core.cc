@@ -3855,6 +3855,30 @@ void InstrumentCore::SetGeometryEpoch(std::uint64_t geometry_epoch_id) {
   impl_->geometry_epoch_id = std::max(impl_->geometry_epoch_id, geometry_epoch_id);
 }
 
+void InstrumentCore::SetDaqSwitching(bool switching) noexcept {
+  impl_->daq_switching.store(switching, std::memory_order_release);
+}
+
+void InstrumentCore::UpdateActiveThresholdSnapshot(const std::string& file,
+                                                   const std::string& sha256,
+                                                   std::uint64_t epoch_id) {
+  {
+    std::lock_guard<std::mutex> lk(impl_->state_mu);
+    if (!file.empty()) {
+      impl_->active_threshold_file = file;
+      impl_->lkg_threshold_file = file;
+    }
+    if (!sha256.empty()) {
+      impl_->active_threshold_sha256 = sha256;
+      impl_->lkg_threshold_sha256 = sha256;
+    }
+    if (epoch_id > 0U) {
+      impl_->threshold_epoch_id = epoch_id;
+    }
+  }
+  impl_->NotifyStatus();
+}
+
 CoreCalibrationTelemetry InstrumentCore::GetCalibrationTelemetry() const {
   std::lock_guard<std::mutex> lk(impl_->state_mu);
   CoreCalibrationTelemetry t{};

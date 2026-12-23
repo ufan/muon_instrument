@@ -213,6 +213,10 @@ class InstrumentCore {
       const std::string& reason = {});
 
   void SetGeometryEpoch(std::uint64_t geometry_epoch_id);
+  void SetDaqSwitching(bool switching) noexcept;
+  void UpdateActiveThresholdSnapshot(const std::string& file,
+                                     const std::string& sha256,
+                                     std::uint64_t epoch_id);
   [[nodiscard]] CoreCalibrationTelemetry GetCalibrationTelemetry() const;
 
   [[nodiscard]] std::string active_deployment_profile() const;

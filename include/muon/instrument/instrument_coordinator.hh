@@ -204,6 +204,9 @@ class InstrumentCoordinator {
   };
   void Sync2WorkerLoop();
   ControlActionResult ExecuteSync2Apply(const Sync2Job& job);
+  bool PushOnlineTriggerThresholdsToDaq(std::uint64_t epoch_id,
+                                          bool allow_stop_restart,
+                                          std::string& err_out);
   void LoadProbationStateLocked();
   void SaveProbationStateLocked() const;
   void EvaluateProbationOnPoll(const StationSnapshot& snap);

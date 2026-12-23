@@ -34,6 +34,7 @@ struct DaqStatusDto {
   std::string run_id{};
   std::string run_dir{};
   std::string run_type{};
+  std::string active_threshold_sha256{};
 };
 
 struct DaqRunManifestDto {

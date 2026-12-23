@@ -201,6 +201,11 @@ class ConditionsBridge {
   [[nodiscard]] bool ExportBundleZstdBytes(std::vector<std::uint8_t>& zstd_bytes_out,
                                            std::string& error_out) const;
 
+  [[nodiscard]] bool ExportOnlineTypeToCondEcsv(std::string_view condition_type,
+                                                const std::string& out_path,
+                                                std::string& sha256_out,
+                                                std::string& error_out) const;
+
   [[nodiscard]] bool InspectCandidateBundle(const std::string& staged_bundle_path,
                                             const std::vector<std::uint8_t>& inline_zstd_bytes,
                                             bool& channel_map_changed_out,

@@ -2020,6 +2020,21 @@ ControlActionResult InstrumentCoordinator::ExecuteSync2Apply(const Sync2Job& job
     return res;
   }
 
+  // Capture pre-apply threshold SHA & live DAQ state BEFORE quiesce/apply.
+  ConditionsSummaryDto pre_summary{};
+  {
+    std::string ignored;
+    if (conditions_bridge_.IsOpen()) {
+      (void)conditions_bridge_.QuerySummary(pre_summary, ignored);
+    }
+  }
+  const std::string pre_threshold_sha = pre_summary.active_threshold_sha256;
+  bool was_daq_running = false;
+  if (daq_client_) {
+    const auto dst0 = daq_client_->GetStatus();
+    was_daq_running = (dst0.ok && (dst0.state == "running" || dst0.state == "starting"));
+  }
+
   // Class U2: CONTROLLED_QUIESCE_NOW -> stop DAQ + seal segment before applying.
   const bool was_running_recipe = (core_ && core_->has_active_core_recipe());
   std::string prior_recipe_id = "continuous_campaign";
@@ -2048,6 +2063,15 @@ ControlActionResult InstrumentCoordinator::ExecuteSync2Apply(const Sync2Job& job
         (void)stopped;
         const auto lease = daq_client_->AcquireLease("sync2_u2", 30U, "");
         (void)daq_client_->Stop(lease.lease_id);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+          const auto st_now = daq_client_->GetStatus();
+          if (st_now.state != "running" && st_now.state != "starting" &&
+              st_now.state != "stopping") {
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
         if (!lease.lease_id.empty()) {
           (void)daq_client_->ReleaseLease(lease.lease_id);
         }
@@ -2117,16 +2141,17 @@ ControlActionResult InstrumentCoordinator::ExecuteSync2Apply(const Sync2Job& job
                  {"promotion_id", sum.promotion_id}}
                 .dump());
 
-  // U2 channel_map change triggers mandatory 0x0F pedestal recalibration cascade!
+  // [SEC-S3-02] U2 channel_map change triggers mandatory 0x0F pedestal recalibration ("pedestal")
+  // first regardless of prior_recipe_id (never bypass 0x0F by restarting cosmic_run)!
   if (is_u2 && sum.channel_map_changed && core_) {
     const auto st = core_->GetStatus();
     if (st.lifecycle() == muon::v1::LIFECYCLE_STATE_IDLE) {
       muon::v1::StartRecipeRequest preq;
-      preq.set_recipe_id(was_running_recipe ? prior_recipe_id : std::string("pedestal"));
+      preq.set_recipe_id("pedestal");
       preq.set_reason("sync2_u2_0x0F_cascade");
       const auto sres = core_->StartRecipe(preq, "sync2", "operator");
       if (!sres.ok) {
-        std::cerr << "[Sync2] U2 0x0F StartRecipe failed: " << sres.error_code << " "
+        std::cerr << "[Sync2] U2 0x0F StartRecipe('pedestal') failed: " << sres.error_code << " "
                   << sres.message << "\n";
       }
     } else {
@@ -2135,6 +2160,38 @@ ControlActionResult InstrumentCoordinator::ExecuteSync2Apply(const Sync2Job& job
       if (!od.ok) {
         std::cerr << "[Sync2] U2 0x0F TriggerOnDemandCalibration failed: " << od.error_code << " "
                   << od.message << "\n";
+      }
+    }
+  } else if (!sum.channel_map_changed) {
+    // [SEC-S3-03] Non-channel_map U2 (CONTROLLED_QUIESCE_NOW) or U1 hot apply:
+    // Push updated online `planar.trigger_threshold` .cond.ecsv to DAQ & resume acquisition!
+    const bool thresh_changed =
+        !sum.active_threshold_sha256.empty() &&
+        (is_u2 || sum.active_threshold_sha256 != pre_threshold_sha);
+    if (thresh_changed) {
+      std::string push_err;
+      if (!PushOnlineTriggerThresholdsToDaq(sum.active_epoch, /*allow_stop_restart=*/!is_u2,
+                                            push_err) &&
+          !push_err.empty()) {
+        std::cerr << "[Sync2] threshold upload to DAQ failed: " << push_err << "\n";
+      }
+    }
+    if (is_u2) {
+      if (was_running_recipe && core_) {
+        muon::v1::StartRecipeRequest rreq;
+        rreq.set_recipe_id(prior_recipe_id);
+        rreq.set_reason("sync2_u2_resume_after_quiesce");
+        const auto rres = core_->StartRecipe(rreq, "sync2", "operator");
+        if (!rres.ok) {
+          std::cerr << "[Sync2] U2 resume StartRecipe('" << prior_recipe_id
+                    << "') failed: " << rres.error_code << " " << rres.message << "\n";
+        }
+      } else if (was_daq_running && daq_client_) {
+        const auto lease = daq_client_->AcquireLease("sync2_u2_resume", 30U, "");
+        if (lease.ok) {
+          (void)daq_client_->Start(lease.lease_id);
+          (void)daq_client_->ReleaseLease(lease.lease_id);
+        }
       }
     }
   }
@@ -2337,6 +2394,156 @@ ControlActionResult InstrumentCoordinator::RequestApplyConditionsBundle(
   return fut.get();
 }
 
+bool InstrumentCoordinator::PushOnlineTriggerThresholdsToDaq(std::uint64_t epoch_id,
+                                                                 bool allow_stop_restart,
+                                                                 std::string& err_out) {
+  err_out.clear();
+  if (!conditions_bridge_.IsOpen()) {
+    err_out = "ConditionsBridge is not open";
+    return false;
+  }
+  static std::atomic<std::uint64_t> g_push_seq{0U};
+  const std::filesystem::path base =
+      !options_.work_dir.empty()
+          ? std::filesystem::path(options_.work_dir)
+          : (!options_.conditions_db_dir.empty() ? std::filesystem::path(options_.conditions_db_dir)
+                                                 : std::filesystem::temp_directory_path());
+  const std::filesystem::path ecsv_path =
+      base / "sync2_active" /
+      ("online_trigger_threshold_ep" + std::to_string(epoch_id) + "_" +
+       std::to_string(g_push_seq.fetch_add(1U, std::memory_order_relaxed)) + ".cond.ecsv");
+
+  std::string doc_sha;
+  if (!conditions_bridge_.ExportOnlineTypeToCondEcsv("planar.trigger_threshold",
+                                                     ecsv_path.string(), doc_sha, err_out)) {
+    // Store has no planar.trigger_threshold in online yet; nothing to push.
+    if (err_out.find("no active online window") != std::string::npos) {
+      err_out.clear();
+      return true;
+    }
+    return false;
+  }
+
+  if (core_) {
+    core_->UpdateActiveThresholdSnapshot(ecsv_path.string(), doc_sha, epoch_id);
+  }
+  if (!daq_client_) {
+    return true;
+  }
+
+  const auto dst0 = daq_client_->GetStatus();
+  if (!dst0.ok) {
+    err_out = dst0.error.empty() ? "DAQ GetStatus unavailable" : dst0.error;
+    return false;
+  }
+  const bool was_running =
+      (dst0.state == "running" || dst0.state == "starting" || dst0.state == "stopping");
+
+  std::string tok = core_ ? core_->CurrentDomainLeaseToken("daq") : std::string{};
+  bool own_lease = false;
+  if (tok.empty()) {
+    auto l = daq_client_->AcquireLease("sync2_thresholds", 30.0, "");
+    if (!l.ok && l.locked_by_other) {
+      l = daq_client_->ForceReclaimLease("sync2_thresholds", 30.0);
+    }
+    if (l.ok) {
+      tok = l.lease_id;
+      own_lease = !tok.empty();
+    }
+  }
+
+  struct CleanupGuard {
+    muon::instrument_core::InstrumentCore* core;
+    IDaqServiceClient* daq;
+    std::string& tok;
+    bool& own;
+    ~CleanupGuard() {
+      if (core) core->SetDaqSwitching(false);
+      if (own && daq && !tok.empty()) {
+        (void)daq->ReleaseLease(tok);
+      }
+    }
+  } guard{core_.get(), daq_client_.get(), tok, own_lease};
+
+  auto wait_daq_not_in = [&](std::initializer_list<const char*> busy_states) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto st = daq_client_->GetStatus();
+      bool is_busy = false;
+      for (const char* bs : busy_states) {
+        if (st.state == bs) {
+          is_busy = true;
+          break;
+        }
+      }
+      if (!is_busy) return st;
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    return daq_client_->GetStatus();
+  };
+
+  if (was_running) {
+    if (!allow_stop_restart) {
+      err_out = "DAQ is still running; stop before configuring thresholds";
+      return false;
+    }
+    if (core_) core_->SetDaqSwitching(true);
+    if (dst0.state == "running" || dst0.state == "starting") {
+      const auto sr = daq_client_->Stop(tok);
+      if (!sr.ok && sr.lease_locked) {
+        const auto l = daq_client_->ForceReclaimLease("sync2_thresholds", 30.0);
+        if (l.ok && !l.lease_id.empty()) {
+          tok = l.lease_id;
+          own_lease = true;
+          (void)daq_client_->Stop(tok);
+        }
+      }
+    }
+    (void)wait_daq_not_in({"running", "starting", "stopping"});
+  }
+
+  auto dst = daq_client_->GetStatus();
+  if (dst.state == "disconnected" || dst.state == "offline") {
+    (void)daq_client_->Connect(tok);
+    (void)wait_daq_not_in({"disconnected", "offline", "initializing"});
+    dst = daq_client_->GetStatus();
+  }
+
+  DaqConfigureParams cp{};
+  cp.work_mode = "cosmic";
+  cp.run_type = dst.run_type.empty() ? std::string("cosmic") : dst.run_type;
+  cp.fired_strips = config_.trigger.fired_strips;
+  cp.trigger_layers = config_.trigger.trigger_layers;
+  cp.threshold_file = ecsv_path.string();
+  cp.campaign_id = options_.campaign_id;
+  cp.trigger_threshold_config_sha256 = doc_sha;
+  cp.threshold_epoch_id = epoch_id;
+  auto cfg_res = daq_client_->Configure(cp, tok);
+  if (!cfg_res.ok && cfg_res.lease_locked) {
+    const auto l = daq_client_->ForceReclaimLease("sync2_thresholds", 30.0);
+    if (l.ok && !l.lease_id.empty()) {
+      tok = l.lease_id;
+      own_lease = true;
+      cfg_res = daq_client_->Configure(cp, tok);
+    }
+  }
+  if (!cfg_res.ok) {
+    err_out = "DAQ Configure(thresholds) failed: " + cfg_res.error;
+    return false;
+  }
+  (void)wait_daq_not_in({"configuring", "initializing"});
+
+  if (was_running && allow_stop_restart) {
+    const auto start_res = daq_client_->Start(tok);
+    if (!start_res.ok) {
+      err_out = "DAQ Start after threshold update failed: " + start_res.error;
+      return false;
+    }
+    (void)wait_daq_not_in({"starting", "configured", "configuring"});
+  }
+  return true;
+}
+
 ControlActionResult InstrumentCoordinator::RequestRollbackConditionsEpoch(
     const std::string& reason,
     const std::string& issued_by) {
@@ -2367,6 +2574,16 @@ ControlActionResult InstrumentCoordinator::RequestRollbackConditionsEpoch(
   }
   if (dqm_client_) {
     (void)dqm_client_->ReloadConditions("rollback_conditions_epoch");
+  }
+  // [SEC-S3-01] Re-push the restored LKG `planar.trigger_threshold` .cond.ecsv to DAQ so
+  // muon_daqd hardware thresholds and `active_threshold_sha256` revert alongside `conditions.db`!
+  {
+    std::string push_err;
+    if (!PushOnlineTriggerThresholdsToDaq(sum.active_epoch, /*allow_stop_restart=*/true,
+                                          push_err) &&
+        !push_err.empty()) {
+      EmitEvent("muon.instrument.rollback_daq_threshold_warning", "warning", push_err);
+    }
   }
   {
     std::lock_guard<std::mutex> plk(probation_mu_);
