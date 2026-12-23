@@ -62,6 +62,43 @@ namespace v3 = muon::conditions::v3;
 using Json = nlohmann::json;
 using namespace muon::instrument;
 
+std::mutex g_child_pids_mu;
+std::vector<pid_t> g_child_pids;
+
+void RegisterChildPid(pid_t pid) {
+  if (pid <= 0) return;
+  std::lock_guard<std::mutex> lk(g_child_pids_mu);
+  g_child_pids.push_back(pid);
+}
+
+void UnregisterChildPid(pid_t pid) {
+  if (pid <= 0) return;
+  std::lock_guard<std::mutex> lk(g_child_pids_mu);
+  g_child_pids.erase(std::remove(g_child_pids.begin(), g_child_pids.end(), pid),
+                     g_child_pids.end());
+}
+
+void KillProcessWait(pid_t pid);
+
+void KillAllRegisteredChildPids() {
+  std::vector<pid_t> pids;
+  {
+    std::lock_guard<std::mutex> lk(g_child_pids_mu);
+    pids.swap(g_child_pids);
+  }
+  for (const pid_t pid : pids) {
+    if (pid <= 0) continue;
+    ::kill(pid, SIGTERM);
+    int st = 0;
+    for (int i = 0; i < 20; ++i) {
+      if (::waitpid(pid, &st, WNOHANG) == pid) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    ::kill(pid, SIGKILL);
+    (void)::waitpid(pid, &st, WNOHANG);
+  }
+}
+
 struct SharedFakeWorld {
   std::mutex mu;
   std::string daq_state{"disconnected"};
@@ -1318,19 +1355,10 @@ void RunS3W9CoordinatorTests() {
         return pid;
       }();
       EXPECT_TRUE(gw_pid > 0);
+      RegisterChildPid(gw_pid);
       struct GwGuard {
         pid_t pid{-1};
-        ~GwGuard() {
-          if (pid <= 0) return;
-          ::kill(pid, SIGTERM);
-          int st = 0;
-          for (int i = 0; i < 40; ++i) {
-            if (::waitpid(pid, &st, WNOHANG) == pid) return;
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-          }
-          ::kill(pid, SIGKILL);
-          (void)::waitpid(pid, &st, 0);
-        }
+        ~GwGuard() { KillProcessWait(pid); }
       } gw_guard{gw_pid};
       auto http_req = [&](const std::string& method,
                           const std::string& target,
@@ -1505,6 +1533,7 @@ pid_t SpawnProcessArgs(const std::vector<std::string>& args) {
 
 void KillProcessWait(pid_t pid) {
   if (pid <= 0) return;
+  UnregisterChildPid(pid);
   ::kill(pid, SIGTERM);
   int st = 0;
   for (int i = 0; i < 40; ++i) {
@@ -1517,6 +1546,9 @@ void KillProcessWait(pid_t pid) {
 
 struct ScopedChildProc {
   pid_t pid{-1};
+  explicit ScopedChildProc(pid_t p = -1) : pid(p) { RegisterChildPid(pid); }
+  ScopedChildProc(const ScopedChildProc&) = delete;
+  ScopedChildProc& operator=(const ScopedChildProc&) = delete;
   ~ScopedChildProc() { KillProcessWait(pid); }
 };
 
@@ -2512,6 +2544,7 @@ void RunSecS3Round3HardwareLifecycleTests() {
 }  // namespace
 
 int main() {
+  std::atexit(KillAllRegisteredChildPids);
   std::cout << "Running instrument.conditions_v3_s3_w9_test...\n";
   RunS3W9CoordinatorTests();
   RunCrossModuleRealDaqWireThresholdTests();

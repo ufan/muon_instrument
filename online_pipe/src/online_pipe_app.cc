@@ -707,6 +707,14 @@ bool PreparePipelineConfigAndOptions(const OnlinePipeConfig& cfg,
       binding.spec.defaults.eval_mode = muon::conditions::v3::ConditionsEvalMode::kStepHold;
     }
 
+    auto clear_default_sources = [&]() {
+      if (!binding.spec.defaults.source.empty()) {
+        binding.spec.sources.erase(binding.spec.defaults.source);
+        binding.spec.defaults.source.clear();
+      }
+      binding.spec.sources.erase("base");
+    };
+
     if (!cfg.conditions_db_dir.empty()) {
       const std::filesystem::path p(cfg.conditions_db_dir);
       if (p.extension() == ".db") {
@@ -715,10 +723,13 @@ bool PreparePipelineConfigAndOptions(const OnlinePipeConfig& cfg,
         binding.db_path = (p / "conditions.db").string();
       }
       binding.package_dir.reset();
+      clear_default_sources();
     } else if (!cfg.detector.empty()) {
       const auto pdir = resolve_pkg_dir(cfg.detector);
       if (!pdir.empty()) {
         binding.package_dir = pdir;
+        binding.db_path.reset();
+        clear_default_sources();
       }
     } else if (!cfg.site_config_dir.empty()) {
       const auto base_name = std::filesystem::path(cfg.site_config_dir).filename().string();
@@ -726,6 +737,8 @@ bool PreparePipelineConfigAndOptions(const OnlinePipeConfig& cfg,
                                                           : std::string_view(base_name));
       if (!pdir.empty()) {
         binding.package_dir = pdir;
+        binding.db_path.reset();
+        clear_default_sources();
       }
     }
     if (!cfg.pedestal_csv.empty()) {
