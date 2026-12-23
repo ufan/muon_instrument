@@ -816,6 +816,72 @@ void RunS3W9CoordinatorTests() {
     std::cout << "  [PASS] [P1-1] Sync-2 rejects missing bundle_meta, bundle_seq==0, empty/cross target_station_id (incl. station-default)\n";
   }
 
+  // [P2-1-R10] Non-planar continuous stream windows (gas.operating_state) on an uncommissioned
+  // Day-0 store MUST NOT clear bootstrap_required, AND StationHost must expose machine_id +
+  // bootstrap_required cleanly immediately on startup!
+  {
+    const fs::path day0_gas_dir = base / "day0_gas_not_commissioned";
+    fs::create_directories(day0_gas_dir);
+    std::string gerr;
+    {
+      ConditionsBridge gb;
+      EXPECT_TRUE(gb.Open(day0_gas_dir.string(), "shentie-s3w9-test", gerr));
+      GasGainBridgeSample g_in{};
+      g_in.box_temperature_c = 22.0;
+      g_in.ambient_baro_kpa = 101.3;
+      g_in.drift_voltage_v = 980.0;
+      g_in.mesh_voltages_v = {500.0, 500.0, 500.0};
+      g_in.observed_utc_ns = 1790000000000000000LL;
+      bool emitted = false;
+      std::string sha_out;
+      EXPECT_TRUE(gb.MaybeRecordGasGainEnv(g_in, "camp-day0", "run-day0", emitted, sha_out, gerr));
+      EXPECT_TRUE(emitted);
+      ConditionsSummaryDto sum{};
+      EXPECT_TRUE(gb.QuerySummary(sum, gerr));
+      EXPECT_TRUE(sum.online_window_count > 0U);
+      EXPECT_TRUE(sum.active_epoch_id == 0U);
+      gb.Close();
+    }
+
+    StationHostConfig dcfg{};
+    dcfg.mode = StationMode::kSim;
+    dcfg.role = StationRole::kCoordinator;
+    dcfg.instance_id = "day0-gas-01";
+    dcfg.campaign_id = "camp-day0";
+    dcfg.ipc_dir = (base / "day0_ipc").string();
+    dcfg.config_dir = cfg_dir.string();
+    dcfg.topology_path = (cfg_dir / "station_topology.toml").string();
+    dcfg.conditions_db_dir = day0_gas_dir.string();
+    dcfg.work_dir = (base / "day0_work").string();
+    dcfg.daq_output_dir = (base / "day0_daq").string();
+    dcfg.db_dir = (base / "day0_db").string();
+    dcfg.campaign_config_path = camp_path;
+    dcfg.require_lease_for_domains = false;
+    dcfg.daq_client_factory = [world]() { return std::make_unique<S3W9FakeDaq>(world); };
+    dcfg.dqm_client_factory = [world]() { return std::make_unique<S3W9FakeDqm>(world); };
+    dcfg.calib_runner_factory = [world]() { return std::make_unique<S3W9FakeCalib>(world); };
+    StationHost day0_host(dcfg);
+    EXPECT_TRUE(day0_host.Start(gerr));
+
+    muon::bb::BackboneContext dctx(1);
+    muon::bb::RpcClient dcli(dctx, day0_host.rpc_endpoint());
+    muon::v1::GetStatusRequest q;
+    const auto st = dcli.call<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
+        "instrument", "GetStatus", q, ropts);
+    EXPECT_TRUE(st.status.ok);
+    EXPECT_TRUE(st.reply.conditions_status().bootstrap_required());
+    const auto ov = dcli.call<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
+        "instrument", "GetOverview", q, ropts);
+    EXPECT_TRUE(ov.status.ok);
+    EXPECT_TRUE(ov.reply.instrument().identity().target_id() == "shentie-s3w9-test");
+    EXPECT_TRUE(ov.reply.instrument().conditions_status().bootstrap_required());
+
+    dcli.stop();
+    dctx.shutdown();
+    day0_host.Stop();
+    std::cout << "  [PASS] [P2-1-R10] Non-planar gas.operating_state keeps bootstrap_required==true and StationHost initial snapshot exposes machine_id\n";
+  }
+
   // [P2-1] Fallback LKG directory scan MUST sort numeric epoch IDs (epoch_10 > epoch_9), not strings!
   {
     const fs::path rb_dir = base / "rb_numeric_sort";

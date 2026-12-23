@@ -702,6 +702,36 @@ void TestConditionsV3ConfigServiceRpcsAndLegacySiteRejection() {
       svc.QueryConditionsSwimlanes(qbad, qrbad);
       EXPECT_TRUE(!qrbad.ok());
     }
+
+    // [P0-1] Round 10: package_toml [[payloads]] file confinement & zero temp residue
+    const fs::path p0_cond = tmp.path / "cond_p0_pkg_toml";
+    fs::create_directories(p0_cond);
+    muon::config_service::StationConfigServiceOptions p0_opts{};
+    p0_opts.config_dir = cfg_dir.string();
+    p0_opts.conditions_dir = p0_cond.string();
+    p0_opts.default_station_id = "shentie-v3-rpc";
+    muon::config_service::StationConfigService p0_svc(std::move(p0_opts));
+    for (const char* evil_file : {"/etc/passwd", "../outside.cond.toml"}) {
+      muon::v1::InitConditionsGenesisRequest pt_req;
+      pt_req.set_station_id("shentie-v3-rpc");
+      pt_req.set_package_toml(
+          "format = \"muon.condition_package.v1\"\n"
+          "detector_model = \"shentie\"\n"
+          "[[payloads]]\n"
+          "condition_type = \"planar.alignment\"\n"
+          "file = \"" +
+          std::string(evil_file) + "\"\n");
+      muon::v1::InitConditionsGenesisResponse pt_resp;
+      p0_svc.InitConditionsGenesis(pt_req, pt_resp);
+      EXPECT_TRUE(!pt_resp.ok());
+      EXPECT_TRUE(pt_resp.code() == muon::v1::ERROR_CODE_INVALID_ARGUMENT);
+      std::error_code tec;
+      for (const auto& ent : fs::directory_iterator(p0_cond, tec)) {
+        const auto fn = ent.path().filename().string();
+        EXPECT_TRUE(fn.rfind("tmp_genesis_", 0U) != 0U);
+        EXPECT_TRUE(fn.rfind("genesis_pkg_", 0U) != 0U);
+      }
+    }
   }
 
   // 5. ExportConditionsBundle -> returns valid zstd bundle readable via OpenInMemoryFromZstd

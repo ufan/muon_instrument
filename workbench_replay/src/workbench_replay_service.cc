@@ -1052,6 +1052,41 @@ void WorkbenchReplayService::StartReplaySession(
     resolved_file_path = fs::path(StripFileUriPrefix(target_uri));
     sess->source_uri = target_uri;
     std::error_code ec;
+    bool has_dotdot = false;
+    for (const auto& part : resolved_file_path) {
+      if (part == "..") {
+        has_dotdot = true;
+        break;
+      }
+    }
+    const fs::file_status fst = fs::symlink_status(resolved_file_path, ec);
+    bool inside_allowed_root = false;
+    if (!has_dotdot && !resolved_file_path.empty() && !fs::is_symlink(fst)) {
+      if (!impl_->cfg.archive_root.empty() &&
+          IsSubpathInsideRoot(fs::path(impl_->cfg.archive_root), resolved_file_path)) {
+        inside_allowed_root = true;
+      }
+      if (!inside_allowed_root) {
+        for (const auto& extra_dir : impl_->cfg.extra_dataset_dirs) {
+          if (!extra_dir.empty() &&
+              IsSubpathInsideRoot(fs::path(extra_dir), resolved_file_path)) {
+            inside_allowed_root = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!inside_allowed_root) {
+      sess->state = "error";
+      sess->status_message = "custom_uri outside allowed replay directories";
+      {
+        std::lock_guard<std::mutex> lk(impl_->sessions_mu);
+        impl_->sessions[sess->session_id] = sess;
+        impl_->latest_session_id = sess->session_id;
+      }
+      sess->FillSnapshot(resp);
+      return;
+    }
     if (!fs::is_regular_file(resolved_file_path, ec)) {
       sess->state = "error";
       sess->status_message = "Replay file does not exist: " + resolved_file_path.string();

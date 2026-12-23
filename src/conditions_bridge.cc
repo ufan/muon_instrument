@@ -526,11 +526,23 @@ struct ConditionsBridge::Impl {
     out.active_alignment_sha256 = ResolveOnlineShaUnlocked(v3::PlanarAlignment::kTypeId);
 
     const auto all_types = v3::ConditionTypeRegistry::Instance().ListTypes();
+    auto is_planar_type = [](std::string_view ct) noexcept {
+      return ct == v3::PlanarChannelMap::kTypeId ||
+             ct == v3::PlanarGeometry::kTypeId ||
+             ct == v3::PlanarPedestal::kTypeId ||
+             ct == v3::PlanarTriggerThreshold::kTypeId ||
+             ct == v3::PlanarAlignment::kTypeId ||
+             ct == v3::PlanarTriggerLogic::kTypeId ||
+             ct == v3::PlanarChamberResponse::kTypeId;
+    };
     for (const auto& t : all_types) {
       std::vector<v3::EffectiveWindow> wins;
       if (store->ListWindowsInRange(t.condition_type, v3::kTimelineOnline, 0,
                                     v3::kOpenEndedValidToNs, nullptr, wins, err)) {
         out.online_window_count += wins.size();
+        if (is_planar_type(t.condition_type)) {
+          out.planar_online_window_count += wins.size();
+        }
       }
       wins.clear();
       if (store->ListWindowsInRange(t.condition_type, v3::kTimelineReconciled, 0,

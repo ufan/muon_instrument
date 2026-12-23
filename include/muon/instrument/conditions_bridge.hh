@@ -88,6 +88,7 @@ struct ConditionsSummaryDto {
   std::string active_threshold_sha256{};
   std::string active_alignment_sha256{};
   std::uint64_t online_window_count{0};
+  std::uint64_t planar_online_window_count{0};
   std::uint64_t reconciled_window_count{0};
   std::uint64_t staged_window_count{0};
   std::string conditions_db_path{};

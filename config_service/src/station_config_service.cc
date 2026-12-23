@@ -2594,6 +2594,46 @@ void StationConfigService::InitConditionsGenesis(
     }
     bridge.Close();
   } else if (!req.package_toml().empty()) {
+    // Defense-in-depth: validate [[payloads]] file entries before writing temp package or DB.
+    try {
+      const toml::table ptbl = toml::parse(req.package_toml());
+      if (const auto* payloads = ptbl["payloads"].as_array()) {
+        for (const auto& elem : *payloads) {
+          const auto* entry = elem.as_table();
+          if (!entry) continue;
+          for (const char* fkey : {"file", "path", "source", "payload_path"}) {
+            if (const auto* fv = (*entry)[fkey].as_string()) {
+              const std::string& pstr = fv->get();
+              const fs::path fp(pstr);
+              bool unsafe = pstr.empty() || fp.is_absolute() ||
+                            pstr.find('/') != std::string::npos ||
+                            pstr.find('\\') != std::string::npos;
+              if (!unsafe) {
+                for (const auto& part : fp) {
+                  if (part == "..") {
+                    unsafe = true;
+                    break;
+                  }
+                }
+              }
+              if (unsafe) {
+                resp.set_ok(false);
+                resp.set_code(muon::v1::ERROR_CODE_INVALID_ARGUMENT);
+                resp.set_message(
+                    "Invalid package_toml [[payloads]] file path (must be a local filename): " +
+                    pstr);
+                return;
+              }
+            }
+          }
+        }
+      }
+    } catch (const toml::parse_error& perr) {
+      resp.set_ok(false);
+      resp.set_code(muon::v1::ERROR_CODE_INVALID_ARGUMENT);
+      resp.set_message(std::string("Invalid package_toml: ") + perr.what());
+      return;
+    }
     const fs::path tmp_pkg = impl_->conditions_dir / ("genesis_pkg_" + std::to_string(NowUtcMs()));
     fs::create_directories(tmp_pkg, ec);
     if (!AtomicWriteFile(tmp_pkg / "condition_package.toml", req.package_toml(), err) ||

@@ -1016,7 +1016,7 @@ InstrumentStatusSnapshot InstrumentCoordinator::BuildSnapshotFromCore() const {
   if (conditions_bridge_.IsOpen()) {
     conditions_bridge_.QuerySummaryFast(out.conditions_summary);
     out.conditions_bootstrap_required = (out.conditions_summary.active_epoch_id == 0U &&
-                                         out.conditions_summary.online_window_count == 0U);
+                                         out.conditions_summary.planar_online_window_count == 0U);
   } else {
     out.conditions_bootstrap_required = false;
   }

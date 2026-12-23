@@ -619,6 +619,8 @@ class BackboneInstrumentServer final : public IInstrumentServer {
                 if (core != nullptr) {
                   const muon::v1::InstrumentStatus prev_ov_inst = rep.instrument();
                   *rep.mutable_instrument() = core->GetStatus();
+                  *rep.mutable_instrument()->mutable_conditions_status() =
+                      prev_ov_inst.conditions_status();
                   MergeLowGainDegradedFromOverview(prev_ov_inst, *rep.mutable_instrument());
                 }
                 return muon::bb::RpcStatus::Ok();

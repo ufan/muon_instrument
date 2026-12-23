@@ -427,6 +427,46 @@ int main() {
       EXPECT_TRUE(!fs::exists(escaped_pwn));
       EXPECT_TRUE(!fs::exists(pwn_dir));
     }
+
+    // 8. [P2-2] custom_uri confinement (zero existence oracle across /etc/passwd vs nonexistent)
+    muon::v1::StartReplaySessionRequest u_etc;
+    u_etc.set_session_id("custom-uri-etc");
+    u_etc.set_custom_uri("file:///etc/passwd");
+    u_etc.set_primary_topology_toml(base_t1);
+    const auto r_etc =
+        cli.call<muon::v1::StartReplaySessionRequest, muon::v1::ReplaySessionSnapshot>(
+            "workbench_replay", "StartReplaySession", u_etc);
+    EXPECT_TRUE(r_etc.status.ok && r_etc.reply.state() == "error");
+
+    muon::v1::StartReplaySessionRequest u_missing;
+    u_missing.set_session_id("custom-uri-missing");
+    u_missing.set_custom_uri("file:///nonexistent_audit_xyz_999");
+    u_missing.set_primary_topology_toml(base_t1);
+    const auto r_missing =
+        cli.call<muon::v1::StartReplaySessionRequest, muon::v1::ReplaySessionSnapshot>(
+            "workbench_replay", "StartReplaySession", u_missing);
+    EXPECT_TRUE(r_missing.status.ok && r_missing.reply.state() == "error");
+    EXPECT_TRUE(r_etc.reply.status_message() == r_missing.reply.status_message());
+
+    muon::v1::StartReplaySessionRequest u_trav;
+    u_trav.set_session_id("custom-uri-trav");
+    u_trav.set_custom_uri((archive_root / "../../outside.dat").string());
+    u_trav.set_primary_topology_toml(base_t1);
+    const auto r_trav =
+        cli.call<muon::v1::StartReplaySessionRequest, muon::v1::ReplaySessionSnapshot>(
+            "workbench_replay", "StartReplaySession", u_trav);
+    EXPECT_TRUE(r_trav.status.ok && r_trav.reply.state() == "error");
+
+    // Valid custom_uri inside archive_root succeeds!
+    muon::v1::StartReplaySessionRequest u_ok;
+    u_ok.set_session_id("custom-uri-ok");
+    u_ok.set_custom_uri("file://" + staged_dat.string());
+    u_ok.set_primary_topology_toml(base_t1);
+    u_ok.set_max_events(32ULL);
+    const auto r_ok =
+        cli.call<muon::v1::StartReplaySessionRequest, muon::v1::ReplaySessionSnapshot>(
+            "workbench_replay", "StartReplaySession", u_ok);
+    EXPECT_TRUE(r_ok.status.ok && r_ok.reply.state() != "error");
   }
 
   // Verify zero bytes modified in archive_root!

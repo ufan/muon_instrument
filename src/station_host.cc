@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <filesystem>
 #include <map>
 #include <mutex>
@@ -112,6 +113,10 @@ struct StationHost::Impl {
   std::unique_ptr<IInstrumentServer> inst_server;
   std::unique_ptr<InstrumentCoordinator> coordinator;
   std::atomic<InstrumentCoordinator*> coord_ptr{nullptr};
+  std::atomic<bool> accepting_rpcs{false};
+  std::mutex coord_ready_mu;
+  std::condition_variable coord_ready_cv;
+  bool coord_ready{false};
   std::unique_ptr<telem_tap::TelemTap> telem_tap;
   std::unique_ptr<config_service::StationConfigService> config_service;
 
@@ -219,6 +224,28 @@ struct StationHost::Impl {
       }
       if (!s.domains.degraded_detail.empty()) is->add_degraded_domains(s.domains.degraded_detail);
       if (!s.safety_reason.empty()) is->add_fault_domains(s.safety_reason);
+      {
+        auto* cs = is->mutable_conditions_status();
+        cs->set_bootstrap_required(s.conditions_bootstrap_required);
+        cs->set_active_condition_set(
+            s.conditions_active_set.empty() ? "LIVE_ONLINE" : s.conditions_active_set);
+        cs->set_probation_state(
+            s.conditions_probation_state.empty() ? "IDLE" : s.conditions_probation_state);
+        cs->set_probation_remaining_s(s.conditions_probation_remaining_s);
+        cs->set_pending_u2_upgrade(s.conditions_pending_u2_upgrade);
+        auto add_head = [&](const char* ctype, const std::string& sha) {
+          if (sha.empty()) return;
+          auto* h = cs->add_type_heads();
+          h->set_condition_type(ctype);
+          h->set_epoch_id(std::max<std::uint64_t>(1U, s.conditions_summary.active_epoch_id));
+          h->set_payload_sha256_short(sha.substr(0, 12));
+        };
+        add_head("planar.channel_map", s.conditions_summary.active_channel_map_sha256);
+        add_head("planar.geometry", s.conditions_summary.active_geometry_sha256);
+        add_head("planar.pedestal", s.conditions_summary.active_pedestal_sha256);
+        add_head("planar.trigger_threshold", s.conditions_summary.active_threshold_sha256);
+        add_head("planar.alignment", s.conditions_summary.active_alignment_sha256);
+      }
     }
 
     std::lock_guard<std::mutex> lk(cache_mu);
@@ -1081,7 +1108,21 @@ bool StationHost::Start(std::string& error_out) {
     isrv_cfg.shared_rpc_endpoint = impl_->rpc_endpoint_ptr;
     isrv_cfg.shared_state_pub = impl_->state_pub.get();
 
+    impl_->accepting_rpcs.store(false, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lk(impl_->coord_ready_mu);
+      impl_->coord_ready = false;
+    }
+    auto raw_coord = [this]() -> InstrumentCoordinator* {
+      return impl_->coord_ptr.load(std::memory_order_acquire);
+    };
     auto safe_coord = [this]() -> InstrumentCoordinator* {
+      if (impl_->accepting_rpcs.load(std::memory_order_acquire)) {
+        std::unique_lock<std::mutex> lk(impl_->coord_ready_mu);
+        impl_->coord_ready_cv.wait_for(lk, std::chrono::seconds(5), [this]() {
+          return impl_->coord_ready || impl_->stopping.load(std::memory_order_acquire);
+        });
+      }
       return impl_->coord_ptr.load(std::memory_order_acquire);
     };
     InstrumentServerCallbacks icb{};
@@ -1250,9 +1291,9 @@ bool StationHost::Start(std::string& error_out) {
       cs_opts.config_dir =
           !eff_config_dir.empty() ? eff_config_dir : (c.db_dir + "/station_config");
       cs_opts.conditions_dir = coord_opts.conditions_db_dir;
-      cs_opts.conditions_status_callback = [safe_coord]() {
+      cs_opts.conditions_status_callback = [raw_coord]() {
         muon::v1::ConditionsStatusSummary cs;
-        if (auto* p = safe_coord()) {
+        if (auto* p = raw_coord()) {
           const auto st = p->SnapshotStatus();
           cs.set_bootstrap_required(st.conditions_bootstrap_required);
           cs.set_active_condition_set(st.conditions_active_set);
@@ -1262,19 +1303,19 @@ bool StationHost::Start(std::string& error_out) {
         }
         return cs;
       };
-      cs_opts.on_conditions_mutated_callback = [safe_coord]() {
-        if (auto* p = safe_coord()) {
+      cs_opts.on_conditions_mutated_callback = [raw_coord]() {
+        if (auto* p = raw_coord()) {
           p->RefreshConditionsSummary();
         }
       };
       cs_opts.topology_path = c.topology_path;
       cs_opts.device_map_path = c.device_map_path;
       cs_opts.default_station_id = coord_opts.topology.machine_id;
-      cs_opts.safety_lock_callback = [this, safe_coord]() {
+      cs_opts.safety_lock_callback = [this, raw_coord]() {
         muon::v1::ConfigSafetyLock lock;
         bool daq_active = false;
         double max_hv_abs_v = 0.0;
-        if (auto* p = safe_coord()) {
+        if (auto* p = raw_coord()) {
           const auto st = p->SnapshotStatus();
           if (st.lifecycle != CampaignLifecycleState::kIdle &&
               st.lifecycle != CampaignLifecycleState::kManualHold) {
@@ -1352,8 +1393,8 @@ bool StationHost::Start(std::string& error_out) {
         }
       };
       cs_opts.profile_published_callback =
-          [this, safe_coord, sync_entry_to_core](const muon::v1::ApprovedProfileEntry& entry) {
-            if (auto* p = safe_coord()) {
+          [this, raw_coord, sync_entry_to_core](const muon::v1::ApprovedProfileEntry& entry) {
+            if (auto* p = raw_coord()) {
               sync_entry_to_core(p->core(), entry);
               if (impl_->inst_server) {
                 impl_->inst_server->PublishCurrentState();
@@ -1361,10 +1402,10 @@ bool StationHost::Start(std::string& error_out) {
             }
           };
       cs_opts.profile_applied_callback =
-          [this, safe_coord](const std::string& dep_profile,
-                             const std::string& active_rec,
-                             const std::string& author) {
-            if (auto* p = safe_coord()) {
+          [this, raw_coord](const std::string& dep_profile,
+                            const std::string& active_rec,
+                            const std::string& author) {
+            if (auto* p = raw_coord()) {
               std::string perr;
               (void)p->core().SetDeploymentProfile(dep_profile, active_rec, author, perr);
               if (impl_->inst_server) {
@@ -1460,6 +1501,7 @@ bool StationHost::Start(std::string& error_out) {
     }
 
     // 5. Bind ALL Backbone sockets BEFORE any StateSubscriber or RpcClient connects (ZMQ inproc:// rule!).
+    impl_->accepting_rpcs.store(true, std::memory_order_release);
     impl_->state_pub->start();
     impl_->node_host->start_all();
 
@@ -1670,7 +1712,13 @@ bool StationHost::Start(std::string& error_out) {
             coord_opts.active_recipe, "station_host_init", sync_err);
       }
     }
+    impl_->coordinator->RefreshConditionsSummary();
     impl_->coord_ptr.store(impl_->coordinator.get(), std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lk(impl_->coord_ready_mu);
+      impl_->coord_ready = true;
+    }
+    impl_->coord_ready_cv.notify_all();
     impl_->coordinator->AttachServer(impl_->inst_server.get());
     impl_->inst_server->AttachCore(&impl_->coordinator->core());
 
@@ -1693,6 +1741,11 @@ bool StationHost::Start(std::string& error_out) {
     return true;
   } catch (const std::exception& ex) {
     error_out = ex.what();
+    {
+      std::lock_guard<std::mutex> lk(impl_->coord_ready_mu);
+      impl_->coord_ready = true;
+    }
+    impl_->coord_ready_cv.notify_all();
     Stop();
     return false;
   }
@@ -1701,6 +1754,11 @@ bool StationHost::Start(std::string& error_out) {
 void StationHost::Stop() {
   impl_->stopping.store(true, std::memory_order_release);
   impl_->running.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lk(impl_->coord_ready_mu);
+    impl_->coord_ready = true;
+  }
+  impl_->coord_ready_cv.notify_all();
 
   // 1. Stop periodic domain/telem_tap tick thread FIRST so no new Modbus/SQLite ticks begin.
   if (impl_->domain_tick_timer) {
