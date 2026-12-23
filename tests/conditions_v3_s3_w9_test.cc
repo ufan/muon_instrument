@@ -646,6 +646,109 @@ void RunS3W9CoordinatorTests() {
     std::cout << "  [PASS] CommitCanaryPedestalAndThresholdOnline rejects empty/missing/malformed/wrong-type ECSV with 0 online mutations\n";
   }
 
+  // [P1] Corrupt/schema-invalid condition payload in Sync-2 bundle MUST be rejected by BOTH
+  // InspectCandidateBundle AND ApplySync2Bundle before touching `online`!
+  const fs::path bad_align_bundle = base / "bad_align_schema.cond.db.zst";
+  {
+    const std::string bad_align_sha = make_bundle(
+        bad_align_bundle, v3::PlanarAlignment::kTypeId, "planar.alignment.v1",
+        R"({"bad_field": 123})", true, 99U, "hot_immediate");
+    EXPECT_TRUE(!bad_align_sha.empty());
+    ConditionsBridge v_bridge;
+    const fs::path v_dir = base / "validate_bundle_dir";
+    std::string verr;
+    EXPECT_TRUE(v_bridge.Open(v_dir.string(), "shentie-s3w9-test", verr));
+    EXPECT_TRUE(v_bridge.EnsureInitGenesis(pkg_src.string(), "shentie-s3w9-test", "v_test", verr));
+    const std::string pre_align_sha =
+        ResolveOnlineSha(v_dir / "conditions.db", v3::PlanarAlignment::kTypeId);
+
+    bool ch_changed = false;
+    std::string in_ch, in_geo;
+    std::uint64_t bseq = 0U;
+    std::string ierr;
+    EXPECT_TRUE(!v_bridge.InspectCandidateBundle(bad_align_bundle.string(), {}, ch_changed, in_ch,
+                                                in_geo, bseq, ierr));
+    EXPECT_TRUE(!ierr.empty());
+
+    Sync2ApplySummary ssum{};
+    std::string aerr;
+    EXPECT_TRUE(!v_bridge.ApplySync2Bundle(bad_align_bundle.string(), {}, "auditor", "bad_schema",
+                                           false, ssum, aerr));
+    EXPECT_TRUE(!aerr.empty());
+    EXPECT_TRUE(ResolveOnlineSha(v_dir / "conditions.db", v3::PlanarAlignment::kTypeId) ==
+                pre_align_sha);
+    v_bridge.Close();
+    std::cout << "  [PASS] [P1] InspectCandidateBundle + ApplySync2Bundle reject schema-invalid planar.alignment with 0 online mutations\n";
+  }
+
+  // [P2-1] Fallback LKG directory scan MUST sort numeric epoch IDs (epoch_10 > epoch_9), not strings!
+  {
+    const fs::path rb_dir = base / "rb_numeric_sort";
+    std::string rerr;
+    ConditionsBridge rb_setup;
+    EXPECT_TRUE(rb_setup.Open(rb_dir.string(), "shentie-s3w9-test", rerr));
+    EXPECT_TRUE(rb_setup.EnsureInitGenesis(pkg_src.string(), "shentie-s3w9-test", "rb_test", rerr));
+
+    auto write_tl_snap = [&](const fs::path& zst_path, int ch_min, std::uint64_t ep) -> std::string {
+      std::string sha;
+      const fs::path tmp_snap = base / ("snap_ep_" + std::to_string(ep) + ".db");
+      fs::copy_file(rb_dir / "conditions.db", tmp_snap, fs::copy_options::overwrite_existing);
+      std::unique_ptr<v3::SqliteConditionsStoreV3> st;
+      std::string serr;
+      EXPECT_TRUE(v3::SqliteConditionsStoreV3::OpenWriter(tmp_snap.string(), st, serr));
+      v3::ConditionMeta meta{};
+      meta.author = "rb_test";
+      meta.created_utc = "2026-12-23T00:00:00Z";
+      meta.detector_model = "shentie";
+      meta.pedigree = "CALIBRATED";
+      v3::ConditionDocument doc;
+      EXPECT_TRUE(v3::ConditionDocument::FromJsonTreeString(
+          v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1", meta, std::nullopt,
+          std::string(R"({"trigger_chambers_min":)") + std::to_string(ch_min) +
+              R"(,"fired_strips_min":2,"window_ticks":48,"deadtime_ticks":0})",
+          doc, serr));
+      const std::int64_t ts = 2100000000000000000LL + static_cast<std::int64_t>(ep) * 1000000LL;
+      EXPECT_TRUE(st->PutPayload(doc, v3::PayloadFormat::kJsonZst, ts, sha, serr));
+      v3::WindowInsertSpec w{};
+      w.condition_type = v3::PlanarTriggerLogic::kTypeId;
+      w.timeline = v3::kTimelineOnline;
+      w.valid_from_ns = ts;
+      w.is_epoch_promotion = true;
+      w.epoch_id = ep;
+      w.payload_sha256 = sha;
+      w.committed_utc_ns = ts;
+      w.author = "rb_test";
+      std::uint64_t oseq = 0, lseq = 0;
+      EXPECT_TRUE(st->InsertWindow(w, oseq, lseq, serr));
+      EXPECT_TRUE(st->ExportZstdBundleToFile(zst_path.string(), serr));
+      st.reset();
+      fs::remove(tmp_snap);
+      return sha;
+    };
+
+    (void)write_tl_snap(rb_dir / "lkg_rollback_epoch_9.cond.db.zst", 1, 9U);
+    const std::string ep10_sha =
+        write_tl_snap(rb_dir / "lkg_rollback_epoch_10.cond.db.zst", 3, 10U);
+    const fs::path ep11_bundle = base / "ep11_override.cond.db.zst";
+    const std::string ep11_sha =
+        write_tl_snap(ep11_bundle, 4, 11U);
+    Sync2ApplySummary s11{};
+    EXPECT_TRUE(rb_setup.ApplySync2Bundle(ep11_bundle.string(), {}, "rb_test", "advance_ep11",
+                                          false, s11, rerr));
+    EXPECT_TRUE(ResolveOnlineSha(rb_dir / "conditions.db", v3::PlanarTriggerLogic::kTypeId) ==
+                ep11_sha);
+    rb_setup.Close();
+
+    ConditionsBridge rb_fresh;
+    EXPECT_TRUE(rb_fresh.Open(rb_dir.string(), "shentie-s3w9-test", rerr));
+    Sync2ApplySummary srb{};
+    EXPECT_TRUE(rb_fresh.RollbackToLastKnownGood("op", "numeric_rb", 0U, srb, rerr));
+    EXPECT_TRUE(ResolveOnlineSha(rb_dir / "conditions.db", v3::PlanarTriggerLogic::kTypeId) ==
+                ep10_sha);
+    rb_fresh.Close();
+    std::cout << "  [PASS] [P2-1] Fallback LKG directory scan picks numeric epoch_10 over epoch_9\n";
+  }
+
   // [P2-3] StationTopology negative regression tests: non-table site, non-string site_origin_id, non-table domains
   {
     for (const auto& [name, content] : std::vector<std::pair<std::string, std::string>>{
@@ -1349,7 +1452,28 @@ void RunS3W9CoordinatorTests() {
       EXPECT_TRUE(http_st == 200);
       EXPECT_TRUE(ResolveOnlineSha(idle_cond / "conditions.db", v3::PlanarTriggerLogic::kTypeId) ==
                   gw_tl_sha);
-      std::cout << "  [PASS] Real muon_gatewayd HTTP POST /api/v1/conditions/bundle E2E verified 400 + 409 + 200 + conditions.db mutation\n";
+
+      // [P1] Gateway HTTP POST /api/v1/conditions/bundle MUST reject schema-corrupt planar.alignment (400)!
+      {
+        const std::string pre_align_sha =
+            ResolveOnlineSha(idle_cond / "conditions.db", v3::PlanarAlignment::kTypeId);
+        std::ifstream bifs(bad_align_bundle, std::ios::binary);
+        const std::string braw((std::istreambuf_iterator<char>(bifs)),
+                               std::istreambuf_iterator<char>());
+        const std::string bsha = ConditionsBridge::ComputeSha256Hex(braw);
+        http_st = 0;
+        http_body.clear();
+        EXPECT_TRUE(http_req(
+            "POST",
+            "/api/v1/conditions/bundle?upgrade_mode=CONDITIONS_UPGRADE_MODE_HOT_U1&expected_sha256=" +
+                bsha,
+            braw, http_st, http_body));
+        EXPECT_TRUE(http_st == 400);
+        EXPECT_TRUE(ResolveOnlineSha(idle_cond / "conditions.db", v3::PlanarAlignment::kTypeId) ==
+                    pre_align_sha);
+      }
+
+      std::cout << "  [PASS] Real muon_gatewayd HTTP POST /api/v1/conditions/bundle E2E verified 400 (SHA256 + schema) + 409 + 200 + conditions.db mutation\n";
     }
 
     istation.stop();

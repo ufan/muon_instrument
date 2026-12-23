@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -10,9 +11,11 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -48,6 +51,63 @@ constexpr const char* kThresholdEpochPluginType = "station.threshold_epoch";
 constexpr const char* kThresholdEpochSchemaId = "station.threshold_epoch.v1";
 
 std::atomic<std::uint64_t> g_promo_seq{0};
+
+bool ValidateCandidateBundlePayloads(const v3::SqliteConditionsStoreV3& bundle,
+                                     std::string& error_out) {
+  std::vector<v3::ConditionTypeTraits> reg_types;
+  if (!bundle.ListRegisteredTypes(reg_types, error_out)) {
+    return false;
+  }
+  std::set<std::pair<std::string, std::string>> validated;
+  for (const auto& t : reg_types) {
+    std::vector<v3::TimelineRecord> timelines;
+    if (!bundle.ListTimelines(t.condition_type, timelines, error_out)) {
+      return false;
+    }
+    if (timelines.empty()) continue;
+    const auto codec = v3::ConditionTypeRegistry::Instance().FindCodec(t.condition_type);
+    for (const auto& tl : timelines) {
+      std::vector<v3::EffectiveWindow> wins;
+      if (!bundle.ListWindowsInRange(t.condition_type, tl.timeline,
+                                     std::numeric_limits<std::int64_t>::min() / 2,
+                                     v3::kOpenEndedValidToNs, nullptr, wins, error_out)) {
+        return false;
+      }
+      for (const auto& w : wins) {
+        if (w.payload_sha256.empty()) continue;  // tombstone
+        if (codec == nullptr) {
+          error_out = "unregistered condition_type in bundle: '" + t.condition_type + "'";
+          return false;
+        }
+        const std::string cal =
+            w.calibration_json.empty() ? std::string("{}") : w.calibration_json;
+        if (!validated.emplace(w.payload_sha256, cal).second) {
+          continue;
+        }
+        v3::ConditionDocument doc;
+        if (!bundle.LoadDocument(w.payload_sha256, cal, doc, error_out)) {
+          return false;
+        }
+        if (doc.condition_type() != t.condition_type) {
+          error_out = "bundle payload condition_type mismatch: window '" + t.condition_type +
+                      "' vs document '" + doc.condition_type() + "'";
+          return false;
+        }
+        if (!v3::ValidateDocumentAgainstEmbeddedSchema(doc, error_out)) {
+          return false;
+        }
+        if (!codec->Validate(doc, error_out)) {
+          return false;
+        }
+        v3::CompiledPayloadPtr compiled;
+        if (!codec->Compile(doc, compiled, error_out)) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
 
 std::int64_t NowUtcNs() noexcept {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1522,7 +1582,7 @@ bool ConditionsBridge::InspectCandidateBundle(
   if (!incoming_channel_map_sha_out.empty() && incoming_channel_map_sha_out != cur_ch_sha) {
     channel_map_changed_out = true;
   }
-  return true;
+  return ValidateCandidateBundlePayloads(*bundle, error_out);
 }
 
 bool ConditionsBridge::ApplySync2Bundle(
@@ -1555,6 +1615,10 @@ bool ConditionsBridge::ApplySync2Bundle(
     }
   } else {
     error_out = "ApplySync2Bundle requires staged_bundle_path or inline_zstd_bytes";
+    return false;
+  }
+
+  if (!ValidateCandidateBundlePayloads(*bundle, error_out)) {
     return false;
   }
 
@@ -1733,16 +1797,34 @@ bool ConditionsBridge::RollbackToLastKnownGood(const std::string& author,
     }
   }
   if (snap_path.empty() || !fs::exists(snap_path)) {
-    // Scan directory for latest lkg_rollback_epoch_*.cond.db.zst.
+    // Scan directory for numerically latest lkg_rollback_epoch_<N>.cond.db.zst.
     std::error_code ec;
     std::string best_path;
+    std::uint64_t best_epoch = 0U;
+    bool has_best = false;
+    constexpr std::string_view kPrefix = "lkg_rollback_epoch_";
+    constexpr std::string_view kSuffix = ".cond.db.zst";
     for (const auto& entry : fs::directory_iterator(impl_->store_dir, ec)) {
-      const auto fname = entry.path().filename().string();
-      if (fname.rfind("lkg_rollback_epoch_", 0) == 0 &&
-          entry.path().extension() == ".zst") {
-        if (best_path.empty() || entry.path().string() > best_path) {
+      const std::string fname = entry.path().filename().string();
+      if (fname.size() <= kPrefix.size() + kSuffix.size()) continue;
+      if (fname.rfind(kPrefix, 0) != 0) continue;
+      if (fname.compare(fname.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0) continue;
+      const std::string digits =
+          fname.substr(kPrefix.size(), fname.size() - kPrefix.size() - kSuffix.size());
+      if (digits.empty() ||
+          !std::all_of(digits.begin(), digits.end(),
+                       [](unsigned char c) { return std::isdigit(c) != 0; })) {
+        continue;
+      }
+      try {
+        const std::uint64_t ep = std::stoull(digits);
+        if (!has_best || ep > best_epoch) {
+          has_best = true;
+          best_epoch = ep;
           best_path = entry.path().string();
         }
+      } catch (...) {
+        continue;
       }
     }
     snap_path = best_path;

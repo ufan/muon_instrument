@@ -1701,14 +1701,17 @@ struct InstrumentCore::Impl {
 
       if (!no_frames && !rate_failed) {
         std::string promoted_lkg = cand_file;
+        std::string prev_lkg_file;
+        std::string prev_lkg_sha;
         std::uint64_t new_ep = 0U;
         CalibThresholdEpochState ep_commit{};
         std::string commit_run_id;
+        double mean_r = 0.0;
         {
           std::lock_guard<std::mutex> lk(state_mu);
-          ++canaries_passed;
-          ++threshold_epoch_id;
-          new_ep = threshold_epoch_id;
+          prev_lkg_file = lkg_threshold_file;
+          prev_lkg_sha = lkg_threshold_sha256;
+          new_ep = threshold_epoch_id + 1U;
           if (!opts.work_dir.empty() && !cand_file.empty()) {
             const std::string sha_prefix =
                 cand_sha.size() >= 12U ? cand_sha.substr(0, 12U) : std::string("epoch");
@@ -1716,24 +1719,16 @@ struct InstrumentCore::Impl {
                                     "_" + sha_prefix + ".cond.ecsv";
             if (CopyFileToImmutablePath(cand_file, imm)) promoted_lkg = imm;
           }
-          lkg_threshold_file = promoted_lkg;
-          lkg_threshold_sha256 = cand_sha;
-          active_threshold_file = lkg_threshold_file;
-          active_threshold_sha256 = lkg_threshold_sha256;
-          last_error.clear();
-          feedback.NoteEpochChange("threshold_epoch_" + std::to_string(new_ep),
-                                   std::chrono::steady_clock::now());
-          const double mean_r =
+          mean_r =
               (samples > 0U) ? (rate_sum / static_cast<double>(samples)) : latest_rate_1s_hz;
-          if (mean_r > 0.0) feedback.ResetBaselineReference(mean_r);
 
           ep_commit.campaign_id = opts.identity.campaign_id;
           ep_commit.threshold_epoch_id = new_ep;
           ep_commit.hardware_threshold_policy = opts.hardware_threshold_policy;
-          ep_commit.active_threshold_file = active_threshold_file;
-          ep_commit.active_threshold_sha256 = active_threshold_sha256;
-          ep_commit.lkg_threshold_file = lkg_threshold_file;
-          ep_commit.lkg_threshold_sha256 = lkg_threshold_sha256;
+          ep_commit.active_threshold_file = promoted_lkg;
+          ep_commit.active_threshold_sha256 = cand_sha;
+          ep_commit.lkg_threshold_file = promoted_lkg;
+          ep_commit.lkg_threshold_sha256 = cand_sha;
           ep_commit.last_baseline_run_id = last_baseline_run_id;
           ep_commit.last_baseline_sha256 = last_baseline_sha256;
           ep_commit.has_baseline_stats = has_prev_baseline_stats;
@@ -1745,18 +1740,96 @@ struct InstrumentCore::Impl {
         }
 
         // Phase 2 atomic commit into `online` ONLY after 0x04 canary passed!
+        bool commit_ok = true;
+        std::string commit_err;
         if (ports.calib) {
-          std::string ped_sha_out, th_sha_out, commit_err;
+          std::string ped_sha_out, th_sha_out;
           const std::string& th_src =
               !cand_ecsv_file.empty() ? cand_ecsv_file : promoted_lkg;
-          if (!ports.calib->CommitCanaryPedestalAndThresholdOnline(
-                  new_ep, opts.identity.campaign_id, commit_run_id, cand_ped_file, th_src,
-                  opts.hardware_threshold_policy, ep_commit, ped_sha_out, th_sha_out,
-                  commit_err) &&
-              !commit_err.empty()) {
-            NotifyLegacyEvent("muon.instrument.canary_commit_warning", "warning", commit_err);
-          }
+          commit_ok = ports.calib->CommitCanaryPedestalAndThresholdOnline(
+              new_ep, opts.identity.campaign_id, commit_run_id, cand_ped_file, th_src,
+              opts.hardware_threshold_policy, ep_commit, ped_sha_out, th_sha_out,
+              commit_err);
         }
+
+        if (!commit_ok) {
+          if (promoted_lkg != cand_file && !promoted_lkg.empty()) {
+            std::error_code rm_ec;
+            std::filesystem::remove(promoted_lkg, rm_ec);
+          }
+          {
+            std::lock_guard<std::mutex> lk(state_mu);
+            ++canaries_failed;
+            last_error = commit_err.empty()
+                             ? "CommitCanaryPedestalAndThresholdOnline failed after passed canary"
+                             : ("Canary online commit failed: " + commit_err);
+            err_out = last_error;
+          }
+          NotifyLegacyEvent("muon.instrument.canary_commit_failed", "critical", err_out);
+          if (rollback_on_fail && !prev_lkg_file.empty()) {
+            muon::v1::TransitionRecord rtr;
+            if (fsm.EnterRollingBack(step_id,
+                                     "Rolling back to LKG threshold after online commit failure",
+                                     &rtr)) {
+              RecordTransitionAndNotify(rtr, "Entered RollingBack after commit failure");
+            }
+            NotifyStatus();
+            std::string rb_err;
+            if (!StartPhysicsWithThresholdInternal(prev_lkg_file, prev_lkg_sha, "cosmic",
+                                                   rb_err)) {
+              err_out = "LKG rollback after commit failure failed: " + rb_err;
+              muon::v1::TransitionRecord ftr;
+              if (fsm.LatchFault(muon::v1::FAULT_CAUSE_CANARY_ROLLBACK_FAILED, err_out, false,
+                                 &ftr)) {
+                RecordTransitionAndNotify(ftr, err_out);
+              }
+              NotifyStatus();
+              return false;
+            }
+            std::uint64_t prev_ep_copy = 0U;
+            std::string rb_run_id;
+            {
+              std::lock_guard<std::mutex> lk(state_mu);
+              ++rollbacks_executed;
+              active_threshold_file = prev_lkg_file;
+              active_threshold_sha256 = prev_lkg_sha;
+              prev_ep_copy = threshold_epoch_id;
+              rb_run_id = latest_daq.current_run_id;
+              PersistThresholdEpochLocked(rb_run_id);
+            }
+            if (ports.calib) {
+              std::string rb_audit_err;
+              (void)ports.calib->RecordCanaryRollbackAudit(
+                  prev_ep_copy, opts.identity.campaign_id, rb_run_id, prev_lkg_sha,
+                  "0x04 canary passed but online commit failed; restored LKG TriggerThresholdConfig",
+                  rb_audit_err);
+            }
+            NotifyLegacyEvent("muon.instrument.canary_commit_failed_rollback", "critical",
+                              "Canary commit failed; rolled back to LKG TriggerThresholdConfig",
+                              Json{{"lkg_threshold_sha256", prev_lkg_sha}}.dump());
+          }
+          muon::v1::TransitionRecord ftr;
+          if (fsm.LatchFault(muon::v1::FAULT_CAUSE_RECIPE_FAILURE, err_out, false, &ftr)) {
+            RecordTransitionAndNotify(ftr, err_out);
+          }
+          NotifyStatus();
+          return false;
+        }
+
+        {
+          std::lock_guard<std::mutex> lk(state_mu);
+          ++canaries_passed;
+          threshold_epoch_id = new_ep;
+          lkg_threshold_file = promoted_lkg;
+          lkg_threshold_sha256 = cand_sha;
+          active_threshold_file = lkg_threshold_file;
+          active_threshold_sha256 = lkg_threshold_sha256;
+          last_error.clear();
+          feedback.NoteEpochChange("threshold_epoch_" + std::to_string(new_ep),
+                                   std::chrono::steady_clock::now());
+          if (mean_r > 0.0) feedback.ResetBaselineReference(mean_r);
+        }
+
         if (ports.dqm) {
           (void)ports.dqm->ReloadConditions("canary_0x04_committed");
         }

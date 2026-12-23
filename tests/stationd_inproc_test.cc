@@ -161,6 +161,24 @@ class InprocFakeDqmClient final : public IDqmServiceClient {
 class InprocFakeCalibRunner final : public ICalibrationRunner {
  public:
   BaselineExtractResult ExtractBaseline(const BaselineExtractRequest& req) override {
+    if (!req.out_csv.empty()) {
+      std::error_code ec;
+      std::filesystem::create_directories(std::filesystem::path(req.out_csv).parent_path(), ec);
+      std::ofstream ofs(req.out_csv, std::ios::trunc);
+      ofs << "# %ECSV 1.0\n# ---\n# {\"datatype\": ["
+          << "{\"datatype\": \"uint8\", \"name\": \"adm\"},"
+          << "{\"datatype\": \"uint8\", \"name\": \"chip\"},"
+          << "{\"datatype\": \"uint8\", \"name\": \"ch\"},"
+          << "{\"datatype\": \"float64\", \"name\": \"mean_adc\"},"
+          << "{\"datatype\": \"float64\", \"name\": \"sigma_adc\"},"
+          << "{\"datatype\": \"string\", \"name\": \"status\"}], "
+          << "\"meta\": {\"condition_type\": \"planar.pedestal\", \"format\": \"muon.condition.v1\", "
+          << "\"meta\": {\"author\": \"inproc_fake\", \"created_utc\": \"2026-12-23T00:00:00Z\", "
+          << "\"detector_model\": \"shentie\", \"pedigree\": \"CALIBRATED\"}, "
+          << "\"params\": {\"polarity\": \"negative\"}, \"schema_id\": \"planar.pedestal.v1\"}}\n"
+          << "adm,chip,ch,mean_adc,sigma_adc,status\n"
+          << "0,0,0,10000.0,500.0,ok\n";
+    }
     BaselineExtractResult r{};
     r.ok = true;
     r.out_csv = req.out_csv;
@@ -173,6 +191,25 @@ class InprocFakeCalibRunner final : public ICalibrationRunner {
     return r;
   }
   BuildThresholdsResult BuildThresholds(const BuildThresholdsRequest& req) override {
+    if (!req.out_csv.empty()) {
+      std::error_code ec;
+      std::filesystem::create_directories(std::filesystem::path(req.out_csv).parent_path(), ec);
+      std::ofstream ofs(req.out_csv, std::ios::trunc);
+      ofs << "# %ECSV 1.0\n# ---\n# {\"datatype\": ["
+          << "{\"datatype\": \"uint8\", \"name\": \"adm\"},"
+          << "{\"datatype\": \"uint8\", \"name\": \"chip\"},"
+          << "{\"datatype\": \"uint8\", \"name\": \"ch\"},"
+          << "{\"datatype\": \"float64\", \"name\": \"pedestal_mean_adc\"},"
+          << "{\"datatype\": \"float64\", \"name\": \"threshold_delta_adc\"},"
+          << "{\"datatype\": \"bool\", \"name\": \"masked\"},"
+          << "{\"datatype\": \"string\", \"name\": \"mask_reason\"}], "
+          << "\"meta\": {\"condition_type\": \"planar.trigger_threshold\", \"format\": \"muon.condition.v1\", "
+          << "\"meta\": {\"author\": \"inproc_fake\", \"created_utc\": \"2026-12-23T00:00:00Z\", "
+          << "\"detector_model\": \"shentie\", \"pedigree\": \"CALIBRATED\"}, "
+          << "\"params\": {}, \"schema_id\": \"planar.trigger_threshold.v1\"}}\n"
+          << "adm,chip,ch,pedestal_mean_adc,threshold_delta_adc,masked,mask_reason\n"
+          << "0,0,0,10000.0,1500.0,false,\n";
+    }
     BuildThresholdsResult r{};
     r.ok = true;
     r.plane_budget_ok = true;
