@@ -393,6 +393,9 @@ void RunS3W9CoordinatorTests() {
   std::string err;
   EXPECT_TRUE(v3::ConditionsEditor::InitStore(cond_db.string(), pkg_src.string(),
                                               "shentie-s3w9-test", "s3w9_test", err, "standalone"));
+  const fs::path genesis_cond_db = base / "genesis_conditions.db";
+  fs::copy_file(cond_db, genesis_cond_db, fs::copy_options::overwrite_existing);
+  fs::path active_bundle_base_db = cond_db;
 
   const std::string camp_path = (base / "campaign.json").string();
   {
@@ -551,7 +554,7 @@ void RunS3W9CoordinatorTests() {
                          std::uint64_t ep,
                          const char* act_policy) {
     const fs::path tmp_db = zst_out.string() + ".tmp.db";
-    fs::copy_file(cond_db, tmp_db, fs::copy_options::overwrite_existing);
+    fs::copy_file(active_bundle_base_db, tmp_db, fs::copy_options::overwrite_existing);
     std::unique_ptr<v3::SqliteConditionsStoreV3> bstore;
     std::string berr;
     EXPECT_TRUE(v3::SqliteConditionsStoreV3::OpenWriter(tmp_db.string(), bstore, berr));
@@ -1322,11 +1325,23 @@ void RunS3W9CoordinatorTests() {
   // Regression test for Defect 2b: IDLE_ONLY SUCCEEDS cleanly when instrument/DAQ are IDLE
   // (plus verifying matching staged_bundle_path expected_sha256 passes)!
   {
+    active_bundle_base_db = genesis_cond_db;
     const fs::path idle_cond = base / "idle_only_cond";
     fs::create_directories(idle_cond);
     EXPECT_TRUE(v3::ConditionsEditor::InitStore((idle_cond / "conditions.db").string(),
                                                 pkg_src.string(), "shentie-s3w9-test",
                                                 "s3w9_idle", err, "standalone"));
+    const std::string idle_camp_path = (base / "idle_campaign.json").string();
+    {
+      CampaignConfig icamp = MakeDefaultLab3SigmaConfig();
+      icamp.baseline_schedule.startup_baseline = false;
+      std::ofstream ofs(idle_camp_path, std::ios::trunc);
+      ofs << SerializeCampaignConfigToJson(icamp);
+    }
+    auto idle_world = std::make_shared<SharedFakeWorld>();
+    idle_world->daq_output_root = (base / "idle_daq").string();
+    idle_world->daq_state = "configured";
+
     StationHostConfig icfg{};
     icfg.mode = StationMode::kSim;
     icfg.role = StationRole::kCoordinator;
@@ -1339,15 +1354,16 @@ void RunS3W9CoordinatorTests() {
     icfg.bundle_stage_dir = stage_dir.string();
     icfg.daq_output_dir = (base / "idle_daq").string();
     icfg.db_dir = (base / "idle_db").string();
-    icfg.campaign_config_path = camp_path;
+    icfg.campaign_config_path = idle_camp_path;
+    icfg.has_startup_baseline_override = true;
+    icfg.startup_baseline_override = false;
+    icfg.auto_start = false;
     icfg.require_lease_for_domains = false;
-    icfg.daq_client_factory = [world]() { return std::make_unique<S3W9FakeDaq>(world); };
-    icfg.dqm_client_factory = [world]() { return std::make_unique<S3W9FakeDqm>(world); };
-    icfg.calib_runner_factory = [world]() { return std::make_unique<S3W9FakeCalib>(world); };
-    {
-      std::lock_guard<std::mutex> lk(world->mu);
-      world->daq_state = "configured";
-    }
+    icfg.daq_client_factory = [idle_world]() { return std::make_unique<S3W9FakeDaq>(idle_world); };
+    icfg.dqm_client_factory = [idle_world]() { return std::make_unique<S3W9FakeDqm>(idle_world); };
+    icfg.calib_runner_factory = [idle_world]() {
+      return std::make_unique<S3W9FakeCalib>(idle_world);
+    };
     StationHost idle_host(icfg);
     EXPECT_TRUE(idle_host.Start(err));
 
@@ -1363,6 +1379,14 @@ void RunS3W9CoordinatorTests() {
     muon::bb::BackboneContext ictx(1);
     muon::bb::RpcClient isync2(ictx, idle_host.sync2_rpc_endpoint());
     muon::bb::RpcClient istation(ictx, idle_host.rpc_endpoint());
+    EXPECT_TRUE(WaitUntil(
+        [&]() {
+          muon::v1::GetStatusRequest q;
+          const auto st = istation.call<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
+              "instrument", "GetStatus", q, ropts);
+          return st.status.ok && st.reply.lifecycle() == muon::v1::LIFECYCLE_STATE_IDLE;
+        },
+        5000));
     muon::v1::ApplyConditionsBundleRequest areq;
     areq.set_staged_bundle_path(idle_bundle.string());
     areq.set_expected_sha256(bundle_sha);
@@ -1370,6 +1394,11 @@ void RunS3W9CoordinatorTests() {
     areq.set_issued_by("s3w9_idle_eng");
     const auto arep = isync2.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
         "instrument", "ApplyConditionsBundle", areq, ropts);
+    if (!arep.status.ok || !arep.reply.accepted()) {
+      std::cerr << "IDLE_ONLY ApplyConditionsBundle failed: rpc_ok=" << arep.status.ok
+                << " rpc_status=" << arep.status.status << " rpc_msg=" << arep.status.detail
+                << " err=" << arep.reply.error_code() << " msg=" << arep.reply.message() << "\n";
+    }
     EXPECT_TRUE(arep.status.ok && arep.reply.accepted());
     EXPECT_TRUE(ResolveOnlineSha(idle_cond / "conditions.db", v3::PlanarTriggerLogic::kTypeId) ==
                 idle_tl_sha);
@@ -1645,8 +1674,8 @@ void RunS3W9CoordinatorTests() {
 
       // 409 WRONG_LIFECYCLE_STATE via real HTTP POST /api/v1/conditions/bundle (IDLE_ONLY while DAQ running)
       {
-        std::lock_guard<std::mutex> lk(world->mu);
-        world->daq_state = "running";
+        std::lock_guard<std::mutex> lk(idle_world->mu);
+        idle_world->daq_state = "running";
       }
       http_st = 0;
       http_body.clear();
@@ -1657,8 +1686,8 @@ void RunS3W9CoordinatorTests() {
           graw, http_st, http_body));
       EXPECT_TRUE(http_st == 409);
       {
-        std::lock_guard<std::mutex> lk(world->mu);
-        world->daq_state = "configured";
+        std::lock_guard<std::mutex> lk(idle_world->mu);
+        idle_world->daq_state = "configured";
       }
 
       // 200 OK via real HTTP POST /api/v1/conditions/bundle -> updates conditions.db!
