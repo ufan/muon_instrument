@@ -1987,6 +1987,7 @@ ControlActionResult InstrumentCoordinator::ExecuteSync2Apply(const Sync2Job& job
     if (!core_idle || !daq_idle) {
       res.ok = false;
       res.status_code = 409;
+      res.code = muon::v1::ERROR_CODE_WRONG_LIFECYCLE_STATE;
       res.error_code = "ERROR_CODE_WRONG_LIFECYCLE_STATE";
       res.detail = "CONDITIONS_UPGRADE_MODE_IDLE_ONLY requires idle instrument & DAQ lifecycle";
       res.snapshot = SnapshotStatus();
@@ -2384,6 +2385,7 @@ ControlActionResult InstrumentCoordinator::RequestApplyConditionsBundle(
     if (!core_idle || !daq_idle) {
       res.ok = false;
       res.status_code = 409;
+      res.code = muon::v1::ERROR_CODE_WRONG_LIFECYCLE_STATE;
       res.error_code = "ERROR_CODE_WRONG_LIFECYCLE_STATE";
       res.detail = "CONDITIONS_UPGRADE_MODE_IDLE_ONLY requires idle instrument & DAQ lifecycle";
       res.snapshot = SnapshotStatus();

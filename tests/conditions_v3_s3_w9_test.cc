@@ -1021,7 +1021,9 @@ void RunS3W9CoordinatorTests() {
     const auto irep = sync2_rpc.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
         "instrument", "ApplyConditionsBundle", idle_req, ropts);
     EXPECT_TRUE(!irep.status.ok);
-    EXPECT_TRUE(irep.status.error_code == "ERROR_CODE_WRONG_LIFECYCLE_STATE");
+    EXPECT_TRUE(irep.status.status == 409);
+    EXPECT_TRUE(irep.status.code == muon::v1::ERROR_CODE_WRONG_LIFECYCLE_STATE);
+    EXPECT_TRUE(irep.status.error_code == "WRONG_LIFECYCLE_STATE");
     EXPECT_TRUE(ResolveOnlineSha(cond_db, v3::PlanarTriggerLogic::kTypeId) == pre_u1_tl_sha);
   }
   // (c) [P1-2] ApplyConditionsBundle MUST reject staged_bundle_path outside allowed staging roots!
