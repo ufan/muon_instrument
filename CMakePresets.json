@@ -49,6 +49,33 @@
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread",
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=thread"
       }
+    },
+    {
+      "name": "cross",
+      "displayName": "Cross-Target Runtime Build",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/cross",
+      "toolchainFile": "${sourceDir}/../platform/cmake/toolchains/target-cross.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_INSTALL_PREFIX": "/usr",
+        "CMAKE_INSTALL_LIBDIR": "lib",
+        "BUILD_TESTING": "OFF",
+        "MUON_INSTRUMENT_BUILD_ONLINE_PIPE": "ON",
+        "MUON_INSTRUMENT_BUILD_TESTS": "OFF"
+      }
+    },
+    {
+      "name": "cross-test",
+      "displayName": "Cross-Target Test Suite Build",
+      "inherits": "cross",
+      "binaryDir": "${sourceDir}/build/cross-test",
+      "cacheVariables": {
+        "BUILD_TESTING": "ON",
+        "MUON_INSTRUMENT_BUILD_TESTS": "ON",
+        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O2 -g",
+        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g"
+      }
     }
   ],
   "buildPresets": [
@@ -67,6 +94,14 @@
     {
       "name": "tsan",
       "configurePreset": "tsan"
+    },
+    {
+      "name": "cross",
+      "configurePreset": "cross"
+    },
+    {
+      "name": "cross-test",
+      "configurePreset": "cross-test"
     }
   ],
   "testPresets": [
