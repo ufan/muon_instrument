@@ -1,9 +1,13 @@
 #include "muon/backbone/backbone.hh"
 #include "muon/config_service/station_config_service.hh"
 #include "muon/domains/domain_server.hh"
+#include "muon/instrument/instrument_coordinator.hh"
 #include "muon/instrument/safety_supervisor_service.hh"
 #include "muon/instrument/station_host.hh"
 #include "muon/instrument/station_poller.hh"
+
+#include <asio/executor_work_guard.hpp>
+#include <asio/io_context.hpp>
 #include "muon/instrument_core/control_statechart.hh"
 #include "muon/instrument_core/guard_evaluator.hh"
 #include "muon/instrument_core/instrument_core.hh"
@@ -2042,6 +2046,185 @@ void TestM4AuditHardeningRegressions() {
   std::cout << "  [PASS] Test 15: M4 audit hardening (roles, PAUSED calib, connected stop, missing DQM canary, commit failure)\n";
 }
 
+class FakeS3DaqClient final : public muon::instrument::IDaqServiceClient {
+ public:
+  std::mutex mu;
+  bool ok{true};
+  bool has_lease{false};
+  std::string lease_holder{};
+  std::uint64_t lease_expires_utc_ns{0};
+  double lease_remaining_seconds{0.0};
+  bool maintenance_bypass_active{false};
+  std::string maintenance_bypass_reason{};
+  std::string maintenance_bypass_issued_by{};
+  double maintenance_bypass_remaining_seconds{0.0};
+  std::uint64_t status_calls{0};
+
+  muon::instrument::DaqStatusDto GetStatus() override {
+    std::lock_guard<std::mutex> lk(mu);
+    ++status_calls;
+    muon::instrument::DaqStatusDto out{};
+    out.ok = ok;
+    out.state = "idle";
+    out.health = "ok";
+    out.link_state = "online";
+    out.storage_state = "ready";
+    out.has_lease = has_lease;
+    out.lease_holder = lease_holder;
+    out.lease_expires_utc_ns = lease_expires_utc_ns;
+    out.lease_remaining_seconds = lease_remaining_seconds;
+    out.maintenance_bypass_active = maintenance_bypass_active;
+    out.maintenance_bypass_reason = maintenance_bypass_reason;
+    out.maintenance_bypass_issued_by = maintenance_bypass_issued_by;
+    out.maintenance_bypass_remaining_seconds = maintenance_bypass_remaining_seconds;
+    return out;
+  }
+
+  muon::instrument::DaqRunManifestDto GetCurrentRun() override { return {}; }
+  muon::instrument::DaqLeaseDto AcquireLease(const std::string&, double, const std::string&) override {
+    return {true, false, {}, true, "instrument_core", "tok-1", 30.0};
+  }
+  muon::instrument::DaqLeaseDto RenewLease(const std::string&, double) override {
+    return {true, false, {}, true, "instrument_core", "tok-1", 30.0};
+  }
+  muon::instrument::DaqLeaseDto ReleaseLease(const std::string&) override {
+    return {true, false, {}, false, {}, {}, 0.0};
+  }
+  muon::instrument::DaqCommandResultDto Connect(const std::string&) override { return {true}; }
+  muon::instrument::DaqCommandResultDto Configure(const muon::instrument::DaqConfigureParams&,
+                                                  const std::string&) override {
+    return {true};
+  }
+  muon::instrument::DaqCommandResultDto Start(const std::string&) override { return {true}; }
+  muon::instrument::DaqCommandResultDto Stop(const std::string&) override { return {true}; }
+  muon::instrument::DaqCommandResultDto Abort(const std::string&) override { return {true}; }
+  muon::instrument::DaqCommandResultDto Reset(const std::string&) override { return {true}; }
+};
+
+void TestS3DaqPollerBreakGlassPropagation() {
+  ScopedTempDir tmp("muon_s3_daq_bg");
+  auto daq_holder = std::make_unique<FakeS3DaqClient>();
+  auto* daq = daq_holder.get();
+
+  muon::instrument::CoordinatorOptions copts{};
+  copts.instance_id = "inst-s3-test";
+  copts.campaign_id = "camp-s3";
+  copts.work_dir = (tmp.path / "work").string();
+  copts.conditions_db_dir = (tmp.path / "conditions").string();
+  copts.journal_db_path = (tmp.path / "journal.db").string();
+  copts.poll_interval_ms = 25U;
+  copts.require_lease_for_domains = false;
+  copts.topology.machine_id = "shentie-device-3";
+  copts.topology.daq.presence = muon::instrument::DomainPresence::kRequired;
+
+  // Verify SafetySupervisorService::AssessHazards ignores snap.daq even if unconfigured/stale.
+  {
+    muon::instrument::StationSnapshot stale_daq_snap{};
+    stale_daq_snap.daq.configured = true;
+    stale_daq_snap.daq.required = false;
+    stale_daq_snap.daq.fresh = false;
+    stale_daq_snap.daq.stale_reason = "never_reachable";
+    const auto haz = muon::instrument::SafetySupervisorService::AssessHazards(stale_daq_snap);
+    EXPECT_TRUE(haz.hazards.empty());
+    EXPECT_TRUE(haz.degraded.empty());
+  }
+
+  asio::io_context io_ctx;
+  auto work = asio::make_work_guard(io_ctx);
+  std::thread io_thr([&]() { io_ctx.run(); });
+
+  muon::instrument::InstrumentCoordinator coord(
+      io_ctx, copts, muon::instrument::MakeDefaultLab3SigmaConfig(), std::move(daq_holder),
+      nullptr, nullptr, nullptr, muon::instrument::StationDomainClients{});
+
+  EXPECT_TRUE(WaitUntil([&]() {
+    std::lock_guard<std::mutex> lk(daq->mu);
+    return daq->status_calls >= 1U;
+  }, 3000));
+  EXPECT_TRUE(coord.core().GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_IDLE);
+  EXPECT_TRUE(coord.core().GetStatus().safety() == muon::v1::SAFETY_STATE_NORMAL);
+
+  // Activate break_glass:field_op lease and maintenance bypass on DAQ status.
+  {
+    std::lock_guard<std::mutex> lk(daq->mu);
+    daq->has_lease = true;
+    daq->lease_holder = "break_glass:field_op";
+    daq->lease_expires_utc_ns = 987654321ULL;
+    daq->lease_remaining_seconds = 45.0;
+    daq->maintenance_bypass_active = true;
+    daq->maintenance_bypass_reason = "emergency_probe";
+    daq->maintenance_bypass_issued_by = "field_op";
+    daq->maintenance_bypass_remaining_seconds = 120.0;
+  }
+
+  EXPECT_TRUE(WaitUntil([&]() {
+    const auto st = coord.core().GetStatus();
+    return st.lifecycle() == muon::v1::LIFECYCLE_STATE_FAULT &&
+           st.fault().cause() == muon::v1::FAULT_CAUSE_BREAK_GLASS;
+  }, 4000));
+
+  // Verify overview snapshot carries DaqStatus.lease + maintenance_bypass end-to-end.
+  {
+    const auto ov = coord.core().GetOverview();
+    bool saw_daq = false;
+    for (const auto& ds : ov.snapshots()) {
+      if (ds.kind() == "daq" && ds.has_daq()) {
+        saw_daq = true;
+        EXPECT_TRUE(ds.daq().has_lease());
+        EXPECT_TRUE(ds.daq().lease().holder() == "break_glass:field_op");
+        EXPECT_TRUE(ds.daq().has_maintenance_bypass());
+        EXPECT_TRUE(ds.daq().maintenance_bypass().active());
+        EXPECT_TRUE(ds.daq().maintenance_bypass().reason() == "emergency_probe");
+      }
+    }
+    EXPECT_TRUE(saw_daq);
+  }
+
+  // Both FaultReset and SafetyAck MUST fail while break_glass:field_op lease is held on DAQ!
+  muon::v1::FaultResetRequest fr;
+  fr.set_reason("post_break_glass");
+  EXPECT_TRUE(!coord.core().FaultReset(fr, "eng1", "engineer").ok);
+  muon::v1::SafetyAckRequest sa;
+  sa.set_reason("post_break_glass_ack");
+  EXPECT_TRUE(!coord.core().SafetyAck(sa, "op1", "operator").ok);
+
+  // Release break_glass lease on DAQ and wait for StationPoller to observe the cleared lease.
+  std::uint64_t calls_at_release = 0;
+  {
+    std::lock_guard<std::mutex> lk(daq->mu);
+    daq->has_lease = false;
+    daq->lease_holder.clear();
+    daq->lease_expires_utc_ns = 0;
+    daq->lease_remaining_seconds = 0.0;
+    daq->maintenance_bypass_active = false;
+    daq->maintenance_bypass_reason.clear();
+    daq->maintenance_bypass_issued_by.clear();
+    daq->maintenance_bypass_remaining_seconds = 0.0;
+    calls_at_release = daq->status_calls;
+  }
+  EXPECT_TRUE(WaitUntil([&]() {
+    std::lock_guard<std::mutex> lk(daq->mu);
+    if (daq->status_calls < calls_at_release + 2U) return false;
+    const auto ov = coord.core().GetOverview();
+    for (const auto& ds : ov.snapshots()) {
+      if (ds.kind() == "daq" && ds.has_daq()) {
+        return !ds.daq().has_lease();
+      }
+    }
+    return false;
+  }, 4000));
+
+  const auto reset_res = coord.core().FaultReset(fr, "eng1", "engineer");
+  EXPECT_TRUE(reset_res.ok);
+  EXPECT_TRUE(reset_res.status.lifecycle() == muon::v1::LIFECYCLE_STATE_IDLE);
+
+  coord.Shutdown();
+  work.reset();
+  io_ctx.stop();
+  io_thr.join();
+  std::cout << "  [PASS] Test 16: S-3 DAQ StationPoller -> InstrumentCoordinator -> InstrumentCore break_glass latch & recovery\n";
+}
+
 }  // namespace
 
 int main() {
@@ -2061,6 +2244,7 @@ int main() {
   TestM4BreakGlassFaultAndLeaseRecovery();
   TestM4Step2ConsolidationRegressions();
   TestM4AuditHardeningRegressions();
-  std::cout << "instrument.instrument_core_m3_test PASS (15/15)\n";
+  TestS3DaqPollerBreakGlassPropagation();
+  std::cout << "instrument.instrument_core_m3_test PASS (16/16)\n";
   return 0;
 }

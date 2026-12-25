@@ -368,6 +368,23 @@ class BackboneDaqServiceClient final : public IDaqServiceClient, public RpcEndpo
     out.run_type = s.run_type();
     out.run_dir = ResolveRunDirFromProto(s);
     out.active_threshold_sha256 = s.active_threshold_sha256();
+    if (s.has_lease()) {
+      const auto& l = s.lease();
+      out.has_lease = true;
+      out.lease_holder = l.holder();
+      out.lease_expires_utc_ns = l.expires_mono_ns();
+      if (l.expires_mono_ns() > l.acquired_mono_ns()) {
+        out.lease_remaining_seconds =
+            static_cast<double>(l.expires_mono_ns() - l.acquired_mono_ns()) / 1e9;
+      }
+    }
+    if (s.has_maintenance_bypass()) {
+      const auto& bp = s.maintenance_bypass();
+      out.maintenance_bypass_active = bp.active();
+      out.maintenance_bypass_reason = bp.reason();
+      out.maintenance_bypass_issued_by = bp.issued_by();
+      out.maintenance_bypass_remaining_seconds = bp.remaining_seconds();
+    }
 
     std::lock_guard<std::mutex> lk(cache_mu_);
     if (!s.run_id().empty()) {

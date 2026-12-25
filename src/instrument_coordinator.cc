@@ -84,6 +84,44 @@ muon::instrument_core::DomainPortCommandResult ToCoreDomResult(const DomainComma
   return r;
 }
 
+muon::v1::Health ParseProtoHealth(std::string_view h) noexcept {
+  if (h == "ok" || h == "HEALTH_OK") return muon::v1::HEALTH_OK;
+  if (h == "degraded" || h == "HEALTH_DEGRADED") return muon::v1::HEALTH_DEGRADED;
+  if (h == "fault" || h == "HEALTH_FAULT") return muon::v1::HEALTH_FAULT;
+  return muon::v1::HEALTH_UNSPECIFIED;
+}
+
+muon::v1::DaqFsmState ParseDaqFsmState(std::string_view s) noexcept {
+  if (s == "offline" || s == "disconnected" || s == "DAQ_STATE_OFFLINE") {
+    return muon::v1::DAQ_STATE_OFFLINE;
+  }
+  if (s == "initializing" || s == "DAQ_STATE_INITIALIZING") {
+    return muon::v1::DAQ_STATE_INITIALIZING;
+  }
+  if (s == "idle" || s == "standby" || s == "DAQ_STATE_IDLE") {
+    return muon::v1::DAQ_STATE_IDLE;
+  }
+  if (s == "configuring" || s == "DAQ_STATE_CONFIGURING") {
+    return muon::v1::DAQ_STATE_CONFIGURING;
+  }
+  if (s == "configured" || s == "ready" || s == "DAQ_STATE_CONFIGURED") {
+    return muon::v1::DAQ_STATE_CONFIGURED;
+  }
+  if (s == "starting" || s == "DAQ_STATE_STARTING") {
+    return muon::v1::DAQ_STATE_STARTING;
+  }
+  if (s == "running" || s == "DAQ_STATE_RUNNING") {
+    return muon::v1::DAQ_STATE_RUNNING;
+  }
+  if (s == "stopping" || s == "DAQ_STATE_STOPPING") {
+    return muon::v1::DAQ_STATE_STOPPING;
+  }
+  if (s == "fault" || s == "DAQ_STATE_FAULT") {
+    return muon::v1::DAQ_STATE_FAULT;
+  }
+  return muon::v1::DAQ_STATE_UNSPECIFIED;
+}
+
 muon::instrument_core::DomainPortCommandResult ToCoreSafetyResult(const DomainSafetyActionDto& s) {
   muon::instrument_core::DomainPortCommandResult r{};
   r.ok = s.ok;
@@ -115,6 +153,14 @@ class DaqPortAdapter final : public muon::instrument_core::IDaqPort {
     out.current_run_id = st.run_id;
     out.current_run_dir = st.run_dir;
     out.current_run_type = st.run_type;
+    out.has_lease = st.has_lease;
+    out.lease_holder = st.lease_holder;
+    out.lease_expires_utc_ns = st.lease_expires_utc_ns;
+    out.lease_remaining_seconds = st.lease_remaining_seconds;
+    out.maintenance_bypass_active = st.maintenance_bypass_active;
+    out.maintenance_bypass_reason = st.maintenance_bypass_reason;
+    out.maintenance_bypass_issued_by = st.maintenance_bypass_issued_by;
+    out.maintenance_bypass_remaining_seconds = st.maintenance_bypass_remaining_seconds;
     return out;
   }
 
@@ -753,7 +799,8 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
   }
   sync2_worker_ = std::thread([this]() { Sync2WorkerLoop(); });
 
-  poller_ = std::make_unique<StationPoller>(options_.topology, dqm_client_.get(), domains_);
+  poller_ =
+      std::make_unique<StationPoller>(options_.topology, dqm_client_.get(), domains_, daq_client_.get());
   if (options_.replay_clock_frozen_fn) {
     poller_->SetReplayClockFrozenFn(options_.replay_clock_frozen_fn);
   }
@@ -1840,6 +1887,34 @@ void InstrumentCoordinator::OnStationSnapshot(const StationSnapshot& snap) {
 
   for (const auto& pe : pending_events) {
     EmitEvent(pe.type, pe.severity, pe.message, pe.data_json);
+  }
+  if (snap.daq.configured && snap.daq.value.ok) {
+    muon::v1::DomainSnapshot ds;
+    ds.set_kind("daq");
+    ds.set_instance_id("daq");
+    ds.set_state_topic("daq/status");
+    auto* daq_st = ds.mutable_daq();
+    daq_st->set_state(ParseDaqFsmState(snap.daq.value.state));
+    daq_st->set_health(ParseProtoHealth(snap.daq.value.health));
+    ds.set_health(daq_st->health());
+    if (!snap.daq.value.active_threshold_sha256.empty()) {
+      daq_st->set_active_threshold_sha256(snap.daq.value.active_threshold_sha256);
+    }
+    if (snap.daq.value.has_lease) {
+      auto* lease = daq_st->mutable_lease();
+      lease->set_holder(snap.daq.value.lease_holder);
+      lease->set_expires_mono_ns(snap.daq.value.lease_expires_utc_ns);
+    }
+    if (snap.daq.value.maintenance_bypass_active ||
+        !snap.daq.value.maintenance_bypass_reason.empty() ||
+        !snap.daq.value.maintenance_bypass_issued_by.empty()) {
+      auto* bp = daq_st->mutable_maintenance_bypass();
+      bp->set_active(snap.daq.value.maintenance_bypass_active);
+      bp->set_reason(snap.daq.value.maintenance_bypass_reason);
+      bp->set_issued_by(snap.daq.value.maintenance_bypass_issued_by);
+      bp->set_remaining_seconds(snap.daq.value.maintenance_bypass_remaining_seconds);
+    }
+    obs.domain_snapshots.push_back(std::move(ds));
   }
   if (core_) {
     core_->OnStationObservation(obs);

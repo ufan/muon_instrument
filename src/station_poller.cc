@@ -14,8 +14,9 @@ std::int64_t NowUtcNs() noexcept {
       .count();
 }
 
-// observed_at.utc_ns extraction per DTO; DQM has no per-sample observed time (0 = not tracked).
+// observed_at.utc_ns extraction per DTO; DQM and DAQ have no per-sample observed time (0 = not tracked).
 std::int64_t ObservedUtc(const DqmStatusDto&) noexcept { return 0; }
+std::int64_t ObservedUtc(const DaqStatusDto&) noexcept { return 0; }
 std::int64_t ObservedUtc(const ContextStateDto& d) noexcept { return d.observed_utc_ns; }
 std::int64_t ObservedUtc(const LvStatusDto& d) noexcept { return d.observed_utc_ns; }
 std::int64_t ObservedUtc(const HvStatusDto& d) noexcept { return d.observed_utc_ns; }
@@ -165,12 +166,20 @@ std::unique_ptr<StationPoller::Slot> MakeMapSlot(
 
 StationPoller::StationPoller(const StationTopology& topology,
                              IDqmServiceClient* dqm,
-                             const StationDomainClients& d)
-    : safety_(topology.safety), dqm_(dqm), context_(d.context.get()) {
+                             const StationDomainClients& d,
+                             IDaqServiceClient* daq)
+    : safety_(topology.safety), dqm_(dqm), daq_(daq), context_(d.context.get()) {
   if (dqm_ != nullptr) {
     slots_.push_back(MakeSlot<DqmStatusDto>(
         "dqm", topology.dqm, safety_, [c = dqm_]() { return c->GetStatus(); },
         &StationSnapshot::dqm));
+  }
+  if (daq_ != nullptr) {
+    DomainEndpointSlot daq_cfg = topology.daq;
+    daq_cfg.presence = DomainPresence::kOptional;
+    slots_.push_back(MakeSlot<DaqStatusDto>(
+        "daq", daq_cfg, safety_, [c = daq_]() { return c->GetStatus(); },
+        &StationSnapshot::daq));
   }
   if (context_ != nullptr) {
     auto s = MakeSlot<ContextStateDto>(

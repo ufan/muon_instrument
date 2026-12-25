@@ -36,6 +36,7 @@ struct StationSnapshot {
   std::uint64_t cycle{0};
 
   DomainView<DqmStatusDto> dqm{};
+  DomainView<DaqStatusDto> daq{};
   DomainView<ContextStateDto> context{};
   DomainView<LvStatusDto> lv{};
   DomainView<HvStatusDto> hv{};
@@ -65,7 +66,8 @@ class StationPoller {
   // Clients are borrowed (owned by InstrumentCoordinator) and must outlive Stop().
   StationPoller(const StationTopology& topology,
                 IDqmServiceClient* dqm,
-                const StationDomainClients& domains);
+                const StationDomainClients& domains,
+                IDaqServiceClient* daq = nullptr);
   ~StationPoller();
 
   StationPoller(const StationPoller&) = delete;
@@ -98,6 +100,7 @@ class StationPoller {
 
   StationSafetyConfig safety_{};
   IDqmServiceClient* dqm_{nullptr};
+  IDaqServiceClient* daq_{nullptr};
   IContextServiceClient* context_{nullptr};
   std::function<bool()> replay_frozen_fn_{};
 

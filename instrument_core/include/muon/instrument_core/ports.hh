@@ -26,6 +26,14 @@ struct DaqPortStatus {
   std::string current_run_dir{};
   std::string current_run_type{};
   std::string current_target_id{};
+  bool has_lease{false};
+  std::string lease_holder{};
+  std::uint64_t lease_expires_utc_ns{0};
+  double lease_remaining_seconds{0.0};
+  bool maintenance_bypass_active{false};
+  std::string maintenance_bypass_reason{};
+  std::string maintenance_bypass_issued_by{};
+  double maintenance_bypass_remaining_seconds{0.0};
 };
 
 struct DaqPortCommandResult {
