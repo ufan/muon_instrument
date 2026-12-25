@@ -174,7 +174,7 @@ int main() {
 
   // Stream multiple passes paced gently so tap LatestSlotMailbox samples reliably
   std::uint64_t seq = 1;
-  for (int pass = 0; pass < 3; ++pass) {
+  auto stream_pass = [&]() {
     std::size_t off = 0;
     while (off < raw_bytes.size()) {
       const std::size_t step = std::min<std::size_t>(16384U, raw_bytes.size() - off);
@@ -196,13 +196,26 @@ int main() {
       off += step;
       std::this_thread::sleep_for(std::chrono::milliseconds(3));
     }
+  };
+
+  for (int pass = 0; pass < 3; ++pass) {
+    stream_pass();
   }
 
-  // Wait briefly for tap delivery, then unsubscribe BEFORE EOS to verify dynamic DisableTap!
-  const auto tap_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-  while ((cm_samples.load() == 0 || cluster_samples.load() == 0 || zs_samples.load() == 0) &&
-         std::chrono::steady_clock::now() < tap_deadline) {
+  auto all_taps_ready = [&]() {
+    return cm_samples.load() > 0 && cluster_samples.load() > 0 && zs_samples.load() > 0 &&
+           saw_digis.load() && saw_clusters.load();
+  };
+
+  // If XPUB subscription or TapDispatcher startup took > 60ms under CPU load, continue
+  // streaming passes with a short pause until all tap conditions are met or deadline expires.
+  const auto tap_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (!all_taps_ready() && std::chrono::steady_clock::now() < tap_deadline &&
+         app_rc.load(std::memory_order_acquire) == -1) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (!all_taps_ready() && std::chrono::steady_clock::now() < tap_deadline) {
+      stream_pass();
+    }
   }
 
   tap_sub.unsubscribe("tap/pipeline/cm_filter");
