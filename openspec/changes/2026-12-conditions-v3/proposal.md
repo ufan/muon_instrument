@@ -34,4 +34,5 @@ Legacy v1/v2 `conditions` integration in `instrument/` duplicated a 950-line raw
 
 ## Approval
 
-Status: pending
+Status: approved
+Approved by user on 2026-12-25: "use option A, then go ahead"

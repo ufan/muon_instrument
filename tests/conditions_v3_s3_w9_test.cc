@@ -2177,7 +2177,9 @@ void VerifyWireValuesMatchEcsv(const Json& att_doc,
   EXPECT_TRUE(muon::wire::fx3::ComputeThresholdWireValue(
       mean_adc, delta_adc, 1.0, conv, expected_unmasked));
   const std::uint32_t expected_masked =
-      (conv == muon::wire::fx3::ThresholdConvention::kFieldRelative) ? 0xFFFFFFU : 0U;
+      (conv == muon::wire::fx3::ThresholdConvention::kFieldRelative)
+          ? muon::wire::fx3::kFieldRelativeChannelMask
+          : muon::wire::fx3::kLabAbsoluteChannelMask;
 
   bool verified_unmasked = false;
   bool verified_masked = false;
@@ -2517,7 +2519,7 @@ void RunCrossModuleRealDaqWireThresholdTests() {
     for (const auto& e : th->entries) {
       std::uint32_t wv = 0U;
       if (e.masked) {
-        wv = 0xFFFFFFU;
+        wv = muon::wire::fx3::kFieldRelativeChannelMask;
       } else {
         EXPECT_TRUE(muon::wire::fx3::ComputeThresholdWireValue(
             e.pedestal_mean_adc, e.threshold_delta_adc, 1.0,
