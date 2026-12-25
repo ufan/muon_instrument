@@ -161,6 +161,8 @@ struct StationHost::Impl {
   std::string replay_last_error;
 
   std::map<std::string, std::unique_ptr<domains::IDomainServer>> domain_servers;
+  std::shared_ptr<domains::BoardSessionRegistry> board_sessions;
+  double min_gain_mesh_voltage_v{700.0};
   regime::RegimeStore regime_store;
   std::unique_ptr<regime::RegimeEngine> regime_engine;
   std::unique_ptr<regime::IRegimeServer> regime_server;
@@ -319,21 +321,49 @@ struct StationHost::Impl {
       if (t == "daq/status") {
         muon::v1::DaqStatus m;
         if (m.ParseFromString(bytes)) UpsertSnapshotDaq(ov, m, t);
-      } else if (t == "domains/hv/status") {
+      } else if (t == "domains/hv/status" || t.rfind("domains/hv/", 0U) == 0U) {
         muon::v1::HvStatus m;
-        if (m.ParseFromString(bytes)) UpsertSnapshotHv(ov, m, t);
-      } else if (t == "domains/lv/status") {
+        if (m.ParseFromString(bytes)) {
+          std::string inst;
+          static constexpr std::string_view kSuffix = "/status";
+          if (t != "domains/hv/status" && t.size() > 8U + kSuffix.size()) {
+            inst = t.substr(8U, t.size() - 8U - kSuffix.size());
+          }
+          UpsertSnapshotHv(ov, m, t, inst);
+        }
+      } else if (t == "domains/lv/status" || t.rfind("domains/lv/", 0U) == 0U) {
         muon::v1::LvStatus m;
-        if (m.ParseFromString(bytes)) UpsertSnapshotLv(ov, m, t);
-      } else if (t == "domains/gas/status") {
+        if (m.ParseFromString(bytes)) {
+          std::string inst;
+          static constexpr std::string_view kSuffix = "/status";
+          if (t != "domains/lv/status" && t.size() > 8U + kSuffix.size()) {
+            inst = t.substr(8U, t.size() - 8U - kSuffix.size());
+          }
+          UpsertSnapshotLv(ov, m, t, inst);
+        }
+      } else if (t == "domains/gas/status" || t.rfind("domains/gas/", 0U) == 0U) {
         muon::v1::GasStatus m;
-        if (m.ParseFromString(bytes)) UpsertSnapshotGas(ov, m, t);
+        if (m.ParseFromString(bytes)) {
+          std::string inst;
+          static constexpr std::string_view kSuffix = "/status";
+          if (t != "domains/gas/status" && t.size() > 8U + kSuffix.size()) {
+            inst = t.substr(8U, t.size() - 8U - kSuffix.size());
+          }
+          UpsertSnapshotGas(ov, m, t, inst);
+        }
       } else if (t == "regime/status") {
         muon::v1::RegimeStatus m;
         if (m.ParseFromString(bytes)) UpsertSnapshotRegime(ov, m, t);
-      } else if (t == "domains/pose/status") {
+      } else if (t == "domains/pose/status" || t.rfind("domains/pose/", 0U) == 0U) {
         muon::v1::PoseStatus m;
-        if (m.ParseFromString(bytes)) UpsertSnapshotPose(ov, m, t);
+        if (m.ParseFromString(bytes)) {
+          std::string inst;
+          static constexpr std::string_view kSuffix = "/status";
+          if (t != "domains/pose/status" && t.size() > 8U + kSuffix.size()) {
+            inst = t.substr(8U, t.size() - 8U - kSuffix.size());
+          }
+          UpsertSnapshotPose(ov, m, t, inst);
+        }
       } else if (t.rfind("domains/env/", 0U) == 0U) {
         muon::v1::EnvStatus m;
         if (m.ParseFromString(bytes)) {
@@ -365,15 +395,16 @@ struct StationHost::Impl {
       bool low_gain = false;
       std::string detail;
       const auto* hv_st = FindSnapshotHv(ov);
-      if (hv_st != nullptr && hv_st->channels_size() > 0) {
+      if (hv_st != nullptr && hv_st->channels_size() > 0 && min_gain_mesh_voltage_v > 0.0) {
         for (const auto& ch : hv_st->channels()) {
           const std::string& cid = ch.channel_id();
-          const bool is_mesh = (cid.find("mesh") != std::string::npos) || cid == "0" ||
-                               cid == "1" || cid == "2";
-          if (is_mesh && ch.voltage_v() < 700.0) {
+          const bool is_mesh = (ch.role() == "mesh") || (cid.find("mesh") != std::string::npos) ||
+                               cid == "0" || cid == "1" || cid == "2";
+          if (is_mesh && std::abs(ch.voltage_v()) < min_gain_mesh_voltage_v) {
             low_gain = true;
             detail = "DEGRADED_LAYER_LOW_GAIN(" + cid + "=" +
-                     std::to_string(static_cast<long>(std::llround(ch.voltage_v()))) + "V)";
+                     std::to_string(static_cast<long>(std::llround(std::abs(ch.voltage_v())))) +
+                     "V)";
             break;
           }
         }
@@ -393,6 +424,16 @@ struct StationHost::Impl {
           ov.mutable_instrument()->set_health(muon::v1::HEALTH_DEGRADED);
         }
         ov.mutable_instrument()->add_degraded_domains(detail);
+      }
+    }
+
+    for (auto& ds : *ov.mutable_snapshots()) {
+      const auto sit = domain_servers.find(ds.instance_id());
+      if (sit != domain_servers.end() && sit->second != nullptr) {
+        const std::string ct = sit->second->ReadCustomTelemetryJson();
+        if (!ct.empty()) {
+          ds.set_custom_telemetry_json(ct);
+        }
       }
     }
 
@@ -690,6 +731,9 @@ struct StationHost::Impl {
       }
     }
     FeedRegimeFromStationState(ref_utc_ns, cur_frame, std::move(due_tbm_obs));
+    if (inst_server) {
+      inst_server->PublishCurrentState();
+    }
     if (telem_tap) {
       telem_tap->PollOnce();
     }
@@ -920,16 +964,28 @@ bool StationHost::Start(std::string& error_out) {
     coord_opts.adopt_if_running = c.adopt_if_running;
     coord_opts.has_startup_baseline_override = c.has_startup_baseline_override;
     coord_opts.startup_baseline_override = c.startup_baseline_override;
-#if defined(MUON_STATION_HOST_HAS_CORE) && MUON_STATION_HOST_HAS_CORE
     coord_opts.external_components_provider = []() {
       std::vector<muon::v1::ComponentDescriptor> out;
+#if defined(MUON_STATION_HOST_HAS_CORE) && MUON_STATION_HOST_HAS_CORE
       const auto& creg = muon::pipeline::StageRegistry::Instance().component_registry();
       for (const auto& m : creg.ListMetadata()) {
         out.push_back(muon::instrument_core::ToProtoComponentDescriptor(m, "pipeline_stage"));
       }
+#endif
+      for (const auto& m : domains::DomainBackendRegistry::Global().ListMetadata()) {
+        out.push_back(muon::instrument_core::ToProtoComponentDescriptor(m, "domain_backend"));
+      }
       return out;
     };
-#endif
+    coord_opts.domain_capabilities_provider = [this]() {
+      std::map<std::string, muon::v1::DomainBackendCapabilities> out;
+      for (const auto& [dom_id, srv] : impl_->domain_servers) {
+        if (srv != nullptr) {
+          out.emplace(dom_id, srv->DescribeBackendCapabilities());
+        }
+      }
+      return out;
+    };
 
     if (!c.topology_path.empty()) {
       if (!LoadStationTopologyFromTomlFile(c.topology_path, coord_opts.topology, error_out)) {
@@ -949,7 +1005,18 @@ bool StationHost::Start(std::string& error_out) {
       coord_opts.topology.pose.presence = DomainPresence::kOptional;
       coord_opts.topology.regimed.presence =
           (c.role == StationRole::kFull) ? DomainPresence::kOptional : DomainPresence::kDisabled;
+      if (impl_->has_device_map) {
+        for (const auto& bnd : impl_->device_map.bindings) {
+          if (coord_opts.topology.FindSlot(bnd.domain_instance) == nullptr &&
+              domains::ClassifyDomainKind(bnd.domain_instance) != domains::DomainKind::kUnknown) {
+            DomainEndpointSlot extra{};
+            extra.presence = DomainPresence::kOptional;
+            coord_opts.topology.extra_domains[bnd.domain_instance] = std::move(extra);
+          }
+        }
+      }
     }
+    impl_->min_gain_mesh_voltage_v = coord_opts.topology.safety.min_gain_mesh_voltage_v;
 
     if (c.mode == StationMode::kReplay) {
       coord_opts.topology.safety.time_source = StationTimeSource::kReplay;
@@ -1085,10 +1152,18 @@ bool StationHost::Start(std::string& error_out) {
       impl_->domains_rpc_endpoint_ptr =
           &impl_->node_host->add_endpoint("station_domains", impl_->internal_domains_rpc_ep);
 
-      const std::vector<std::string> domains = {
-          "lv",           "hv",           "gas",          "env/internal",
-          "env/external", "vibration/internal", "vibration/external", "pose",
-      };
+      // Spawn ONLY slow-control/sensor domains that are NOT disabled in station_topology.toml ([P0-2], FR-005).
+      const std::vector<std::string> domains = coord_opts.topology.EnabledSlowControlDomains();
+      const bool hw_mode =
+          impl_->has_device_map &&
+          (c.mode == StationMode::kGen1 || c.sim_modbus_bus || !c.sim_modbus_buses.empty()) &&
+          !impl_->trace_cursor;
+      if (hw_mode) {
+        impl_->board_sessions = std::make_shared<domains::BoardSessionRegistry>(
+            &impl_->device_map, c.sim_modbus_bus,
+            c.sim_modbus_buses.empty() ? nullptr : &c.sim_modbus_buses);
+      }
+
       for (const auto& dom : domains) {
         domains::DomainServerConfig dcfg{};
         dcfg.domain_instance = dom;
@@ -1103,20 +1178,25 @@ bool StationHost::Start(std::string& error_out) {
         dcfg.read_only = c.read_only;
         dcfg.advance_trace_cursor_on_tick = false;
         dcfg.publish_base_topic_alias = (dom == "env/internal" || dom == "vibration/internal");
-        if (dom == "hv") {
+        if (domains::ClassifyDomainKind(dom) == domains::DomainKind::kHv &&
+            coord_opts.topology.env_internal.presence != DomainPresence::kDisabled) {
           dcfg.local_env_rpc_endpoint = impl_->internal_domains_rpc_ep;
           dcfg.local_env_rpc_service = "env/internal";
+        }
+        if (hw_mode) {
+          dcfg.require_hardware = true;
+          dcfg.device_map = &impl_->device_map;
+          dcfg.board_sessions = impl_->board_sessions;
+          dcfg.sim_bus = c.sim_modbus_bus;
+          dcfg.sim_buses_by_id = c.sim_modbus_buses.empty() ? nullptr : &c.sim_modbus_buses;
+        } else if (!impl_->trace_cursor) {
+          dcfg.backend_id = "sim";
         }
 
         domains::DomainAdaptersBinding bind{};
         if (impl_->has_device_map &&
-            (c.mode == StationMode::kGen1 || c.sim_modbus_bus || !c.sim_modbus_buses.empty())) {
-          bind = domains::BuildModbusAdaptersFromDeviceMap(
-              impl_->device_map, dom, c.sim_modbus_bus,
-              c.sim_modbus_buses.empty() ? nullptr : &c.sim_modbus_buses);
-        }
-        if (impl_->has_device_map && dom == "pose") {
-          const auto pdevs = impl_->device_map.DevicesForDomain("pose");
+            domains::ClassifyDomainKind(dom) == domains::DomainKind::kPose) {
+          const auto pdevs = impl_->device_map.DevicesForDomain(dom);
           if (!pdevs.empty()) {
             dcfg.pose_ref_roll_deg = pdevs.front().pose_ref_roll_deg;
             dcfg.pose_ref_pitch_deg = pdevs.front().pose_ref_pitch_deg;
@@ -1669,6 +1749,12 @@ bool StationHost::Start(std::string& error_out) {
           ext_eps.insert(epcfg->state_endpoint);
         }
       }
+      for (const auto& [_, eslot] : coord_opts.topology.extra_domains) {
+        if (eslot.presence != DomainPresence::kDisabled && !eslot.state_endpoint.empty() &&
+            eslot.state_endpoint != "none") {
+          ext_eps.insert(eslot.state_endpoint);
+        }
+      }
       for (const auto& state_ep : ext_eps) {
         auto sub = std::make_unique<muon::bb::StateSubscriber>(*impl_->bb_ctx, state_ep);
         sub->subscribe("domains/");
@@ -1719,6 +1805,9 @@ bool StationHost::Start(std::string& error_out) {
       coord_opts.topology.vibration_external.rpc_endpoint = impl_->internal_domains_rpc_ep;
       coord_opts.topology.pose.rpc_endpoint = impl_->internal_domains_rpc_ep;
       coord_opts.topology.regimed.rpc_endpoint = impl_->internal_domains_rpc_ep;
+      for (auto& [_, eslot] : coord_opts.topology.extra_domains) {
+        eslot.rpc_endpoint = impl_->internal_domains_rpc_ep;
+      }
     }
 
     const int rto = static_cast<int>(coord_opts.topology.safety.domain_read_timeout_ms);
@@ -1771,6 +1860,37 @@ bool StationHost::Start(std::string& error_out) {
         !coord_opts.topology.pose.effective_rpc_endpoint().empty()) {
       dom_clients.pose = MakeBackbonePoseDomainClient(
           *impl_->bb_ctx, coord_opts.topology.pose.effective_rpc_endpoint(), rto, "pose");
+    }
+    for (const auto& [edom, eslot] : coord_opts.topology.extra_domains) {
+      if (eslot.presence == DomainPresence::kDisabled ||
+          eslot.effective_rpc_endpoint().empty()) {
+        continue;
+      }
+      const std::string& ep = eslot.effective_rpc_endpoint();
+      switch (domains::ClassifyDomainKind(edom)) {
+        case domains::DomainKind::kLv:
+          dom_clients.extra_lv[edom] = MakeBackboneLvDomainClient(*impl_->bb_ctx, ep, rto, edom);
+          break;
+        case domains::DomainKind::kHv:
+          dom_clients.extra_hv[edom] = MakeBackboneHvDomainClient(*impl_->bb_ctx, ep, rto, edom);
+          break;
+        case domains::DomainKind::kGas:
+          dom_clients.extra_gas[edom] = MakeBackboneGasDomainClient(*impl_->bb_ctx, ep, rto, edom);
+          break;
+        case domains::DomainKind::kEnv:
+          dom_clients.extra_env[edom] = MakeBackboneEnvDomainClient(*impl_->bb_ctx, ep, rto, edom);
+          break;
+        case domains::DomainKind::kVibration:
+          dom_clients.extra_vibration[edom] =
+              MakeBackboneVibrationDomainClient(*impl_->bb_ctx, ep, rto, edom);
+          break;
+        case domains::DomainKind::kPose:
+          dom_clients.extra_pose[edom] =
+              MakeBackbonePoseDomainClient(*impl_->bb_ctx, ep, rto, edom);
+          break;
+        case domains::DomainKind::kUnknown:
+          break;
+      }
     }
 
     std::unique_ptr<IDaqServiceClient> daq_client;

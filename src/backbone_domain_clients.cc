@@ -295,6 +295,7 @@ DomainCommandOutcomeDto CallDomainCommandRpc(RpcFn&& fn) {
   out.previous_state = res.reply.previous_state();
   out.state = res.reply.state();
   out.action_summary = res.reply.action_summary();
+  out.result_json = res.reply.result_json();
   if (!out.ok && out.error_code == "LEASE_LOCKED") {
     out.lease_locked = true;
     out.status_code = 423;
@@ -314,7 +315,12 @@ DomainCommandOutcomeDto CallDomainGenericRpc(CallFn&& call_fn,
     r.set_json_params(json_params);
     r.set_lease_token(lease_token);
     r.set_issued_by(issued_by.empty() ? "muon_instrument_core" : issued_by);
-    return call_fn("Command", r);
+    auto res = call_fn("CustomCommand", r);
+    if (!res.status.ok && (res.status.status == 404 || res.status.error_code == "UNKNOWN_METHOD" ||
+                           res.status.error_code == "NOT_FOUND")) {
+      res = call_fn("Command", r);
+    }
+    return res;
   });
 }
 

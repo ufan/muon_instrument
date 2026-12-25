@@ -107,6 +107,50 @@ bool ParseDomainPresence(std::string_view s, DomainPresence& out) noexcept {
   return false;
 }
 
+const DomainEndpointSlot* StationTopology::FindSlot(
+    std::string_view domain_instance) const noexcept {
+  if (domain_instance == "daq") return &daq;
+  if (domain_instance == "dqm") return &dqm;
+  if (domain_instance == "regimed" || domain_instance == "regime") return &regimed;
+  if (domain_instance == "lv") return &lv;
+  if (domain_instance == "hv") return &hv;
+  if (domain_instance == "gas") return &gas;
+  if (domain_instance == "env/internal" || domain_instance == "env") return &env_internal;
+  if (domain_instance == "env/external") return &env_external;
+  if (domain_instance == "vibration/internal" || domain_instance == "vibration") {
+    return &vibration_internal;
+  }
+  if (domain_instance == "vibration/external") return &vibration_external;
+  if (domain_instance == "pose") return &pose;
+  const auto it = extra_domains.find(std::string(domain_instance));
+  return (it != extra_domains.end()) ? &it->second : nullptr;
+}
+
+std::vector<std::string> StationTopology::EnabledSlowControlDomains() const {
+  std::vector<std::string> out;
+  const std::pair<const char*, const DomainEndpointSlot*> kPrimary[] = {
+      {"lv", &lv},
+      {"hv", &hv},
+      {"gas", &gas},
+      {"env/internal", &env_internal},
+      {"env/external", &env_external},
+      {"vibration/internal", &vibration_internal},
+      {"vibration/external", &vibration_external},
+      {"pose", &pose},
+  };
+  for (const auto& [name, slot] : kPrimary) {
+    if (slot->presence != DomainPresence::kDisabled) {
+      out.emplace_back(name);
+    }
+  }
+  for (const auto& [name, slot] : extra_domains) {
+    if (slot.presence != DomainPresence::kDisabled) {
+      out.push_back(name);
+    }
+  }
+  return out;
+}
+
 bool LoadStationTopologyFromTomlFile(const std::string& path,
                                      StationTopology& out,
                                      std::string& error_out) {
@@ -201,6 +245,8 @@ bool LoadStationTopologyFromTomlFile(const std::string& path,
           std::max(0.2, ReadDoubleOr(*sf, "default_max_age_s", topo.safety.default_max_age_s));
       topo.safety.max_clock_skew_s =
           std::max(0.0, ReadDoubleOr(*sf, "max_clock_skew_s", topo.safety.max_clock_skew_s));
+      topo.safety.min_gain_mesh_voltage_v =
+          ReadDoubleOr(*sf, "min_gain_mesh_voltage_v", topo.safety.min_gain_mesh_voltage_v);
     }
     const toml::table& lookup = (doms != nullptr) ? *doms : root;
 
@@ -269,6 +315,64 @@ bool LoadStationTopologyFromTomlFile(const std::string& path,
       if (!ParseSlotNode(vib_tbl->get("external"), "vibration.external", topo.vibration_external,
                          error_out)) {
         return false;
+      }
+      for (const auto& [subk, subv] : *vib_tbl) {
+        const std::string sk(subk.str());
+        if (sk == "internal" || sk == "external") continue;
+        DomainEndpointSlot extra_slot{};
+        const std::string full_name = "vibration/" + sk;
+        if (!ParseSlotNode(&subv, full_name, extra_slot, error_out)) return false;
+        topo.extra_domains[full_name] = std::move(extra_slot);
+      }
+    }
+    if (const auto* env_node2 = lookup.get("env")) {
+      if (const auto* env_tbl = env_node2->as_table()) {
+        for (const auto& [subk, subv] : *env_tbl) {
+          const std::string sk(subk.str());
+          if (sk == "internal" || sk == "external") continue;
+          DomainEndpointSlot extra_slot{};
+          const std::string full_name = "env/" + sk;
+          if (!ParseSlotNode(&subv, full_name, extra_slot, error_out)) return false;
+          topo.extra_domains[full_name] = std::move(extra_slot);
+        }
+      }
+    }
+
+    // Parse extra N-instance slow-control domains (e.g. [domains."hv/dut"] or [domains.hv.dut]).
+    if (doms != nullptr) {
+      auto is_primary_key = [](std::string_view k) noexcept {
+        return k == "daq" || k == "dqm" || k == "regimed" || k == "regime" || k == "lv" ||
+               k == "hv" || k == "gas" || k == "env" || k == "env_internal" ||
+               k == "env/internal" || k == "env_external" || k == "env/external" ||
+               k == "vibration" || k == "vibration_internal" || k == "vibration/internal" ||
+               k == "vibration_external" || k == "vibration/external" || k == "pose" ||
+               k == "telem_tap" || k == "history";
+      };
+      auto is_slot_field = [](std::string_view k) noexcept {
+        return k == "presence" || k == "enabled" || k == "url" || k == "rpc_endpoint" ||
+               k == "state_endpoint" || k == "max_age_s";
+      };
+
+      for (const char* base_dom : {"hv", "lv", "gas", "pose"}) {
+        if (const auto* btbl = doms->get_as<toml::table>(base_dom)) {
+          for (const auto& [subk, subv] : *btbl) {
+            const std::string sk(subk.str());
+            if (is_slot_field(sk)) continue;
+            if (!subv.is_table() && !subv.is_string()) continue;
+            DomainEndpointSlot extra_slot{};
+            const std::string full_name = std::string(base_dom) + "/" + sk;
+            if (!ParseSlotNode(&subv, full_name, extra_slot, error_out)) return false;
+            topo.extra_domains[full_name] = std::move(extra_slot);
+          }
+        }
+      }
+
+      for (const auto& [k, v] : *doms) {
+        const std::string key(k.str());
+        if (is_primary_key(key)) continue;
+        DomainEndpointSlot extra_slot{};
+        if (!ParseSlotNode(&v, key, extra_slot, error_out)) return false;
+        topo.extra_domains[key] = std::move(extra_slot);
       }
     }
 

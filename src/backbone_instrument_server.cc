@@ -401,6 +401,9 @@ void FillCommandReplyFromOutcome(const std::string& req_id,
   rep.set_error_code(o.error_code);
   rep.set_code(o.code);
   rep.set_message(o.message);
+  if (!o.result_json.empty()) {
+    rep.set_result_json(o.result_json);
+  }
   if (o.has_transition) {
     rep.set_previous_state(
         muon::instrument_core::ControlStatechart::ToString(o.transition.previous_lifecycle()));

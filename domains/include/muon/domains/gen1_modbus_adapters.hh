@@ -69,6 +69,11 @@ class Gen1GasModbusAdapter {
   bool PollInputs(GasPlantInputs& out, std::string& err);
   bool ApplyOutputs(const GasPlantOutputs& outputs, std::string& err);
 
+  [[nodiscard]] double flow_out_gas_factor() const noexcept { return flow_out_gas_factor_; }
+  [[nodiscard]] bool pressure_sensor_installed() const noexcept {
+    return pressure_sensor_installed_;
+  }
+
   static void SeedSimRegisters(hal::SimModbusBus& mfc_bus,
                                std::uint8_t mfc_unit_id,
                                hal::SimModbusBus& usrio_bus,
@@ -99,6 +104,8 @@ class Gen1EnvModbusAdapter {
                        std::string driver_model = "gen1_env_th10sb");
 
   bool PollInputs(EnvPlantInputs& out, std::string& err);
+
+  [[nodiscard]] const std::string& driver_model() const noexcept { return driver_model_; }
 
   static void SeedSimTh10sbRegisters(hal::SimModbusBus& bus,
                                      std::uint8_t unit_id,

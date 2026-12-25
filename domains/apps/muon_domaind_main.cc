@@ -52,7 +52,9 @@ int main(int argc, char** argv) {
   cfg.rpc_endpoint.clear();
   cfg.state_endpoint.clear();
 
-  std::string mode = "auto";  // auto | sim | gen1 | replay
+  std::string mode = "auto";  // auto | sim | gen1 | device_map | replay
+  std::string backend_override;
+  std::vector<std::string> plugin_paths;
   std::string device_map_path;
   std::string replay_csv_path;
   std::string modbus_host;
@@ -73,8 +75,14 @@ int main(int argc, char** argv) {
                  "vibration/internal | vibration/external | pose")
       ->envname("MUON_DOMAIN")
       ->required();
-  app.add_option("--mode", mode, "Driver mode: auto | sim | gen1 | replay")
+  app.add_option("--mode", mode, "Driver mode: auto | sim | gen1 | device_map | replay")
       ->envname("MUON_DOMAIN_MODE");
+  app.add_option("--backend", backend_override,
+                 "Explicit IDomainBackend component ID (overrides device_map binding)")
+      ->envname("MUON_DOMAIN_BACKEND");
+  app.add_option("--plugin", plugin_paths,
+                 "Dynamic IDomainBackend .so plugin path(s) (repeatable)")
+      ->envname("MUON_DOMAIN_PLUGIN");
   app.add_option("--target-id", cfg.target_id, "Instrument/machine target ID")
       ->envname("MUON_TARGET_ID");
   app.add_option("--rpc-endpoint", cfg.rpc_endpoint, "Backbone RPC bind URI")
@@ -132,8 +140,17 @@ int main(int argc, char** argv) {
 
   if (mode == "auto") {
     if (!replay_csv_path.empty()) mode = "replay";
-    else if (!device_map_path.empty() || !modbus_host.empty()) mode = "gen1";
+    else if (!device_map_path.empty()) mode = "device_map";
+    else if (!modbus_host.empty()) mode = "gen1";
     else mode = "sim";
+  }
+
+  cfg.backend_id = backend_override;
+  cfg.plugin_paths = plugin_paths;
+  if (mode == "sim" && cfg.backend_id.empty()) {
+    cfg.backend_id = "sim";
+  } else if (mode != "sim" && mode != "replay") {
+    cfg.require_hardware = true;
   }
 
   muon::hal::ReplayClockMode replay_clock_mode = muon::hal::ReplayClockMode::kRecorded;
@@ -147,24 +164,28 @@ int main(int argc, char** argv) {
 
   muon::domains::DomainAdaptersBinding adapters{};
   muon::hal::TraceLoadOptions trace_opts{};
+  muon::hal::DeviceMap dmap{};
+  bool has_dmap = false;
   double resolved_vel_scale = 0.01;
 
   if (!device_map_path.empty()) {
-    muon::hal::DeviceMap dmap{};
     std::string err;
     if (!muon::hal::LoadDeviceMapFromTomlFile(device_map_path, dmap, err)) {
       std::cerr << "Failed to load device_map: " << err << "\n";
       return 1;
     }
+    has_dmap = true;
     cfg.target_id = dmap.machine_id;
-    if (mode == "gen1" && modbus_host.empty()) {
-      adapters = muon::domains::BuildModbusAdaptersFromDeviceMap(dmap, cfg.domain_instance);
+    if (mode != "sim" && mode != "replay" && modbus_host.empty()) {
+      cfg.device_map = &dmap;
+      cfg.board_sessions = std::make_shared<muon::domains::BoardSessionRegistry>(&dmap);
     }
     const auto devs = dmap.DevicesForDomain(cfg.domain_instance);
     if (!devs.empty()) {
       resolved_vel_scale = devs.front().velocity_scale;
       trace_opts.velocity_scale = devs.front().velocity_scale;
-      if (cfg.domain_instance == "pose") {
+      if (muon::domains::ClassifyDomainKind(cfg.domain_instance) ==
+          muon::domains::DomainKind::kPose) {
         trace_opts.pose_axis_map = devs.front().pose_axis_map;
         trace_opts.pose_axis_sign = devs.front().pose_axis_sign;
         cfg.pose_ref_roll_deg = devs.front().pose_ref_roll_deg;
@@ -173,6 +194,7 @@ int main(int argc, char** argv) {
       }
     }
   }
+  (void)has_dmap;
   if (velocity_scale_override.has_value()) {
     resolved_vel_scale = *velocity_scale_override;
     trace_opts.velocity_scale = *velocity_scale_override;

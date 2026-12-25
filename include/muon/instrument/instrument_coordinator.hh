@@ -53,6 +53,8 @@ struct CoordinatorOptions {
   bool has_startup_baseline_override{false};
   bool startup_baseline_override{true};
   std::function<std::vector<muon::v1::ComponentDescriptor>()> external_components_provider{};
+  std::function<std::map<std::string, muon::v1::DomainBackendCapabilities>()>
+      domain_capabilities_provider{};
   std::function<bool()> replay_clock_frozen_fn{};
   double probation_duration_s{300.0};
   std::uint32_t probation_tracks_required{200U};

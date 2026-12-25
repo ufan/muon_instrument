@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -44,6 +45,13 @@ struct StationSnapshot {
   DomainView<VibrationStatusDto> vibration_internal{};
   DomainView<VibrationStatusDto> vibration_external{};
   DomainView<PoseStatusDto> pose{};
+
+  std::map<std::string, DomainView<LvStatusDto>> extra_lv{};
+  std::map<std::string, DomainView<HvStatusDto>> extra_hv{};
+  std::map<std::string, DomainView<GasStatusDto>> extra_gas{};
+  std::map<std::string, DomainView<EnvStatusDto>> extra_env{};
+  std::map<std::string, DomainView<VibrationStatusDto>> extra_vibration{};
+  std::map<std::string, DomainView<PoseStatusDto>> extra_pose{};
 };
 
 // Polls every configured domain on its own thread so a hung or slow endpoint never blocks the

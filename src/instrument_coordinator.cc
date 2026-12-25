@@ -80,6 +80,7 @@ muon::instrument_core::DomainPortCommandResult ToCoreDomResult(const DomainComma
   r.previous_state = d.previous_state;
   r.state = d.state;
   r.action_summary = d.action_summary;
+  r.result_json = d.result_json;
   return r;
 }
 
@@ -848,6 +849,42 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
     cports.pose = std::make_shared<GenericDomainPortAdapter>(
         "pose", nullptr, nullptr, nullptr, nullptr, nullptr, domains_.pose.get(), nullptr);
   }
+  for (const auto& [k, cli] : domains_.extra_hv) {
+    if (cli) {
+      cports.extra_domains[k] = std::make_shared<GenericDomainPortAdapter>(
+          k, cli.get(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    }
+  }
+  for (const auto& [k, cli] : domains_.extra_lv) {
+    if (cli) {
+      cports.extra_domains[k] = std::make_shared<GenericDomainPortAdapter>(
+          k, nullptr, cli.get(), nullptr, nullptr, nullptr, nullptr, nullptr);
+    }
+  }
+  for (const auto& [k, cli] : domains_.extra_gas) {
+    if (cli) {
+      cports.extra_domains[k] = std::make_shared<GenericDomainPortAdapter>(
+          k, nullptr, nullptr, cli.get(), nullptr, nullptr, nullptr, nullptr);
+    }
+  }
+  for (const auto& [k, cli] : domains_.extra_env) {
+    if (cli) {
+      cports.extra_domains[k] = std::make_shared<GenericDomainPortAdapter>(
+          k, nullptr, nullptr, nullptr, cli.get(), nullptr, nullptr, nullptr);
+    }
+  }
+  for (const auto& [k, cli] : domains_.extra_vibration) {
+    if (cli) {
+      cports.extra_domains[k] = std::make_shared<GenericDomainPortAdapter>(
+          k, nullptr, nullptr, nullptr, nullptr, cli.get(), nullptr, nullptr);
+    }
+  }
+  for (const auto& [k, cli] : domains_.extra_pose) {
+    if (cli) {
+      cports.extra_domains[k] = std::make_shared<GenericDomainPortAdapter>(
+          k, nullptr, nullptr, nullptr, nullptr, nullptr, cli.get(), nullptr);
+    }
+  }
   if (domains_.context) {
     cports.regime = std::make_shared<GenericDomainPortAdapter>(
         "regime", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, domains_.context.get());
@@ -856,6 +893,7 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
     cports.calib = std::make_shared<CalibPortAdapter>(calib_runner_.get(), &conditions_bridge_);
   }
   cports.external_components_provider = options_.external_components_provider;
+  cports.domain_capabilities_provider = options_.domain_capabilities_provider;
 
   core_ = std::make_unique<muon::instrument_core::InstrumentCore>(std::move(copts),
                                                                     std::move(cports));

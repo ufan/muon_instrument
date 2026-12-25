@@ -890,9 +890,11 @@ int main(int argc, char** argv) {
                          "Probe read-only registers across mapped slave devices via muon_mbusd/TCP");
   sc_hw_modbus->add_option("--unit", hw_mb_opts.explicit_unit_id,
                            "Explicit slave unit_id (1..247) for read-only register probe");
-  sc_hw_modbus->add_flag("--input,!--holding", hw_mb_opts.read_input_regs,
-                         "Read input registers (--input) instead of holding registers");
-  sc_hw_modbus->add_option("--addr", hw_mb_opts.reg_addr, "Starting register address (default 0)");
+  auto* opt_hw_mb_bank = sc_hw_modbus->add_flag(
+      "--input,!--holding", hw_mb_opts.read_input_regs,
+      "Read input registers (--input) instead of holding registers");
+  auto* opt_hw_mb_addr =
+      sc_hw_modbus->add_option("--addr", hw_mb_opts.reg_addr, "Starting register address (default 0)");
   sc_hw_modbus->add_option("--count", hw_mb_opts.reg_count, "Register count to read (1..32)");
   sc_hw_modbus->add_flag(
       "--direct-maintenance", hw_mb_opts.direct_maintenance,
@@ -2391,6 +2393,8 @@ int main(int argc, char** argv) {
         std::cout << muon::ctl::FormatHwUsbHuman(rep);
       }
     } else if (*sc_hw_modbus) {
+      hw_mb_opts.explicit_register_bank = (opt_hw_mb_bank->count() > 0U);
+      hw_mb_opts.explicit_reg_addr = (opt_hw_mb_addr->count() > 0U);
       const auto rep = muon::ctl::InspectHwModbus(hw_mb_opts);
       if (as_json) {
         std::cout << rep.dump(2) << "\n";

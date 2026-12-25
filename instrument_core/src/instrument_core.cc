@@ -221,6 +221,14 @@ bool HasAnyActiveBreakGlassLease(const StationHealthObservation& obs) {
   };
   for (const auto& ds : obs.domain_snapshots) {
     if (ds.has_hv() && ds.hv().has_lease() && is_bg(ds.hv().lease())) return true;
+    if (ds.has_lv() && ds.lv().has_lease() && is_bg(ds.lv().lease())) return true;
+    if (ds.has_gas() && ds.gas().has_lease() && is_bg(ds.gas().lease())) return true;
+    if (ds.has_env() && ds.env().has_lease() && is_bg(ds.env().lease())) return true;
+    if (ds.has_vibration() && ds.vibration().has_lease() && is_bg(ds.vibration().lease())) {
+      return true;
+    }
+    if (ds.has_pose() && ds.pose().has_lease() && is_bg(ds.pose().lease())) return true;
+    if (ds.has_daq() && ds.daq().has_lease() && is_bg(ds.daq().lease())) return true;
     if (ds.summary().find("break_glass:") != std::string::npos) return true;
   }
   return false;
@@ -392,7 +400,21 @@ struct InstrumentCore::Impl {
     if (domain == "vibration/external") return ports.vibration_external.get();
     if (domain == "pose") return ports.pose.get();
     if (domain == "regime") return ports.regime.get();
+    const auto it = ports.extra_domains.find(std::string(domain));
+    if (it != ports.extra_domains.end()) return it->second.get();
     return nullptr;
+  }
+
+  std::vector<std::string> AllConfiguredDomainPortNames() const {
+    std::vector<std::string> names = {
+        "hv", "lv", "gas", "pose", "vibration/internal", "vibration/external",
+        "env/internal", "env/external", "regime"};
+    for (const auto& [k, dp] : ports.extra_domains) {
+      if (dp && std::find(names.begin(), names.end(), k) == names.end()) {
+        names.push_back(k);
+      }
+    }
+    return names;
   }
 
   bool IsDomainEnabledInProfileLocked(std::string_view domain) const {
@@ -764,9 +786,7 @@ struct InstrumentCore::Impl {
       }
     }
 
-    const std::vector<std::string> dom_names = {
-        "hv", "lv", "gas", "pose", "vibration/internal", "vibration/external",
-        "env/internal", "env/external", "regime"};
+    const std::vector<std::string> dom_names = AllConfiguredDomainPortNames();
     for (const auto& dn : dom_names) {
       IDomainPort* dp = ResolveDomainPort(dn);
       if (dp == nullptr || !is_dom_enabled(dn)) continue;
@@ -838,9 +858,7 @@ struct InstrumentCore::Impl {
       if (rec.ok) snapshot_leases["daq"] = std::move(rec);
     }
 
-    const std::vector<std::string> dom_names = {
-        "hv", "lv", "gas", "pose", "vibration/internal", "vibration/external",
-        "env/internal", "env/external", "regime"};
+    const std::vector<std::string> dom_names = AllConfiguredDomainPortNames();
     for (const auto& dn : dom_names) {
       IDomainPort* dp = ResolveDomainPort(dn);
       if (dp == nullptr || !is_dom_enabled(dn)) continue;
@@ -882,6 +900,12 @@ struct InstrumentCore::Impl {
     dispatch_one(ports.hv);
     dispatch_one(ports.lv);
     dispatch_one(ports.gas);
+    for (const auto& [k, dp] : ports.extra_domains) {
+      if (dp && dp.get() != ports.hv.get() && dp.get() != ports.lv.get() &&
+          dp.get() != ports.gas.get()) {
+        dispatch_one(dp);
+      }
+    }
     if (ports.daq) {
       std::string daq_tok;
       {
@@ -2746,9 +2770,17 @@ void InstrumentCore::OnStationObservation(const StationHealthObservation& obs) {
     impl_->LatchBreakGlassFault("station", obs.break_glass_detail);
   }
   for (const auto& ds : obs.domain_snapshots) {
-    if (ds.has_hv() && ds.hv().has_lease() &&
-        ds.hv().lease().holder().rfind("break_glass:", 0U) == 0U) {
-      impl_->LatchBreakGlassFault("hv", ds.hv().lease().holder());
+    const muon::v1::ControlLease* lease_ptr = nullptr;
+    if (ds.has_daq() && ds.daq().has_lease()) lease_ptr = &ds.daq().lease();
+    else if (ds.has_hv() && ds.hv().has_lease()) lease_ptr = &ds.hv().lease();
+    else if (ds.has_lv() && ds.lv().has_lease()) lease_ptr = &ds.lv().lease();
+    else if (ds.has_gas() && ds.gas().has_lease()) lease_ptr = &ds.gas().lease();
+    else if (ds.has_env() && ds.env().has_lease()) lease_ptr = &ds.env().lease();
+    else if (ds.has_vibration() && ds.vibration().has_lease()) lease_ptr = &ds.vibration().lease();
+    else if (ds.has_pose() && ds.pose().has_lease()) lease_ptr = &ds.pose().lease();
+    if (lease_ptr != nullptr && lease_ptr->holder().rfind("break_glass:", 0U) == 0U) {
+      impl_->LatchBreakGlassFault(
+          ds.instance_id().empty() ? ds.kind() : ds.instance_id(), lease_ptr->holder());
     }
   }
 
@@ -2813,6 +2845,11 @@ muon::v1::CapabilityDescriptor InstrumentCore::GetCapabilities() const {
     }
   }
 
+  std::map<std::string, muon::v1::DomainBackendCapabilities> dom_bcaps;
+  if (impl_->ports.domain_capabilities_provider) {
+    dom_bcaps = impl_->ports.domain_capabilities_provider();
+  }
+
   std::lock_guard<std::mutex> lk(impl_->state_mu);
   out.set_station_id(impl_->opts.identity.station_id);
   out.set_station_label(impl_->active_profile.label);
@@ -2825,6 +2862,12 @@ muon::v1::CapabilityDescriptor InstrumentCore::GetCapabilities() const {
   std::set<std::string> known = {"daq", "dqm", "regime", "lv", "hv", "gas",
                                  "env/internal", "env/external",
                                  "vibration/internal", "vibration/external", "pose"};
+  for (const auto& [ek, _] : impl_->ports.extra_domains) {
+    known.insert(ek);
+  }
+  for (const auto& [bk, _] : dom_bcaps) {
+    known.insert(bk);
+  }
   for (const auto& dn : known) {
     const bool en = impl_->IsDomainEnabledInProfileLocked(dn);
     if (en) {
@@ -2834,11 +2877,19 @@ muon::v1::CapabilityDescriptor InstrumentCore::GetCapabilities() const {
     }
     auto* dc = out.add_domains();
     dc->set_instance_id(dn);
-    dc->set_kind(dn);
+    const auto slash = dn.find('/');
+    dc->set_kind(slash == std::string::npos ? dn : dn.substr(0, slash));
     dc->set_service(dn);
     dc->set_presence(en ? muon::v1::DOMAIN_PRESENCE_OPTIONAL : muon::v1::DOMAIN_PRESENCE_DISABLED);
     dc->set_equipped(en);
     dc->set_online(en);
+    const auto bc_it = dom_bcaps.find(dn);
+    if (bc_it != dom_bcaps.end()) {
+      if (!bc_it->second.backend_id().empty()) {
+        dc->set_driver(bc_it->second.backend_id());
+      }
+      *dc->mutable_backend_capabilities() = bc_it->second;
+    }
   }
   for (auto& c : comps) {
     *out.add_registered_components() = std::move(c);
@@ -3693,6 +3744,7 @@ ControlActionOutcome InstrumentCore::DomainCommand(
                      : (dres.locked_by_other ? muon::v1::ERROR_CODE_LEASE_REQUIRED
                                              : muon::v1::ERROR_CODE_GUARD_REJECTED);
   out.message = dres.message;
+  out.result_json = dres.result_json;
   out.status = impl_->BuildStatus();
   return out;
 }

@@ -146,13 +146,41 @@ bool HasValidBackboneEndpointScheme(std::string_view uri) {
 }
 
 bool HasValidModbusBusScheme(std::string_view uri) {
-  constexpr std::string_view kSchemes[] = {"rtu://", "rtu-tcp://", "tcp://", "sim://", "replay://"};
+  constexpr std::string_view kSchemes[] = {
+      "rtu://", "rtu-tcp://", "tcp://", "canfd://", "scpi://", "sim://", "replay://"};
   for (const auto sc : kSchemes) {
     if (uri.size() > sc.size() && uri.substr(0, sc.size()) == sc) {
       return true;
     }
   }
   return false;
+}
+
+void InsertJsonValueIntoTomlTable(toml::table& tbl, const std::string& key, const Json& val) {
+  if (val.is_boolean()) {
+    tbl.insert_or_assign(key, val.get<bool>());
+  } else if (val.is_number_integer()) {
+    tbl.insert_or_assign(key, static_cast<std::int64_t>(val.get<std::int64_t>()));
+  } else if (val.is_number_float()) {
+    tbl.insert_or_assign(key, val.get<double>());
+  } else if (val.is_string()) {
+    tbl.insert_or_assign(key, val.get<std::string>());
+  } else if (val.is_array()) {
+    toml::array arr;
+    for (const auto& elem : val) {
+      if (elem.is_boolean()) arr.push_back(elem.get<bool>());
+      else if (elem.is_number_integer()) arr.push_back(static_cast<std::int64_t>(elem.get<std::int64_t>()));
+      else if (elem.is_number_float()) arr.push_back(elem.get<double>());
+      else if (elem.is_string()) arr.push_back(elem.get<std::string>());
+    }
+    tbl.insert_or_assign(key, std::move(arr));
+  } else if (val.is_object()) {
+    toml::table sub;
+    for (auto it = val.begin(); it != val.end(); ++it) {
+      InsertJsonValueIntoTomlTable(sub, it.key(), it.value());
+    }
+    tbl.insert_or_assign(key, std::move(sub));
+  }
 }
 
 bool IsValidDomainPresence(std::string_view p) {
@@ -698,9 +726,24 @@ bool ApplySiteParamsToAllTomls(const std::string& base_topo,
           if (const auto* eb = dev_root["buses"].as_table()) {
             buses_tbl = *eb;
           }
+          // Index existing [[devices]] tables by component_id so driver calibration/mounting
+          // parameters (pose_mount_rpy_deg, flow_out_gas_factor, pressure_sensor_installed,
+          // velocity_scale, custom params) are never wiped on UI/API save ([P0-3]).
+          std::map<std::string, toml::table> existing_devs_by_cid;
+          if (const auto* edevs = dev_root["devices"].as_array()) {
+            for (const auto& enode : *edevs) {
+              if (const auto* et = enode.as_table()) {
+                if (const auto* ecid = (*et)["component_id"].as_string();
+                    ecid != nullptr && !ecid->get().empty()) {
+                  existing_devs_by_cid.emplace(ecid->get(), *et);
+                }
+              }
+            }
+          }
           toml::array devs_arr;
           for (const auto& item : parsed) {
             if (!item.is_object()) continue;
+            const std::string cid_val = item.value("component_id", std::string{});
             const std::string bid = item.value("bus_id", std::string{});
             const std::string buri = item.value("bus_uri", std::string{});
             if (!bid.empty() && !buri.empty()) {
@@ -710,12 +753,43 @@ bool ApplySiteParamsToAllTomls(const std::string& base_topo,
               buses_tbl.insert_or_assign(bid, std::move(bt));
             }
             toml::table dt;
-            dt.insert_or_assign("component_id", item.value("component_id", std::string{}));
+            const auto eit = existing_devs_by_cid.find(cid_val);
+            if (eit != existing_devs_by_cid.end()) {
+              dt = eit->second;
+            }
+            if (item.contains("extra_toml_lines") && item["extra_toml_lines"].is_array()) {
+              std::ostringstream extra_oss;
+              for (const auto& ln : item["extra_toml_lines"]) {
+                if (ln.is_string() && !ln.get<std::string>().empty()) {
+                  extra_oss << ln.get<std::string>() << "\n";
+                }
+              }
+              const std::string extra_snippet = extra_oss.str();
+              if (!extra_snippet.empty()) {
+                try {
+                  const toml::table parsed_extra = toml::parse(extra_snippet);
+                  for (const auto& [ek, ev] : parsed_extra) {
+                    dt.insert_or_assign(ek.str(), ev);
+                  }
+                } catch (...) {
+                }
+              }
+            }
+            for (auto jit = item.begin(); jit != item.end(); ++jit) {
+              const std::string& jk = jit.key();
+              if (jk == "component_id" || jk == "domain_instance" || jk == "bus_id" ||
+                  jk == "bus_uri" || jk == "unit_id" || jk == "driver_model" ||
+                  jk == "poll_ms" || jk == "extra_toml_lines") {
+                continue;
+              }
+              InsertJsonValueIntoTomlTable(dt, jk, jit.value());
+            }
+            dt.insert_or_assign("component_id", cid_val);
             dt.insert_or_assign("domain_instance", item.value("domain_instance", std::string{}));
             dt.insert_or_assign("bus_id", bid);
             dt.insert_or_assign("unit_id", static_cast<std::int64_t>(item.value("unit_id", 1)));
             dt.insert_or_assign("driver_model", item.value("driver_model", std::string{}));
-            if (item.contains("poll_ms")) {
+            if (item.contains("poll_ms") && item["poll_ms"].is_number_integer()) {
               dt.insert_or_assign("poll_ms", static_cast<std::int64_t>(item.value("poll_ms", 500)));
             }
             devs_arr.push_back(std::move(dt));
@@ -1684,9 +1758,10 @@ struct StationConfigService::Impl {
         try {
           const toml::table root = toml::parse(eff_dev);
           const auto* sv = root["schema_version"].as_integer();
-          if (sv == nullptr || sv->get() != 1) {
+          const std::int64_t sv_val = (sv != nullptr) ? sv->get() : 0;
+          if (sv == nullptr || (sv_val != 1 && sv_val != 2)) {
             AddDiag(resp, "ERROR", "device_map", "schema_version",
-                    "device_map.toml must declare integer schema_version = 1");
+                    "device_map.toml must declare integer schema_version = 1 or 2");
           }
           const auto* mid = root["machine_id"].as_string();
           if (mid == nullptr || mid->get().empty()) {
@@ -1733,6 +1808,89 @@ struct StationConfigService::Impl {
             }
           }
 
+          if (sv_val == 2) {
+            std::set<std::string> defined_boards;
+            std::set<std::pair<std::string, std::int64_t>> seen_board_slaves;
+            if (const auto* boards = root["boards"].as_table()) {
+              for (const auto& [brk, brv] : *boards) {
+                const std::string brid(brk.str());
+                const auto* brt = brv.as_table();
+                if (brt == nullptr) {
+                  AddDiag(resp, "ERROR", "device_map", "boards." + brid,
+                          "board entry must be a table");
+                  continue;
+                }
+                defined_boards.insert(brid);
+                const auto* bid = (*brt)["bus_id"].as_string();
+                const auto* mdl = (*brt)["model"].as_string();
+                const auto* addr = (*brt)["address"].as_table();
+                if (!bid || bid->get().empty() || defined_buses.count(bid->get()) == 0U) {
+                  AddDiag(resp, "ERROR", "device_map", "boards." + brid + ".bus_id",
+                          "board '" + brid + "' references missing/undefined bus_id");
+                }
+                if (!mdl || mdl->get().empty()) {
+                  AddDiag(resp, "ERROR", "device_map", "boards." + brid + ".model",
+                          "board '" + brid + "' missing non-empty model");
+                }
+                if (!addr || addr->empty()) {
+                  AddDiag(resp, "ERROR", "device_map", "boards." + brid + ".address",
+                          "board '" + brid + "' missing non-empty address table");
+                } else if (const auto* sid = (*addr)["slave_id"].as_integer()) {
+                  if (sid->get() < 1 || sid->get() > 247) {
+                    AddDiag(resp, "ERROR", "device_map", "boards." + brid + ".address.slave_id",
+                            "slave_id must be in [1, 247]");
+                  } else if (bid && !seen_board_slaves.insert({bid->get(), sid->get()}).second) {
+                    AddDiag(resp, "ERROR", "device_map", "boards." + brid + ".address.slave_id",
+                            "duplicate physical board slave_id on bus '" + bid->get() + "'");
+                  }
+                }
+              }
+            }
+            const auto* bnds = root["bindings"].as_array();
+            if (bnds == nullptr) {
+              AddDiag(resp, "ERROR", "device_map", "bindings",
+                      "device_map.toml v2 missing [[bindings]] array");
+            } else {
+              std::set<std::string> mapped_domains;
+              int idx = 0;
+              for (const auto& bnode : *bnds) {
+                const std::string pfx = "bindings[" + std::to_string(idx++) + "]";
+                const auto* bt = bnode.as_table();
+                if (bt == nullptr) {
+                  AddDiag(resp, "ERROR", "device_map", pfx, "binding entry must be a table");
+                  continue;
+                }
+                const auto* dom = (*bt)["domain_instance"].as_string();
+                const auto* bkd = (*bt)["backend"].as_string();
+                if (!dom || dom->get().empty()) {
+                  AddDiag(resp, "ERROR", "device_map", pfx + ".domain_instance",
+                          "missing non-empty domain_instance");
+                } else if (!mapped_domains.insert(dom->get()).second) {
+                  AddDiag(resp, "ERROR", "device_map", pfx + ".domain_instance",
+                          "duplicate binding for domain_instance '" + dom->get() + "'");
+                }
+                if (!bkd || bkd->get().empty()) {
+                  AddDiag(resp, "ERROR", "device_map", pfx + ".backend",
+                          "missing non-empty backend");
+                }
+                if (const auto* pt = (*bt)["params"].as_table()) {
+                  if (const auto* bref = (*pt)["board"].as_string()) {
+                    if (!bref->get().empty() && defined_boards.count(bref->get()) == 0U) {
+                      AddDiag(resp, "ERROR", "device_map", pfx + ".params.board",
+                              "references undefined board '" + bref->get() + "'");
+                    }
+                  }
+                }
+              }
+              for (const auto& req_dom : required_slowctrl_domains) {
+                if (mapped_domains.count(req_dom) == 0U) {
+                  AddDiag(resp, "WARN", "device_map", "bindings",
+                          "required topology domain '" + req_dom +
+                              "' has no binding in device_map.toml");
+                }
+              }
+            }
+          } else {
           const auto* devs = root["devices"].as_array();
           if (devs == nullptr) {
             AddDiag(resp, "ERROR", "device_map", "devices",
@@ -1794,6 +1952,7 @@ struct StationConfigService::Impl {
                             "' has no device binding in device_map.toml");
               }
             }
+          }
           }
         } catch (const std::exception& ex) {
           AddDiag(resp, "ERROR", "device_map", "syntax",
