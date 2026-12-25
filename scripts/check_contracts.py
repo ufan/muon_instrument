@@ -58,20 +58,33 @@ def main() -> int:
         print(f"FAIL: missing StateBus topics {expected_topics - actual_topics}", file=sys.stderr)
         return 1
 
-    # Verify ConditionsBridge DDL & CampaignConfig enums against sibling contracts/
+    # Verify ConditionsBridge v3 integration & CampaignConfig enums against sibling contracts/
     ws_contracts = inst_root.parent / "contracts"
     cond_schemas = ws_contracts / "system/conditions"
     if cond_schemas.is_dir():
-        bridge_src = (inst_root / "src/conditions_bridge.cc").read_text(encoding="utf-8")
+        v3_schema_path = cond_schemas / "conditions_db_v3_schema.sql"
+        if not v3_schema_path.is_file():
+            print("FAIL: contracts/system/conditions/conditions_db_v3_schema.sql missing", file=sys.stderr)
+            return 1
+        v3_schema = v3_schema_path.read_text(encoding="utf-8")
         for token in (
-            "CREATE TABLE IF NOT EXISTS conditions_blobs",
-            "CREATE TABLE IF NOT EXISTS conditions_iov",
-            "idx_conditions_iov_lookup_v2",
-            "trg_conditions_iov_no_update",
-            "trg_conditions_iov_no_delete",
+            "0x4D434E33",
+            "cond_station_meta",
+            "cond_validity_windows",
+            "cond_promotions",
         ):
-            if token not in bridge_src:
-                print(f"FAIL: conditions_bridge.cc missing canonical DDL token '{token}'", file=sys.stderr)
+            if token not in v3_schema:
+                print(f"FAIL: conditions_db_v3_schema.sql missing v3 token '{token}'", file=sys.stderr)
+                return 1
+
+        bridge_src = (inst_root / "src/conditions_bridge.cc").read_text(encoding="utf-8")
+        for legacy_tok in ("CREATE TABLE IF NOT EXISTS conditions_blobs", "CREATE TABLE IF NOT EXISTS conditions_iov"):
+            if legacy_tok in bridge_src:
+                print(f"FAIL: conditions_bridge.cc still contains legacy v2 DDL '{legacy_tok}'", file=sys.stderr)
+                return 1
+        for v3_tok in ("SqliteConditionsStoreV3", "ContinuousStreamGate"):
+            if v3_tok not in bridge_src:
+                print(f"FAIL: conditions_bridge.cc missing v3 token '{v3_tok}'", file=sys.stderr)
                 return 1
 
         enums_doc = json.loads(

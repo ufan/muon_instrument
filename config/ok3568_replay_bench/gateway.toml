@@ -28,19 +28,7 @@ state_endpoints = [
 [backbone.rpc_endpoints]
 instrument = "tcp://127.0.0.1:5570"
 config = "tcp://127.0.0.1:5570"
-lv = "tcp://127.0.0.1:5570"
-hv = "tcp://127.0.0.1:5570"
-gas = "tcp://127.0.0.1:5570"
-"env/internal" = "tcp://127.0.0.1:5570"
-"env/external" = "tcp://127.0.0.1:5570"
-"vibration/internal" = "tcp://127.0.0.1:5570"
-"vibration/external" = "tcp://127.0.0.1:5570"
-pose = "tcp://127.0.0.1:5570"
-regime = "tcp://127.0.0.1:5570"
 pipeline = "ipc:///tmp/muon-v3-replay/ipc/pipe_rpc.ipc"
-daq = "tcp://192.168.101.200:5562"
-replay = "tcp://192.168.101.200:5562"
-scenario_replay = "tcp://192.168.101.200:5563"
 
 [logging]
 log_level = "INFO"

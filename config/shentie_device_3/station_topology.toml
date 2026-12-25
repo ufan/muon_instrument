@@ -4,18 +4,6 @@
 
 schema_version = 1
 machine_id = "shentie-device-3"
-site_origin_id = "shentie-line-1"
-
-[site]
-site_origin_id = "shentie-line-1"
-geometry_epoch_id = 1
-origin_lat_deg = 22.543096
-origin_lon_deg = 114.057865
-origin_height_m = -18.5
-ring_pitch_m = 1.50
-lever_arm_x_m = 0.0
-lever_arm_y_m = 0.0
-lever_arm_z_m = 0.45
 
 [safety]
 time_source = "live"

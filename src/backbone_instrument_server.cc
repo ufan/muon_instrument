@@ -1,6 +1,7 @@
 #include "muon/instrument/instrument_server.hh"
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <mutex>
 #include <string>
@@ -41,6 +42,51 @@ std::string ResolveRpcCallerRole(const muon::bb::RpcContext& rctx,
     return "engineer";
   }
   return "monitor_ro";
+}
+
+bool BuildConditionsRpcAuth(const muon::bb::RpcContext& rctx,
+                            std::string_view server_endpoint,
+                            std::string_view req_lease_token,
+                            ConditionsRpcAuth& auth_out,
+                            muon::bb::RpcStatus& err_out) {
+  auth_out = ConditionsRpcAuth{};
+  auto is_bg_role = [](std::string_view r) noexcept {
+    std::string low;
+    low.reserve(r.size());
+    for (char ch : r) {
+      low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return low == "break_glass" || low == "role_kind_break_glass";
+  };
+  const bool bg_claimed = (rctx.auth_source == "local_break_glass") || is_bg_role(rctx.role);
+  if (bg_claimed) {
+    std::string bg_deny;
+    const bool local_ok =
+        (rctx.auth_source == "local_break_glass") &&
+        (IsInprocEndpoint(server_endpoint) ? muon::bb::IsLocalKernelPeer(rctx)
+                                           : muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx, &bg_deny));
+    if (!local_ok) {
+      err_out = muon::bb::RpcStatus::FromErrorCode(
+          muon::v1::ERROR_CODE_BREAK_GLASS_LOCAL_ONLY,
+          !bg_deny.empty() ? bg_deny
+                           : "BREAK_GLASS is restricted to local ipc:// kernel peers");
+      err_out.request_id = rctx.request_id;
+      return false;
+    }
+    auth_out.is_break_glass_local = true;
+  }
+  auth_out.caller_role = ResolveRpcCallerRole(rctx, server_endpoint);
+  if (!req_lease_token.empty() && !rctx.lease_token.empty() &&
+      !muon::bb::ConstantTimeTokenEquals(req_lease_token, rctx.lease_token)) {
+    err_out = muon::bb::RpcStatus::FromErrorCode(
+        muon::v1::ERROR_CODE_AUTHORITY_REQUIRED,
+        "Conflicting lease_token between request payload and RPC envelope");
+    err_out.request_id = rctx.request_id;
+    return false;
+  }
+  auth_out.lease_token =
+      !req_lease_token.empty() ? std::string(req_lease_token) : rctx.lease_token;
+  return true;
 }
 
 std::uint64_t NowUtcNs() noexcept {
@@ -208,6 +254,29 @@ muon::v1::InstrumentStatus SnapshotToInstrumentStatusProto(const InstrumentStatu
     out.add_fault_domains(s.safety_reason);
   }
 
+  {
+    auto* cs = out.mutable_conditions_status();
+    cs->set_bootstrap_required(s.conditions_bootstrap_required);
+    cs->set_active_condition_set(
+        s.conditions_active_set.empty() ? "LIVE_ONLINE" : s.conditions_active_set);
+    cs->set_probation_state(
+        s.conditions_probation_state.empty() ? "IDLE" : s.conditions_probation_state);
+    cs->set_probation_remaining_s(s.conditions_probation_remaining_s);
+    cs->set_pending_u2_upgrade(s.conditions_pending_u2_upgrade);
+    auto add_head = [&](const char* ctype, const std::string& sha) {
+      if (sha.empty()) return;
+      auto* h = cs->add_type_heads();
+      h->set_condition_type(ctype);
+      h->set_epoch_id(std::max<std::uint64_t>(1U, s.conditions_summary.active_epoch_id));
+      h->set_payload_sha256_short(sha.substr(0, 12));
+    };
+    add_head("planar.channel_map", s.conditions_summary.active_channel_map_sha256);
+    add_head("planar.geometry", s.conditions_summary.active_geometry_sha256);
+    add_head("planar.pedestal", s.conditions_summary.active_pedestal_sha256);
+    add_head("planar.trigger_threshold", s.conditions_summary.active_threshold_sha256);
+    add_head("planar.alignment", s.conditions_summary.active_alignment_sha256);
+  }
+
   if (s.lifecycle != CampaignLifecycleState::kIdle &&
       s.lifecycle != CampaignLifecycleState::kSafeFault) {
     auto* rec = out.mutable_active_recipe();
@@ -279,10 +348,18 @@ void FillControlReply(const std::string& req_id,
                       muon::v1::CommandResponse& rep) {
   rep.set_request_id(req_id);
   rep.set_accepted(r.ok);
-  rep.set_state(std::string(ToString(r.snapshot.lifecycle)));
+  rep.set_state(!r.state_override.empty() ? r.state_override
+                                          : std::string(ToString(r.snapshot.lifecycle)));
   rep.set_health(ToProtoHealth(r.snapshot.health));
   rep.set_error_code(r.error_code);
+  if (r.code != muon::v1::ERROR_CODE_UNSPECIFIED) {
+    rep.set_code(r.code);
+  }
   rep.set_message(r.detail);
+  if (!r.action_summary_json.empty()) {
+    rep.set_action_summary(r.action_summary_json);
+    return;
+  }
   const Json summary = {
       {"mode", r.snapshot.mode},
       {"safety", ToString(r.snapshot.safety)},
@@ -301,6 +378,14 @@ muon::bb::RpcStatus StatusFromControlAction(const ControlActionResult& r,
                                            const std::string& req_id) {
   if (r.ok) {
     return muon::bb::RpcStatus::Ok();
+  }
+  if (r.code != muon::v1::ERROR_CODE_UNSPECIFIED) {
+    auto st = muon::bb::RpcStatus::FromErrorCode(r.code, r.detail);
+    if (r.status_code >= 400 && r.status_code < 600) {
+      st.status = r.status_code;
+    }
+    st.request_id = req_id;
+    return st;
   }
   const int st = (r.status_code >= 400 && r.status_code < 600) ? r.status_code : 409;
   return MakeRpcError(st, r.error_code.empty() ? "REJECTED" : r.error_code, r.detail, req_id);
@@ -478,8 +563,12 @@ class BackboneInstrumentServer final : public IInstrumentServer {
     }
     auto* core = core_.load(std::memory_order_acquire);
     const auto snap = cb_.get_status ? cb_.get_status() : InstrumentStatusSnapshot{};
-    const auto inst_proto =
+    auto inst_proto =
         core != nullptr ? core->GetStatus() : SnapshotToInstrumentStatusProto(snap);
+    if (core != nullptr && cb_.get_status) {
+      const auto csnap = SnapshotToInstrumentStatusProto(snap);
+      *inst_proto.mutable_conditions_status() = csnap.conditions_status();
+    }
     state_pub_->publish_proto("instrument/status", inst_proto);
 
     if (core != nullptr) {
@@ -563,6 +652,10 @@ class BackboneInstrumentServer final : public IInstrumentServer {
                  muon::v1::InstrumentStatus& rep) {
             if (auto* core = core_.load(std::memory_order_acquire)) {
               rep = core->GetStatus();
+              if (cb_.get_status) {
+                const auto csnap = SnapshotToInstrumentStatusProto(cb_.get_status());
+                *rep.mutable_conditions_status() = csnap.conditions_status();
+              }
               return muon::bb::RpcStatus::Ok();
             }
             if (!cb_.get_status) {
@@ -583,6 +676,8 @@ class BackboneInstrumentServer final : public IInstrumentServer {
                 if (core != nullptr) {
                   const muon::v1::InstrumentStatus prev_ov_inst = rep.instrument();
                   *rep.mutable_instrument() = core->GetStatus();
+                  *rep.mutable_instrument()->mutable_conditions_status() =
+                      prev_ov_inst.conditions_status();
                   MergeLowGainDegradedFromOverview(prev_ov_inst, *rep.mutable_instrument());
                 }
                 return muon::bb::RpcStatus::Ok();
@@ -1016,6 +1111,69 @@ class BackboneInstrumentServer final : public IInstrumentServer {
               return st;
             }
             return muon::bb::RpcStatus::Ok();
+          });
+
+      ep.register_handler<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+          isvc, "ApplyConditionsBundle",
+          [this](const muon::bb::RpcContext& rctx,
+                 const muon::v1::ApplyConditionsBundleRequest& req,
+                 muon::v1::CommandResponse& rep) {
+            if (!cb_.apply_conditions_bundle) {
+              return MakeRpcError(501, "NOT_CONFIGURED", "apply_conditions_bundle callback missing",
+                                  rctx.request_id);
+            }
+            ConditionsRpcAuth auth{};
+            muon::bb::RpcStatus auth_err;
+            if (!BuildConditionsRpcAuth(rctx, cfg_.rpc_endpoint, req.lease_token(), auth,
+                                        auth_err)) {
+              rep.set_request_id(rctx.request_id);
+              rep.set_accepted(false);
+              rep.set_code(auth_err.code);
+              rep.set_error_code(auth_err.error_code);
+              rep.set_message(auth_err.detail);
+              return auth_err;
+            }
+            const std::string actor = !req.issued_by().empty()
+                                          ? req.issued_by()
+                                          : (!rctx.principal.empty() ? rctx.principal : rctx.caller);
+            const std::vector<std::uint8_t> bytes(req.inline_zstd_bytes().begin(),
+                                                  req.inline_zstd_bytes().end());
+            // Enqueue asynchronously onto dedicated Sync-2 worker thread so SafetyPreempt on
+            // the station ServiceEndpoint is NEVER blocked (< 25 ms SLA even for 16 MiB imports!).
+            const auto r = cb_.apply_conditions_bundle(
+                req.staged_bundle_path(), bytes, req.expected_sha256(),
+                static_cast<int>(req.upgrade_mode()), actor, /*async_queue=*/true, auth);
+            FillControlReply(rctx.request_id, r, rep);
+            return StatusFromControlAction(r, rctx.request_id);
+          });
+
+      ep.register_handler<muon::v1::RollbackConditionsEpochRequest, muon::v1::CommandResponse>(
+          isvc, "RollbackConditionsEpoch",
+          [this](const muon::bb::RpcContext& rctx,
+                 const muon::v1::RollbackConditionsEpochRequest& req,
+                 muon::v1::CommandResponse& rep) {
+            if (!cb_.rollback_conditions_epoch) {
+              return MakeRpcError(501, "NOT_CONFIGURED",
+                                  "rollback_conditions_epoch callback missing", rctx.request_id);
+            }
+            ConditionsRpcAuth auth{};
+            muon::bb::RpcStatus auth_err;
+            if (!BuildConditionsRpcAuth(rctx, cfg_.rpc_endpoint, req.lease_token(), auth,
+                                        auth_err)) {
+              rep.set_request_id(rctx.request_id);
+              rep.set_accepted(false);
+              rep.set_code(auth_err.code);
+              rep.set_error_code(auth_err.error_code);
+              rep.set_message(auth_err.detail);
+              return auth_err;
+            }
+            const std::string actor = !req.issued_by().empty()
+                                          ? req.issued_by()
+                                          : (!rctx.principal.empty() ? rctx.principal : rctx.caller);
+            const auto r = cb_.rollback_conditions_epoch(req.reason(), actor, auth);
+            PublishCurrentState();
+            FillControlReply(rctx.request_id, r, rep);
+            return StatusFromControlAction(r, rctx.request_id);
           });
     }
 

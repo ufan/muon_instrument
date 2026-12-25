@@ -71,9 +71,16 @@ struct StationHostConfig {
   // Optional StationConfigService directory & RPC bind endpoint (auto-enabled when config_dir or topology_path is set).
   std::string config_dir{};
   std::string config_rpc_endpoint{};
+  std::string sync2_rpc_endpoint{};
+
+  double probation_duration_s{300.0};
+  std::uint32_t probation_tracks_required{200U};
+  double probation_stall_grace_s{3.0};
+  double probation_noise_storm_ratio{10.0};
 
   std::string db_dir{"/tmp/muon_stationd"};
   std::string work_dir{};
+  std::string bundle_stage_dir{};
   std::string daq_output_dir{};
   std::string channel_map_path{};
   std::string contracts_dir{};
@@ -117,6 +124,7 @@ class StationHost {
   [[nodiscard]] muon::bb::BackboneContext* backbone_context() noexcept;
   [[nodiscard]] int backbone_io_threads() const noexcept;
   [[nodiscard]] const std::string& rpc_endpoint() const noexcept;
+  [[nodiscard]] const std::string& sync2_rpc_endpoint() const noexcept;
   [[nodiscard]] const std::string& state_endpoint() const noexcept;
 
   [[nodiscard]] InstrumentCoordinator* coordinator() noexcept;

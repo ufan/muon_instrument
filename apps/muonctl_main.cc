@@ -969,6 +969,77 @@ int main(int argc, char** argv) {
   sc_cfg_rb->add_option("--author", cfg_author, "Rollback author");
   sc_cfg_rb->add_option("--reason", cfg_rb_reason, "Rollback reason");
 
+  auto* sc_cond = app.add_subcommand(
+      "conditions",
+      "Inspect and manage v3 conditions (status|history|diff-staged|apply|rollback|export-delta)");
+  sc_cond->require_subcommand(1);
+  std::string cond_rpc_ov;
+  sc_cond->add_option("--rpc", cond_rpc_ov, "Override station/Sync-2/config RPC endpoint");
+  auto* sc_cond_status = sc_cond->add_subcommand("status", "Show active conditions & probation status");
+  sc_cond_status->fallthrough();
+  std::string cond_hist_set = "LIVE_ONLINE";
+  std::vector<std::string> cond_hist_types;
+  std::uint32_t cond_hist_buckets = 200U;
+  std::int64_t cond_hist_from_ns = 0;
+  std::int64_t cond_hist_to_ns = 0;
+  auto* sc_cond_hist = sc_cond->add_subcommand("history", "Query v3 conditions swimlane history");
+  sc_cond_hist->fallthrough();
+  sc_cond_hist->add_option("--set", cond_hist_set, "Condition set (LIVE_ONLINE|LATEST_RECONCILED)");
+  sc_cond_hist->add_option("--type", cond_hist_types, "Condition type filter (repeatable)");
+  sc_cond_hist->add_option("--max-buckets", cond_hist_buckets, "Max buckets per type (<= 1000)");
+  sc_cond_hist->add_option("--from-ns", cond_hist_from_ns, "Start UTC ns");
+  sc_cond_hist->add_option("--to-ns", cond_hist_to_ns, "End UTC ns");
+
+  std::string cond_diff_type;
+  std::string cond_diff_lhs_sha;
+  std::string cond_diff_rhs_sha;
+  std::string cond_diff_lhs_set = "LIVE_ONLINE";
+  std::string cond_diff_rhs_set = "LATEST_RECONCILED";
+  std::uint32_t cond_diff_limit = 100U;
+  std::uint32_t cond_diff_offset = 0U;
+  auto* sc_cond_diff = sc_cond->add_subcommand("diff-staged", "Diff staged vs online condition payloads/sets");
+  sc_cond_diff->fallthrough();
+  sc_cond_diff->add_option("--type", cond_diff_type, "Condition type");
+  sc_cond_diff->add_option("--lhs-sha", cond_diff_lhs_sha, "LHS payload SHA-256");
+  sc_cond_diff->add_option("--rhs-sha", cond_diff_rhs_sha, "RHS payload SHA-256");
+  sc_cond_diff->add_option("--lhs-set", cond_diff_lhs_set, "LHS condition set");
+  sc_cond_diff->add_option("--rhs-set", cond_diff_rhs_set, "RHS condition set");
+  sc_cond_diff->add_option("--limit", cond_diff_limit, "Row limit (<= 500)");
+  sc_cond_diff->add_option("--offset", cond_diff_offset, "Row offset");
+
+  std::string cond_apply_path;
+  std::string cond_apply_sha;
+  std::string cond_apply_mode = "auto";
+  std::string cond_apply_by = "operator";
+  std::string cond_apply_token;
+  bool cond_apply_inline = false;
+  auto* sc_cond_apply = sc_cond->add_subcommand("apply", "Apply .cond.db.zst bundle via Sync-2");
+  sc_cond_apply->fallthrough();
+  sc_cond_apply->add_option("bundle", cond_apply_path, "Staged .cond.db.zst bundle path")->required();
+  sc_cond_apply->add_option("--sha256", cond_apply_sha, "Expected bundle SHA-256");
+  sc_cond_apply->add_option("--mode", cond_apply_mode, "auto | hot_immediate | controlled_quiesce_now");
+  sc_cond_apply->add_option("--issued-by", cond_apply_by, "Issuer principal");
+  sc_cond_apply->add_option("--token,--lease-token", cond_apply_token, "Authority / lease token");
+  sc_cond_apply->add_flag("--inline", cond_apply_inline, "Send bundle bytes inline");
+
+  std::string cond_rb_reason = "operator_rollback";
+  std::string cond_rb_by = "operator";
+  std::string cond_rb_token;
+  auto* sc_cond_rb = sc_cond->add_subcommand("rollback", "Rollback online conditions to Last Known Good");
+  sc_cond_rb->fallthrough();
+  sc_cond_rb->add_option("--reason", cond_rb_reason, "Rollback reason");
+  sc_cond_rb->add_option("--issued-by", cond_rb_by, "Issuer principal");
+  sc_cond_rb->add_option("--token,--lease-token", cond_rb_token, "Authority / lease token");
+
+  std::string cond_exp_out;
+  std::string cond_exp_set = "LIVE_ONLINE";
+  bool cond_exp_inline = false;
+  auto* sc_cond_exp = sc_cond->add_subcommand("export-delta", "Export .cond.db.zst snapshot bundle");
+  sc_cond_exp->fallthrough();
+  sc_cond_exp->add_option("-o,--output", cond_exp_out, "Optional local output .cond.db.zst path");
+  sc_cond_exp->add_option("--set", cond_exp_set, "Condition set");
+  sc_cond_exp->add_flag("--inline", cond_exp_inline, "Return bundle bytes inline");
+
   bool rpc_list_only = false;
   std::string rpc_desc_path;
   std::string rpc_sub_ep;
@@ -2521,6 +2592,195 @@ int main(int argc, char** argv) {
       }
     }
     rpc.stop();
+  } else if (*sc_cond) {
+    const std::string target_ep = !cond_rpc_ov.empty() ? cond_rpc_ov : station_rpc;
+    const std::string cfg_ep = !cond_rpc_ov.empty()
+                                   ? cond_rpc_ov
+                                   : topo.RpcForService("config", station_rpc);
+    if (*sc_cond_status) {
+      muon::bb::RpcClient rpc(ctx, target_ep);
+      muon::v1::GetStatusRequest req;
+      req.set_request_id("muonctl-cond-status");
+      const auto res = rpc.call<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
+          "instrument", "GetStatus", req, make_opts());
+      if (!res.status.ok) {
+        PrintRpcFailure(res.status, as_json);
+        exit_code = 1;
+      } else {
+        const auto& cs = res.reply.conditions_status();
+        if (as_json) {
+          std::cout << ProtoToJson(cs).dump(2) << "\n";
+        } else {
+          std::cout << "Conditions: active_set=" << cs.active_condition_set()
+                    << " probation=" << cs.probation_state()
+                    << " remaining_s=" << cs.probation_remaining_s()
+                    << " pending_u2=" << (cs.pending_u2_upgrade() ? "YES" : "no")
+                    << " bootstrap_required=" << (cs.bootstrap_required() ? "YES" : "no")
+                    << " heads=" << cs.type_heads_size() << "\n";
+          for (const auto& h : cs.type_heads()) {
+            std::cout << "  " << h.condition_type() << ": epoch=" << h.epoch_id()
+                      << " sha=" << h.payload_sha256_short()
+                      << (h.stale() ? " [STALE]" : "") << "\n";
+          }
+        }
+      }
+      rpc.stop();
+    } else if (*sc_cond_hist) {
+      muon::bb::RpcClient rpc(ctx, cfg_ep);
+      muon::v1::QueryConditionsSwimlanesRequest req;
+      req.set_condition_set(cond_hist_set);
+      req.set_max_buckets(cond_hist_buckets);
+      req.set_from_utc_ns(cond_hist_from_ns);
+      req.set_to_utc_ns(cond_hist_to_ns);
+      for (const auto& t : cond_hist_types) req.add_condition_types(t);
+      const auto res = rpc.call<muon::v1::QueryConditionsSwimlanesRequest,
+                                muon::v1::QueryConditionsSwimlanesResponse>(
+          "config", "QueryConditionsSwimlanes", req, make_opts());
+      if (!res.status.ok) {
+        PrintRpcFailure(res.status, as_json);
+        exit_code = 1;
+      } else if (as_json) {
+        std::cout << ProtoToJson(res.reply).dump(2) << "\n";
+      } else {
+        std::cout << "Swimlanes (set=" << res.reply.condition_set()
+                  << ", series=" << res.reply.series_size() << "):\n";
+        for (const auto& s : res.reply.series()) {
+          std::cout << "  " << s.condition_type() << ": " << s.spans_size() << " spans\n";
+        }
+      }
+      rpc.stop();
+    } else if (*sc_cond_diff) {
+      muon::bb::RpcClient rpc(ctx, cfg_ep);
+      muon::v1::DiffConditionPayloadsRequest req;
+      req.set_condition_type(cond_diff_type);
+      req.set_lhs_sha256(cond_diff_lhs_sha);
+      req.set_rhs_sha256(cond_diff_rhs_sha);
+      req.set_lhs_set(cond_diff_lhs_set);
+      req.set_rhs_set(cond_diff_rhs_set);
+      req.set_limit(cond_diff_limit);
+      req.set_offset(cond_diff_offset);
+      const auto res = rpc.call<muon::v1::DiffConditionPayloadsRequest,
+                                muon::v1::DiffConditionPayloadsResponse>(
+          "config", "DiffConditionPayloads", req, make_opts());
+      if (!res.status.ok) {
+        PrintRpcFailure(res.status, as_json);
+        exit_code = 1;
+      } else if (as_json) {
+        std::cout << ProtoToJson(res.reply).dump(2) << "\n";
+      } else {
+        std::cout << "Diff total_changed_rows=" << res.reply.total_changed_rows()
+                  << " rows=" << res.reply.rows_size() << "\n";
+        for (const auto& r : res.reply.rows()) {
+          std::cout << "  " << r.key() << "." << r.field() << ": " << r.lhs_value() << " -> "
+                    << r.rhs_value() << "\n";
+        }
+      }
+      rpc.stop();
+    } else if (*sc_cond_apply) {
+      muon::bb::RpcClient rpc(ctx, target_ep);
+      muon::v1::ApplyConditionsBundleRequest req;
+      req.set_expected_sha256(cond_apply_sha);
+      req.set_issued_by(cond_apply_by);
+      if (cond_apply_mode == "hot_immediate" || cond_apply_mode == "hot_u1") {
+        req.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_HOT_U1);
+      } else if (cond_apply_mode == "idle_only") {
+        req.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_IDLE_ONLY);
+      } else if (cond_apply_mode == "controlled_quiesce_now") {
+        req.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_CONTROLLED_QUIESCE_NOW);
+      } else {
+        req.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_UNSPECIFIED);
+      }
+      {
+        (void)cond_apply_inline;  // Always stream bytes over RPC rather than sending unconfined host paths.
+        std::ifstream ifs(cond_apply_path, std::ios::binary | std::ios::ate);
+        if (!ifs) {
+          PrintRpcFailure(muon::bb::RpcStatus::Error(400, "FILE_ERROR", "Cannot open bundle"), as_json);
+          exit_code = 1;
+        } else {
+          const auto sz = ifs.tellg();
+          if (sz <= 0 || sz > static_cast<std::streamoff>(16ULL * 1024ULL * 1024ULL)) {
+            PrintRpcFailure(muon::bb::RpcStatus::Error(400, "FILE_ERROR",
+                                                       "Bundle file empty or exceeds 16 MiB limit"),
+                            as_json);
+            exit_code = 1;
+          } else {
+            ifs.seekg(0, std::ios::beg);
+            std::string raw(static_cast<std::size_t>(sz), '\0');
+            if (!ifs.read(raw.data(), sz)) {
+              PrintRpcFailure(muon::bb::RpcStatus::Error(400, "FILE_ERROR", "Failed reading bundle"),
+                              as_json);
+              exit_code = 1;
+            } else {
+              req.set_inline_zstd_bytes(raw);
+            }
+          }
+        }
+      }
+      if (exit_code == 0) {
+        if (!cond_apply_token.empty()) {
+          req.set_lease_token(cond_apply_token);
+        }
+        auto copts = make_opts();
+        if (!cond_apply_token.empty()) {
+          copts.lease_token = cond_apply_token;
+        }
+        const auto res = rpc.call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+            "instrument", "ApplyConditionsBundle", req, copts);
+        handle_cmd_res(res, "instrument", "apply_conditions_bundle");
+      }
+      rpc.stop();
+    } else if (*sc_cond_rb) {
+      muon::bb::RpcClient rpc(ctx, target_ep);
+      muon::v1::RollbackConditionsEpochRequest req;
+      req.set_reason(cond_rb_reason);
+      req.set_issued_by(cond_rb_by);
+      if (!cond_rb_token.empty()) {
+        req.set_lease_token(cond_rb_token);
+      }
+      auto copts = make_opts();
+      if (!cond_rb_token.empty()) {
+        copts.lease_token = cond_rb_token;
+      }
+      const auto res = rpc.call<muon::v1::RollbackConditionsEpochRequest, muon::v1::CommandResponse>(
+          "instrument", "RollbackConditionsEpoch", req, copts);
+      handle_cmd_res(res, "instrument", "rollback_conditions_epoch");
+      rpc.stop();
+    } else if (*sc_cond_exp) {
+      muon::bb::RpcClient rpc(ctx, cfg_ep);
+      muon::v1::ExportConditionsBundleRequest req;
+      req.set_condition_set(cond_exp_set);
+      req.set_inline_bytes(cond_exp_inline || !cond_exp_out.empty());
+      const auto res = rpc.call<muon::v1::ExportConditionsBundleRequest,
+                                muon::v1::ExportConditionsBundleResponse>(
+          "config", "ExportConditionsBundle", req, make_opts());
+      if (!res.status.ok) {
+        PrintRpcFailure(res.status, as_json);
+        exit_code = 1;
+      } else {
+        if (!cond_exp_out.empty() && !res.reply.inline_zstd_bytes().empty()) {
+          std::ofstream ofs(cond_exp_out, std::ios::binary | std::ios::trunc);
+          ofs.write(res.reply.inline_zstd_bytes().data(),
+                    static_cast<std::streamsize>(res.reply.inline_zstd_bytes().size()));
+        }
+        if (as_json) {
+          std::cout << Json{
+              {"ok", res.reply.ok()},
+              {"message", res.reply.message()},
+              {"staged_bundle_path", res.reply.staged_bundle_path()},
+              {"bundle_sha256", res.reply.bundle_sha256()},
+              {"byte_size", res.reply.byte_size()},
+              {"output", cond_exp_out},
+          }.dump(2) << "\n";
+        } else {
+          std::cout << "Exported bundle sha256=" << res.reply.bundle_sha256()
+                    << " bytes=" << res.reply.byte_size()
+                    << " path=" << (cond_exp_out.empty() ? res.reply.staged_bundle_path() : cond_exp_out)
+                    << "\n";
+        }
+        if (!res.reply.ok()) exit_code = 1;
+      }
+      rpc.stop();
+    }
   } else if (*sc_tui) {
     tui_opts.timeout_ms = timeout_ms;
     exit_code = muon::ctl::RunMuonctlTui(ctx, topo, tui_opts);

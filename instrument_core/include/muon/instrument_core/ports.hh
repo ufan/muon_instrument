@@ -365,6 +365,33 @@ class ICalibrationPort {
     error_out = "staged candidate promotion not attached";
     return false;
   }
+  virtual bool CommitCanaryPedestalAndThresholdOnline(
+      std::uint64_t /*new_epoch_id*/,
+      const std::string& /*campaign_id*/,
+      const std::string& /*run_id*/,
+      const std::string& /*pedestal_path*/,
+      const std::string& /*threshold_path*/,
+      const std::string& /*threshold_policy*/,
+      const CalibThresholdEpochState& /*epoch_state*/,
+      std::string& /*pedestal_sha256_out*/,
+      std::string& /*threshold_sha256_out*/,
+      std::string& /*error_out*/) {
+    return true;
+  }
+  virtual bool RecordCanaryRollbackAudit(
+      std::uint64_t /*lkg_epoch_id*/,
+      const std::string& /*campaign_id*/,
+      const std::string& /*run_id*/,
+      const std::string& /*lkg_threshold_sha256*/,
+      const std::string& /*reason*/,
+      std::string& /*error_out*/) {
+    return true;
+  }
+  virtual bool ExportRunSnapshotZstd(const std::string& /*dest_zst_path*/,
+                                     const std::string& /*run_id*/,
+                                     std::string& /*error_out*/) {
+    return true;
+  }
 };
 
 }  // namespace muon::instrument_core

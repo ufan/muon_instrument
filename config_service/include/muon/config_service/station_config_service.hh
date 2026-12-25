@@ -34,6 +34,15 @@ struct StationConfigServiceOptions {
   std::function<bool(std::string_view content_toml, std::string& error_out)>
       pipeline_validator_callback{};
 
+  /// Conditions store directory containing v3 `conditions.db` (defaults to `<config_dir>/conditions`).
+  std::string conditions_dir{};
+
+  /// Optional callback returning live ConditionsStatusSummary from station runtime.
+  std::function<muon::v1::ConditionsStatusSummary()> conditions_status_callback{};
+
+  /// Optional callback invoked after StationConfigService mutates conditions.db (e.g. Day-0 genesis).
+  std::function<void()> on_conditions_mutated_callback{};
+
   /// Invoked after atomic Apply/Rollback changes T2 deployment_profile or active_recipe
   /// (when safety lock is idle).
   std::function<void(const std::string& deployment_profile,
@@ -79,6 +88,24 @@ class StationConfigService {
 
   void PublishApprovedProfile(const muon::v1::PublishApprovedProfileRequest& req,
                               muon::v1::PublishApprovedProfileResponse& resp);
+
+  void InitConditionsGenesis(const muon::v1::InitConditionsGenesisRequest& req,
+                             muon::v1::InitConditionsGenesisResponse& resp);
+
+  void QueryConditionsSwimlanes(const muon::v1::QueryConditionsSwimlanesRequest& req,
+                                muon::v1::QueryConditionsSwimlanesResponse& resp) const;
+
+  void GetConditionPayload(const muon::v1::GetConditionPayloadRequest& req,
+                           muon::v1::GetConditionPayloadResponse& resp) const;
+
+  void DiffConditionPayloads(const muon::v1::DiffConditionPayloadsRequest& req,
+                             muon::v1::DiffConditionPayloadsResponse& resp) const;
+
+  void ExportConditionsBundle(const muon::v1::ExportConditionsBundleRequest& req,
+                              muon::v1::ExportConditionsBundleResponse& resp) const;
+
+  void SetConditionsDir(std::string dir);
+  void SetConditionsStatusCallback(std::function<muon::v1::ConditionsStatusSummary()> cb);
 
  private:
   struct Impl;

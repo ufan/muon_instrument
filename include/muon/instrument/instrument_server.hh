@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "muon/instrument/campaign_config.hh"
+#include "muon/instrument/conditions_bridge.hh"
 #include "muon/instrument/instrument_types.hh"
 #include "muon/instrument_core/instrument_core.hh"
 
@@ -123,6 +124,14 @@ struct InstrumentStatusSnapshot {
   double latest_trigger_rate_1s_hz{0.0};
   double latest_trigger_rate_10s_hz{0.0};
 
+  // v3 Conditions & Sync-2 Probation state (published on InstrumentStatus.conditions_status).
+  bool conditions_bootstrap_required{false};
+  std::string conditions_active_set{"LIVE_ONLINE"};
+  std::string conditions_probation_state{"IDLE"};
+  std::uint32_t conditions_probation_remaining_s{0};
+  bool conditions_pending_u2_upgrade{false};
+  ConditionsSummaryDto conditions_summary{};
+
   DomainSummarySnapshot domains{};
 };
 
@@ -183,12 +192,23 @@ struct ScenarioReplayCommand {
   bool loop{false};
 };
 
+struct ConditionsRpcAuth {
+  std::string caller_role{"engineer"};
+  std::string lease_token{};
+  bool is_break_glass_local{false};
+  bool bypass_auth{false};
+};
+
 struct ControlActionResult {
   bool ok{false};
   int status_code{200};
   std::string error_code{};
   std::string detail{};
   InstrumentStatusSnapshot snapshot{};
+  std::uint64_t sync2_job_id{0};
+  std::string state_override{};
+  std::string action_summary_json{};
+  muon::v1::ErrorCode code{muon::v1::ERROR_CODE_UNSPECIFIED};
 };
 
 struct InstrumentServerCallbacks {
@@ -207,6 +227,18 @@ struct InstrumentServerCallbacks {
   std::function<std::string()> fill_overview_proto_bytes;
   std::function<ScenarioReplaySnapshot()> get_scenario_replay_status;
   std::function<ScenarioReplaySnapshot(const ScenarioReplayCommand&)> control_scenario_replay;
+  std::function<ControlActionResult(const std::string& staged_bundle_path,
+                                    const std::vector<std::uint8_t>& inline_zstd_bytes,
+                                    const std::string& expected_sha256,
+                                    int upgrade_mode,
+                                    const std::string& issued_by,
+                                    bool async_queue,
+                                    const ConditionsRpcAuth& auth)>
+      apply_conditions_bundle;
+  std::function<ControlActionResult(const std::string& reason,
+                                    const std::string& issued_by,
+                                    const ConditionsRpcAuth& auth)>
+      rollback_conditions_epoch;
 };
 
 struct InstrumentServerConfig {

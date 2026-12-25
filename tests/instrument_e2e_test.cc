@@ -1,4 +1,7 @@
 #include "muon/backbone/backbone.hh"
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/document.hh"
+#include "muon/conditions/v3/store.hh"
 #include "muon/instrument/campaign_config.hh"
 #include "muon/instrument/domain_clients.hh"
 #include "muon/instrument/instrument_coordinator.hh"
@@ -237,6 +240,24 @@ class FakeCalibRunner final : public ICalibrationRunner {
   BaselineExtractResult ExtractBaseline(const BaselineExtractRequest& req) override {
     std::lock_guard<std::mutex> lk(st_->mu);
     const std::uint64_t seq = ++st_->calib_seq;
+    if (!req.out_csv.empty()) {
+      std::error_code ec;
+      std::filesystem::create_directories(std::filesystem::path(req.out_csv).parent_path(), ec);
+      std::ofstream ofs(req.out_csv, std::ios::trunc);
+      ofs << "# %ECSV 1.0\n# ---\n# {\"datatype\": ["
+          << "{\"datatype\": \"uint8\", \"name\": \"adm\"},"
+          << "{\"datatype\": \"uint8\", \"name\": \"chip\"},"
+          << "{\"datatype\": \"uint8\", \"name\": \"ch\"},"
+          << "{\"datatype\": \"float64\", \"name\": \"mean_adc\"},"
+          << "{\"datatype\": \"float64\", \"name\": \"sigma_adc\"},"
+          << "{\"datatype\": \"string\", \"name\": \"status\"}], "
+          << "\"meta\": {\"condition_type\": \"planar.pedestal\", \"format\": \"muon.condition.v1\", "
+          << "\"meta\": {\"author\": \"fake_calib\", \"created_utc\": \"2026-12-22T00:00:00Z\", "
+          << "\"detector_model\": \"shentie\", \"pedigree\": \"CALIBRATED\"}, "
+          << "\"params\": {\"polarity\": \"negative\"}, \"schema_id\": \"planar.pedestal.v1\"}}\n"
+          << "adm,chip,ch,mean_adc,sigma_adc,status\n"
+          << "0,0,0," << st_->next_median_mean << "," << st_->next_median_sigma << ",ok\n";
+    }
     BaselineExtractResult r{};
     r.ok = true;
     r.out_csv = req.out_csv;
@@ -252,6 +273,25 @@ class FakeCalibRunner final : public ICalibrationRunner {
   BuildThresholdsResult BuildThresholds(const BuildThresholdsRequest& req) override {
     std::lock_guard<std::mutex> lk(st_->mu);
     const std::uint64_t seq = st_->calib_seq;
+    if (!req.out_csv.empty()) {
+      std::error_code ec;
+      std::filesystem::create_directories(std::filesystem::path(req.out_csv).parent_path(), ec);
+      std::ofstream ofs(req.out_csv, std::ios::trunc);
+      ofs << "# %ECSV 1.0\n# ---\n# {\"datatype\": ["
+          << "{\"datatype\": \"uint8\", \"name\": \"adm\"},"
+          << "{\"datatype\": \"uint8\", \"name\": \"chip\"},"
+          << "{\"datatype\": \"uint8\", \"name\": \"ch\"},"
+          << "{\"datatype\": \"float64\", \"name\": \"pedestal_mean_adc\"},"
+          << "{\"datatype\": \"float64\", \"name\": \"threshold_delta_adc\"},"
+          << "{\"datatype\": \"bool\", \"name\": \"masked\"},"
+          << "{\"datatype\": \"string\", \"name\": \"mask_reason\"}], "
+          << "\"meta\": {\"condition_type\": \"planar.trigger_threshold\", \"format\": \"muon.condition.v1\", "
+          << "\"meta\": {\"author\": \"fake_calib\", \"created_utc\": \"2026-12-22T00:00:00Z\", "
+          << "\"detector_model\": \"shentie\", \"pedigree\": \"CALIBRATED\"}, "
+          << "\"params\": {}, \"schema_id\": \"planar.trigger_threshold.v1\"}}\n"
+          << "adm,chip,ch,pedestal_mean_adc,threshold_delta_adc,masked,mask_reason\n"
+          << "0,0,0," << st_->next_median_mean << ",128.0,false,\n";
+    }
     BuildThresholdsResult r{};
     r.ok = true;
     r.plane_budget_ok = true;
@@ -1034,13 +1074,17 @@ std::string ResolveSiblingBinary(const char* hint_define,
 
 void RunLiveWorkspaceProcessE2E() {
   const std::string ws = MUON_WORKSPACE_ROOT;
+  std::error_code wc_ec;
+  const std::string ws_parent =
+      std::filesystem::weakly_canonical(std::filesystem::path(ws), wc_ec).parent_path().string();
   const std::string daqd_bin = ResolveSiblingBinary(
 #ifdef MUON_DAQD_BIN_HINT
       MUON_DAQD_BIN_HINT,
 #else
       "",
 #endif
-      {ws + "/daq/build/dev/muon_daqd", ws + "/daq/build/release/muon_daqd"});
+      {ws + "/daq/build/dev/muon_daqd", ws + "/daq/build/release/muon_daqd",
+       ws_parent + "/sysroot/usr/bin/muon_daqd"});
   const std::string pipe_bin = ResolveSiblingBinary(
 #ifdef MUON_ONLINE_PIPE_BIN_HINT
       MUON_ONLINE_PIPE_BIN_HINT,
@@ -1055,7 +1099,8 @@ void RunLiveWorkspaceProcessE2E() {
       "",
 #endif
       {ws + "/core/build/dev/cli/muon-pipe",
-       ws + "/core/build/release/cli/muon-pipe"});
+       ws + "/core/build/release/cli/muon-pipe",
+       ws_parent + "/sysroot/usr/bin/muon-pipe"});
 
   const std::string contracts_dir = ws + "/core/contracts";
   const std::string channel_map_dir = ws + "/legacy/config/shentie";
@@ -1198,8 +1243,9 @@ void RunLiveWorkspaceProcessE2E() {
   const auto st = coord.SnapshotStatus();
   if (!reached_physics || st.lifecycle != CampaignLifecycleState::kRunningPhysics) {
     std::cerr << "FAIL: live E2E did not reach RunningPhysics (lifecycle="
-              << ToString(st.lifecycle) << ", last_error=" << st.last_error
-              << ")\n";
+              << ToString(st.lifecycle) << ", safety=" << ToString(st.safety)
+              << ", safety_reason=" << st.safety_reason
+              << ", last_error=" << st.last_error << ")\n";
     coord.Shutdown();
     server->Stop();
     guard.reset();
@@ -2036,67 +2082,111 @@ void RunCoordinatorV1GoldenTraceParityTest() {
 }
 
 void RunConditionsBridgePromoteActiveTagTest() {
+  namespace v3 = muon::conditions::v3;
   const std::string dir = "/tmp/muon_inst_promote_tag_" + std::to_string(::getpid());
   std::filesystem::remove_all(dir);
   std::filesystem::create_directories(dir);
   {
     ConditionsBridge bridge;
     std::string err;
-    EXPECT_TRUE(bridge.Open(dir, err));
-    // Insert staged alignment + staged layer_tuning_profile rows directly via sqlite3.
-    sqlite3* db = nullptr;
-    EXPECT_TRUE(::sqlite3_open((dir + "/conditions.db").c_str(), &db) == SQLITE_OK);
-    const char* seed_sql =
-        "INSERT INTO conditions_blobs (sha256, kind, payload_format, byte_size, meta_json, "
-        " created_utc_ns, payload_blob) VALUES "
-        " ('sha_align_1', 'detector_alignment', 'json', 25, '{}', 1000, '{\"geometry_epoch_id\":7}'),"
-        " ('sha_tune_1', 'layer_tuning_profile', 'json', 22, '{}', 1000, '{\"tuning_epoch_id\":3}');"
-        "INSERT INTO conditions_iov (subsystem, tag, valid_from_ns, valid_to_ns, blob_sha256, "
-        " run_id, campaign_id, revision, origin_tier) VALUES "
-        " ('detector_alignment', 'staged', 1000, NULL, 'sha_align_1', 'r1', 'c1', 1, 'offline'),"
-        " ('layer_tuning_profile', 'staged', 1000, NULL, 'sha_tune_1', 'r1', 'c1', 1, 'offline');";
-    char* zerr = nullptr;
-    EXPECT_TRUE(::sqlite3_exec(db, seed_sql, nullptr, nullptr, &zerr) == SQLITE_OK);
-    if (zerr != nullptr) ::sqlite3_free(zerr);
-    ::sqlite3_close(db);
+    EXPECT_TRUE(bridge.Open(dir, "shentie-test-01", err));
+
+    // Verify canonical v3 magic PRAGMA application_id == 0x4D434E33 ('MCN3')!
+    sqlite3* pdb = nullptr;
+    EXPECT_TRUE(::sqlite3_open((dir + "/conditions.db").c_str(), &pdb) == SQLITE_OK);
+    sqlite3_stmt* app_st = nullptr;
+    EXPECT_TRUE(::sqlite3_prepare_v2(pdb, "PRAGMA application_id;", -1, &app_st, nullptr) == SQLITE_OK);
+    EXPECT_TRUE(::sqlite3_step(app_st) == SQLITE_ROW);
+    EXPECT_TRUE(static_cast<std::uint32_t>(::sqlite3_column_int(app_st, 0)) == 0x4D434E33U);
+    ::sqlite3_finalize(app_st);
+    ::sqlite3_close(pdb);
+
+    // Seed candidate windows onto v3 `staged` timeline via SqliteConditionsStoreV3.
+    std::unique_ptr<v3::SqliteConditionsStoreV3> store;
+    EXPECT_TRUE(v3::SqliteConditionsStoreV3::OpenWriter((dir + "/conditions.db"), store, err));
+    v3::ConditionMeta meta{};
+    meta.author = "e2e_test";
+    meta.created_utc = "2026-12-22T00:00:00Z";
+    meta.pedigree = "CALIBRATED";
+    meta.label = "c1";
+
+    v3::ConditionDocument align_doc;
+    EXPECT_TRUE(v3::ConditionDocument::FromJsonTreeString(
+        v3::PlanarAlignment::kTypeId, "planar.alignment.v1", meta, std::nullopt,
+        R"({"layers":[{"layer_id":0,"dx_mm":0.12,"dy_mm":-0.04,"dz_mm":0.0,"rot_z_deg":0.02}]})",
+        align_doc, err));
+    std::string align_sha;
+    EXPECT_TRUE(store->PutPayload(align_doc, v3::PayloadFormat::kJsonZst, 1000, align_sha, err));
+
+    v3::WindowInsertSpec w_align{};
+    w_align.condition_type = v3::PlanarAlignment::kTypeId;
+    w_align.timeline = v3::kTimelineStaged;
+    w_align.valid_from_ns = 1000;
+    w_align.is_epoch_promotion = true;
+    w_align.epoch_id = 7U;
+    w_align.payload_sha256 = align_sha;
+    w_align.committed_utc_ns = 1000;
+    w_align.source_run_id = "r1";
+    w_align.campaign_id = "c1";
+    std::uint64_t oseq = 0, lseq = 0;
+    EXPECT_TRUE(store->InsertWindow(w_align, oseq, lseq, err));
+
+    v3::ConditionDocument trig_doc;
+    EXPECT_TRUE(v3::ConditionDocument::FromJsonTreeString(
+        v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1", meta, std::nullopt,
+        R"({"coincidence_window_ns":80,"min_layers":3})", trig_doc, err));
+    std::string trig_sha;
+    EXPECT_TRUE(store->PutPayload(trig_doc, v3::PayloadFormat::kJsonZst, 1000, trig_sha, err));
+
+    v3::WindowInsertSpec w_trig{};
+    w_trig.condition_type = v3::PlanarTriggerLogic::kTypeId;
+    w_trig.timeline = v3::kTimelineStaged;
+    w_trig.valid_from_ns = 1000;
+    w_trig.is_epoch_promotion = true;
+    w_trig.epoch_id = 8U;
+    w_trig.payload_sha256 = trig_sha;
+    w_trig.committed_utc_ns = 1000;
+    w_trig.source_run_id = "r1";
+    w_trig.campaign_id = "c1";
+    EXPECT_TRUE(store->InsertWindow(w_trig, oseq, lseq, err));
+    store.reset();
 
     std::int64_t promoted_iov = 0;
     std::string promoted_sha;
     std::uint64_t geom_ep = 0;
-    EXPECT_TRUE(bridge.PromoteStagedCandidate("detector_alignment", "staged", "sha_align_1",
+    EXPECT_TRUE(bridge.PromoteStagedCandidate("detector_alignment", "staged", align_sha,
                                               "c1", "r1", promoted_iov, promoted_sha, geom_ep,
                                               err));
     EXPECT_TRUE(promoted_iov > 0);
-    EXPECT_TRUE(promoted_sha == "sha_align_1");
+    EXPECT_TRUE(promoted_sha == align_sha);
     EXPECT_TRUE(geom_ep == 7U);
 
-    std::int64_t tune_iov = 0;
-    std::string tune_sha;
-    std::uint64_t tune_ep = 0;
-    EXPECT_TRUE(bridge.PromoteStagedCandidate("layer_tuning_profile", "staged", "sha_tune_1",
-                                              "c1", "r1", tune_iov, tune_sha, tune_ep, err));
-    EXPECT_TRUE(tune_iov > 0);
+    std::int64_t trig_iov = 0;
+    std::string trig_promoted_sha;
+    std::uint64_t trig_ep = 0;
+    EXPECT_TRUE(bridge.PromoteStagedCandidate("trigger_logic", "staged", trig_sha,
+                                              "c1", "r1", trig_iov, trig_promoted_sha, trig_ep,
+                                              err));
+    EXPECT_TRUE(trig_iov > 0);
+    EXPECT_TRUE(trig_promoted_sha == trig_sha);
+    EXPECT_TRUE(trig_ep == 8U);
 
-    // Verify promoted tags match active MuonCore consumer tags ('internal' & 'default').
-    sqlite3* vdb = nullptr;
-    EXPECT_TRUE(::sqlite3_open((dir + "/conditions.db").c_str(), &vdb) == SQLITE_OK);
-    auto check_tag = [&](const char* sub, const char* expected_tag, int expected_cnt) {
-      sqlite3_stmt* st = nullptr;
-      const char* q = "SELECT COUNT(*) FROM conditions_iov WHERE subsystem = ? AND tag = ?;";
-      EXPECT_TRUE(::sqlite3_prepare_v2(vdb, q, -1, &st, nullptr) == SQLITE_OK);
-      ::sqlite3_bind_text(st, 1, sub, -1, SQLITE_TRANSIENT);
-      ::sqlite3_bind_text(st, 2, expected_tag, -1, SQLITE_TRANSIENT);
-      EXPECT_TRUE(::sqlite3_step(st) == SQLITE_ROW);
-      EXPECT_TRUE(::sqlite3_column_int(st, 0) == expected_cnt);
-      ::sqlite3_finalize(st);
-    };
-    check_tag("detector_alignment", "internal", 1);
-    check_tag("layer_tuning_profile", "default", 1);
-    check_tag("detector_alignment", "live", 0);
-    ::sqlite3_close(vdb);
+    // Verify promoted candidates resolve directly on canonical v3 `online` timeline.
+    std::unique_ptr<v3::SqliteConditionsStoreV3> vstore;
+    EXPECT_TRUE(v3::SqliteConditionsStoreV3::OpenReadOnly((dir + "/conditions.db"), vstore, err));
+    std::optional<v3::EffectiveWindow> win_align;
+    EXPECT_TRUE(vstore->Resolve(v3::PlanarAlignment::kTypeId, v3::kTimelineOnline, false,
+                                v3::kOpenEndedValidToNs - 1, win_align, err));
+    EXPECT_TRUE(win_align.has_value() && win_align->payload_sha256 == align_sha);
+
+    std::optional<v3::EffectiveWindow> win_trig;
+    EXPECT_TRUE(vstore->Resolve(v3::PlanarTriggerLogic::kTypeId, v3::kTimelineOnline, false,
+                                v3::kOpenEndedValidToNs - 1, win_trig, err));
+    EXPECT_TRUE(win_trig.has_value() && win_trig->payload_sha256 == trig_sha);
+    vstore.reset();
   }
   std::filesystem::remove_all(dir);
-  std::cout << "  [PASS] ConditionsBridge::PromoteStagedCandidate active consumer tags\n";
+  std::cout << "  [PASS] ConditionsBridge::PromoteStagedCandidate v3 online promotion (0x4D434E33)\n";
 }
 
 int main() {

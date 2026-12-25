@@ -1,9 +1,15 @@
 #include "muon/instrument/instrument_coordinator.hh"
 
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <sstream>
 #include <utility>
@@ -574,6 +580,55 @@ class CalibPortAdapter final : public muon::instrument_core::ICalibrationPort {
                                            promoted_sha256_out, geometry_epoch_id_out, error_out);
   }
 
+  bool CommitCanaryPedestalAndThresholdOnline(
+      std::uint64_t new_epoch_id,
+      const std::string& campaign_id,
+      const std::string& run_id,
+      const std::string& pedestal_path,
+      const std::string& threshold_path,
+      const std::string& threshold_policy,
+      const muon::instrument_core::CalibThresholdEpochState& state,
+      std::string& pedestal_sha256_out,
+      std::string& threshold_sha256_out,
+      std::string& error_out) override {
+    if (!bridge_ || !bridge_->IsOpen()) return true;
+    ThresholdEpochRecord rec{};
+    rec.campaign_id = state.campaign_id;
+    rec.threshold_epoch_id = new_epoch_id;
+    rec.hardware_threshold_policy = state.hardware_threshold_policy;
+    rec.active_threshold_file = state.active_threshold_file;
+    rec.active_threshold_sha256 = state.active_threshold_sha256;
+    rec.lkg_threshold_file = state.lkg_threshold_file;
+    rec.lkg_threshold_sha256 = state.lkg_threshold_sha256;
+    rec.last_baseline_run_id = state.last_baseline_run_id;
+    rec.last_baseline_sha256 = state.last_baseline_sha256;
+    rec.has_baseline_stats = state.has_baseline_stats;
+    rec.median_mean_adc = state.median_mean_adc;
+    rec.median_sigma_adc = state.median_sigma_adc;
+    rec.observed_utc_ns = state.observed_utc_ns;
+    return bridge_->CommitCanaryPedestalAndThresholdOnline(
+        new_epoch_id, campaign_id, run_id, pedestal_path, threshold_path, threshold_policy, rec,
+        pedestal_sha256_out, threshold_sha256_out, error_out);
+  }
+
+  bool RecordCanaryRollbackAudit(std::uint64_t lkg_epoch_id,
+                                 const std::string& campaign_id,
+                                 const std::string& run_id,
+                                 const std::string& lkg_threshold_sha256,
+                                 const std::string& reason,
+                                 std::string& error_out) override {
+    if (!bridge_ || !bridge_->IsOpen()) return true;
+    return bridge_->RecordCanaryRollbackAudit(lkg_epoch_id, campaign_id, run_id,
+                                              lkg_threshold_sha256, reason, error_out);
+  }
+
+  bool ExportRunSnapshotZstd(const std::string& dest_zst_path,
+                             const std::string& run_id,
+                             std::string& error_out) override {
+    if (!bridge_ || !bridge_->IsOpen()) return true;
+    return bridge_->ExportRunSnapshotZstd(dest_zst_path, run_id, error_out);
+  }
+
  private:
   ICalibrationRunner* runner_;
   ConditionsBridge* bridge_;
@@ -669,8 +724,19 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
       extrinsics_synth_(options_.topology.site) {
   EnsureDir(options_.work_dir);
   if (!options_.conditions_db_dir.empty()) {
+    std::vector<std::string> stage_roots;
+    stage_roots.push_back(options_.conditions_db_dir);
+    if (!options_.work_dir.empty()) stage_roots.push_back(options_.work_dir);
+    if (!options_.bundle_stage_dir.empty()) stage_roots.push_back(options_.bundle_stage_dir);
+    if (const char* env_b = std::getenv("MUON_BUNDLE_STAGE_DIR"); env_b != nullptr && env_b[0] != '\0') {
+      stage_roots.emplace_back(env_b);
+    }
+    if (const char* env_s = std::getenv("MUON_SCRATCH_DIR"); env_s != nullptr && env_s[0] != '\0') {
+      stage_roots.emplace_back(env_s);
+    }
+    conditions_bridge_.SetAllowedStageRoots(std::move(stage_roots));
     std::string cb_err;
-    if (conditions_bridge_.Open(options_.conditions_db_dir, cb_err)) {
+    if (conditions_bridge_.Open(options_.conditions_db_dir, options_.topology.machine_id, cb_err)) {
       std::uint64_t restored_geom_epoch = 1U;
       std::string load_err;
       if (conditions_bridge_.LoadLatestDetectorAlignmentEpoch(restored_geom_epoch, load_err)) {
@@ -678,6 +744,13 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
       }
     }
   }
+  {
+    std::lock_guard<std::mutex> plk(probation_mu_);
+    probation_.required_duration_s = options_.probation_duration_s;
+    probation_.required_tracks = options_.probation_tracks_required;
+    LoadProbationStateLocked();
+  }
+  sync2_worker_ = std::thread([this]() { Sync2WorkerLoop(); });
 
   poller_ = std::make_unique<StationPoller>(options_.topology, dqm_client_.get(), domains_);
   if (options_.replay_clock_frozen_fn) {
@@ -940,6 +1013,36 @@ InstrumentStatusSnapshot InstrumentCoordinator::BuildSnapshotFromCore() const {
     out.alignment_recalib_needed = alignment_recalib_needed_;
     out.alignment_recalib_reason = alignment_recalib_reason_;
   }
+  if (conditions_bridge_.IsOpen()) {
+    conditions_bridge_.QuerySummaryFast(out.conditions_summary);
+    out.conditions_bootstrap_required = (out.conditions_summary.active_epoch_id == 0U &&
+                                         out.conditions_summary.planar_online_window_count == 0U);
+  } else {
+    out.conditions_bootstrap_required = false;
+  }
+  out.conditions_active_set = "LIVE_ONLINE";
+  {
+    std::lock_guard<std::mutex> plk(probation_mu_);
+    out.conditions_probation_state = probation_.state;
+    out.conditions_pending_u2_upgrade = probation_.pending_u2_upgrade;
+    if (probation_.state == "PROBATION" && probation_.started_utc_ns > 0) {
+      const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+      const double elapsed_s = std::max(0.0, static_cast<double>(now_ns - probation_.started_utc_ns) / 1e9);
+      const double rem_s = std::max(0.0, probation_.required_duration_s - elapsed_s);
+      out.conditions_probation_remaining_s = static_cast<std::uint32_t>(std::ceil(rem_s));
+    } else {
+      out.conditions_probation_remaining_s = 0U;
+    }
+    out.conditions_summary.probation_state = probation_.state;
+    out.conditions_summary.probation_active = (probation_.state == "PROBATION");
+    out.conditions_summary.probation_epoch_id = probation_.probation_epoch_id;
+    out.conditions_summary.probation_tracks_seen =
+        static_cast<std::uint32_t>(probation_.tracks_seen);
+    out.conditions_summary.probation_tracks_required = probation_.required_tracks;
+    out.conditions_summary.probation_required_s = probation_.required_duration_s;
+  }
   return out;
 }
 
@@ -1044,7 +1147,8 @@ ControlActionResult InstrumentCoordinator::RequestStartCampaign() {
   return res;
 }
 
-ControlActionResult InstrumentCoordinator::RequestStopCampaign() {
+ControlActionResult InstrumentCoordinator::RequestStopCampaign(
+    const std::string& authority_token_override) {
   ControlActionResult res{};
   if (!core_) return res;
   muon::v1::StopRecipeRequest sreq;
@@ -1066,6 +1170,8 @@ ControlActionResult InstrumentCoordinator::RequestStopCampaign() {
     const auto a = core_->RequestAuthority(areq, "operator", true);
     temp_tok = a.authority_token;
     sreq.set_authority_token(temp_tok);
+  } else if (!authority_token_override.empty()) {
+    sreq.set_authority_token(authority_token_override);
   } else {
     std::lock_guard<std::mutex> lk(coord_auth_mu_);
     sreq.set_authority_token(coord_authority_token_);
@@ -1474,6 +1580,14 @@ void InstrumentCoordinator::Shutdown() {
   if (shutting_down_.exchange(true, std::memory_order_acq_rel)) {
     return;
   }
+  {
+    std::lock_guard<std::mutex> slk(sync2_mu_);
+    sync2_stop_ = true;
+  }
+  sync2_cv_.notify_all();
+  if (sync2_worker_.joinable()) {
+    sync2_worker_.join();
+  }
   if (server_ != nullptr) {
     server_->AttachCore(nullptr);
   }
@@ -1692,7 +1806,911 @@ void InstrumentCoordinator::OnStationSnapshot(const StationSnapshot& snap) {
   if (core_) {
     core_->OnStationObservation(obs);
   }
+  EvaluateProbationOnPoll(snap);
   RefreshSnapshot();
+}
+
+void InstrumentCoordinator::Sync2WorkerLoop() {
+  while (true) {
+    Sync2Job job;
+    {
+      std::unique_lock<std::mutex> lk(sync2_mu_);
+      sync2_cv_.wait(lk, [this]() { return sync2_stop_ || !sync2_queue_.empty(); });
+      if (sync2_stop_ && sync2_queue_.empty()) {
+        return;
+      }
+      job = std::move(sync2_queue_.front());
+      sync2_queue_.pop_front();
+    }
+    ControlActionResult res = ExecuteSync2Apply(job);
+    if (job.owns_staged_file && !job.staged_bundle_path.empty() &&
+        res.error_code != "AWAITING_OPERATOR") {
+      std::error_code ec;
+      std::filesystem::remove(job.staged_bundle_path, ec);
+    }
+    if (core_ && job.job_id > 0U) {
+      muon::v1::JournalEntry je{};
+      je.set_kind(muon::v1::JOURNAL_ENTRY_KIND_CONFIG_CHANGE);
+      je.set_principal(job.issued_by.empty() ? "sync2" : job.issued_by);
+      je.set_role(muon::v1::ROLE_KIND_OPERATOR);
+      je.set_verb("apply_conditions_bundle");
+      je.set_target("sync2_job:" + std::to_string(job.job_id));
+      je.set_accepted(res.ok);
+      if (res.ok) {
+        je.set_error_code(muon::v1::ERROR_CODE_UNSPECIFIED);
+      } else if (res.status_code == 409 ||
+                 res.error_code == "ERROR_CODE_WRONG_LIFECYCLE_STATE") {
+        je.set_error_code(muon::v1::ERROR_CODE_WRONG_LIFECYCLE_STATE);
+      } else {
+        je.set_error_code(muon::v1::ERROR_CODE_INVALID_ARGUMENT);
+      }
+      je.set_summary("sync2_job:" + std::to_string(job.job_id) + " " +
+                     (!res.error_code.empty() ? res.error_code
+                                              : (res.ok ? std::string("APPLIED")
+                                                        : std::string("FAILED"))));
+      const std::string state_str = !res.state_override.empty()
+                                        ? res.state_override
+                                        : (!res.error_code.empty()
+                                               ? res.error_code
+                                               : (res.ok ? std::string("APPLIED")
+                                                         : std::string("FAILED")));
+      const Json det = {
+          {"ok", res.ok},
+          {"status_code", res.status_code},
+          {"error_code", res.error_code},
+          {"detail", res.detail},
+          {"state", state_str},
+      };
+      je.set_details_json(det.dump());
+      (void)core_->journal().Append(std::move(je));
+    }
+    if (job.completion) {
+      job.completion->set_value(std::move(res));
+    }
+  }
+}
+
+void InstrumentCoordinator::LoadProbationStateLocked() {
+  const std::filesystem::path base =
+      !options_.conditions_db_dir.empty() ? std::filesystem::path(options_.conditions_db_dir)
+                                         : std::filesystem::path(options_.work_dir);
+  const std::filesystem::path pfile = base / "probation_state.json";
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(pfile, ec)) return;
+  std::ifstream ifs(pfile);
+  if (!ifs.is_open()) return;
+  try {
+    const Json j = Json::parse(ifs);
+    probation_.state = j.value("state", std::string("IDLE"));
+    probation_.probation_epoch_id = j.value("probation_epoch_id", std::uint64_t{0});
+    probation_.lkg_epoch_id = j.value("lkg_epoch_id", std::uint64_t{0});
+    probation_.started_utc_ns = j.value("started_utc_ns", std::int64_t{0});
+    probation_.required_duration_s =
+        j.value("required_duration_s", options_.probation_duration_s);
+    probation_.required_tracks =
+        j.value("required_tracks", options_.probation_tracks_required);
+    probation_.tracks_at_start = j.value("tracks_at_start", std::uint64_t{0});
+    probation_.tracks_seen = j.value("tracks_seen", std::uint64_t{0});
+    probation_.baseline_rate_hz = j.value("baseline_rate_hz", 0.0);
+    probation_.pending_u2_upgrade = j.value("pending_u2_upgrade", false);
+    probation_.u2_pending_bundle_path = j.value("u2_pending_bundle_path", std::string{});
+    probation_.u2_pending_reason = j.value("u2_pending_reason", std::string{});
+    probation_.last_revert_reason = j.value("last_revert_reason", std::string{});
+  } catch (...) {
+  }
+}
+
+void InstrumentCoordinator::SaveProbationStateLocked() const {
+  const std::filesystem::path base =
+      !options_.conditions_db_dir.empty() ? std::filesystem::path(options_.conditions_db_dir)
+                                         : std::filesystem::path(options_.work_dir);
+  std::error_code ec;
+  std::filesystem::create_directories(base, ec);
+  const std::filesystem::path pfile = base / "probation_state.json";
+  const std::filesystem::path tmp = base / "probation_state.json.tmp";
+  Json j = {
+      {"state", probation_.state},
+      {"probation_epoch_id", probation_.probation_epoch_id},
+      {"lkg_epoch_id", probation_.lkg_epoch_id},
+      {"started_utc_ns", probation_.started_utc_ns},
+      {"required_duration_s", probation_.required_duration_s},
+      {"required_tracks", probation_.required_tracks},
+      {"tracks_at_start", probation_.tracks_at_start},
+      {"tracks_seen", probation_.tracks_seen},
+      {"baseline_rate_hz", probation_.baseline_rate_hz},
+      {"pending_u2_upgrade", probation_.pending_u2_upgrade},
+      {"u2_pending_bundle_path", probation_.u2_pending_bundle_path},
+      {"u2_pending_reason", probation_.u2_pending_reason},
+      {"last_revert_reason", probation_.last_revert_reason},
+  };
+  std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+  ofs << j.dump(2) << "\n";
+  ofs.close();
+  std::filesystem::rename(tmp, pfile, ec);
+}
+
+ControlActionResult InstrumentCoordinator::ExecuteSync2Apply(const Sync2Job& job) {
+  ControlActionResult res{};
+  if (!conditions_bridge_.IsOpen()) {
+    res.ok = false;
+    res.status_code = 500;
+    res.error_code = "CONDITIONS_NOT_OPEN";
+    res.detail = "ConditionsBridge is not open";
+    return res;
+  }
+
+  auto normalize_hex_lower = [](std::string s) {
+    for (char& ch : s) {
+      ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return s;
+  };
+  if (!job.expected_sha256.empty()) {
+    const std::string want_sha = normalize_hex_lower(job.expected_sha256);
+    std::string actual_sha;
+    if (!job.inline_zstd_bytes.empty()) {
+      actual_sha = ConditionsBridge::ComputeSha256Hex(std::string_view(
+          reinterpret_cast<const char*>(job.inline_zstd_bytes.data()),
+          job.inline_zstd_bytes.size()));
+    } else if (!job.staged_bundle_path.empty()) {
+      std::ifstream bfs(job.staged_bundle_path, std::ios::binary);
+      if (!bfs.is_open()) {
+        res.ok = false;
+        res.status_code = 400;
+        res.error_code = "INVALID_BUNDLE";
+        res.detail = "Cannot open staged_bundle_path for SHA-256 verification: " +
+                     job.staged_bundle_path;
+        return res;
+      }
+      std::string raw((std::istreambuf_iterator<char>(bfs)), std::istreambuf_iterator<char>());
+      actual_sha = ConditionsBridge::ComputeSha256Hex(raw);
+    }
+    if (!actual_sha.empty() && normalize_hex_lower(actual_sha) != want_sha) {
+      res.ok = false;
+      res.status_code = 400;
+      res.error_code = "SHA256_MISMATCH";
+      res.detail = "expected_sha256 mismatch: expected " + want_sha + ", got " + actual_sha;
+      return res;
+    }
+  }
+
+  // CONDITIONS_UPGRADE_MODE_IDLE_ONLY == 2: reject unless instrument & DAQ are idle.
+  if (job.upgrade_mode == static_cast<int>(muon::v1::CONDITIONS_UPGRADE_MODE_IDLE_ONLY)) {
+    const bool core_idle =
+        (!core_ || (core_->GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_IDLE &&
+                    !core_->has_active_core_recipe()));
+    bool daq_idle = true;
+    if (daq_client_) {
+      const auto dst = daq_client_->GetStatus();
+      daq_idle = (dst.state != "running" && dst.state != "starting");
+    }
+    if (!core_idle || !daq_idle) {
+      res.ok = false;
+      res.status_code = 409;
+      res.code = muon::v1::ERROR_CODE_WRONG_LIFECYCLE_STATE;
+      res.error_code = "ERROR_CODE_WRONG_LIFECYCLE_STATE";
+      res.detail = "CONDITIONS_UPGRADE_MODE_IDLE_ONLY requires idle instrument & DAQ lifecycle";
+      res.snapshot = SnapshotStatus();
+      return res;
+    }
+  }
+
+  bool chmap_changed = false;
+  bool inspect_conflict = false;
+  std::string in_cm_sha, in_geom_sha, err;
+  std::uint64_t bseq = 0U;
+  if (!conditions_bridge_.InspectCandidateBundle(
+          job.staged_bundle_path, job.inline_zstd_bytes, chmap_changed, in_cm_sha, in_geom_sha,
+          bseq, err, &inspect_conflict)) {
+    res.ok = false;
+    res.status_code = inspect_conflict ? 409 : 400;
+    res.error_code = inspect_conflict ? "SYNC2_APPLY_FAILED" : "INVALID_BUNDLE";
+    res.detail = err;
+    res.snapshot = SnapshotStatus();
+    return res;
+  }
+
+  // CONDITIONS_UPGRADE_MODE_CONTROLLED_QUIESCE_NOW == 3
+  const bool explicit_quiesce = (job.upgrade_mode == 3);
+  const bool is_u2 = chmap_changed || explicit_quiesce;
+  const bool human_auth =
+      core_ &&
+      core_->GetStatus().authority().kind() != muon::v1::AUTHORITY_KIND_AUTONOMOUS &&
+      core_->GetStatus().authority().kind() != muon::v1::AUTHORITY_KIND_UNSPECIFIED;
+
+  if (is_u2 && human_auth && !explicit_quiesce) {
+    {
+      std::lock_guard<std::mutex> plk(probation_mu_);
+      probation_.pending_u2_upgrade = true;
+      probation_.u2_pending_bundle_path = job.staged_bundle_path;
+      probation_.u2_pending_reason = "U2 bundle modifies planar.channel_map under human authority";
+      SaveProbationStateLocked();
+    }
+    RefreshSnapshot();
+    EmitEvent("muon.instrument.sync2_awaiting_operator", "warning",
+              "U2 conditions bundle staged; awaiting operator quiesce confirmation");
+    res.ok = true;
+    res.status_code = 202;
+    res.error_code = "AWAITING_OPERATOR";
+    res.detail = "AWAITING_OPERATOR: U2 upgrade requires CONTROLLED_QUIESCE_NOW";
+    res.snapshot = SnapshotStatus();
+    return res;
+  }
+
+  // Capture pre-apply threshold SHA & live DAQ state BEFORE quiesce/apply.
+  ConditionsSummaryDto pre_summary{};
+  {
+    std::string ignored;
+    if (conditions_bridge_.IsOpen()) {
+      (void)conditions_bridge_.QuerySummary(pre_summary, ignored);
+    }
+  }
+  const std::string pre_threshold_sha = pre_summary.active_threshold_sha256;
+  bool was_daq_running = false;
+  if (daq_client_) {
+    const auto dst0 = daq_client_->GetStatus();
+    was_daq_running = (dst0.ok && (dst0.state == "running" || dst0.state == "starting"));
+  }
+
+  // Class U2: CONTROLLED_QUIESCE_NOW -> stop DAQ + seal segment before applying.
+  const bool was_running_recipe = (core_ && core_->has_active_core_recipe());
+  std::string prior_recipe_id = "continuous_campaign";
+  if (was_running_recipe) {
+    const auto st = core_->GetStatus();
+    if (!st.active_recipe().recipe_id().empty()) {
+      prior_recipe_id = st.active_recipe().recipe_id();
+    }
+  }
+  if (is_u2) {
+    std::string seal_dir;
+    std::string seal_id;
+    if (daq_client_) {
+      const auto dst = daq_client_->GetStatus();
+      seal_dir = dst.run_dir;
+      seal_id = dst.run_id;
+    }
+    bool stopped = false;
+    if (was_running_recipe && core_) {
+      const auto sres = RequestStopCampaign(job.authority_token);
+      stopped = sres.ok;
+    }
+    if (daq_client_) {
+      const auto after = daq_client_->GetStatus();
+      if (after.state == "running" || after.state == "starting") {
+        (void)stopped;
+        const auto lease = daq_client_->AcquireLease("sync2_u2", 30U, "");
+        (void)daq_client_->Stop(lease.lease_id);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+          const auto st_now = daq_client_->GetStatus();
+          if (st_now.state != "running" && st_now.state != "starting" &&
+              st_now.state != "stopping") {
+            break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        if (!lease.lease_id.empty()) {
+          (void)daq_client_->ReleaseLease(lease.lease_id);
+        }
+      }
+      if (!seal_dir.empty()) {
+        std::string ex_err;
+        (void)conditions_bridge_.ExportRunSnapshotZstd(
+            (std::filesystem::path(seal_dir) / "conditions.cond.db.zst").string(), seal_id, ex_err);
+      }
+    }
+  }
+
+  Sync2ApplySummary sum{};
+  if (!conditions_bridge_.ApplySync2Bundle(
+          job.staged_bundle_path, job.inline_zstd_bytes,
+          job.issued_by.empty() ? "sync2" : job.issued_by,
+          is_u2 ? "sync2_u2_quiesce_apply" : "sync2_u1_hot_apply", false, sum, err)) {
+    res.ok = false;
+    res.status_code = 409;
+    res.error_code = "SYNC2_APPLY_FAILED";
+    res.detail = err;
+    res.snapshot = SnapshotStatus();
+    return res;
+  }
+
+  if (dqm_client_) {
+    (void)dqm_client_->ReloadConditions(is_u2 ? "sync2_u2_apply" : "sync2_u1_apply");
+  }
+
+  {
+    std::lock_guard<std::mutex> plk(probation_mu_);
+    probation_.state = "PROBATION";
+    probation_.probation_epoch_id = sum.active_epoch;
+    probation_.lkg_epoch_id = sum.previous_epoch;
+    probation_.started_utc_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::system_clock::now().time_since_epoch())
+                                    .count();
+    probation_.required_duration_s = options_.probation_duration_s;
+    probation_.required_tracks = options_.probation_tracks_required;
+    probation_.tracks_seen = 0U;
+    probation_.consecutive_zero_rate_polls = 0U;
+    probation_.consecutive_dqm_missing_polls = 0U;
+    probation_.pending_u2_upgrade = false;
+    probation_.u2_pending_bundle_path.clear();
+    probation_.u2_pending_reason.clear();
+    {
+      std::lock_guard<std::mutex> wlk(world_mu_);
+      probation_.baseline_rate_hz = latest_rate_1s_hz_;
+    }
+    if (dqm_client_) {
+      const auto dst = dqm_client_->GetStatus();
+      probation_.tracks_at_start = dst.triggers > 0U ? dst.triggers : dst.frames;
+      if (dst.ok && dst.trigger_rate_1s_hz > 0.0) {
+        probation_.baseline_rate_hz = dst.trigger_rate_1s_hz;
+      }
+    }
+    SaveProbationStateLocked();
+  }
+
+  EmitEvent(is_u2 ? "muon.instrument.sync2_u2_applied" : "muon.instrument.sync2_u1_applied",
+            "info",
+            std::string(is_u2 ? "U2 bundle applied with quiesce; entering PROBATION"
+                              : "U1 bundle hot-applied; entering PROBATION"),
+            Json{{"previous_epoch", sum.previous_epoch},
+                 {"active_epoch", sum.active_epoch},
+                 {"channel_map_changed", sum.channel_map_changed},
+                 {"promotion_id", sum.promotion_id}}
+                .dump());
+
+  // [SEC-S3-02] U2 channel_map change triggers mandatory 0x0F pedestal recalibration ("pedestal")
+  // first regardless of prior_recipe_id (never bypass 0x0F by restarting cosmic_run)!
+  if (is_u2 && sum.channel_map_changed && core_) {
+    const auto st = core_->GetStatus();
+    if (st.lifecycle() == muon::v1::LIFECYCLE_STATE_IDLE) {
+      muon::v1::StartRecipeRequest preq;
+      preq.set_recipe_id("pedestal");
+      preq.set_reason("sync2_u2_0x0F_cascade");
+      if (!job.authority_token.empty()) {
+        preq.set_authority_token(job.authority_token);
+      }
+      const auto sres = core_->StartRecipe(preq, "sync2", "operator");
+      if (!sres.ok) {
+        std::cerr << "[Sync2] U2 0x0F StartRecipe('pedestal') failed: " << sres.error_code << " "
+                  << sres.message << "\n";
+      }
+    } else {
+      const auto od = core_->TriggerOnDemandCalibration("pedestal", std::nullopt, std::nullopt,
+                                                          "sync2", "sync2_u2_0x0F_cascade");
+      if (!od.ok) {
+        std::cerr << "[Sync2] U2 0x0F TriggerOnDemandCalibration failed: " << od.error_code << " "
+                  << od.message << "\n";
+      }
+    }
+  } else if (!sum.channel_map_changed) {
+    // [SEC-S3-03] Non-channel_map U2 (CONTROLLED_QUIESCE_NOW) or U1 hot apply:
+    // Push updated online `planar.trigger_threshold` .cond.ecsv to DAQ & resume acquisition!
+    const bool thresh_changed =
+        !sum.active_threshold_sha256.empty() &&
+        (is_u2 || sum.active_threshold_sha256 != pre_threshold_sha);
+    if (thresh_changed) {
+      std::string push_err;
+      if (!PushOnlineTriggerThresholdsToDaq(sum.active_epoch, /*allow_stop_restart=*/!is_u2,
+                                            push_err) &&
+          !push_err.empty()) {
+        std::cerr << "[Sync2] threshold upload to DAQ failed: " << push_err << "\n";
+      }
+    }
+    if (is_u2) {
+      if (was_running_recipe && core_) {
+        muon::v1::StartRecipeRequest rreq;
+        rreq.set_recipe_id(prior_recipe_id);
+        rreq.set_reason("sync2_u2_resume_after_quiesce");
+        if (!job.authority_token.empty()) {
+          rreq.set_authority_token(job.authority_token);
+        }
+        const auto rres = core_->StartRecipe(rreq, "sync2", "operator");
+        if (!rres.ok) {
+          std::cerr << "[Sync2] U2 resume StartRecipe('" << prior_recipe_id
+                    << "') failed: " << rres.error_code << " " << rres.message << "\n";
+        }
+      } else if (was_daq_running && daq_client_) {
+        const auto lease = daq_client_->AcquireLease("sync2_u2_resume", 30U, "");
+        if (lease.ok) {
+          (void)daq_client_->Start(lease.lease_id);
+          (void)daq_client_->ReleaseLease(lease.lease_id);
+        }
+      }
+    }
+  }
+
+  RefreshSnapshot();
+  res.ok = true;
+  res.status_code = 200;
+  res.error_code = is_u2 ? "APPLIED_U2" : "APPLIED_U1";
+  res.detail = std::string(is_u2 ? "APPLIED_U2" : "APPLIED_U1") +
+               " epoch=" + std::to_string(sum.active_epoch) + " PROBATION";
+  res.snapshot = SnapshotStatus();
+  return res;
+}
+
+void InstrumentCoordinator::EvaluateProbationOnPoll(const StationSnapshot& snap) {
+  std::string fault_reason;
+  bool clear_probation = false;
+  DaqStatusDto daq_st{};
+  if (daq_client_ && snap.dqm.configured && snap.dqm.fresh && snap.dqm.value.ok &&
+      snap.dqm.value.trigger_rate_1s_hz <= 0.0) {
+    daq_st = daq_client_->GetStatus();
+  }
+  {
+    std::lock_guard<std::mutex> plk(probation_mu_);
+    if (probation_.state != "PROBATION") {
+      return;
+    }
+    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    const double elapsed_s =
+        std::max(0.0, static_cast<double>(now_ns - probation_.started_utc_ns) / 1e9);
+
+    if (snap.dqm.configured) {
+      if (!snap.dqm.fresh || !snap.dqm.value.ok) {
+        ++probation_.consecutive_dqm_missing_polls;
+        if (probation_.consecutive_dqm_missing_polls >= 3U) {
+          fault_reason = "watchdog_auto_revert: online_pipe crash-loop/unhealthy during probation";
+        }
+      } else {
+        probation_.consecutive_dqm_missing_polls = 0U;
+        const std::uint64_t cur_cnt =
+            snap.dqm.value.triggers > 0U ? snap.dqm.value.triggers : snap.dqm.value.frames;
+        if (cur_cnt >= probation_.tracks_at_start) {
+          probation_.tracks_seen = cur_cnt - probation_.tracks_at_start;
+        }
+        if (daq_st.ok && daq_st.state == "running" &&
+            elapsed_s >= options_.probation_stall_grace_s &&
+            snap.dqm.value.trigger_rate_1s_hz <= 0.0) {
+          ++probation_.consecutive_zero_rate_polls;
+          if (probation_.consecutive_zero_rate_polls >= 2U) {
+            fault_reason = "watchdog_auto_revert: 0 Hz readout stall during probation";
+          }
+        } else {
+          probation_.consecutive_zero_rate_polls = 0U;
+        }
+        if (fault_reason.empty() && probation_.baseline_rate_hz > 0.5 &&
+            snap.dqm.value.trigger_rate_1s_hz >
+                options_.probation_noise_storm_ratio * probation_.baseline_rate_hz) {
+          fault_reason = "watchdog_auto_revert: >10x noise storm (" +
+                         std::to_string(snap.dqm.value.trigger_rate_1s_hz) + " Hz)";
+        }
+      }
+    }
+
+    if (fault_reason.empty() && elapsed_s >= probation_.required_duration_s &&
+        probation_.tracks_seen >= probation_.required_tracks) {
+      probation_.state = "IDLE";
+      SaveProbationStateLocked();
+      clear_probation = true;
+    }
+  }
+
+  if (clear_probation) {
+    EmitEvent("muon.instrument.conditions_probation_cleared", "info",
+              "Sync-2 probation cleared cleanly");
+    return;
+  }
+  if (!fault_reason.empty()) {
+    ConditionsRpcAuth wd_auth{};
+    wd_auth.caller_role = "service";
+    wd_auth.bypass_auth = true;
+    (void)RequestRollbackConditionsEpoch(fault_reason, "watchdog_auto_revert", wd_auth);
+  }
+}
+
+ControlActionResult InstrumentCoordinator::RequestApplyConditionsBundle(
+    const std::string& staged_bundle_path,
+    const std::vector<std::uint8_t>& inline_zstd_bytes,
+    const std::string& expected_sha256,
+    int upgrade_mode,
+    const std::string& issued_by,
+    bool async_queue,
+    const ConditionsRpcAuth& auth) {
+  ControlActionResult res{};
+  if (shutting_down_.load(std::memory_order_acquire)) {
+    res.ok = false;
+    res.status_code = 409;
+    res.error_code = "SHUTTING_DOWN";
+    res.detail = "Coordinator shutting down";
+    return res;
+  }
+  if (!auth.bypass_auth && core_) {
+    muon::instrument_core::InstrumentCore::ConditionsAuthContext actx{};
+    actx.method = "ApplyConditionsBundle";
+    actx.actor = issued_by;
+    actx.caller_role = auth.caller_role;
+    actx.authority_token = auth.lease_token;
+    actx.reason = "ApplyConditionsBundle (mode=" + std::to_string(upgrade_mode) + ")";
+    actx.target = !staged_bundle_path.empty() ? staged_bundle_path : std::string("inline_bundle");
+    actx.is_break_glass_local = auth.is_break_glass_local;
+    const auto ares = core_->AuthorizeAndAuditConditionsMutation(actx);
+    if (!ares.ok) {
+      res.ok = false;
+      res.status_code = ares.status_code;
+      res.code = ares.code;
+      res.error_code = ares.error_code;
+      res.detail = ares.message;
+      res.snapshot = SnapshotStatus();
+      return res;
+    }
+  }
+  if (staged_bundle_path.empty() && inline_zstd_bytes.empty()) {
+    res.ok = false;
+    res.status_code = 400;
+    res.error_code = "INVALID_ARGUMENT";
+    res.detail = "ApplyConditionsBundle requires staged_bundle_path or inline_zstd_bytes";
+    return res;
+  }
+  if (!staged_bundle_path.empty() && conditions_bridge_.IsOpen()) {
+    std::string path_err;
+    if (!conditions_bridge_.IsStagedBundlePathAllowed(staged_bundle_path, path_err)) {
+      res.ok = false;
+      res.status_code = 400;
+      res.error_code = "INVALID_ARGUMENT";
+      res.detail = path_err;
+      return res;
+    }
+  }
+  auto normalize_hex_lower = [](std::string s) {
+    for (char& ch : s) {
+      ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return s;
+  };
+  if (!expected_sha256.empty() && !inline_zstd_bytes.empty()) {
+    const std::string actual = ConditionsBridge::ComputeSha256Hex(std::string_view(
+        reinterpret_cast<const char*>(inline_zstd_bytes.data()), inline_zstd_bytes.size()));
+    if (normalize_hex_lower(actual) != normalize_hex_lower(expected_sha256)) {
+      res.ok = false;
+      res.status_code = 400;
+      res.error_code = "SHA256_MISMATCH";
+      res.detail = "expected_sha256 mismatch: got " + actual;
+      return res;
+    }
+  }
+
+  // Enforce CONDITIONS_UPGRADE_MODE_IDLE_ONLY (2) synchronously before queuing.
+  if (upgrade_mode == static_cast<int>(muon::v1::CONDITIONS_UPGRADE_MODE_IDLE_ONLY)) {
+    const bool core_idle =
+        (!core_ || (core_->GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_IDLE &&
+                    !core_->has_active_core_recipe()));
+    bool daq_idle = true;
+    if (daq_client_) {
+      const auto dst = daq_client_->GetStatus();
+      daq_idle = (dst.state != "running" && dst.state != "starting");
+    }
+    if (!core_idle || !daq_idle) {
+      res.ok = false;
+      res.status_code = 409;
+      res.code = muon::v1::ERROR_CODE_WRONG_LIFECYCLE_STATE;
+      res.error_code = "ERROR_CODE_WRONG_LIFECYCLE_STATE";
+      res.detail = "CONDITIONS_UPGRADE_MODE_IDLE_ONLY requires idle instrument & DAQ lifecycle";
+      res.snapshot = SnapshotStatus();
+      return res;
+    }
+  }
+
+  Sync2Job job{};
+  job.job_id = sync2_job_seq_.fetch_add(1U, std::memory_order_relaxed);
+  job.staged_bundle_path = staged_bundle_path;
+  job.inline_zstd_bytes = inline_zstd_bytes;
+  job.expected_sha256 = expected_sha256;
+  job.upgrade_mode = upgrade_mode;
+  job.issued_by = issued_by;
+  job.authority_token = auth.lease_token;
+
+  if (async_queue) {
+    if (!staged_bundle_path.empty()) {
+      const std::filesystem::path inbox_root =
+          (!options_.conditions_db_dir.empty()
+               ? std::filesystem::path(options_.conditions_db_dir)
+               : (!options_.work_dir.empty() ? std::filesystem::path(options_.work_dir)
+                                             : std::filesystem::temp_directory_path())) /
+          "sync2_inbox";
+      std::error_code ec;
+      std::filesystem::create_directories(inbox_root, ec);
+      const std::filesystem::path inbox_file =
+          inbox_root / ("bundle_" + std::to_string(job.job_id) + ".cond.db.zst");
+      if (::link(staged_bundle_path.c_str(), inbox_file.c_str()) == 0) {
+        job.staged_bundle_path = inbox_file.string();
+        job.owns_staged_file = true;
+      } else if (std::filesystem::is_regular_file(staged_bundle_path, ec)) {
+        std::filesystem::copy_file(staged_bundle_path, inbox_file,
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+        if (!ec) {
+          job.staged_bundle_path = inbox_file.string();
+          job.owns_staged_file = true;
+        }
+      }
+    }
+    const std::uint64_t jid = job.job_id;
+    {
+      std::lock_guard<std::mutex> slk(sync2_mu_);
+      sync2_queue_.push_back(std::move(job));
+    }
+    sync2_cv_.notify_one();
+    res.ok = true;
+    res.status_code = 202;
+    res.error_code = "SYNC2_QUEUED";
+    res.detail = "Bundle queued for Sync-2 worker import";
+    res.sync2_job_id = jid;
+    res.state_override = "SYNC2_QUEUED";
+    res.action_summary_json = Json({{"sync2_job_id", jid}}).dump();
+    res.snapshot = SnapshotStatus();
+    return res;
+  }
+
+  job.completion = std::make_shared<std::promise<ControlActionResult>>();
+  auto fut = job.completion->get_future();
+  {
+    std::lock_guard<std::mutex> slk(sync2_mu_);
+    sync2_queue_.push_back(std::move(job));
+  }
+  sync2_cv_.notify_one();
+  return fut.get();
+}
+
+bool InstrumentCoordinator::PushOnlineTriggerThresholdsToDaq(std::uint64_t epoch_id,
+                                                                 bool allow_stop_restart,
+                                                                 std::string& err_out) {
+  err_out.clear();
+  if (!conditions_bridge_.IsOpen()) {
+    err_out = "ConditionsBridge is not open";
+    return false;
+  }
+  static std::atomic<std::uint64_t> g_push_seq{0U};
+  const std::filesystem::path base =
+      !options_.work_dir.empty()
+          ? std::filesystem::path(options_.work_dir)
+          : (!options_.conditions_db_dir.empty() ? std::filesystem::path(options_.conditions_db_dir)
+                                                 : std::filesystem::temp_directory_path());
+  const std::filesystem::path ecsv_path =
+      base / "sync2_active" /
+      ("online_trigger_threshold_ep" + std::to_string(epoch_id) + "_" +
+       std::to_string(g_push_seq.fetch_add(1U, std::memory_order_relaxed)) + ".cond.ecsv");
+
+  std::string doc_sha;
+  if (!conditions_bridge_.ExportOnlineTypeToCondEcsv("planar.trigger_threshold",
+                                                     ecsv_path.string(), doc_sha, err_out)) {
+    // Store has no planar.trigger_threshold in online yet; nothing to push.
+    if (err_out.find("no active online window") != std::string::npos) {
+      err_out.clear();
+      return true;
+    }
+    return false;
+  }
+
+  if (core_) {
+    core_->UpdateActiveThresholdSnapshot(ecsv_path.string(), doc_sha, epoch_id);
+  }
+  if (!daq_client_) {
+    return true;
+  }
+
+  const auto dst0 = daq_client_->GetStatus();
+  if (!dst0.ok) {
+    err_out = dst0.error.empty() ? "DAQ GetStatus unavailable" : dst0.error;
+    return false;
+  }
+  const bool was_running =
+      (dst0.state == "running" || dst0.state == "starting" || dst0.state == "stopping");
+
+  std::string tok = core_ ? core_->CurrentDomainLeaseToken("daq") : std::string{};
+  bool own_lease = false;
+  if (tok.empty()) {
+    auto l = daq_client_->AcquireLease("sync2_thresholds", 30.0, "");
+    if (!l.ok && l.locked_by_other) {
+      l = daq_client_->ForceReclaimLease("sync2_thresholds", 30.0);
+    }
+    if (l.ok) {
+      tok = l.lease_id;
+      own_lease = !tok.empty();
+    }
+  }
+
+  struct CleanupGuard {
+    muon::instrument_core::InstrumentCore* core;
+    IDaqServiceClient* daq;
+    std::string& tok;
+    bool& own;
+    ~CleanupGuard() {
+      if (core) core->SetDaqSwitching(false);
+      if (own && daq && !tok.empty()) {
+        (void)daq->ReleaseLease(tok);
+      }
+    }
+  } guard{core_.get(), daq_client_.get(), tok, own_lease};
+
+  auto wait_daq_not_in = [&](std::initializer_list<const char*> busy_states) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto st = daq_client_->GetStatus();
+      bool is_busy = false;
+      for (const char* bs : busy_states) {
+        if (st.state == bs) {
+          is_busy = true;
+          break;
+        }
+      }
+      if (!is_busy) return st;
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    return daq_client_->GetStatus();
+  };
+
+  if (was_running) {
+    if (!allow_stop_restart) {
+      err_out = "DAQ is still running; stop before configuring thresholds";
+      return false;
+    }
+    if (core_) core_->SetDaqSwitching(true);
+    if (dst0.state == "running" || dst0.state == "starting") {
+      const auto sr = daq_client_->Stop(tok);
+      if (!sr.ok && sr.lease_locked) {
+        const auto l = daq_client_->ForceReclaimLease("sync2_thresholds", 30.0);
+        if (l.ok && !l.lease_id.empty()) {
+          tok = l.lease_id;
+          own_lease = true;
+          (void)daq_client_->Stop(tok);
+        }
+      }
+    }
+    (void)wait_daq_not_in({"running", "starting", "stopping"});
+  }
+
+  auto dst = daq_client_->GetStatus();
+  if (dst.state == "disconnected" || dst.state == "offline") {
+    (void)daq_client_->Connect(tok);
+    (void)wait_daq_not_in({"disconnected", "offline", "initializing"});
+    dst = daq_client_->GetStatus();
+  }
+
+  DaqConfigureParams cp{};
+  cp.work_mode = "cosmic";
+  cp.run_type = dst.run_type.empty() ? std::string("cosmic") : dst.run_type;
+  cp.fired_strips = config_.trigger.fired_strips;
+  cp.trigger_layers = config_.trigger.trigger_layers;
+  cp.threshold_file = ecsv_path.string();
+  cp.campaign_id = options_.campaign_id;
+  cp.trigger_threshold_config_sha256 = doc_sha;
+  cp.threshold_epoch_id = epoch_id;
+  auto cfg_res = daq_client_->Configure(cp, tok);
+  if (!cfg_res.ok && cfg_res.lease_locked) {
+    const auto l = daq_client_->ForceReclaimLease("sync2_thresholds", 30.0);
+    if (l.ok && !l.lease_id.empty()) {
+      tok = l.lease_id;
+      own_lease = true;
+      cfg_res = daq_client_->Configure(cp, tok);
+    }
+  }
+  if (!cfg_res.ok) {
+    err_out = "DAQ Configure(thresholds) failed: " + cfg_res.error;
+    return false;
+  }
+  (void)wait_daq_not_in({"configuring", "initializing"});
+
+  if (was_running && allow_stop_restart) {
+    const auto start_res = daq_client_->Start(tok);
+    if (!start_res.ok) {
+      err_out = "DAQ Start after threshold update failed: " + start_res.error;
+      return false;
+    }
+    (void)wait_daq_not_in({"starting", "configured", "configuring"});
+  }
+  return true;
+}
+
+ControlActionResult InstrumentCoordinator::RequestRollbackConditionsEpoch(
+    const std::string& reason,
+    const std::string& issued_by,
+    const ConditionsRpcAuth& auth) {
+  ControlActionResult res{};
+  if (!auth.bypass_auth && core_) {
+    muon::instrument_core::InstrumentCore::ConditionsAuthContext actx{};
+    actx.method = "RollbackConditionsEpoch";
+    actx.actor = issued_by;
+    actx.caller_role = auth.caller_role;
+    actx.authority_token = auth.lease_token;
+    actx.reason = reason.empty() ? std::string("rollback_conditions_epoch") : reason;
+    actx.target = "lkg_epoch";
+    actx.is_break_glass_local = auth.is_break_glass_local;
+    const auto ares = core_->AuthorizeAndAuditConditionsMutation(actx);
+    if (!ares.ok) {
+      res.ok = false;
+      res.status_code = ares.status_code;
+      res.code = ares.code;
+      res.error_code = ares.error_code;
+      res.detail = ares.message;
+      res.snapshot = SnapshotStatus();
+      return res;
+    }
+  }
+  if (!conditions_bridge_.IsOpen()) {
+    res.ok = false;
+    res.status_code = 500;
+    res.error_code = "CONDITIONS_NOT_OPEN";
+    res.detail = "ConditionsBridge is not open";
+    return res;
+  }
+  std::uint64_t target_ep = 0U;
+  {
+    std::lock_guard<std::mutex> plk(probation_mu_);
+    target_ep = probation_.lkg_epoch_id;
+  }
+  Sync2ApplySummary sum{};
+  std::string err;
+  if (!conditions_bridge_.RollbackToLastKnownGood(
+          issued_by.empty() ? "operator" : issued_by,
+          reason.empty() ? "rollback_conditions_epoch" : reason, target_ep, sum, err)) {
+    res.ok = false;
+    res.status_code = 409;
+    res.error_code = "ROLLBACK_FAILED";
+    res.detail = err;
+    res.snapshot = SnapshotStatus();
+    return res;
+  }
+  if (dqm_client_) {
+    (void)dqm_client_->ReloadConditions("rollback_conditions_epoch");
+  }
+  // [SEC-S3-01] Re-push the restored LKG `planar.trigger_threshold` .cond.ecsv to DAQ so
+  // muon_daqd hardware thresholds and `active_threshold_sha256` revert alongside `conditions.db`!
+  {
+    std::string push_err;
+    if (!PushOnlineTriggerThresholdsToDaq(sum.active_epoch, /*allow_stop_restart=*/true,
+                                          push_err) &&
+        !push_err.empty()) {
+      EmitEvent("muon.instrument.rollback_daq_threshold_warning", "warning", push_err);
+    }
+  }
+  {
+    std::lock_guard<std::mutex> plk(probation_mu_);
+    probation_.state = "REVERTED";
+    probation_.probation_epoch_id = sum.active_epoch;
+    probation_.last_revert_reason = reason;
+    probation_.pending_u2_upgrade = false;
+    probation_.consecutive_zero_rate_polls = 0U;
+    probation_.consecutive_dqm_missing_polls = 0U;
+    SaveProbationStateLocked();
+  }
+  RefreshSnapshot();
+  EmitEvent("muon.instrument.conditions_watchdog_revert", "critical",
+            "Rolled back online conditions to LKG (" + reason + ")",
+            Json{{"restored_epoch", sum.active_epoch},
+                 {"promotion_id", sum.promotion_id},
+                 {"issued_by", issued_by}}
+                .dump());
+  res.ok = true;
+  res.status_code = 200;
+  res.error_code = "ROLLED_BACK_LKG";
+  res.detail = "Rolled back online conditions to LKG epoch=" + std::to_string(sum.active_epoch);
+  res.snapshot = SnapshotStatus();
+  return res;
+}
+
+ConditionsSummaryDto InstrumentCoordinator::QueryConditionsSummary() const {
+  ConditionsSummaryDto dto{};
+  std::string ignored;
+  if (conditions_bridge_.IsOpen()) {
+    (void)conditions_bridge_.QuerySummary(dto, ignored);
+  }
+  std::lock_guard<std::mutex> plk(probation_mu_);
+  dto.probation_state = probation_.state;
+  dto.probation_active = (probation_.state == "PROBATION");
+  dto.probation_epoch_id = probation_.probation_epoch_id;
+  dto.probation_tracks_seen = static_cast<std::uint32_t>(probation_.tracks_seen);
+  dto.probation_tracks_required = probation_.required_tracks;
+  dto.probation_required_s = probation_.required_duration_s;
+  return dto;
+}
+
+void InstrumentCoordinator::RefreshConditionsSummary() {
+  if (conditions_bridge_.IsOpen()) {
+    conditions_bridge_.RefreshSummary();
+    RefreshSnapshot();
+  }
 }
 
 void InstrumentCoordinator::EmitEvent(const std::string& type,

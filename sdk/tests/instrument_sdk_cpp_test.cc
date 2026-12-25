@@ -5,8 +5,11 @@
 #error "Public instrument_runtime.hh leaked internal ZMQ/Asio/libusb/libhv/nlohmann_json headers!"
 #endif
 
+#include <unistd.h>
+
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -14,6 +17,9 @@
 
 #include <nlohmann/json.hpp>
 
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/document.hh"
+#include "muon/conditions/v3/store.hh"
 #include "muon/wire/fx3/codec.hh"
 #include "muon/wire/fx3/protocol.hh"
 
@@ -96,28 +102,37 @@ std::vector<std::byte> BuildExternalPartnerUsbFrame(std::uint8_t adm_idx,
 }  // namespace
 
 int main() {
+  namespace fs = std::filesystem;
+  const fs::path tmp_base =
+      fs::path("/tmp") / ("muon_sdk_persist_" + std::to_string(static_cast<long>(::getpid())));
+  std::error_code ec;
+  fs::remove_all(tmp_base, ec);
+  fs::create_directories(tmp_base / "cond", ec);
+
   muon::sdk::InstrumentRuntimeConfig cfg{};
   cfg.station_id = "desktop-case2-bench";
+  cfg.conditions_dir = (tmp_base / "cond").string();
   cfg.synthetic_rate_hz = 120.0;
   cfg.enable_hv_controller = true;
   cfg.bench_hv_limit_v = 950.0;
 
-  muon::sdk::InstrumentRuntime rt(cfg);
-  std::string err;
-  EXPECT_TRUE(rt.Start(err));
-  EXPECT_TRUE(rt.is_running());
-  EXPECT_TRUE(rt.rpc_endpoint().rfind("inproc://", 0U) == 0U);
-  EXPECT_TRUE(rt.slab_endpoint().rfind("inproc://", 0U) == 0U);
+  {
+    muon::sdk::InstrumentRuntime rt(cfg);
+    std::string err;
+    EXPECT_TRUE(rt.Start(err));
+    EXPECT_TRUE(rt.is_running());
+    EXPECT_TRUE(rt.rpc_endpoint().rfind("inproc://", 0U) == 0U);
+    EXPECT_TRUE(rt.slab_endpoint().rfind("inproc://", 0U) == 0U);
 
-  // Idle + 0V HV -> safe to close
-  muon::sdk::SafetyCloseCheck chk{};
-  EXPECT_TRUE(rt.CanCloseSafely(&chk));
-  EXPECT_TRUE(chk.can_close_safely && !chk.run_active && !chk.hv_energized);
+    // Idle + 0V HV -> safe to close
+    muon::sdk::SafetyCloseCheck chk{};
+    EXPECT_TRUE(rt.CanCloseSafely(&chk));
+    EXPECT_TRUE(chk.can_close_safely && !chk.run_active && !chk.hv_energized);
 
-  // On-demand pedestal calibration
-  EXPECT_TRUE(rt.RunPedestal(80U, &err));
+    // On-demand pedestal calibration
+    EXPECT_TRUE(rt.RunPedestal(80U, &err));
 
-  // Start cosmic run -> CanCloseSafely MUST return false, and pipeline processes 6-plane frames!
+    // Start cosmic run -> CanCloseSafely MUST return false, and pipeline processes 6-plane frames!
   EXPECT_TRUE(rt.StartRun("lab-run-01", "cosmic", &err));
   EXPECT_TRUE(rt.is_run_active());
   EXPECT_TRUE(!rt.CanCloseSafely(&chk));
@@ -176,7 +191,7 @@ int main() {
   EXPECT_TRUE(Json::parse(rpc_out)["identity"]["instance_id"] == "desktop-case2-bench");
 
   EXPECT_TRUE(rt.CallRpcJson("instrument", "ListActions", "{}", rpc_out, &err));
-  EXPECT_TRUE(Json::parse(rpc_out)["actions"].size() == 20U);
+  EXPECT_TRUE(Json::parse(rpc_out)["actions"].size() == 22U);
 
   EXPECT_TRUE(rt.CallRpcJson("pipeline", "GetTopology", "{}", rpc_out, &err));
   EXPECT_TRUE(Json::parse(rpc_out)["nodes"].size() >= 10U);
@@ -186,8 +201,55 @@ int main() {
       rpc_out, &err));
   EXPECT_TRUE(Json::parse(rpc_out)["station_id"] == "desktop-case2-bench");
 
-  rt.Stop();
-  EXPECT_TRUE(!rt.is_running());
+    rt.Stop();
+    EXPECT_TRUE(!rt.is_running());
+  }
+
+  // Verify persistent conditions.db in conditions_dir survives Stop() and preserves custom rows across Start()!
+  {
+    namespace v3 = muon::conditions::v3;
+    const fs::path db_file = tmp_base / "cond" / "conditions.db";
+    EXPECT_TRUE(fs::is_regular_file(db_file));
+    std::unique_ptr<v3::SqliteConditionsStoreV3> wstore;
+    std::string perr;
+    EXPECT_TRUE(v3::SqliteConditionsStoreV3::OpenWriter(db_file.string(), wstore, perr));
+    v3::ConditionMeta meta{};
+    meta.author = "sdk_persist_test";
+    meta.created_utc = "2026-12-22T00:00:00Z";
+    meta.pedigree = "CALIBRATED";
+    v3::ConditionDocument doc;
+    EXPECT_TRUE(v3::ConditionDocument::FromJsonTreeString(
+        v3::PlanarTriggerLogic::kTypeId, "planar.trigger_logic.v1", meta, std::nullopt,
+        R"({"trigger_chambers_min":3,"fired_strips_min":2,"window_ticks":24,"deadtime_ticks":0})",
+        doc, perr));
+    std::string marker_sha;
+    EXPECT_TRUE(wstore->PutPayload(doc, v3::PayloadFormat::kJsonZst, 5000000000LL, marker_sha, perr));
+    v3::WindowInsertSpec wi{};
+    wi.condition_type = v3::PlanarTriggerLogic::kTypeId;
+    wi.timeline = v3::kTimelineOnline;
+    wi.valid_from_ns = 5000000000LL;
+    wi.is_epoch_promotion = true;
+    wi.epoch_id = 4U;
+    wi.payload_sha256 = marker_sha;
+    wi.committed_utc_ns = 5000000000LL;
+    wi.author = "sdk_persist_test";
+    std::uint64_t oseq = 0, lseq = 0;
+    EXPECT_TRUE(wstore->InsertWindow(wi, oseq, lseq, perr));
+    wstore.reset();
+
+    muon::sdk::InstrumentRuntime rt2(cfg);
+    std::string err2;
+    EXPECT_TRUE(rt2.Start(err2));
+    rt2.Stop();
+
+    std::unique_ptr<v3::SqliteConditionsStoreV3> rstore;
+    EXPECT_TRUE(v3::SqliteConditionsStoreV3::OpenReadOnly(db_file.string(), rstore, perr, true));
+    std::optional<v3::EffectiveWindow> persisted;
+    EXPECT_TRUE(rstore->Resolve(v3::PlanarTriggerLogic::kTypeId, v3::kTimelineOnline, false,
+                                v3::kOpenEndedValidToNs - 1, persisted, perr));
+    EXPECT_TRUE(persisted.has_value() && persisted->payload_sha256 == marker_sha);
+  }
+  fs::remove_all(tmp_base, ec);
   std::cout << "instrument.sdk_cpp_test PASS\n";
   return 0;
 }

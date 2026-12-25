@@ -3,6 +3,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -29,13 +30,18 @@
 #pragma GCC diagnostic pop
 #endif
 
+#include "muon/conditions/v3/builtin_types.hh"
+#include "muon/conditions/v3/document.hh"
+#include "muon/conditions/v3/inspector_editor.hh"
+#include "muon/conditions/v3/registry.hh"
+#include "muon/conditions/v3/store.hh"
+#include "muon/conditions/v3/types.hh"
+#include "muon/instrument/conditions_bridge.hh"
 #include "muon/instrument_core/recipe_components.hh"
 #include "muon/instrument_core/types.hh"
 
 #if defined(MUON_CONFIG_SERVICE_HAS_CORE) && MUON_CONFIG_SERVICE_HAS_CORE
 #include "muon/calibration/calibration_stages.hh"
-#include "muon/conditions/channel_map.hh"
-#include "muon/conditions/detector_geometry.hh"
 #include "muon/edm/column_schema.hh"
 #include "muon/edm/readout_edm.hh"
 #include "muon/monitoring/monitoring_stages.hh"
@@ -421,9 +427,11 @@ struct PatchedConfigTomls {
   std::string topology_toml;
   std::string device_map_toml;
   std::string gateway_toml;
+  std::string extrinsics_toml;
   bool touched_topology{false};
   bool touched_device_map{false};
   bool touched_gateway{false};
+  bool touched_extrinsics{false};
 };
 
 std::string CanonDomainKeyForToml(std::string_view key) {
@@ -475,12 +483,14 @@ bool ParseInt64Strict(const std::string& v, const std::string& k, long long& out
 bool ApplySiteParamsToAllTomls(const std::string& base_topo,
                                 const std::string& base_dev,
                                 const std::string& base_gw,
+                                const std::string& base_ext,
                                 const google::protobuf::Map<std::string, std::string>& site_params,
                                 PatchedConfigTomls& out,
                                 std::string& err_out) {
   out.topology_toml = base_topo;
   out.device_map_toml = base_dev;
   out.gateway_toml = base_gw;
+  out.extrinsics_toml = base_ext;
   if (site_params.empty()) {
     return true;
   }
@@ -490,10 +500,46 @@ bool ApplySiteParamsToAllTomls(const std::string& base_topo,
       topo_root.insert_or_assign("schema_version", 1);
       topo_root.insert_or_assign("machine_id", "muon-station-01");
     }
-    toml::table site_tbl;
-    if (const auto* existing_site = topo_root["site"].as_table()) {
-      site_tbl = *existing_site;
+    // Remove forbidden legacy [site] / site_origin_id if carried in older snapshots (OD-05).
+    topo_root.erase("site");
+    topo_root.erase("site_origin_id");
+
+    toml::table ext_root = base_ext.empty() ? toml::table{} : toml::parse(base_ext);
+    if (base_ext.empty()) {
+      ext_root.insert_or_assign("format", "muon.condition.v1");
+      ext_root.insert_or_assign("condition_type", "station.extrinsics");
+      ext_root.insert_or_assign("schema_id", "station.extrinsics.v1");
+      toml::table meta;
+      meta.insert_or_assign("author", "config_service");
+      meta.insert_or_assign("created_utc", "2026-12-22T00:00:00Z");
+      meta.insert_or_assign("pedigree", "COMMISSIONED");
+      ext_root.insert_or_assign("meta", std::move(meta));
     }
+    toml::table ext_params;
+    if (const auto* ep = ext_root["params"].as_table()) {
+      ext_params = *ep;
+    }
+    if (!ext_params.contains("parent_frame_id")) {
+      ext_params.insert_or_assign("parent_frame_id", "site_metric");
+    }
+    if (!ext_params.contains("child_frame_id")) {
+      ext_params.insert_or_assign("child_frame_id", "detector_local");
+    }
+    if (!ext_params.contains("position_source")) {
+      ext_params.insert_or_assign("position_source", "static_survey");
+    }
+    toml::table ext_wgs;
+    if (const auto* ew = ext_params["site_origin_wgs84"].as_table()) {
+      ext_wgs = *ew;
+    }
+    std::array<double, 3> ext_tm{{0.0, 0.0, 0.0}};
+    if (const auto* tm = ext_params["t_m"].as_array(); tm != nullptr && tm->size() >= 3) {
+      for (std::size_t i = 0; i < 3; ++i) {
+        if (const auto* fp = (*tm)[i].as_floating_point()) ext_tm[i] = fp->get();
+        else if (const auto* iv = (*tm)[i].as_integer()) ext_tm[i] = static_cast<double>(iv->get());
+      }
+    }
+    toml::table site_tbl;
     toml::table storage_tbl;
     if (const auto* existing_st = topo_root["storage"].as_table()) {
       storage_tbl = *existing_st;
@@ -545,9 +591,8 @@ bool ApplySiteParamsToAllTomls(const std::string& base_topo,
         continue;
       }
       if (k == "site_origin_id") {
-        topo_root.insert_or_assign("site_origin_id", v);
-        site_tbl.insert_or_assign("site_origin_id", v);
-        out.touched_topology = true;
+        ext_params.insert_or_assign("site_origin_id", v);
+        out.touched_extrinsics = true;
         continue;
       }
       if (k.rfind("storage.", 0U) == 0U) {
@@ -682,12 +727,18 @@ bool ApplySiteParamsToAllTomls(const std::string& base_topo,
         continue;
       }
 
-      out.touched_topology = true;
+      out.touched_extrinsics = true;
       if (kFloatSiteKeys.count(k) > 0U) {
         double dv = 0.0;
         if (!ParseFiniteDoubleStrict(v, k, dv, err_out)) return false;
         (void)FormatTomlNumber(dv);
-        site_tbl.insert_or_assign(k, dv);
+        if (k == "origin_lat_deg") ext_wgs.insert_or_assign("lat_deg", dv);
+        else if (k == "origin_lon_deg") ext_wgs.insert_or_assign("lon_deg", dv);
+        else if (k == "origin_height_m") ext_wgs.insert_or_assign("height_m", dv);
+        else if (k == "lever_arm_x_m") ext_tm[0] = dv;
+        else if (k == "lever_arm_y_m") ext_tm[1] = dv;
+        else if (k == "lever_arm_z_m") ext_tm[2] = dv;
+        else site_tbl.insert_or_assign(k, dv);
       } else if (kIntSiteKeys.count(k) > 0U) {
         long long iv = 0;
         if (!ParseInt64Strict(v, k, iv, err_out) || iv < 0) {
@@ -700,8 +751,37 @@ bool ApplySiteParamsToAllTomls(const std::string& base_topo,
       }
     }
 
+    if (out.touched_extrinsics) {
+      toml::array tm_arr;
+      tm_arr.push_back(ext_tm[0]);
+      tm_arr.push_back(ext_tm[1]);
+      tm_arr.push_back(ext_tm[2]);
+      ext_params.insert_or_assign("t_m", std::move(tm_arr));
+      if (!ext_params.contains("q_xyzw")) {
+        toml::array q_arr;
+        q_arr.push_back(0.0);
+        q_arr.push_back(0.0);
+        q_arr.push_back(0.0);
+        q_arr.push_back(1.0);
+        ext_params.insert_or_assign("q_xyzw", std::move(q_arr));
+      }
+      if (!ext_params.contains("cov_6x6")) {
+        toml::array cov_arr;
+        for (int ci = 0; ci < 36; ++ci) cov_arr.push_back(0.0);
+        ext_params.insert_or_assign("cov_6x6", std::move(cov_arr));
+      }
+      if (!ext_wgs.empty()) {
+        ext_params.insert_or_assign("site_origin_wgs84", std::move(ext_wgs));
+      }
+      for (const auto& [sk, sv] : site_tbl) {
+        ext_params.insert_or_assign(sk, sv);
+      }
+      ext_root.insert_or_assign("params", std::move(ext_params));
+      std::ostringstream eoss;
+      eoss << ext_root << "\n";
+      out.extrinsics_toml = eoss.str();
+    }
     if (out.touched_topology) {
-      if (!site_tbl.empty()) topo_root.insert_or_assign("site", std::move(site_tbl));
       if (!storage_tbl.empty()) topo_root.insert_or_assign("storage", std::move(storage_tbl));
       if (!domains_tbl.empty()) topo_root.insert_or_assign("domains", std::move(domains_tbl));
       if (!devpath_tbl.empty()) topo_root.insert_or_assign("device_map", std::move(devpath_tbl));
@@ -744,31 +824,57 @@ bool ApplySiteParamsToAllTomls(const std::string& base_topo,
 void ExtractSiteParamsFromConfigTomls(const std::string& topo_toml,
                                        const std::string& dev_toml,
                                        const std::string& gw_toml,
+                                       const std::string& ext_toml,
                                        std::string& station_id_out,
                                        google::protobuf::Map<std::string, std::string>& site_out) {
+  if (!ext_toml.empty()) {
+    try {
+      const toml::table eroot = toml::parse(ext_toml);
+      if (const auto* params = eroot["params"].as_table()) {
+        if (const auto* sid = (*params)["site_origin_id"].as_string()) {
+          site_out["site_origin_id"] = sid->get();
+        }
+        if (const auto* tm = (*params)["t_m"].as_array(); tm != nullptr && tm->size() >= 3) {
+          auto read_tm = [&](std::size_t idx) -> std::string {
+            if (const auto* fp = (*tm)[idx].as_floating_point()) return FormatTomlNumber(fp->get());
+            if (const auto* iv = (*tm)[idx].as_integer()) return std::to_string(iv->get());
+            return "0";
+          };
+          site_out["lever_arm_x_m"] = read_tm(0);
+          site_out["lever_arm_y_m"] = read_tm(1);
+          site_out["lever_arm_z_m"] = read_tm(2);
+        }
+        if (const auto* wgs = (*params)["site_origin_wgs84"].as_table()) {
+          auto read_wgs = [&](const char* wk, const char* sk) {
+            if (const auto* fp = (*wgs)[wk].as_floating_point()) site_out[sk] = FormatTomlNumber(fp->get());
+            else if (const auto* iv = (*wgs)[wk].as_integer()) site_out[sk] = std::to_string(iv->get());
+          };
+          read_wgs("lat_deg", "origin_lat_deg");
+          read_wgs("lon_deg", "origin_lon_deg");
+          read_wgs("height_m", "origin_height_m");
+        }
+        for (const auto& [k, v] : *params) {
+          const std::string key(k.str());
+          if (key == "parent_frame_id" || key == "child_frame_id" || key == "position_source" ||
+              key == "t_m" || key == "q_xyzw" || key == "cov_6x6" || key == "site_origin_wgs84" ||
+              key == "site_origin_id") {
+            continue;
+          }
+          if (const auto* s = v.as_string()) site_out[key] = s->get();
+          else if (const auto* i = v.as_integer()) site_out[key] = std::to_string(i->get());
+          else if (const auto* f = v.as_floating_point()) site_out[key] = FormatTomlNumber(f->get());
+          else if (const auto* b = v.as_boolean()) site_out[key] = b->get() ? "true" : "false";
+        }
+      }
+    } catch (...) {
+    }
+  }
   if (!topo_toml.empty()) {
     try {
       const toml::table root = toml::parse(topo_toml);
       if (const auto* mid = root["machine_id"].as_string()) {
         if (!mid->get().empty()) {
           station_id_out = mid->get();
-        }
-      }
-      if (const auto* sid = root["site_origin_id"].as_string()) {
-        site_out["site_origin_id"] = sid->get();
-      }
-      if (const auto* st = root["site"].as_table()) {
-        for (const auto& [k, v] : *st) {
-          const std::string key(k.str());
-          if (const auto* s = v.as_string()) {
-            site_out[key] = s->get();
-          } else if (const auto* i = v.as_integer()) {
-            site_out[key] = std::to_string(i->get());
-          } else if (const auto* f = v.as_floating_point()) {
-            site_out[key] = FormatTomlNumber(f->get());
-          } else if (const auto* b = v.as_boolean()) {
-            site_out[key] = b->get() ? "true" : "false";
-          }
         }
       }
       if (const auto* stg = root["storage"].as_table()) {
@@ -924,46 +1030,89 @@ void EnsureCoreStagesRegisteredOnce() {
   });
 }
 
-std::shared_ptr<const muon::conditions::ChannelMap> BuildFallbackSyntheticChannelMap() {
-  static std::shared_ptr<const muon::conditions::ChannelMap> s_cached = []() {
-    muon::conditions::ChannelMapMeta meta{};
-    meta.schema_version = 1;
-    meta.map_id = "synthetic_6plane_shentie";
-    meta.detector_model = "shentie";
-    meta.site_id = "bench";
-    meta.layer_count = 3U;
-    meta.adm_count = 3U;
-    meta.chips_per_adm = 4U;
-    meta.channels_per_chip = 128U;
-
-    std::vector<muon::conditions::ChannelMappingEntry> entries;
-    entries.reserve(3U * 4U * 128U);
-    for (std::uint8_t adm = 0; adm < 3U; ++adm) {
-      for (std::uint8_t chip = 0; chip < 4U; ++chip) {
-        for (std::uint8_t ch = 0; ch < 128U; ++ch) {
-          muon::conditions::ChannelMappingEntry e{};
-          e.adm = adm;
-          e.chip = chip;
-          e.ch = ch;
-          e.connected = true;
-          e.layer = static_cast<std::int8_t>(adm);
-          e.axis = (chip < 2U) ? 'X' : 'Y';
-          e.strip = static_cast<std::int16_t>((chip % 2U) * 128U + ch);
-          entries.push_back(e);
+std::string ResolveOrBuildFallbackV3PackageDir(const std::string& base_dir) {
+  std::error_code ec;
+  auto probe_from = [&](fs::path cur) -> std::string {
+    for (int depth = 0; depth < 8 && !cur.empty(); ++depth) {
+      for (const char* rel : {"share/muon_core/conditions/shentie",
+                              "sysroot/usr/share/muon_core/conditions/shentie",
+                              "core/configs/conditions/shentie",
+                              "src/core/configs/conditions/shentie"}) {
+        const fs::path cand = cur / rel;
+        if (fs::is_regular_file(cand / "condition_package.toml", ec)) {
+          return cand.string();
         }
       }
+      const fs::path parent = cur.parent_path();
+      if (parent == cur) break;
+      cur = parent;
     }
-    meta.mapped_count = static_cast<std::uint32_t>(entries.size());
-    meta.unconnected_count = 0U;
+    return {};
+  };
+  if (!base_dir.empty()) {
+    const auto p = probe_from(fs::path(base_dir));
+    if (!p.empty()) return p;
+  }
+  const fs::path exe_path = fs::read_symlink("/proc/self/exe", ec);
+  if (!ec && !exe_path.empty()) {
+    const auto p_exe = probe_from(exe_path.parent_path());
+    if (!p_exe.empty()) return p_exe;
+  }
+  const auto p_cwd = probe_from(fs::current_path(ec));
+  if (!p_cwd.empty()) return p_cwd;
 
-    auto cmap = std::make_shared<muon::conditions::ChannelMap>();
-    std::string err;
-    if (!muon::conditions::ChannelMap::Build(std::move(meta), std::move(entries), *cmap, err)) {
-      return std::shared_ptr<const muon::conditions::ChannelMap>{};
+  // Relocated fallback: materialize a minimal valid v3 ConditionPackage once in /tmp.
+  const fs::path pkg_dir = fs::path("/tmp") / ("muon_cfg_svc_v3_pkg_" + std::to_string(::getpid()));
+  if (fs::is_regular_file(pkg_dir / "condition_package.toml", ec)) {
+    return pkg_dir.string();
+  }
+  fs::create_directories(pkg_dir, ec);
+  auto write_if_missing = [&](const char* name, const std::string& body) {
+    std::ofstream ofs(pkg_dir / name, std::ios::binary | std::ios::trunc);
+    ofs.write(body.data(), static_cast<std::streamsize>(body.size()));
+  };
+  write_if_missing("condition_package.toml",
+                   "[package]\npackage_id = \"shentie-fallback\"\ndetector_model = \"shentie\"\n"
+                   "[[payloads]]\ncondition_type = \"planar.geometry\"\nfile = \"planar.geometry.cond.toml\"\n"
+                   "[[payloads]]\ncondition_type = \"planar.channel_map\"\nfile = \"planar.channel_map.cond.ecsv\"\n");
+  write_if_missing(
+      "planar.geometry.cond.toml",
+      "format = \"muon.condition.v1\"\ncondition_type = \"planar.geometry\"\nschema_id = \"planar.geometry.v1\"\n"
+      "[meta]\nauthor = \"config_service\"\ncreated_utc = \"2026-12-22T00:00:00Z\"\n"
+      "detector_model = \"shentie\"\npedigree = \"COMMISSIONED\"\n"
+      "[params]\nframe_id = \"detector_local\"\n"
+      "[[params.chambers]]\nchamber_id = 0\nz_center_mm = 150.0\ndrift_gap_mm = 5.0\n"
+      "[params.chambers.apertures]\nreadout = [-204.8, 204.8, -204.8, 204.8]\n"
+      "fiducial = [-200.0, 200.0, -200.0, 200.0]\ncalib_core = [-189.8, 189.8, -189.8, 189.8]\n"
+      "[[params.chambers.views]]\nview_id = \"X\"\nkind = \"strip_1d\"\nz_offset_mm = 0.0\nangle_deg = 0.0\n"
+      "n_channels = 256\npitch_mm = 1.6\noffset_mm = -204.8\n"
+      "[[params.chambers.views]]\nview_id = \"Y\"\nkind = \"strip_1d\"\nz_offset_mm = 0.0\nangle_deg = 90.0\n"
+      "n_channels = 256\npitch_mm = 1.6\noffset_mm = -204.8\n");
+
+  std::ostringstream ecsv;
+  ecsv << "# %ECSV 1.0\n# ---\n# {\"datatype\": ["
+       << "{\"datatype\": \"uint8\", \"name\": \"adm\"},"
+       << "{\"datatype\": \"uint8\", \"name\": \"chip\"},"
+       << "{\"datatype\": \"uint8\", \"name\": \"ch\"},"
+       << "{\"datatype\": \"uint8\", \"name\": \"mux_idx\"},"
+       << "{\"datatype\": \"bool\", \"name\": \"connected\"},"
+       << "{\"datatype\": \"int16\", \"name\": \"chamber\"},"
+       << "{\"datatype\": \"string\", \"name\": \"view\"},"
+       << "{\"datatype\": \"int32\", \"name\": \"channel_idx\"}], "
+       << "\"meta\": {\"condition_type\": \"planar.channel_map\", \"format\": \"muon.condition.v1\", "
+       << "\"meta\": {\"author\": \"config_service\", \"created_utc\": \"2026-12-22T00:00:00Z\", \"detector_model\": \"shentie\", \"pedigree\": \"COMMISSIONED\"}, "
+       << "\"params\": {\"adc_fc_per_lsb\": [0.0047591424], "
+       << "\"adm_count\": 1, \"channels_per_chip\": 128, \"chips_per_adm_list\": [4]}, "
+       << "\"schema_id\": \"planar.channel_map.v1\"}}\n"
+       << "adm,chip,ch,mux_idx,connected,chamber,view,channel_idx\n";
+  for (int chip = 0; chip < 4; ++chip) {
+    for (int ch = 0; ch < 128; ++ch) {
+      ecsv << "0," << chip << "," << ch << ",0,true,0," << (chip < 2 ? "X" : "Y") << ","
+           << ((chip % 2) * 128 + ch) << "\n";
     }
-    return std::shared_ptr<const muon::conditions::ChannelMap>(std::move(cmap));
-  }();
-  return s_cached;
+  }
+  write_if_missing("planar.channel_map.cond.ecsv", ecsv.str());
+  return pkg_dir.string();
 }
 
 bool ValidatePipelineProfileViaCore(std::string_view content_toml,
@@ -988,20 +1137,19 @@ bool ValidatePipelineProfileViaCore(std::string_view content_toml,
   }
   muon::pipeline::CompileOptions copts{};
   copts.override_workers = 1U;
-  // Provide an in-memory fallback ConditionsBundle when relative legacy/config paths are absent.
   std::error_code ec;
-  const bool site_dir_exists =
-      !pcfg.conditions.site_config_dir.empty() &&
-      (fs::is_directory(pcfg.conditions.site_config_dir, ec) ||
+  const bool has_pkg =
+      pcfg.conditions.binding.package_dir.has_value() &&
+      (fs::is_directory(*pcfg.conditions.binding.package_dir, ec) ||
        (!base_dir.empty() &&
-        fs::is_directory(fs::path(base_dir) / pcfg.conditions.site_config_dir, ec)));
-  if (!site_dir_exists && !pcfg.conditions.channel_map) {
-    muon::pipeline::ConditionsBundle fallback = pcfg.conditions;
-    fallback.site_config_dir.clear();
-    fallback.channel_map = BuildFallbackSyntheticChannelMap();
-    fallback.geometry = std::make_shared<const muon::conditions::DetectorGeometry>(
-        muon::conditions::DetectorGeometry::MakeDefaultShentie());
-    copts.override_conditions = std::move(fallback);
+        fs::is_directory(fs::path(base_dir) / *pcfg.conditions.binding.package_dir, ec)));
+  const bool has_db =
+      pcfg.conditions.binding.db_path.has_value() &&
+      fs::is_regular_file(*pcfg.conditions.binding.db_path, ec);
+  if (!has_pkg && !has_db && !pcfg.conditions.binding.mcap_bundle_zstd_bytes.has_value()) {
+    auto binding = pcfg.conditions.binding;
+    binding.package_dir = ResolveOrBuildFallbackV3PackageDir(base_dir);
+    copts.override_conditions_binding = std::move(binding);
   }
 
   std::unique_ptr<muon::pipeline::CompiledPipeline> compiled;
@@ -1019,6 +1167,8 @@ struct StationConfigService::Impl {
   fs::path topology_file;
   fs::path device_map_file;
   fs::path gateway_file;
+  fs::path extrinsics_file;
+  fs::path conditions_dir;
   fs::path approved_profiles_file;
   fs::path state_meta_file;
   fs::path revisions_dir;
@@ -1052,6 +1202,9 @@ struct StationConfigService::Impl {
                                                     : (config_dir / "device_map.toml");
     gateway_file = !opts.gateway_path.empty() ? fs::path(opts.gateway_path)
                                               : (config_dir / "gateway.toml");
+    extrinsics_file = config_dir / "station.extrinsics.cond.toml";
+    conditions_dir = !opts.conditions_dir.empty() ? fs::path(opts.conditions_dir)
+                                                  : (config_dir / "conditions");
     approved_profiles_file = config_dir / "approved_profiles.json";
     revisions_dir = config_dir / ".revisions";
     state_meta_file = revisions_dir / "index.json";
@@ -1198,6 +1351,7 @@ struct StationConfigService::Impl {
                                  const std::string& topo_toml,
                                  const std::string& dev_toml,
                                  const std::string& gw_toml,
+                                 const std::string& ext_toml,
                                  const std::string& pipe_prof,
                                  const std::string& mva_wp,
                                  const std::string& qc_prof,
@@ -1221,11 +1375,16 @@ struct StationConfigService::Impl {
     if (!gw_toml.empty() && !AtomicWriteFile(rdir / "gateway.toml", gw_toml, err_out)) {
       return false;
     }
+    if (!ext_toml.empty() &&
+        !AtomicWriteFile(rdir / "station.extrinsics.cond.toml", ext_toml, err_out)) {
+      return false;
+    }
     Json meta = {
         {"revision_id", rev_id},
         {"has_topology", !topo_toml.empty()},
         {"has_device_map", !dev_toml.empty()},
         {"has_gateway", !gw_toml.empty()},
+        {"has_extrinsics", !ext_toml.empty()},
         {"active_pipeline_profile", pipe_prof},
         {"active_mva_working_point", mva_wp},
         {"active_qc_profile", qc_prof},
@@ -1280,9 +1439,10 @@ struct StationConfigService::Impl {
     const std::string topo_toml = ReadTextFileIfExists(topology_file);
     const std::string dev_toml = ReadTextFileIfExists(device_map_file);
     const std::string gw_toml = ReadTextFileIfExists(gateway_file);
+    const std::string ext_toml = ReadTextFileIfExists(extrinsics_file);
 
     std::string station_id = opts.default_station_id;
-    ExtractSiteParamsFromConfigTomls(topo_toml, dev_toml, gw_toml, station_id,
+    ExtractSiteParamsFromConfigTomls(topo_toml, dev_toml, gw_toml, ext_toml, station_id,
                                      *out.mutable_site_params());
     if (station_id == opts.default_station_id && !dev_toml.empty()) {
       try {
@@ -1330,26 +1490,30 @@ struct StationConfigService::Impl {
     const std::string disk_topo = ReadTextFileIfExists(topology_file);
     const std::string disk_dev = ReadTextFileIfExists(device_map_file);
     const std::string disk_gw = ReadTextFileIfExists(gateway_file);
+    const std::string disk_ext = ReadTextFileIfExists(extrinsics_file);
 
     std::string eff_topo = req.has_station_topology_toml() ? req.station_topology_toml() : disk_topo;
     std::string eff_dev = req.has_device_map_toml() ? req.device_map_toml() : disk_dev;
     std::string eff_gw = req.has_gateway_toml() ? req.gateway_toml() : disk_gw;
+    std::string eff_ext = disk_ext;
     PatchedConfigTomls patched{};
     if (!req.site_params().empty()) {
       std::string merge_err;
-      if (!ApplySiteParamsToAllTomls(eff_topo, eff_dev, eff_gw, req.site_params(), patched,
-                                     merge_err)) {
+      if (!ApplySiteParamsToAllTomls(eff_topo, eff_dev, eff_gw, eff_ext, req.site_params(),
+                                     patched, merge_err)) {
         AddDiag(resp, "ERROR", "site_params", "site", merge_err);
       } else {
         eff_topo = patched.topology_toml;
         eff_dev = patched.device_map_toml;
         eff_gw = patched.gateway_toml;
+        eff_ext = patched.extrinsics_toml;
       }
     }
     if (merged_out != nullptr) {
       patched.topology_toml = eff_topo;
       patched.device_map_toml = eff_dev;
       patched.gateway_toml = eff_gw;
+      patched.extrinsics_toml = eff_ext;
       *merged_out = patched;
     }
 
@@ -1417,30 +1581,26 @@ struct StationConfigService::Impl {
             topo_machine_id = mid->get();
           }
 
-          if (const auto* site = root["site"].as_table()) {
-            auto check_range = [&](const char* key, double lo, double hi) {
+          if (root["site"].is_table() || root["site_origin_id"].is_string()) {
+            AddDiag(resp, "ERROR", "station_topology", "site",
+                    "legacy [site] / site_origin_id is forbidden in station_topology.toml "
+                    "(OD-05); migrate pose to station.extrinsics in v3 conditions");
+          }
+          if (!req.site_params().empty()) {
+            auto check_site_range = [&](const char* key, double lo, double hi) {
+              auto it = req.site_params().find(key);
+              if (it == req.site_params().end()) return;
               double val = 0.0;
-              bool has = false;
-              if (const auto* f = (*site)[key].as_floating_point()) {
-                val = f->get();
-                has = true;
-              } else if (const auto* i = (*site)[key].as_integer()) {
-                val = static_cast<double>(i->get());
-                has = true;
-              } else if ((*site)[key]) {
-                AddDiag(resp, "ERROR", "station_topology", std::string("site.") + key,
-                        std::string("site.") + key + " must be numeric");
-                return;
-              }
-              if (has && (val < lo || val > hi || !std::isfinite(val))) {
-                AddDiag(resp, "ERROR", "station_topology", std::string("site.") + key,
-                        std::string("site.") + key + " out of valid range [" +
-                            FormatTomlNumber(lo) + ", " + FormatTomlNumber(hi) + "]");
+              std::string perr;
+              if (!ParseFiniteDoubleStrict(it->second, key, val, perr) || val < lo || val > hi) {
+                AddDiag(resp, "ERROR", "site_params", key,
+                        std::string(key) + " out of valid range [" + FormatTomlNumber(lo) + ", " +
+                            FormatTomlNumber(hi) + "]");
               }
             };
-            check_range("origin_lat_deg", -90.0, 90.0);
-            check_range("origin_lon_deg", -180.0, 180.0);
-            check_range("ring_pitch_m", 0.0, 1000.0);
+            check_site_range("origin_lat_deg", -90.0, 90.0);
+            check_site_range("origin_lon_deg", -180.0, 180.0);
+            check_site_range("ring_pitch_m", 0.0, 1000.0);
           }
 
           if (const auto* sf = root["safety"].as_table()) {
@@ -1803,6 +1963,7 @@ void StationConfigService::ApplyStationConfig(const muon::v1::ApplyStationConfig
     const std::string disk_topo = ReadTextFileIfExists(impl_->topology_file);
     const std::string disk_dev = ReadTextFileIfExists(impl_->device_map_file);
     const std::string disk_gw = ReadTextFileIfExists(impl_->gateway_file);
+    const std::string disk_ext = ReadTextFileIfExists(impl_->extrinsics_file);
 
     const bool write_topo =
         req.staged().has_station_topology_toml() || patched.touched_topology;
@@ -1810,9 +1971,11 @@ void StationConfigService::ApplyStationConfig(const muon::v1::ApplyStationConfig
         req.staged().has_device_map_toml() || patched.touched_device_map;
     const bool write_gw =
         req.staged().has_gateway_toml() || patched.touched_gateway;
+    const bool write_ext = patched.touched_extrinsics;
     const std::string next_topo = write_topo ? patched.topology_toml : disk_topo;
     const std::string next_dev = write_dev ? patched.device_map_toml : disk_dev;
     const std::string next_gw = write_gw ? patched.gateway_toml : disk_gw;
+    const std::string next_ext = write_ext ? patched.extrinsics_toml : disk_ext;
     const std::string next_pipe = req.staged().has_active_pipeline_profile()
                                       ? req.staged().active_pipeline_profile()
                                       : impl_->active_pipeline_profile;
@@ -1857,10 +2020,10 @@ void StationConfigService::ApplyStationConfig(const muon::v1::ApplyStationConfig
 
     std::string err;
     if (impl_->history.empty() &&
-        (!disk_topo.empty() || !disk_dev.empty() || !disk_gw.empty())) {
+        (!disk_topo.empty() || !disk_dev.empty() || !disk_gw.empty() || !disk_ext.empty())) {
       const std::string base_rev = "rev-0000-initial";
       if (!impl_->WriteRevisionBundleLocked(
-              base_rev, disk_topo, disk_dev, disk_gw, impl_->active_pipeline_profile,
+              base_rev, disk_topo, disk_dev, disk_gw, disk_ext, impl_->active_pipeline_profile,
               impl_->active_mva_working_point, impl_->active_qc_profile,
               impl_->active_deployment_profile, impl_->active_recipe, err)) {
         resp.set_ok(false);
@@ -1882,8 +2045,8 @@ void StationConfigService::ApplyStationConfig(const muon::v1::ApplyStationConfig
     rev_ss << "rev-" << now_ms << "-" << std::setw(4) << std::setfill('0') << impl_->next_rev_seq++;
     const std::string new_rev_id = rev_ss.str();
 
-    if (!impl_->WriteRevisionBundleLocked(new_rev_id, next_topo, next_dev, next_gw, next_pipe,
-                                          next_mva, next_qc, next_dep, next_rec, err)) {
+    if (!impl_->WriteRevisionBundleLocked(new_rev_id, next_topo, next_dev, next_gw, next_ext,
+                                          next_pipe, next_mva, next_qc, next_dep, next_rec, err)) {
       resp.set_ok(false);
       resp.set_message(err);
       impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
@@ -1906,6 +2069,13 @@ void StationConfigService::ApplyStationConfig(const muon::v1::ApplyStationConfig
     }
     if (write_gw && !next_gw.empty() &&
         !AtomicWriteFile(impl_->gateway_file, next_gw, err)) {
+      resp.set_ok(false);
+      resp.set_message(err);
+      impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+      return;
+    }
+    if (write_ext && !next_ext.empty() &&
+        !AtomicWriteFile(impl_->extrinsics_file, next_ext, err)) {
       resp.set_ok(false);
       resp.set_message(err);
       impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
@@ -2003,6 +2173,7 @@ void StationConfigService::RollbackStationConfig(
   const std::string rest_topo = ReadTextFileIfExists(rdir / "station_topology.toml");
   const std::string rest_dev = ReadTextFileIfExists(rdir / "device_map.toml");
   const std::string rest_gw = ReadTextFileIfExists(rdir / "gateway.toml");
+  const std::string rest_ext = ReadTextFileIfExists(rdir / "station.extrinsics.cond.toml");
   const std::string rest_pipe =
       meta.is_object() ? meta.value("active_pipeline_profile", impl_->active_pipeline_profile)
                        : impl_->active_pipeline_profile;
@@ -2043,8 +2214,8 @@ void StationConfigService::RollbackStationConfig(
   const std::string new_rev_id = rev_ss.str();
 
   std::string err;
-  if (!impl_->WriteRevisionBundleLocked(new_rev_id, rest_topo, rest_dev, rest_gw, rest_pipe,
-                                        rest_mva, rest_qc, rest_dep, rest_rec, err)) {
+  if (!impl_->WriteRevisionBundleLocked(new_rev_id, rest_topo, rest_dev, rest_gw, rest_ext,
+                                        rest_pipe, rest_mva, rest_qc, rest_dep, rest_rec, err)) {
     resp.set_ok(false);
     resp.set_message(err);
     impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
@@ -2064,6 +2235,12 @@ void StationConfigService::RollbackStationConfig(
     return;
   }
   if (!rest_gw.empty() && !AtomicWriteFile(impl_->gateway_file, rest_gw, err)) {
+    resp.set_ok(false);
+    resp.set_message(err);
+    impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
+    return;
+  }
+  if (!rest_ext.empty() && !AtomicWriteFile(impl_->extrinsics_file, rest_ext, err)) {
     resp.set_ok(false);
     resp.set_message(err);
     impl_->BuildSnapshotLocked(true, true, *resp.mutable_snapshot());
@@ -2236,6 +2413,968 @@ void StationConfigService::PublishApprovedProfile(
   }
 }
 
+void StationConfigService::SetConditionsDir(std::string dir) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  impl_->conditions_dir = fs::path(std::move(dir));
+}
+
+void StationConfigService::SetConditionsStatusCallback(
+    std::function<muon::v1::ConditionsStatusSummary()> cb) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  impl_->opts.conditions_status_callback = std::move(cb);
+}
+
+void StationConfigService::InitConditionsGenesis(
+    const muon::v1::InitConditionsGenesisRequest& req,
+    muon::v1::InitConditionsGenesisResponse& resp) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  resp.Clear();
+  namespace v3 = muon::conditions::v3;
+  v3::RegisterBuiltinConditionTypes();
+
+  const muon::v1::ConfigSafetyLock lock = impl_->EvaluateSafetyLock();
+  if (lock.locked()) {
+    resp.set_ok(false);
+    resp.set_code(muon::v1::ERROR_CODE_SAFETY_INTERLOCKED);
+    resp.set_message("InitConditionsGenesis blocked by safety lock: " + lock.reason());
+    return;
+  }
+
+  std::error_code ec;
+  fs::create_directories(impl_->conditions_dir, ec);
+  if (ec) {
+    resp.set_ok(false);
+    resp.set_code(muon::v1::ERROR_CODE_INTERNAL);
+    resp.set_message("Failed to create conditions_dir: " + ec.message());
+    return;
+  }
+  const fs::path db_path = impl_->conditions_dir / "conditions.db";
+  const std::string station_id =
+      req.station_id().empty() ? impl_->opts.default_station_id : req.station_id();
+  const std::string author = req.author().empty() ? "commissioner" : req.author();
+  std::string err;
+
+  auto is_safe_pkg_id = [](std::string_view id) -> bool {
+    if (id.empty() || id.size() > 64U || id == "." || id == "..") return false;
+    for (const char ch : id) {
+      const unsigned char u = static_cast<unsigned char>(ch);
+      const bool ok = (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') ||
+                      (u >= '0' && u <= '9') || ch == '_' || ch == '-' || ch == '.';
+      if (!ok) return false;
+    }
+    return true;
+  };
+  if (req.inline_package_zstd_bytes().empty() && req.package_toml().empty() &&
+      !req.package_id().empty() && !is_safe_pkg_id(req.package_id())) {
+    resp.set_ok(false);
+    resp.set_code(muon::v1::ERROR_CODE_INVALID_ARGUMENT);
+    resp.set_message("Invalid package_id (allowed characters: [A-Za-z0-9._-]+): " +
+                     req.package_id());
+    return;
+  }
+
+  auto check_existing_commissioned = [&](bool& exists_out,
+                                         bool& commissioned_out,
+                                         std::string& existing_station_out,
+                                         std::string& check_err) -> bool {
+    exists_out = fs::exists(db_path, ec);
+    commissioned_out = false;
+    existing_station_out.clear();
+    if (!exists_out) return true;
+    std::unique_ptr<v3::SqliteConditionsStoreV3> est;
+    if (!v3::SqliteConditionsStoreV3::OpenReadOnly(db_path.string(), est, check_err)) {
+      return false;
+    }
+    v3::StationMetaRecord sm{};
+    if (est->ReadStationMeta(sm, check_err)) {
+      existing_station_out = sm.station_id;
+      if (sm.last_applied_bundle_seq > 0U) {
+        commissioned_out = true;
+      }
+    }
+    if (!commissioned_out) {
+      for (const char* ct : {v3::PlanarChannelMap::kTypeId, v3::PlanarGeometry::kTypeId,
+                             v3::PlanarPedestal::kTypeId, v3::PlanarTriggerThreshold::kTypeId,
+                             v3::PlanarAlignment::kTypeId, v3::PlanarTriggerLogic::kTypeId}) {
+        std::vector<v3::EffectiveWindow> wins;
+        std::string werr;
+        if (est->ListWindowsInRange(ct, v3::kTimelineOnline, 0, v3::kOpenEndedValidToNs, nullptr,
+                                    wins, werr) &&
+            !wins.empty()) {
+          commissioned_out = true;
+          break;
+        }
+      }
+    }
+    return true;
+  };
+
+  bool db_exists = false;
+  bool already_commissioned = false;
+  std::string existing_station_id;
+  if (!check_existing_commissioned(db_exists, already_commissioned, existing_station_id, err)) {
+    resp.set_ok(false);
+    resp.set_code(muon::v1::ERROR_CODE_INTERNAL);
+    resp.set_message(err);
+    return;
+  }
+  if (already_commissioned) {
+    resp.set_ok(false);
+    resp.set_code(muon::v1::ERROR_CODE_WRONG_LIFECYCLE_STATE);
+    resp.set_message("Conditions store is already commissioned; use Sync-2 bundle upgrade");
+    return;
+  }
+
+  auto apply_genesis_from_pkg_dir = [&](const fs::path& pkg_dir, std::string& gerr) -> bool {
+    if (!db_exists) {
+      return v3::ConditionsEditor::InitStore(db_path.string(), pkg_dir.string(), station_id,
+                                             author, gerr, "standalone");
+    }
+    const fs::path tmp_gen =
+        impl_->conditions_dir /
+        ("tmp_genesis_" + std::to_string(NowUtcMs()) + "_" + std::to_string(::getpid()) + ".db");
+    struct TmpGuard {
+      fs::path p;
+      ~TmpGuard() {
+        std::error_code rm_ec;
+        fs::remove(p, rm_ec);
+        fs::remove(fs::path(p.string() + "-shm"), rm_ec);
+        fs::remove(fs::path(p.string() + "-wal"), rm_ec);
+        fs::remove(fs::path(p.string() + "-journal"), rm_ec);
+      }
+    } tmp_guard{tmp_gen};
+    if (!v3::ConditionsEditor::InitStore(tmp_gen.string(), pkg_dir.string(), station_id, author,
+                                         gerr, "standalone")) {
+      return false;
+    }
+    std::unique_ptr<v3::SqliteConditionsStoreV3> tmp_st;
+    if (!v3::SqliteConditionsStoreV3::OpenReadOnly(tmp_gen.string(), tmp_st, gerr)) {
+      return false;
+    }
+    v3::BundleMetaRecord bm{};
+    bm.bundle_seq = 1U;
+    bm.target_station_id = station_id;
+    bm.activation_policy = "auto";
+    bm.created_utc_ns = NowUtcMs() * 1000000LL;
+    std::vector<std::uint8_t> zbytes;
+    if (!tmp_st->ExportZstdBundle(zbytes, gerr, bm)) {
+      return false;
+    }
+    tmp_st.reset();
+
+    muon::instrument::ConditionsBridge bridge;
+    if (!bridge.Open(impl_->conditions_dir.string(), station_id, gerr)) {
+      return false;
+    }
+    if (!bridge.UpdateUncommissionedStationId(station_id, gerr)) {
+      bridge.Close();
+      return false;
+    }
+    muon::instrument::Sync2ApplySummary sum{};
+    if (!bridge.ApplySync2Bundle("", zbytes, author,
+                                 req.reason().empty() ? "InitConditionsGenesis" : req.reason(),
+                                 true, sum, gerr)) {
+      bridge.Close();
+      return false;
+    }
+    bridge.Close();
+    return true;
+  };
+
+  if (!req.inline_package_zstd_bytes().empty()) {
+    muon::instrument::ConditionsBridge bridge;
+    if (!bridge.Open(impl_->conditions_dir.string(), station_id, err)) {
+      resp.set_ok(false);
+      resp.set_code(muon::v1::ERROR_CODE_INTERNAL);
+      resp.set_message(err);
+      return;
+    }
+    if (!bridge.UpdateUncommissionedStationId(station_id, err)) {
+      bridge.Close();
+      resp.set_ok(false);
+      resp.set_code(muon::v1::ERROR_CODE_INVALID_ARGUMENT);
+      resp.set_message(err);
+      return;
+    }
+    const std::vector<std::uint8_t> bytes(req.inline_package_zstd_bytes().begin(),
+                                          req.inline_package_zstd_bytes().end());
+    muon::instrument::Sync2ApplySummary sum{};
+    if (!bridge.ApplySync2Bundle("", bytes, author,
+                                 req.reason().empty() ? "InitConditionsGenesis" : req.reason(),
+                                 true, sum, err)) {
+      resp.set_ok(false);
+      resp.set_code(muon::v1::ERROR_CODE_INVALID_ARGUMENT);
+      resp.set_message(err);
+      return;
+    }
+    bridge.Close();
+  } else if (!req.package_toml().empty()) {
+    // Defense-in-depth: validate [[payloads]] file entries before writing temp package or DB.
+    try {
+      const toml::table ptbl = toml::parse(req.package_toml());
+      if (const auto* payloads = ptbl["payloads"].as_array()) {
+        for (const auto& elem : *payloads) {
+          const auto* entry = elem.as_table();
+          if (!entry) continue;
+          for (const char* fkey : {"file", "path", "source", "payload_path"}) {
+            if (const auto* fv = (*entry)[fkey].as_string()) {
+              const std::string& pstr = fv->get();
+              const fs::path fp(pstr);
+              bool unsafe = pstr.empty() || fp.is_absolute() ||
+                            pstr.find('/') != std::string::npos ||
+                            pstr.find('\\') != std::string::npos;
+              if (!unsafe) {
+                for (const auto& part : fp) {
+                  if (part == "..") {
+                    unsafe = true;
+                    break;
+                  }
+                }
+              }
+              if (unsafe) {
+                resp.set_ok(false);
+                resp.set_code(muon::v1::ERROR_CODE_INVALID_ARGUMENT);
+                resp.set_message(
+                    "Invalid package_toml [[payloads]] file path (must be a local filename): " +
+                    pstr);
+                return;
+              }
+            }
+          }
+        }
+      }
+    } catch (const toml::parse_error& perr) {
+      resp.set_ok(false);
+      resp.set_code(muon::v1::ERROR_CODE_INVALID_ARGUMENT);
+      resp.set_message(std::string("Invalid package_toml: ") + perr.what());
+      return;
+    }
+    const fs::path tmp_pkg = impl_->conditions_dir / ("genesis_pkg_" + std::to_string(NowUtcMs()));
+    fs::create_directories(tmp_pkg, ec);
+    if (!AtomicWriteFile(tmp_pkg / "condition_package.toml", req.package_toml(), err) ||
+        !apply_genesis_from_pkg_dir(tmp_pkg, err)) {
+      fs::remove_all(tmp_pkg, ec);
+      resp.set_ok(false);
+      resp.set_code(muon::v1::ERROR_CODE_INVALID_ARGUMENT);
+      resp.set_message(err);
+      return;
+    }
+    fs::remove_all(tmp_pkg, ec);
+  } else {
+    const std::string pkg_id = req.package_id().empty() ? "shentie" : req.package_id();
+    if (!is_safe_pkg_id(pkg_id)) {
+      resp.set_ok(false);
+      resp.set_code(muon::v1::ERROR_CODE_INVALID_ARGUMENT);
+      resp.set_message("Invalid package_id (allowed characters: [A-Za-z0-9._-]+): " + pkg_id);
+      return;
+    }
+    fs::path pkg_dir;
+    auto probe = [&](fs::path root) {
+      for (int d = 0; d < 8 && !root.empty(); ++d) {
+        for (const char* rel : {"share/muon_core/conditions",
+                                "sysroot/usr/share/muon_core/conditions",
+                                "core/configs/conditions",
+                                "src/core/configs/conditions"}) {
+          const fs::path c1 = root / rel / pkg_id;
+          if (fs::is_regular_file(c1 / "condition_package.toml", ec)) {
+            pkg_dir = c1;
+            return true;
+          }
+        }
+        const fs::path parent = root.parent_path();
+        if (parent == root) break;
+        root = parent;
+      }
+      return false;
+    };
+    const fs::path exe_path = fs::read_symlink("/proc/self/exe", ec);
+    const fs::path exe_dir = (!ec && !exe_path.empty()) ? exe_path.parent_path() : fs::path{};
+    if (!probe(impl_->config_dir) && (exe_dir.empty() || !probe(exe_dir)) &&
+        !probe(fs::current_path(ec))) {
+      if (pkg_id == "shentie") {
+        pkg_dir = fs::path(ResolveOrBuildFallbackV3PackageDir(impl_->config_dir.string()));
+      }
+    }
+    if (pkg_dir.empty() || !fs::is_regular_file(pkg_dir / "condition_package.toml", ec)) {
+      resp.set_ok(false);
+      resp.set_code(muon::v1::ERROR_CODE_INVALID_ARGUMENT);
+      resp.set_message("Unknown conditions package_id: " + pkg_id);
+      return;
+    }
+    if (!apply_genesis_from_pkg_dir(pkg_dir, err)) {
+      resp.set_ok(false);
+      resp.set_code(muon::v1::ERROR_CODE_INVALID_ARGUMENT);
+      resp.set_message(err);
+      return;
+    }
+  }
+
+  if (impl_->opts.on_conditions_mutated_callback) {
+    impl_->opts.on_conditions_mutated_callback();
+  }
+  resp.set_ok(true);
+  resp.set_code(muon::v1::ERROR_CODE_UNSPECIFIED);
+  resp.set_message("Conditions v3 store initialized at " + db_path.string());
+  if (impl_->opts.conditions_status_callback) {
+    *resp.mutable_conditions_status() = impl_->opts.conditions_status_callback();
+  } else {
+    resp.mutable_conditions_status()->set_bootstrap_required(false);
+    resp.mutable_conditions_status()->set_active_condition_set(v3::kConditionSetLiveOnline);
+    resp.mutable_conditions_status()->set_probation_state("IDLE");
+  }
+}
+
+void StationConfigService::QueryConditionsSwimlanes(
+    const muon::v1::QueryConditionsSwimlanesRequest& req,
+    muon::v1::QueryConditionsSwimlanesResponse& resp) const {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  resp.Clear();
+  namespace v3 = muon::conditions::v3;
+  v3::RegisterBuiltinConditionTypes();
+
+  const fs::path db_path = impl_->conditions_dir / "conditions.db";
+  std::unique_ptr<v3::SqliteConditionsStoreV3> store;
+  std::string err;
+  if (!v3::SqliteConditionsStoreV3::OpenReadOnly(db_path.string(), store, err)) {
+    resp.set_ok(false);
+    resp.set_message(err);
+    return;
+  }
+  std::shared_ptr<const v3::IConditionsStore> overlay;
+  if (!req.overlay_path().empty()) {
+    const fs::path ov_cand(req.overlay_path());
+    bool has_dotdot = false;
+    for (const auto& part : ov_cand) {
+      if (part == "..") {
+        has_dotdot = true;
+        break;
+      }
+    }
+    std::error_code ec;
+    const fs::file_status fst = fs::symlink_status(ov_cand, ec);
+    const fs::path canon_root = fs::weakly_canonical(impl_->conditions_dir, ec);
+    const fs::path canon_ov = fs::weakly_canonical(ov_cand, ec);
+    auto is_inside = [&](const fs::path& root, const fs::path& child) {
+      if (root.empty() || child.empty()) return false;
+      auto r_it = root.begin();
+      auto c_it = child.begin();
+      for (; r_it != root.end(); ++r_it, ++c_it) {
+        if (r_it->empty()) break;
+        if (c_it == child.end() || *r_it != *c_it) return false;
+      }
+      return c_it != child.end();
+    };
+    if (has_dotdot || ec || fs::is_symlink(fst) || !fs::is_regular_file(fst) ||
+        !is_inside(canon_root, canon_ov)) {
+      resp.set_ok(false);
+      resp.set_message("overlay_path must be a non-symlink regular file inside conditions_dir");
+      return;
+    }
+    std::unique_ptr<v3::SqliteConditionsStoreV3> ov_store;
+    if (!v3::SqliteConditionsStoreV3::OpenReadOnly(canon_ov.string(), ov_store, err)) {
+      resp.set_ok(false);
+      resp.set_message("failed to open overlay_path: " + err);
+      return;
+    }
+    overlay = std::shared_ptr<v3::SqliteConditionsStoreV3>(std::move(ov_store));
+  }
+
+  v3::ConditionsInspector inspector(std::shared_ptr<v3::SqliteConditionsStoreV3>(std::move(store)));
+  std::vector<std::string> ctypes(req.condition_types().begin(), req.condition_types().end());
+  const std::string cset =
+      req.condition_set().empty() ? std::string(v3::kConditionSetLiveOnline) : req.condition_set();
+  const std::int64_t from_ns = req.from_utc_ns();
+  const std::int64_t to_ns =
+      (req.to_utc_ns() > from_ns) ? req.to_utc_ns() : (NowUtcMs() * 1000000LL + 1000000000LL);
+  const std::size_t max_b =
+      std::min<std::size_t>(v3::ConditionsInspector::kMaxSwimlaneBuckets,
+                            std::max<std::uint32_t>(1U, req.max_buckets() == 0U ? 250U : req.max_buckets()));
+
+  std::vector<v3::SwimlaneSeries> series;
+  if (!inspector.QuerySwimlanes(ctypes, cset, from_ns, to_ns, max_b, series, err, overlay)) {
+    resp.set_ok(false);
+    resp.set_message(err);
+    return;
+  }
+  resp.set_ok(true);
+  resp.set_condition_set(cset);
+  for (const auto& s : series) {
+    auto* pb_s = resp.add_series();
+    pb_s->set_condition_type(s.condition_type);
+    pb_s->set_total_spans_unbucketed(static_cast<std::uint32_t>(s.spans.size()));
+    bool any_bucketed = false;
+    for (const auto& sp : s.spans) {
+      auto* pb_sp = pb_s->add_spans();
+      pb_sp->set_condition_type(sp.condition_type);
+      pb_sp->set_timeline(sp.timeline);
+      pb_sp->set_valid_from_ns(sp.valid_from_ns);
+      pb_sp->set_valid_to_ns(sp.valid_to_ns);
+      pb_sp->set_open_ended(sp.valid_to_ns == v3::kOpenEndedValidToNs);
+      pb_sp->set_epoch_id(sp.epoch_id);
+      pb_sp->set_payload_sha256(sp.payload_sha256);
+      pb_sp->set_stale(sp.stale);
+      pb_sp->set_origin_uid(sp.origin_label);
+      if (sp.coalesced_count > 1U) any_bucketed = true;
+    }
+    pb_s->set_bucketed(any_bucketed);
+  }
+}
+
+void StationConfigService::GetConditionPayload(
+    const muon::v1::GetConditionPayloadRequest& req,
+    muon::v1::GetConditionPayloadResponse& resp) const {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  resp.Clear();
+  namespace v3 = muon::conditions::v3;
+  v3::RegisterBuiltinConditionTypes();
+
+  const fs::path db_path = impl_->conditions_dir / "conditions.db";
+  std::unique_ptr<v3::SqliteConditionsStoreV3> store;
+  std::string err;
+  if (!v3::SqliteConditionsStoreV3::OpenReadOnly(db_path.string(), store, err)) {
+    resp.set_ok(false);
+    resp.set_message(err);
+    return;
+  }
+
+  std::string sha = req.payload_sha256();
+  std::string calib_json = "{}";
+  if (sha.empty()) {
+    const std::string cset =
+        req.condition_set().empty() ? std::string(v3::kConditionSetLiveOnline) : req.condition_set();
+    const std::int64_t at_ns = (req.at_utc_ns() > 0) ? req.at_utc_ns() : (v3::kOpenEndedValidToNs - 1);
+    std::optional<v3::EffectiveWindow> win;
+    if (!store->Resolve(req.condition_type(), cset, true, at_ns, win, err) || !win.has_value()) {
+      resp.set_ok(false);
+      resp.set_message(err.empty() ? "No matching condition window found" : err);
+      return;
+    }
+    sha = win->payload_sha256;
+    calib_json = win->calibration_json;
+  }
+
+  v3::StoredPayloadInfo pinfo{};
+  if (!store->GetPayloadInfo(sha, pinfo, err)) {
+    resp.set_ok(false);
+    resp.set_message(err);
+    return;
+  }
+  v3::ConditionDocument doc;
+  if (!store->LoadDocument(sha, calib_json, doc, err)) {
+    resp.set_ok(false);
+    resp.set_message(err);
+    return;
+  }
+
+  std::string meta_j, cal_j, params_j;
+  (void)doc.ExportMetaJsonString(meta_j, err);
+  (void)doc.ExportCalibrationJsonString(cal_j, err);
+  (void)doc.ExportParamsJsonString(params_j, err);
+
+  resp.set_ok(true);
+  resp.set_condition_type(doc.condition_type());
+  resp.set_schema_id(doc.schema_id());
+  resp.set_payload_sha256(sha);
+  resp.set_payload_format(pinfo.payload_format == v3::PayloadFormat::kArrowZst ? "arrow_zst"
+                                                                                : "json_zst");
+  resp.set_meta_json(meta_j);
+  resp.set_calibration_json(cal_j.empty() ? calib_json : cal_j);
+  resp.set_params_json(params_j);
+  if (doc.repr_kind() == v3::ConditionReprKind::kArrowTable) {
+    const std::size_t total_rows = doc.ArrowRowCount();
+    resp.set_total_rows(static_cast<std::uint32_t>(total_rows));
+    if (req.include_rows()) {
+      const std::size_t offset = static_cast<std::size_t>(req.row_offset());
+      const std::size_t eff_limit =
+          (req.row_limit() > 0U) ? std::min<std::size_t>(req.row_limit(), 2000U) : 500U;
+      std::string ecsv_text;
+      if (v3::FormatCondEcsv(doc, ecsv_text, err)) {
+        auto split_csv = [](std::string_view line) -> std::vector<std::string> {
+          std::vector<std::string> fields;
+          std::string cur;
+          bool in_quotes = false;
+          for (std::size_t i = 0; i < line.size(); ++i) {
+            const char c = line[i];
+            if (in_quotes) {
+              if (c == '"' && i + 1 < line.size() && line[i + 1] == '"') {
+                cur.push_back('"');
+                ++i;
+              } else if (c == '"') {
+                in_quotes = false;
+              } else {
+                cur.push_back(c);
+              }
+            } else {
+              if (c == '"') {
+                in_quotes = true;
+              } else if (c == ',') {
+                fields.push_back(std::move(cur));
+                cur.clear();
+              } else {
+                cur.push_back(c);
+              }
+            }
+          }
+          fields.push_back(std::move(cur));
+          return fields;
+        };
+
+        std::istringstream iss(ecsv_text);
+        std::string line;
+        std::map<std::string, std::string> col_types;
+        std::vector<std::string> headers;
+        Json rows_j = Json::array();
+        std::size_t row_idx = 0U;
+        while (std::getline(iss, line)) {
+          if (!line.empty() && line.back() == '\r') line.pop_back();
+          if (line.empty()) continue;
+          if (line[0] == '#') {
+            std::string_view sv(line);
+            sv.remove_prefix(1U);
+            while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1U);
+            if (!sv.empty() && sv.front() == '{') {
+              const auto hdr_j = Json::parse(sv, nullptr, false);
+              if (hdr_j.is_object() && hdr_j.contains("datatype") && hdr_j["datatype"].is_array()) {
+                for (const auto& dt : hdr_j["datatype"]) {
+                  if (dt.is_object()) {
+                    const std::string cname = dt.value("name", "");
+                    const std::string ctype = dt.value("datatype", "string");
+                    if (!cname.empty()) col_types[cname] = ctype;
+                  }
+                }
+              }
+            }
+            continue;
+          }
+          if (headers.empty()) {
+            headers = split_csv(line);
+            continue;
+          }
+          if (row_idx < offset) {
+            ++row_idx;
+            continue;
+          }
+          if (rows_j.size() >= eff_limit) {
+            break;
+          }
+          const auto vals = split_csv(line);
+          Json row_obj = Json::object();
+          for (std::size_t ci = 0; ci < headers.size() && ci < vals.size(); ++ci) {
+            const std::string& hname = headers[ci];
+            const std::string& val = vals[ci];
+            const auto it = col_types.find(hname);
+            const std::string& dt = (it != col_types.end()) ? it->second : std::string("string");
+            if (dt == "bool") {
+              row_obj[hname] = (val == "true" || val == "1");
+            } else if (dt.rfind("int", 0U) == 0U || dt.rfind("uint", 0U) == 0U) {
+              try {
+                row_obj[hname] = std::stoll(val);
+              } catch (...) {
+                row_obj[hname] = val;
+              }
+            } else if (dt.rfind("float", 0U) == 0U) {
+              try {
+                row_obj[hname] = std::stod(val);
+              } catch (...) {
+                row_obj[hname] = val;
+              }
+            } else {
+              row_obj[hname] = val;
+            }
+          }
+          rows_j.push_back(std::move(row_obj));
+          ++row_idx;
+        }
+        Json cols_j = Json::array();
+        for (const auto& h : headers) cols_j.push_back(h);
+        const Json out_j = {
+            {"columns", std::move(cols_j)},
+            {"rows", std::move(rows_j)},
+            {"row_offset", offset},
+            {"row_limit", eff_limit},
+            {"total_rows", total_rows},
+        };
+        resp.set_rows_json(out_j.dump());
+      } else {
+        std::string env_json;
+        if (doc.ExportJsonTreeString(env_json, err)) {
+          resp.set_rows_json(env_json);
+        }
+      }
+    }
+  }
+}
+
+void StationConfigService::DiffConditionPayloads(
+    const muon::v1::DiffConditionPayloadsRequest& req,
+    muon::v1::DiffConditionPayloadsResponse& resp) const {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  resp.Clear();
+  namespace v3 = muon::conditions::v3;
+  v3::RegisterBuiltinConditionTypes();
+
+  const fs::path db_path = impl_->conditions_dir / "conditions.db";
+  std::unique_ptr<v3::SqliteConditionsStoreV3> store;
+  std::string err;
+  if (!v3::SqliteConditionsStoreV3::OpenReadOnly(db_path.string(), store, err)) {
+    resp.set_ok(false);
+    resp.set_message(err);
+    return;
+  }
+
+  v3::ConditionsInspector inspector(std::shared_ptr<v3::SqliteConditionsStoreV3>(std::move(store)));
+  v3::DiffQueryOpts opts{};
+  opts.offset = req.offset();
+  opts.limit = std::min<std::size_t>(v3::DiffQueryOpts::kMaxDiffRows,
+                                     req.limit() == 0U ? v3::DiffQueryOpts::kMaxDiffRows : req.limit());
+  if (req.has_chamber()) opts.chamber = req.chamber();
+  if (req.has_view()) opts.view = req.view();
+
+  if (!req.lhs_sha256().empty() && !req.rhs_sha256().empty()) {
+    v3::ConditionDiffResult dres{};
+    if (!inspector.DiffPayloads(req.lhs_sha256(), req.rhs_sha256(), opts, dres, err)) {
+      resp.set_ok(false);
+      resp.set_message(err);
+      return;
+    }
+    resp.set_ok(true);
+    resp.set_condition_type(dres.condition_type);
+    resp.set_summary_json(dres.summary_json);
+    resp.set_total_changed_rows(static_cast<std::uint32_t>(dres.total_changes));
+    for (const auto& r : dres.rows) {
+      auto* pr = resp.add_rows();
+      pr->set_key(r.key);
+      pr->set_field(r.field);
+      pr->set_lhs_value(r.lhs_value);
+      pr->set_rhs_value(r.rhs_value);
+      if (r.has_delta_numeric) pr->set_delta(r.delta_numeric);
+    }
+    return;
+  }
+
+  const std::string lhs_set =
+      req.lhs_set().empty() ? std::string(v3::kConditionSetLiveOnline) : req.lhs_set();
+  const std::string rhs_set =
+      req.rhs_set().empty() ? std::string(v3::kConditionSetLatestReconciled) : req.rhs_set();
+  std::vector<v3::SetDiffSpanEntry> entries;
+  if (!inspector.DiffConditionSets(lhs_set, rhs_set, req.from_utc_ns(),
+                                   req.to_utc_ns() > req.from_utc_ns() ? req.to_utc_ns()
+                                                                       : (NowUtcMs() * 1000000LL),
+                                   opts, entries, err)) {
+    resp.set_ok(false);
+    resp.set_message(err);
+    return;
+  }
+  resp.set_ok(true);
+  resp.set_condition_type(req.condition_type());
+  Json summary = Json::array();
+  std::uint32_t total = 0U;
+  for (const auto& e : entries) {
+    if (!req.condition_type().empty() && e.condition_type != req.condition_type()) {
+      continue;
+    }
+    summary.push_back({{"condition_type", e.condition_type},
+                       {"lhs_sha256", e.lhs_sha256},
+                       {"rhs_sha256", e.rhs_sha256}});
+    if (e.semantic_diff.has_value()) {
+      total += static_cast<std::uint32_t>(e.semantic_diff->total_changes);
+      for (const auto& r : e.semantic_diff->rows) {
+        if (resp.rows_size() >= static_cast<int>(opts.limit)) break;
+        auto* pr = resp.add_rows();
+        pr->set_key(r.key);
+        pr->set_field(r.field);
+        pr->set_lhs_value(r.lhs_value);
+        pr->set_rhs_value(r.rhs_value);
+        if (r.has_delta_numeric) pr->set_delta(r.delta_numeric);
+      }
+    }
+  }
+  resp.set_summary_json(summary.dump());
+  resp.set_total_changed_rows(total);
+}
+
+void StationConfigService::ExportConditionsBundle(
+    const muon::v1::ExportConditionsBundleRequest& req,
+    muon::v1::ExportConditionsBundleResponse& resp) const {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  resp.Clear();
+  namespace v3 = muon::conditions::v3;
+  v3::RegisterBuiltinConditionTypes();
+
+  const fs::path db_path = impl_->conditions_dir / "conditions.db";
+  std::unique_ptr<v3::SqliteConditionsStoreV3> store;
+  std::string err;
+  if (!v3::SqliteConditionsStoreV3::OpenReadOnly(db_path.string(), store, err)) {
+    resp.set_ok(false);
+    resp.set_message(err);
+    return;
+  }
+
+  v3::StationMetaRecord sm{};
+  if (!store->ReadStationMeta(sm, err)) {
+    resp.set_ok(false);
+    resp.set_message(err);
+    return;
+  }
+  const std::int64_t now_ns = NowUtcMs() * 1000000LL;
+  const std::string eff_station_id =
+      sm.station_id.empty() ? impl_->opts.default_station_id : sm.station_id;
+  const std::uint64_t export_bundle_seq =
+      std::max<std::uint64_t>(1U, sm.last_applied_bundle_seq + 1U);
+
+  std::vector<std::uint8_t> zbytes;
+  const bool has_filter =
+      !req.condition_set().empty() || !req.timeline().empty() || req.since_commit_seq() > 0;
+  if (!has_filter) {
+    v3::BundleMetaRecord bmeta{};
+    bmeta.bundle_seq = export_bundle_seq;
+    bmeta.target_station_id = eff_station_id;
+    bmeta.activation_policy = "auto";
+    bmeta.created_utc_ns = now_ns;
+    if (!store->ExportZstdBundle(zbytes, err, bmeta)) {
+      resp.set_ok(false);
+      resp.set_message(err);
+      return;
+    }
+  } else {
+    v3::RegisterBuiltinConditionTypes();
+    sm.deployment_tier = "portable_bundle";
+
+    std::optional<v3::ConditionSetRecord> requested_cs;
+    if (!req.condition_set().empty()) {
+      v3::ConditionSetRecord cs{};
+      if (!store->GetConditionSet(req.condition_set(), cs, err)) {
+        resp.set_ok(false);
+        resp.set_message("Unknown condition_set '" + req.condition_set() + "': " + err);
+        return;
+      }
+      requested_cs = std::move(cs);
+    }
+
+    std::unique_ptr<v3::SqliteConditionsStoreV3> filtered;
+    if (!v3::SqliteConditionsStoreV3::CreateInMemoryWriter(sm, filtered, err)) {
+      resp.set_ok(false);
+      resp.set_message(err);
+      return;
+    }
+
+    std::vector<v3::ConditionTypeTraits> all_types;
+    if (!store->ListRegisteredTypes(all_types, err)) {
+      resp.set_ok(false);
+      resp.set_message(err);
+      return;
+    }
+    for (const auto& t : all_types) {
+      if (!filtered->EnsureTypeRegistered(t, t.schema_json.empty() ? "{}" : t.schema_json,
+                                          now_ns, err)) {
+        resp.set_ok(false);
+        resp.set_message(err);
+        return;
+      }
+    }
+
+    std::set<std::string> copied_payloads;
+    for (const auto& t : all_types) {
+      std::vector<v3::TimelineRecord> src_tls;
+      if (!store->ListTimelines(t.condition_type, src_tls, err)) continue;
+
+      std::vector<std::string> target_tls;
+      if (requested_cs.has_value()) {
+        const auto it = requested_cs->members.find(t.condition_type);
+        if (it != requested_cs->members.end()) {
+          if (req.timeline().empty() || it->second == req.timeline()) {
+            target_tls.push_back(it->second);
+          }
+        }
+      } else if (!req.timeline().empty()) {
+        target_tls.push_back(req.timeline());
+      } else {
+        for (const auto& tl : src_tls) target_tls.push_back(tl.timeline);
+      }
+
+      for (const auto& tl_name : target_tls) {
+        v3::TimelineRecord tl_rec{};
+        bool found_tl = false;
+        for (const auto& candidate : src_tls) {
+          if (candidate.timeline == tl_name) {
+            tl_rec = candidate;
+            found_tl = true;
+            break;
+          }
+        }
+        if (!found_tl) continue;
+        // Ensure parent timeline (e.g. `online` for `reconciled`/study branches) exists first
+        // to satisfy `cond_timelines(condition_type, parent_timeline)` foreign key constraint.
+        if (tl_rec.parent_timeline.has_value() && !tl_rec.parent_timeline->empty()) {
+          for (const auto& p_cand : src_tls) {
+            if (p_cand.timeline == *tl_rec.parent_timeline) {
+              if (!filtered->EnsureTimeline(p_cand, err)) {
+                resp.set_ok(false);
+                resp.set_message(err);
+                return;
+              }
+              break;
+            }
+          }
+        }
+        if (!filtered->EnsureTimeline(tl_rec, err)) {
+          resp.set_ok(false);
+          resp.set_message(err);
+          return;
+        }
+
+        std::vector<v3::EffectiveWindow> wins;
+        if (!store->ListWindowsInRange(t.condition_type, tl_name, 0, v3::kOpenEndedValidToNs,
+                                       nullptr, wins, err)) {
+          resp.set_ok(false);
+          resp.set_message(err);
+          return;
+        }
+        for (const auto& w : wins) {
+          if (req.since_commit_seq() > 0 &&
+              static_cast<std::int64_t>(w.origin_seq) <= req.since_commit_seq()) {
+            continue;
+          }
+          if (!w.payload_sha256.empty() && copied_payloads.insert(w.payload_sha256).second) {
+            v3::ConditionDocument doc;
+            if (!store->LoadDocument(w.payload_sha256, "{}", doc, err)) {
+              resp.set_ok(false);
+              resp.set_message(err);
+              return;
+            }
+            v3::PayloadFormat pfmt = (doc.repr_kind() == v3::ConditionReprKind::kArrowTable)
+                                         ? v3::PayloadFormat::kArrowZst
+                                         : v3::PayloadFormat::kJsonZst;
+            v3::StoredPayloadInfo pinfo{};
+            if (store->GetPayloadInfo(w.payload_sha256, pinfo, err)) {
+              pfmt = pinfo.payload_format;
+            }
+            std::string dummy_sha;
+            if (!filtered->PutPayload(doc, pfmt, w.committed_utc_ns, dummy_sha, err)) {
+              resp.set_ok(false);
+              resp.set_message(err);
+              return;
+            }
+          }
+          v3::WindowInsertSpec ins{};
+          ins.condition_type = w.condition_type;
+          ins.timeline = w.timeline;
+          ins.valid_from_ns = w.raw_valid_from_ns;
+          ins.valid_to_ns = w.raw_valid_to_ns;
+          ins.is_epoch_promotion = w.is_epoch_promotion;
+          ins.epoch_id = w.epoch_id;
+          if (!w.payload_sha256.empty()) {
+            ins.payload_sha256 = w.payload_sha256;
+          } else {
+            ins.is_revert_to_parent = true;
+          }
+          ins.boot_session_seq = std::nullopt;
+          ins.observed_mono_ns = w.committed_utc_ns;
+          v3::ClockQuality cq = v3::ClockQuality::kSyncedNtp;
+          (void)v3::ParseClockQuality(w.clock_quality, cq);
+          ins.clock_quality = cq;
+          ins.committed_utc_ns = w.committed_utc_ns;
+          ins.source_run_id = w.source_run_id;
+          ins.campaign_id = w.campaign_id;
+          ins.author = w.author;
+          ins.calibration_json = w.calibration_json.empty() ? "{}" : w.calibration_json;
+          std::uint64_t oseq = 0U, lseq = 0U;
+          if (!filtered->InsertWindow(ins, oseq, lseq, err)) {
+            resp.set_ok(false);
+            resp.set_message(err);
+            return;
+          }
+        }
+      }
+    }
+
+    if (requested_cs.has_value()) {
+      v3::ConditionSetRecord out_cs = *requested_cs;
+      if (!req.timeline().empty()) {
+        std::map<std::string, std::string> filtered_members;
+        for (const auto& [k, v] : out_cs.members) {
+          if (v == req.timeline()) filtered_members[k] = v;
+        }
+        out_cs.members = std::move(filtered_members);
+      }
+      if (!filtered->UpsertConditionSet(out_cs, out_cs.locked, err)) {
+        resp.set_ok(false);
+        resp.set_message(err);
+        return;
+      }
+    } else {
+      std::vector<v3::ConditionSetRecord> all_sets;
+      if (store->ListConditionSets(all_sets, err)) {
+        for (auto cs : all_sets) {
+          if (!req.timeline().empty()) {
+            std::map<std::string, std::string> fm;
+            for (const auto& [k, v] : cs.members) {
+              if (v == req.timeline()) fm[k] = v;
+            }
+            cs.members = std::move(fm);
+          }
+          if (!cs.members.empty()) {
+            (void)filtered->UpsertConditionSet(cs, cs.locked, err);
+          }
+        }
+      }
+    }
+
+    v3::BundleMetaRecord bmeta{};
+    bmeta.bundle_seq = export_bundle_seq;
+    bmeta.target_station_id = eff_station_id;
+    bmeta.activation_policy = "auto";
+    bmeta.created_utc_ns = now_ns;
+    if (!filtered->ExportZstdBundle(zbytes, err, bmeta)) {
+      resp.set_ok(false);
+      resp.set_message(err);
+      return;
+    }
+  }
+
+  std::string sha;
+  (void)v3::Sha256Hex(
+      std::string_view(reinterpret_cast<const char*>(zbytes.data()), zbytes.size()), sha);
+
+  static std::atomic<std::uint64_t> g_export_bundle_seq{0};
+  const std::uint64_t uniq = g_export_bundle_seq.fetch_add(1ULL, std::memory_order_relaxed);
+  std::error_code ec;
+  const fs::path export_dir = impl_->conditions_dir / "exports";
+  fs::create_directories(export_dir, ec);
+  const std::string tag = std::to_string(NowUtcMs()) + "_" + std::to_string(::getpid()) + "_" +
+                          std::to_string(uniq);
+  const fs::path tmp_file = export_dir / ("conditions_" + tag + ".tmp");
+  const fs::path out_file = export_dir / ("conditions_" + tag + ".cond.db.zst");
+  {
+    std::ofstream ofs(tmp_file, std::ios::binary | std::ios::trunc);
+    ofs.write(reinterpret_cast<const char*>(zbytes.data()),
+              static_cast<std::streamsize>(zbytes.size()));
+    ofs.flush();
+    if (!ofs.good()) {
+      fs::remove(tmp_file, ec);
+      resp.set_ok(false);
+      resp.set_message("Failed to write exported bundle file: " + out_file.string());
+      return;
+    }
+  }
+  fs::rename(tmp_file, out_file, ec);
+  if (ec) {
+    fs::remove(tmp_file, ec);
+    resp.set_ok(false);
+    resp.set_message("Failed to finalize exported bundle file: " + ec.message());
+    return;
+  }
+
+  resp.set_ok(true);
+  resp.set_message("Exported v3 .cond.db.zst snapshot");
+  resp.set_staged_bundle_path(out_file.string());
+  resp.set_bundle_sha256(sha);
+  resp.set_byte_size(static_cast<std::uint64_t>(zbytes.size()));
+  if (req.inline_bytes()) {
+    resp.set_inline_zstd_bytes(zbytes.data(), zbytes.size());
+  }
+}
+
 void RegisterConfigServiceRpcHandlers(muon::bb::ServiceEndpoint& endpoint,
                                       StationConfigService& service) {
   StationConfigService* svc_ptr = &service;
@@ -2314,6 +3453,58 @@ void RegisterConfigServiceRpcHandlers(muon::bb::ServiceEndpoint& endpoint,
             eff.mutable_profile()->set_published_by(rctx.principal);
           }
           svc_ptr->PublishApprovedProfile(eff, rep);
+          return muon::bb::RpcStatus::Ok();
+        });
+    endpoint.register_handler<muon::v1::InitConditionsGenesisRequest,
+                              muon::v1::InitConditionsGenesisResponse>(
+        svc_name, "InitConditionsGenesis",
+        [svc_ptr, require_engineer_if_gateway](const muon::bb::RpcContext& rctx,
+                                              const muon::v1::InitConditionsGenesisRequest& req,
+                                              muon::v1::InitConditionsGenesisResponse& rep) {
+          muon::bb::RpcStatus auth_err = muon::bb::RpcStatus::Ok();
+          if (!require_engineer_if_gateway(rctx, auth_err)) return auth_err;
+          muon::v1::InitConditionsGenesisRequest eff = req;
+          if (!rctx.principal.empty() &&
+              (eff.author().empty() || rctx.auth_source.rfind("gateway", 0U) == 0U)) {
+            eff.set_author(rctx.principal);
+          }
+          svc_ptr->InitConditionsGenesis(eff, rep);
+          return muon::bb::RpcStatus::Ok();
+        });
+    endpoint.register_handler<muon::v1::QueryConditionsSwimlanesRequest,
+                              muon::v1::QueryConditionsSwimlanesResponse>(
+        svc_name, "QueryConditionsSwimlanes",
+        [svc_ptr](const muon::bb::RpcContext&,
+                  const muon::v1::QueryConditionsSwimlanesRequest& req,
+                  muon::v1::QueryConditionsSwimlanesResponse& rep) {
+          svc_ptr->QueryConditionsSwimlanes(req, rep);
+          return muon::bb::RpcStatus::Ok();
+        });
+    endpoint.register_handler<muon::v1::GetConditionPayloadRequest,
+                              muon::v1::GetConditionPayloadResponse>(
+        svc_name, "GetConditionPayload",
+        [svc_ptr](const muon::bb::RpcContext&,
+                  const muon::v1::GetConditionPayloadRequest& req,
+                  muon::v1::GetConditionPayloadResponse& rep) {
+          svc_ptr->GetConditionPayload(req, rep);
+          return muon::bb::RpcStatus::Ok();
+        });
+    endpoint.register_handler<muon::v1::DiffConditionPayloadsRequest,
+                              muon::v1::DiffConditionPayloadsResponse>(
+        svc_name, "DiffConditionPayloads",
+        [svc_ptr](const muon::bb::RpcContext&,
+                  const muon::v1::DiffConditionPayloadsRequest& req,
+                  muon::v1::DiffConditionPayloadsResponse& rep) {
+          svc_ptr->DiffConditionPayloads(req, rep);
+          return muon::bb::RpcStatus::Ok();
+        });
+    endpoint.register_handler<muon::v1::ExportConditionsBundleRequest,
+                              muon::v1::ExportConditionsBundleResponse>(
+        svc_name, "ExportConditionsBundle",
+        [svc_ptr](const muon::bb::RpcContext&,
+                  const muon::v1::ExportConditionsBundleRequest& req,
+                  muon::v1::ExportConditionsBundleResponse& rep) {
+          svc_ptr->ExportConditionsBundle(req, rep);
           return muon::bb::RpcStatus::Ok();
         });
   }

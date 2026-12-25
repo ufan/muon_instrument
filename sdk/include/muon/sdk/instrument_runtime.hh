@@ -18,6 +18,7 @@ namespace muon::sdk {
 struct InstrumentRuntimeConfig {
   std::string station_id{"lab-desktop-bench"};
   std::string config_dir{};
+  std::string conditions_dir{};
   std::string pipeline_config_path{};
   std::string topology_toml{};
   std::string site_config_dir{};

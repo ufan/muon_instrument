@@ -272,8 +272,17 @@ struct InstrumentCore::Impl {
   std::map<std::string, DeploymentProfileDefinition> custom_profiles{};
   std::map<std::string, RecipeDefinition> recipes{};
   DaqPortConfigureParams last_daq_cfg{};
+  std::string candidate_pedestal_file{};
+  std::string candidate_pedestal_sha256{};
+  double candidate_median_mean_adc{0.0};
+  double candidate_median_sigma_adc{0.0};
   std::string candidate_threshold_file{};
+  std::string candidate_threshold_ecsv_file{};
   std::string candidate_threshold_sha256{};
+  std::set<std::string> exported_run_dirs{};
+  std::string last_observed_run_dir{};
+  std::string last_observed_run_id{};
+  bool last_observed_daq_running{false};
   std::string active_threshold_file{};
   std::string active_threshold_sha256{};
   std::string lkg_threshold_file{};
@@ -1022,10 +1031,70 @@ struct InstrumentCore::Impl {
     return true;
   }
 
+  void ExportRunSnapshotOnSeal(const std::string& run_dir,
+                                 const std::string& run_id,
+                                 bool force_refresh = false) {
+    if (!ports.calib || run_dir.empty()) {
+      return;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_directory(run_dir, ec)) {
+      return;
+    }
+    const std::string zst_path = (std::filesystem::path(run_dir) / "conditions.cond.db.zst").string();
+    {
+      std::lock_guard<std::mutex> lk(state_mu);
+      if (!force_refresh &&
+          (exported_run_dirs.count(run_dir) > 0U || std::filesystem::is_regular_file(zst_path, ec))) {
+        return;
+      }
+    }
+    std::string err;
+    if (ports.calib->ExportRunSnapshotZstd(zst_path, run_id, err)) {
+      std::lock_guard<std::mutex> lk(state_mu);
+      exported_run_dirs.insert(run_dir);
+    }
+  }
+
+  void BootRecoverRunSnapshots() {
+    if (!ports.calib || opts.daq_output_dir.empty()) {
+      return;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_directory(opts.daq_output_dir, ec)) {
+      return;
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(opts.daq_output_dir, ec)) {
+      if (!entry.is_directory(ec)) continue;
+      const auto dir_path = entry.path();
+      if (std::filesystem::is_regular_file(dir_path / "conditions.cond.db.zst", ec)) {
+        continue;
+      }
+      bool has_capture_artifacts = std::filesystem::is_regular_file(dir_path / "manifest.json", ec) ||
+                                   std::filesystem::is_regular_file(dir_path / "run_manifest.json", ec);
+      if (!has_capture_artifacts) {
+        for (const auto& child : std::filesystem::directory_iterator(dir_path, ec)) {
+          const auto ext = child.path().extension().string();
+          if (ext == ".mcap" || ext == ".dat") {
+            has_capture_artifacts = true;
+            break;
+          }
+        }
+      }
+      if (has_capture_artifacts) {
+        ExportRunSnapshotOnSeal(dir_path.string(), dir_path.filename().string(), false);
+      }
+    }
+  }
+
   void StopDaqOwnedRun(std::uint32_t timeout_ms) {
     if (!ports.daq || !core_owns_active_daq_run.load(std::memory_order_acquire)) {
       return;
     }
+    const auto pre_st = ports.daq->GetStatus();
+    const auto pre_run = ports.daq->GetCurrentRun();
+    std::string seal_dir = !pre_run.run_dir.empty() ? pre_run.run_dir : pre_st.current_run_dir;
+    std::string seal_id = !pre_run.run_id.empty() ? pre_run.run_id : pre_st.current_run_id;
     std::string daq_tok;
     {
       std::lock_guard<std::mutex> lk(state_mu);
@@ -1037,6 +1106,9 @@ struct InstrumentCore::Impl {
     (void)WaitDaqSettledInternal(timeout_ms, nullptr);
     core_owns_active_daq_run.store(false, std::memory_order_release);
     acq_saw_daq_running.store(false, std::memory_order_release);
+    if (!seal_dir.empty()) {
+      ExportRunSnapshotOnSeal(seal_dir, seal_id, true);
+    }
   }
 
   bool RestartPausedOwnedDaqRun(std::string& err_out) {
@@ -1201,7 +1273,10 @@ struct InstrumentCore::Impl {
     {
       std::lock_guard<std::mutex> lk(state_mu);
       last_pedestal_promoted_directly = false;
+      candidate_pedestal_file.clear();
+      candidate_pedestal_sha256.clear();
       candidate_threshold_file.clear();
+      candidate_threshold_ecsv_file.clear();
       candidate_threshold_sha256.clear();
     }
 
@@ -1275,6 +1350,9 @@ struct InstrumentCore::Impl {
     if (run_man.run_dir.empty() && !run_man.run_id.empty() && !opts.daq_output_dir.empty()) {
       run_man.run_dir = opts.daq_output_dir + "/" + run_man.run_id;
     }
+    if (!run_man.run_dir.empty()) {
+      ExportRunSnapshotOnSeal(run_man.run_dir, run_man.run_id, true);
+    }
 
     if (!ports.calib || run_man.run_dir.empty()) {
       return true;
@@ -1311,11 +1389,14 @@ struct InstrumentCore::Impl {
       NotifyLegacyEvent("muon.instrument.calibration_failed", "critical", err_out);
       return false;
     }
-    if (!opts.conditions_db_dir.empty() && !bres.pedestal_iov_published) {
-      NotifyLegacyEvent("muon.instrument.pedestal_iov_missing", "warning",
-                        "Baseline extracted but no pedestal IOV published",
-                        Json{{"pedestal_sha256", bres.sha256}}.dump());
-    } else if (bres.pedestal_iov_published && ports.dqm) {
+    {
+      std::lock_guard<std::mutex> lk(state_mu);
+      candidate_pedestal_file = bres.out_csv;
+      candidate_pedestal_sha256 = bres.sha256;
+      candidate_median_mean_adc = bres.median_mean_adc;
+      candidate_median_sigma_adc = bres.median_sigma_adc;
+    }
+    if (bres.pedestal_iov_published && ports.dqm) {
       (void)ports.dqm->ReloadConditions("pedestal_calib");
     }
 
@@ -1410,7 +1491,7 @@ struct InstrumentCore::Impl {
     treq.pedestal_meta = bres.out_meta;
     treq.campaign_config_path = opts.campaign_config_resolved_json.empty() ? std::string{}
                                                                            : cfg_json_path;
-    treq.out_csv = cycle_dir + "/trigger_threshold_config.csv";
+    treq.out_csv = cycle_dir + "/trigger_threshold_config.cond.ecsv";
     treq.out_meta = cycle_dir + "/trigger_threshold_config.meta.json";
     treq.daq_th_csv = cycle_dir + "/daq_thresholds.csv";
     treq.channel_map_path = opts.channel_map_path;
@@ -1428,7 +1509,8 @@ struct InstrumentCore::Impl {
 
     {
       std::lock_guard<std::mutex> lk(state_mu);
-      candidate_threshold_file = !tres.daq_th_csv.empty() ? tres.daq_th_csv : tres.out_csv;
+      candidate_threshold_file = tres.out_csv;
+      candidate_threshold_ecsv_file = tres.out_csv;
       candidate_threshold_sha256 = tres.sha256;
       if (params.value("update_lkg", false)) {
         lkg_threshold_file = candidate_threshold_file;
@@ -1500,11 +1582,15 @@ struct InstrumentCore::Impl {
     NotifyStatus();
 
     std::string cand_file;
+    std::string cand_ecsv_file;
     std::string cand_sha;
+    std::string cand_ped_file;
     {
       std::lock_guard<std::mutex> lk(state_mu);
       cand_file = candidate_threshold_file;
+      cand_ecsv_file = candidate_threshold_ecsv_file;
       cand_sha = candidate_threshold_sha256;
+      cand_ped_file = candidate_pedestal_file;
     }
 
     if (!ports.daq || !ports.calib) {
@@ -1615,19 +1701,125 @@ struct InstrumentCore::Impl {
 
       if (!no_frames && !rate_failed) {
         std::string promoted_lkg = cand_file;
+        std::string prev_lkg_file;
+        std::string prev_lkg_sha;
         std::uint64_t new_ep = 0U;
+        CalibThresholdEpochState ep_commit{};
+        std::string commit_run_id;
+        double mean_r = 0.0;
         {
           std::lock_guard<std::mutex> lk(state_mu);
-          ++canaries_passed;
-          ++threshold_epoch_id;
-          new_ep = threshold_epoch_id;
+          prev_lkg_file = lkg_threshold_file;
+          prev_lkg_sha = lkg_threshold_sha256;
+          new_ep = threshold_epoch_id + 1U;
           if (!opts.work_dir.empty() && !cand_file.empty()) {
             const std::string sha_prefix =
                 cand_sha.size() >= 12U ? cand_sha.substr(0, 12U) : std::string("epoch");
             const std::string imm = opts.work_dir + "/lkg_epoch_" + std::to_string(new_ep) +
-                                    "_" + sha_prefix + ".csv";
+                                    "_" + sha_prefix + ".cond.ecsv";
             if (CopyFileToImmutablePath(cand_file, imm)) promoted_lkg = imm;
           }
+          mean_r =
+              (samples > 0U) ? (rate_sum / static_cast<double>(samples)) : latest_rate_1s_hz;
+
+          ep_commit.campaign_id = opts.identity.campaign_id;
+          ep_commit.threshold_epoch_id = new_ep;
+          ep_commit.hardware_threshold_policy = opts.hardware_threshold_policy;
+          ep_commit.active_threshold_file = promoted_lkg;
+          ep_commit.active_threshold_sha256 = cand_sha;
+          ep_commit.lkg_threshold_file = promoted_lkg;
+          ep_commit.lkg_threshold_sha256 = cand_sha;
+          ep_commit.last_baseline_run_id = last_baseline_run_id;
+          ep_commit.last_baseline_sha256 = last_baseline_sha256;
+          ep_commit.has_baseline_stats = has_prev_baseline_stats;
+          ep_commit.median_mean_adc = prev_baseline_median_mean;
+          ep_commit.median_sigma_adc = prev_baseline_median_sigma;
+          ep_commit.observed_utc_ns = NowUtcNs();
+          commit_run_id = !last_baseline_run_id.empty() ? last_baseline_run_id
+                                                        : latest_daq.current_run_id;
+        }
+
+        // Phase 2 atomic commit into `online` ONLY after 0x04 canary passed!
+        bool commit_ok = true;
+        std::string commit_err;
+        if (ports.calib) {
+          std::string ped_sha_out, th_sha_out;
+          const std::string& th_src =
+              !cand_ecsv_file.empty() ? cand_ecsv_file : promoted_lkg;
+          commit_ok = ports.calib->CommitCanaryPedestalAndThresholdOnline(
+              new_ep, opts.identity.campaign_id, commit_run_id, cand_ped_file, th_src,
+              opts.hardware_threshold_policy, ep_commit, ped_sha_out, th_sha_out,
+              commit_err);
+        }
+
+        if (!commit_ok) {
+          if (promoted_lkg != cand_file && !promoted_lkg.empty()) {
+            std::error_code rm_ec;
+            std::filesystem::remove(promoted_lkg, rm_ec);
+          }
+          {
+            std::lock_guard<std::mutex> lk(state_mu);
+            ++canaries_failed;
+            last_error = commit_err.empty()
+                             ? "CommitCanaryPedestalAndThresholdOnline failed after passed canary"
+                             : ("Canary online commit failed: " + commit_err);
+            err_out = last_error;
+          }
+          NotifyLegacyEvent("muon.instrument.canary_commit_failed", "critical", err_out);
+          if (rollback_on_fail && !prev_lkg_file.empty()) {
+            muon::v1::TransitionRecord rtr;
+            if (fsm.EnterRollingBack(step_id,
+                                     "Rolling back to LKG threshold after online commit failure",
+                                     &rtr)) {
+              RecordTransitionAndNotify(rtr, "Entered RollingBack after commit failure");
+            }
+            NotifyStatus();
+            std::string rb_err;
+            if (!StartPhysicsWithThresholdInternal(prev_lkg_file, prev_lkg_sha, "cosmic",
+                                                   rb_err)) {
+              err_out = "LKG rollback after commit failure failed: " + rb_err;
+              muon::v1::TransitionRecord ftr;
+              if (fsm.LatchFault(muon::v1::FAULT_CAUSE_CANARY_ROLLBACK_FAILED, err_out, false,
+                                 &ftr)) {
+                RecordTransitionAndNotify(ftr, err_out);
+              }
+              NotifyStatus();
+              return false;
+            }
+            std::uint64_t prev_ep_copy = 0U;
+            std::string rb_run_id;
+            {
+              std::lock_guard<std::mutex> lk(state_mu);
+              ++rollbacks_executed;
+              active_threshold_file = prev_lkg_file;
+              active_threshold_sha256 = prev_lkg_sha;
+              prev_ep_copy = threshold_epoch_id;
+              rb_run_id = latest_daq.current_run_id;
+              PersistThresholdEpochLocked(rb_run_id);
+            }
+            if (ports.calib) {
+              std::string rb_audit_err;
+              (void)ports.calib->RecordCanaryRollbackAudit(
+                  prev_ep_copy, opts.identity.campaign_id, rb_run_id, prev_lkg_sha,
+                  "0x04 canary passed but online commit failed; restored LKG TriggerThresholdConfig",
+                  rb_audit_err);
+            }
+            NotifyLegacyEvent("muon.instrument.canary_commit_failed_rollback", "critical",
+                              "Canary commit failed; rolled back to LKG TriggerThresholdConfig",
+                              Json{{"lkg_threshold_sha256", prev_lkg_sha}}.dump());
+          }
+          muon::v1::TransitionRecord ftr;
+          if (fsm.LatchFault(muon::v1::FAULT_CAUSE_RECIPE_FAILURE, err_out, false, &ftr)) {
+            RecordTransitionAndNotify(ftr, err_out);
+          }
+          NotifyStatus();
+          return false;
+        }
+
+        {
+          std::lock_guard<std::mutex> lk(state_mu);
+          ++canaries_passed;
+          threshold_epoch_id = new_ep;
           lkg_threshold_file = promoted_lkg;
           lkg_threshold_sha256 = cand_sha;
           active_threshold_file = lkg_threshold_file;
@@ -1635,10 +1827,11 @@ struct InstrumentCore::Impl {
           last_error.clear();
           feedback.NoteEpochChange("threshold_epoch_" + std::to_string(new_ep),
                                    std::chrono::steady_clock::now());
-          const double mean_r =
-              (samples > 0U) ? (rate_sum / static_cast<double>(samples)) : latest_rate_1s_hz;
           if (mean_r > 0.0) feedback.ResetBaselineReference(mean_r);
-          PersistThresholdEpochLocked(latest_daq.current_run_id);
+        }
+
+        if (ports.dqm) {
+          (void)ports.dqm->ReloadConditions("canary_0x04_committed");
         }
 
         std::string phys_err;
@@ -1684,10 +1877,12 @@ struct InstrumentCore::Impl {
     // Rollback to LKG threshold after canary failure.
     std::string lkg_file_copy;
     std::string lkg_sha_copy;
+    std::uint64_t lkg_epoch_copy{0};
     {
       std::lock_guard<std::mutex> lk(state_mu);
       lkg_file_copy = lkg_threshold_file;
       lkg_sha_copy = lkg_threshold_sha256;
+      lkg_epoch_copy = threshold_epoch_id;
     }
     if (!rollback_on_fail || lkg_file_copy.empty()) {
       err_out = lkg_file_copy.empty()
@@ -1723,6 +1918,16 @@ struct InstrumentCore::Impl {
       active_threshold_file = lkg_file_copy;
       active_threshold_sha256 = lkg_sha_copy;
       PersistThresholdEpochLocked(latest_daq.current_run_id);
+    }
+    if (ports.calib) {
+      std::string rb_audit_err;
+      if (!ports.calib->RecordCanaryRollbackAudit(
+              lkg_epoch_copy, opts.identity.campaign_id, latest_daq.current_run_id, lkg_sha_copy,
+              "0x04 canary failed; restored LKG TriggerThresholdConfig", rb_audit_err) &&
+          !rb_audit_err.empty()) {
+        NotifyLegacyEvent("muon.instrument.canary_rollback_audit_warning", "warning",
+                          rb_audit_err);
+      }
     }
     NotifyLegacyEvent("muon.instrument.canary_failed_rollback", "critical",
                       "Rolled back to last-known-good TriggerThresholdConfig and resumed physics",
@@ -1978,8 +2183,10 @@ struct InstrumentCore::Impl {
       Impl* self;
       std::uint64_t run_gen;
       ~RecipeWorkerGuard() {
-        self->recipe_worker_active.store(false, std::memory_order_release);
-        self->daq_switching.store(false, std::memory_order_release);
+        if (self->recipe_run_gen.load(std::memory_order_acquire) == run_gen) {
+          self->recipe_worker_active.store(false, std::memory_order_release);
+          self->daq_switching.store(false, std::memory_order_release);
+        }
         const auto st = self->fsm.Snapshot();
         const bool aborted_or_terminal =
             self->shutting_down_.load(std::memory_order_acquire) ||
@@ -2352,6 +2559,7 @@ bool InstrumentCore::Start(std::string& error_out) {
     (void)impl_->journal.Append(std::move(je));
   }
 
+  impl_->BootRecoverRunSnapshots();
   impl_->running.store(true, std::memory_order_release);
   return true;
 }
@@ -2447,9 +2655,25 @@ void InstrumentCore::OnStationObservation(const StationHealthObservation& obs) {
   std::set<std::string> newly_raised;
   std::vector<std::string> cleared_alarm_ids;
 
+  std::string prev_dir_to_seal;
+  std::string prev_id_to_seal;
+  (void)impl_->CurrentDaqState();
   {
     std::lock_guard<std::mutex> lk(impl_->state_mu);
     impl_->latest_obs = obs;
+    const bool daq_running_now = (impl_->latest_daq.state == "running");
+    if (!impl_->last_observed_run_dir.empty() &&
+        ((!impl_->latest_daq.current_run_dir.empty() &&
+          impl_->latest_daq.current_run_dir != impl_->last_observed_run_dir) ||
+         (impl_->last_observed_daq_running && !daq_running_now))) {
+      prev_dir_to_seal = impl_->last_observed_run_dir;
+      prev_id_to_seal = impl_->last_observed_run_id;
+    }
+    if (!impl_->latest_daq.current_run_dir.empty()) {
+      impl_->last_observed_run_dir = impl_->latest_daq.current_run_dir;
+      impl_->last_observed_run_id = impl_->latest_daq.current_run_id;
+    }
+    impl_->last_observed_daq_running = daq_running_now;
     impl_->latest_rate_1s_hz = obs.trigger_rate_1s_hz;
     impl_->latest_rate_10s_hz = obs.trigger_rate_10s_hz;
     if (obs.trigger_rate_1s_hz > 0.0) {
@@ -2491,6 +2715,9 @@ void InstrumentCore::OnStationObservation(const StationHealthObservation& obs) {
   }
   for (const auto& cid : cleared_alarm_ids) {
     (void)impl_->journal.ClearAlarmCondition(cid, "Hazard condition cleared");
+  }
+  if (!prev_dir_to_seal.empty()) {
+    impl_->ExportRunSnapshotOnSeal(prev_dir_to_seal, prev_id_to_seal, true);
   }
 
   ContextStateView csv{};
@@ -2855,6 +3082,9 @@ ControlActionOutcome InstrumentCore::StopRecipe(
   impl_->paused_owned_daq_run.store(false, std::memory_order_release);
   impl_->acq_saw_daq_running.store(false, std::memory_order_release);
   impl_->StopDaqOwnedRun(3000U);
+  for (int w = 0; w < 100 && impl_->recipe_worker_active.load(std::memory_order_acquire); ++w) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
   {
     std::lock_guard<std::mutex> lk(impl_->state_mu);
     impl_->active_recipe = {};
@@ -3539,6 +3769,58 @@ muon::v1::SignOffQcResponse InstrumentCore::SignOffQc(
   return rep;
 }
 
+ControlActionOutcome InstrumentCore::AuthorizeAndAuditConditionsMutation(
+    const ConditionsAuthContext& ctx) {
+  ControlActionOutcome out{};
+  if (!ctx.bypass_auth) {
+    GuardEvaluationContext gctx{};
+    gctx.fsm = impl_->fsm.Snapshot();
+    gctx.caller_role = ctx.caller_role;
+    // Genuine local kernel break_glass is allowed by RollbackConditionsEpoch
+    // (AUTHORITY_KIND_BREAK_GLASS) to bypass authority_holder_check while still enforcing
+    // ROLE_KIND_ENGINEER + allowed_authorities. ApplyConditionsBundle NEVER bypasses it.
+    if (ctx.is_break_glass_local && ctx.method == "RollbackConditionsEpoch") {
+      gctx.authority_token = gctx.fsm.authority_detail.authority_token;
+    } else {
+      gctx.authority_token = ctx.authority_token;
+    }
+    const auto gdec = impl_->guards.Evaluate(ctx.method, gctx);
+    if (!gdec.allowed) {
+      out.ok = false;
+      out.status_code = gdec.http_status;
+      out.code = gdec.error_code;
+      out.error_code = muon::v1::ErrorCode_Name(gdec.error_code);
+      out.message = gdec.reason;
+      out.status = impl_->BuildStatus();
+      return out;
+    }
+  }
+
+  const auto snap = impl_->fsm.Snapshot();
+  muon::v1::JournalEntry je;
+  je.set_kind((ctx.is_break_glass_local && ctx.method == "RollbackConditionsEpoch")
+                  ? muon::v1::JOURNAL_ENTRY_KIND_BREAK_GLASS
+                  : muon::v1::JOURNAL_ENTRY_KIND_CONFIG_CHANGE);
+  je.set_principal(!ctx.actor.empty()
+                       ? ctx.actor
+                       : (!snap.authority_detail.principal.empty()
+                              ? snap.authority_detail.principal
+                              : std::string("engineer")));
+  je.set_role(muon::v1::ROLE_KIND_ENGINEER);
+  je.set_verb(ctx.method == "ApplyConditionsBundle" ? "apply_conditions_bundle"
+                                                    : "rollback_conditions_epoch");
+  je.set_target(ctx.target.empty() ? std::string("conditions") : ctx.target);
+  je.set_accepted(true);
+  je.set_summary(ctx.reason);
+  (void)impl_->journal.Append(std::move(je));
+
+  out.ok = true;
+  out.status_code = 200;
+  out.code = muon::v1::ERROR_CODE_UNSPECIFIED;
+  out.status = impl_->BuildStatus();
+  return out;
+}
+
 bool InstrumentCore::SetDeploymentProfile(const std::string& profile_id,
                                           const std::string& recipe_id,
                                           const std::string& actor,
@@ -3696,6 +3978,30 @@ ControlActionOutcome InstrumentCore::TriggerOnDemandCalibration(
 void InstrumentCore::SetGeometryEpoch(std::uint64_t geometry_epoch_id) {
   std::lock_guard<std::mutex> lk(impl_->state_mu);
   impl_->geometry_epoch_id = std::max(impl_->geometry_epoch_id, geometry_epoch_id);
+}
+
+void InstrumentCore::SetDaqSwitching(bool switching) noexcept {
+  impl_->daq_switching.store(switching, std::memory_order_release);
+}
+
+void InstrumentCore::UpdateActiveThresholdSnapshot(const std::string& file,
+                                                   const std::string& sha256,
+                                                   std::uint64_t epoch_id) {
+  {
+    std::lock_guard<std::mutex> lk(impl_->state_mu);
+    if (!file.empty()) {
+      impl_->active_threshold_file = file;
+      impl_->lkg_threshold_file = file;
+    }
+    if (!sha256.empty()) {
+      impl_->active_threshold_sha256 = sha256;
+      impl_->lkg_threshold_sha256 = sha256;
+    }
+    if (epoch_id > 0U) {
+      impl_->threshold_epoch_id = epoch_id;
+    }
+  }
+  impl_->NotifyStatus();
 }
 
 CoreCalibrationTelemetry InstrumentCore::GetCalibrationTelemetry() const {

@@ -176,14 +176,15 @@ if(NOT TARGET Muon::Backbone)
   endif()
 endif()
 
-if(NOT TARGET Muon::Component OR (MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND NOT TARGET Muon::Core))
+if(NOT TARGET Muon::Component OR NOT TARGET Muon::Conditions OR
+   (MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND NOT TARGET Muon::Core))
   set(_core_stage_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/core_stage")
   set(_core_build_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/core_build")
   get_filename_component(_stage_core_real "${_core_stage_dir}" REALPATH)
   if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE)
     set(_core_req_comps Component Edm Conditions Pipeline Preprocess Recon Calibration Monitoring Qc Io Core)
   else()
-    set(_core_req_comps Component)
+    set(_core_req_comps Component Conditions)
   endif()
 
   set(_stage_core_from_sibling FALSE)
@@ -247,7 +248,8 @@ if(NOT TARGET Muon::Component OR (MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND NOT TARG
     endif()
   endif()
 
-  if(NOT TARGET Muon::Component OR (MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND NOT TARGET Muon::Core))
+  if(NOT TARGET Muon::Component OR NOT TARGET Muon::Conditions OR
+     (MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND NOT TARGET Muon::Core))
     find_package(MuonCore CONFIG REQUIRED COMPONENTS ${_core_req_comps})
   endif()
 endif()
@@ -496,6 +498,7 @@ target_include_directories(muon_instrument_core
 target_link_libraries(muon_instrument_core
   PUBLIC
     Muon::Component
+    Muon::Conditions
     Muon::ContractsInstrument
     Muon::ContractsCommon
     Threads::Threads
@@ -935,8 +938,11 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     "${CMAKE_CURRENT_SOURCE_DIR}/../core/build/dev/cli"
     "${CMAKE_CURRENT_SOURCE_DIR}/../core/build/release/cli"
   )
-  find_program(MUON_DAQD_BIN_HINT NAMES muon_daqd PATHS ${_muon_bin_hints} NO_DEFAULT_PATH)
-  find_program(MUON_CALIB_BIN_HINT NAMES muon-pipe PATHS ${_muon_bin_hints} NO_DEFAULT_PATH)
+  if(DEFINED MUON_CALIB_BIN_HINT AND NOT MUON_CALIB_BIN_HINT MATCHES "muon-pipe$")
+    unset(MUON_CALIB_BIN_HINT CACHE)
+  endif()
+  find_program(MUON_DAQD_BIN_HINT NAMES muon_daqd PATHS ${_muon_bin_hints} NO_DEFAULT_PATH CMAKE_FIND_ROOT_PATH_BOTH)
+  find_program(MUON_CALIB_BIN_HINT NAMES muon-pipe PATHS ${_muon_bin_hints} NO_DEFAULT_PATH CMAKE_FIND_ROOT_PATH_BOTH)
 
   add_executable(instrument_e2e_test
     tests/instrument_e2e_test.cc
@@ -970,6 +976,27 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     MUON_CTL_BIN_HINT="$<TARGET_FILE:muonctl>"
   )
   add_test(NAME instrument.stationd_inproc_test COMMAND instrument_stationd_inproc_test)
+
+  muon_provide_mcap()
+  add_executable(instrument_conditions_v3_s3_w9_test
+    tests/conditions_v3_s3_w9_test.cc
+  )
+  target_link_libraries(instrument_conditions_v3_s3_w9_test PRIVATE
+    muon_station_host
+    Muon::WireFx3
+    Muon::Mcap
+    $<BUILD_INTERFACE:Muon::Asio>
+    SQLite3::SQLite3
+  )
+  muon_apply_compile_options(instrument_conditions_v3_s3_w9_test PEDANTIC)
+  target_compile_definitions(instrument_conditions_v3_s3_w9_test PRIVATE
+    MUON_WORKSPACE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/.."
+    MUON_CTL_BIN_HINT="$<TARGET_FILE:muonctl>"
+    MUON_DAQD_BIN_HINT="$<IF:$<BOOL:${MUON_DAQD_BIN_HINT}>,${MUON_DAQD_BIN_HINT},>"
+    MUON_CALIB_BIN_HINT="$<IF:$<BOOL:${MUON_CALIB_BIN_HINT}>,${MUON_CALIB_BIN_HINT},>"
+    MUON_ONLINE_PIPE_BIN_HINT="$<IF:$<TARGET_EXISTS:muon_online_pipe>,$<TARGET_FILE:muon_online_pipe>,>"
+  )
+  add_test(NAME instrument.conditions_v3_s3_w9_test COMMAND instrument_conditions_v3_s3_w9_test)
 
   add_executable(scenario_replay_e2e_test
     tests/scenario_replay_e2e_test.cc
@@ -1072,6 +1099,7 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     muon_station_host
     muon_config_service_lib
     $<BUILD_INTERFACE:Muon::Asio>
+    $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>
     SQLite3::SQLite3
   )
   target_compile_definitions(instrument_config_service_test PRIVATE
@@ -1090,6 +1118,7 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     )
     target_link_libraries(instrument_sdk_cpp_test PRIVATE
       muon_instrument_sdk
+      Muon::Conditions
       Muon::WireFx3
       nlohmann_json::nlohmann_json
       Threads::Threads
@@ -1135,6 +1164,7 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     )
     target_link_libraries(instrument_workbench_replay_test PRIVATE
       muon_workbench_replay_lib
+      Muon::Conditions
       Threads::Threads
     )
     target_compile_definitions(instrument_workbench_replay_test PRIVATE

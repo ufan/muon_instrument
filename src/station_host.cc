@@ -7,8 +7,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <filesystem>
 #include <map>
 #include <mutex>
@@ -47,6 +49,66 @@ bool IsInprocEndpoint(std::string_view ep) noexcept {
   return ep.empty() || ep == "none" || ep.rfind("inproc://", 0U) == 0U;
 }
 
+std::string ResolveSync2CallerRole(const muon::bb::RpcContext& rctx,
+                                   std::string_view server_endpoint) {
+  if (!rctx.role.empty()) {
+    return rctx.role;
+  }
+  if (rctx.auth_source.rfind("gateway", 0U) == 0U) {
+    return "monitor_ro";
+  }
+  if (server_endpoint.rfind("inproc://", 0U) == 0U || muon::bb::IsLocalKernelPeer(rctx)) {
+    return "engineer";
+  }
+  return "monitor_ro";
+}
+
+bool BuildSync2RpcAuth(const muon::bb::RpcContext& rctx,
+                       std::string_view server_endpoint,
+                       std::string_view req_lease_token,
+                       ConditionsRpcAuth& auth_out,
+                       muon::bb::RpcStatus& err_out) {
+  auth_out = ConditionsRpcAuth{};
+  auto is_bg_role = [](std::string_view r) noexcept {
+    std::string low;
+    low.reserve(r.size());
+    for (char ch : r) {
+      low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return low == "break_glass" || low == "role_kind_break_glass";
+  };
+  const bool bg_claimed = (rctx.auth_source == "local_break_glass") || is_bg_role(rctx.role);
+  if (bg_claimed) {
+    std::string bg_deny;
+    const bool inproc_ep = server_endpoint.rfind("inproc://", 0U) == 0U;
+    const bool local_ok =
+        (rctx.auth_source == "local_break_glass") &&
+        (inproc_ep ? muon::bb::IsLocalKernelPeer(rctx)
+                   : muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx, &bg_deny));
+    if (!local_ok) {
+      err_out = muon::bb::RpcStatus::FromErrorCode(
+          muon::v1::ERROR_CODE_BREAK_GLASS_LOCAL_ONLY,
+          !bg_deny.empty() ? bg_deny
+                           : "BREAK_GLASS is restricted to local ipc:// kernel peers");
+      err_out.request_id = rctx.request_id;
+      return false;
+    }
+    auth_out.is_break_glass_local = true;
+  }
+  auth_out.caller_role = ResolveSync2CallerRole(rctx, server_endpoint);
+  if (!req_lease_token.empty() && !rctx.lease_token.empty() &&
+      !muon::bb::ConstantTimeTokenEquals(req_lease_token, rctx.lease_token)) {
+    err_out = muon::bb::RpcStatus::FromErrorCode(
+        muon::v1::ERROR_CODE_AUTHORITY_REQUIRED,
+        "Conflicting lease_token between request payload and RPC envelope");
+    err_out.request_id = rctx.request_id;
+    return false;
+  }
+  auth_out.lease_token =
+      !req_lease_token.empty() ? std::string(req_lease_token) : rctx.lease_token;
+  return true;
+}
+
 regime::SignalObservation VibProtoToObs(const muon::v1::VibrationStatus& vs,
                                         std::uint64_t now_utc_ns) {
   regime::SignalObservation obs{};
@@ -72,11 +134,13 @@ regime::SignalObservation VibProtoToObs(const muon::v1::VibrationStatus& vs,
 struct StationHost::Impl {
   StationHostConfig cfg;
   std::string rpc_ep;
+  std::string sync2_rpc_ep;
   std::string state_ep;
 
   std::unique_ptr<muon::bb::BackboneContext> bb_ctx;
   std::unique_ptr<muon::bb::NodeHost> node_host;
   muon::bb::ServiceEndpoint* rpc_endpoint_ptr{nullptr};
+  muon::bb::ServiceEndpoint* sync2_endpoint_ptr{nullptr};
   std::string internal_domains_rpc_ep{};
   muon::bb::ServiceEndpoint* domains_rpc_endpoint_ptr{nullptr};
   std::mutex domain_proxy_mu;
@@ -110,6 +174,10 @@ struct StationHost::Impl {
   std::unique_ptr<IInstrumentServer> inst_server;
   std::unique_ptr<InstrumentCoordinator> coordinator;
   std::atomic<InstrumentCoordinator*> coord_ptr{nullptr};
+  std::atomic<bool> accepting_rpcs{false};
+  std::mutex coord_ready_mu;
+  std::condition_variable coord_ready_cv;
+  bool coord_ready{false};
   std::unique_ptr<telem_tap::TelemTap> telem_tap;
   std::unique_ptr<config_service::StationConfigService> config_service;
 
@@ -217,6 +285,28 @@ struct StationHost::Impl {
       }
       if (!s.domains.degraded_detail.empty()) is->add_degraded_domains(s.domains.degraded_detail);
       if (!s.safety_reason.empty()) is->add_fault_domains(s.safety_reason);
+      {
+        auto* cs = is->mutable_conditions_status();
+        cs->set_bootstrap_required(s.conditions_bootstrap_required);
+        cs->set_active_condition_set(
+            s.conditions_active_set.empty() ? "LIVE_ONLINE" : s.conditions_active_set);
+        cs->set_probation_state(
+            s.conditions_probation_state.empty() ? "IDLE" : s.conditions_probation_state);
+        cs->set_probation_remaining_s(s.conditions_probation_remaining_s);
+        cs->set_pending_u2_upgrade(s.conditions_pending_u2_upgrade);
+        auto add_head = [&](const char* ctype, const std::string& sha) {
+          if (sha.empty()) return;
+          auto* h = cs->add_type_heads();
+          h->set_condition_type(ctype);
+          h->set_epoch_id(std::max<std::uint64_t>(1U, s.conditions_summary.active_epoch_id));
+          h->set_payload_sha256_short(sha.substr(0, 12));
+        };
+        add_head("planar.channel_map", s.conditions_summary.active_channel_map_sha256);
+        add_head("planar.geometry", s.conditions_summary.active_geometry_sha256);
+        add_head("planar.pedestal", s.conditions_summary.active_pedestal_sha256);
+        add_head("planar.trigger_threshold", s.conditions_summary.active_threshold_sha256);
+        add_head("planar.alignment", s.conditions_summary.active_alignment_sha256);
+      }
     }
 
     std::lock_guard<std::mutex> lk(cache_mu);
@@ -753,6 +843,21 @@ bool StationHost::Start(std::string& error_out) {
       impl_->state_ep = "inproc://muon/station/" + c.instance_id + "/state";
     }
 
+    if (!c.sync2_rpc_endpoint.empty()) {
+      impl_->sync2_rpc_ep = c.sync2_rpc_endpoint;
+    } else if (!c.ipc_dir.empty()) {
+      impl_->sync2_rpc_ep = "ipc://" + c.ipc_dir + "/station_sync2_rpc.ipc";
+    } else if (impl_->rpc_ep.compare(0U, 6U, "ipc://") == 0) {
+      const auto slash = impl_->rpc_ep.rfind('/');
+      if (slash != std::string::npos && slash >= 6U) {
+        impl_->sync2_rpc_ep = impl_->rpc_ep.substr(0U, slash) + "/station_sync2_rpc.ipc";
+      } else {
+        impl_->sync2_rpc_ep = "inproc://muon/station/" + c.instance_id + "/sync2";
+      }
+    } else {
+      impl_->sync2_rpc_ep = "inproc://muon/station/" + c.instance_id + "/sync2";
+    }
+
     // Prepare configs BEFORE starting Backbone endpoints.
     hal::TraceLoadOptions trace_opts{};
     if (!c.device_map_path.empty()) {
@@ -800,12 +905,17 @@ bool StationHost::Start(std::string& error_out) {
     coord_opts.channel_map_path = c.channel_map_path;
     coord_opts.contracts_dir = c.contracts_dir;
     coord_opts.work_dir = c.work_dir.empty() ? (c.db_dir + "/work") : c.work_dir;
+    coord_opts.bundle_stage_dir = c.bundle_stage_dir;
     coord_opts.conditions_db_dir =
         !c.conditions_db_dir.empty() ? c.conditions_db_dir : (c.db_dir + "/conditions");
     coord_opts.journal_db_path =
         !c.journal_db_path.empty() ? c.journal_db_path : (c.db_dir + "/instrument_journal.db");
     coord_opts.deployment_profile = c.deployment_profile;
     coord_opts.active_recipe = c.active_recipe;
+    coord_opts.probation_duration_s = c.probation_duration_s;
+    coord_opts.probation_tracks_required = c.probation_tracks_required;
+    coord_opts.probation_stall_grace_s = c.probation_stall_grace_s;
+    coord_opts.probation_noise_storm_ratio = c.probation_noise_storm_ratio;
     coord_opts.require_lease_for_domains = c.require_lease_for_domains;
     coord_opts.adopt_if_running = c.adopt_if_running;
     coord_opts.has_startup_baseline_override = c.has_startup_baseline_override;
@@ -917,6 +1027,7 @@ bool StationHost::Start(std::string& error_out) {
         (eff_history_rpc == "shared") || IsInprocEndpoint(eff_history_rpc);
     const bool config_rpc_is_inproc =
         (c.config_rpc_endpoint == "shared") || IsInprocEndpoint(c.config_rpc_endpoint);
+    const bool sync2_rpc_is_inproc = IsInprocEndpoint(impl_->sync2_rpc_ep);
 
     const bool daq_is_inproc =
         static_cast<bool>(c.daq_client_factory) ||
@@ -954,6 +1065,7 @@ bool StationHost::Start(std::string& error_out) {
                             dqm_is_inproc &&
                             history_rpc_is_inproc &&
                             config_rpc_is_inproc &&
+                            sync2_rpc_is_inproc &&
                             ((c.role == StationRole::kFull) || coord_domains_inproc);
 
     // 1. Create shared BackboneContext + NodeHost + StatePublisher.
@@ -962,6 +1074,7 @@ bool StationHost::Start(std::string& error_out) {
     impl_->bb_ctx = std::make_unique<muon::bb::BackboneContext>(all_inproc ? 0 : 1);
     impl_->node_host = std::make_unique<muon::bb::NodeHost>(*impl_->bb_ctx);
     impl_->rpc_endpoint_ptr = &impl_->node_host->add_endpoint("station", impl_->rpc_ep);
+    impl_->sync2_endpoint_ptr = &impl_->node_host->add_endpoint("sync2", impl_->sync2_rpc_ep);
     impl_->state_pub = std::make_unique<muon::bb::StatePublisher>(*impl_->bb_ctx, impl_->state_ep);
 
     // 2 & 3. Consolidated in-process domain + regime servers (only in kFull host role).
@@ -1063,7 +1176,21 @@ bool StationHost::Start(std::string& error_out) {
     isrv_cfg.shared_rpc_endpoint = impl_->rpc_endpoint_ptr;
     isrv_cfg.shared_state_pub = impl_->state_pub.get();
 
+    impl_->accepting_rpcs.store(false, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lk(impl_->coord_ready_mu);
+      impl_->coord_ready = false;
+    }
+    auto raw_coord = [this]() -> InstrumentCoordinator* {
+      return impl_->coord_ptr.load(std::memory_order_acquire);
+    };
     auto safe_coord = [this]() -> InstrumentCoordinator* {
+      if (impl_->accepting_rpcs.load(std::memory_order_acquire)) {
+        std::unique_lock<std::mutex> lk(impl_->coord_ready_mu);
+        impl_->coord_ready_cv.wait_for(lk, std::chrono::seconds(5), [this]() {
+          return impl_->coord_ready || impl_->stopping.load(std::memory_order_acquire);
+        });
+      }
       return impl_->coord_ptr.load(std::memory_order_acquire);
     };
     InstrumentServerCallbacks icb{};
@@ -1116,6 +1243,129 @@ bool StationHost::Start(std::string& error_out) {
     icb.control_scenario_replay = [this](const ScenarioReplayCommand& cmd) {
       return impl_->HandleScenarioReplayControl(cmd);
     };
+    icb.apply_conditions_bundle = [safe_coord](const std::string& staged_path,
+                                               const std::vector<std::uint8_t>& inline_zstd,
+                                               const std::string& expected_sha256,
+                                               int upgrade_mode,
+                                               const std::string& issued_by,
+                                               bool async_queue,
+                                               const ConditionsRpcAuth& auth) {
+      auto* p = safe_coord();
+      return p ? p->RequestApplyConditionsBundle(staged_path, inline_zstd, expected_sha256,
+                                                 upgrade_mode, issued_by, async_queue, auth)
+               : ControlActionResult{false, 503, "STARTING", "coordinator starting", {}, 0U, {}, {},
+                                     muon::v1::ERROR_CODE_UNAVAILABLE};
+    };
+    icb.rollback_conditions_epoch = [safe_coord](const std::string& reason,
+                                                 const std::string& issued_by,
+                                                 const ConditionsRpcAuth& auth) {
+      auto* p = safe_coord();
+      return p ? p->RequestRollbackConditionsEpoch(reason, issued_by, auth)
+               : ControlActionResult{false, 503, "STARTING", "coordinator starting", {}, 0U, {}, {},
+                                     muon::v1::ERROR_CODE_UNAVAILABLE};
+    };
+
+    // Register dedicated worker ServiceEndpoint `Sync-2` for synchronous bundle imports & exports
+    // without ever blocking `station` RPC / SafetyPreempt!
+    const std::string sync2_ep_copy = impl_->sync2_rpc_ep;
+    for (const char* sname : {"sync2", "instrument", "muon.v1.InstrumentControlService"}) {
+      impl_->sync2_endpoint_ptr
+          ->register_handler<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
+              sname, "ApplyConditionsBundle",
+              [safe_coord, sync2_ep_copy](const muon::bb::RpcContext& rctx,
+                                          const muon::v1::ApplyConditionsBundleRequest& req,
+                                          muon::v1::CommandResponse& rep) {
+                auto* p = safe_coord();
+                if (p == nullptr) {
+                  return muon::bb::RpcStatus::Error(503, "STARTING", "coordinator starting");
+                }
+                ConditionsRpcAuth auth{};
+                muon::bb::RpcStatus auth_err;
+                if (!BuildSync2RpcAuth(rctx, sync2_ep_copy, req.lease_token(), auth, auth_err)) {
+                  rep.set_request_id(rctx.request_id);
+                  rep.set_accepted(false);
+                  rep.set_code(auth_err.code);
+                  rep.set_error_code(auth_err.error_code);
+                  rep.set_message(auth_err.detail);
+                  return auth_err;
+                }
+                const std::string actor =
+                    !req.issued_by().empty()
+                        ? req.issued_by()
+                        : (!rctx.principal.empty() ? rctx.principal : rctx.caller);
+                const std::vector<std::uint8_t> bytes(req.inline_zstd_bytes().begin(),
+                                                      req.inline_zstd_bytes().end());
+                const auto r = p->RequestApplyConditionsBundle(
+                    req.staged_bundle_path(), bytes, req.expected_sha256(),
+                    static_cast<int>(req.upgrade_mode()), actor, /*async_queue=*/false, auth);
+                rep.set_request_id(rctx.request_id);
+                rep.set_accepted(r.ok);
+                if (r.code != muon::v1::ERROR_CODE_UNSPECIFIED) {
+                  rep.set_code(r.code);
+                }
+                rep.set_error_code(r.error_code);
+                rep.set_message(r.detail);
+                rep.set_state(r.error_code.empty() ? "SYNC2_DONE" : r.error_code);
+                if (r.ok) {
+                  return muon::bb::RpcStatus::Ok();
+                }
+                if (r.code != muon::v1::ERROR_CODE_UNSPECIFIED) {
+                  auto st = muon::bb::RpcStatus::FromErrorCode(r.code, r.detail);
+                  if (r.status_code >= 400 && r.status_code < 600) {
+                    st.status = r.status_code;
+                  }
+                  st.request_id = rctx.request_id;
+                  return st;
+                }
+                return muon::bb::RpcStatus::Error(r.status_code, r.error_code, r.detail);
+              });
+      impl_->sync2_endpoint_ptr
+          ->register_handler<muon::v1::RollbackConditionsEpochRequest, muon::v1::CommandResponse>(
+              sname, "RollbackConditionsEpoch",
+              [safe_coord, sync2_ep_copy](const muon::bb::RpcContext& rctx,
+                                          const muon::v1::RollbackConditionsEpochRequest& req,
+                                          muon::v1::CommandResponse& rep) {
+                auto* p = safe_coord();
+                if (p == nullptr) {
+                  return muon::bb::RpcStatus::Error(503, "STARTING", "coordinator starting");
+                }
+                ConditionsRpcAuth auth{};
+                muon::bb::RpcStatus auth_err;
+                if (!BuildSync2RpcAuth(rctx, sync2_ep_copy, req.lease_token(), auth, auth_err)) {
+                  rep.set_request_id(rctx.request_id);
+                  rep.set_accepted(false);
+                  rep.set_code(auth_err.code);
+                  rep.set_error_code(auth_err.error_code);
+                  rep.set_message(auth_err.detail);
+                  return auth_err;
+                }
+                const std::string actor =
+                    !req.issued_by().empty()
+                        ? req.issued_by()
+                        : (!rctx.principal.empty() ? rctx.principal : rctx.caller);
+                const auto r = p->RequestRollbackConditionsEpoch(req.reason(), actor, auth);
+                rep.set_request_id(rctx.request_id);
+                rep.set_accepted(r.ok);
+                if (r.code != muon::v1::ERROR_CODE_UNSPECIFIED) {
+                  rep.set_code(r.code);
+                }
+                rep.set_error_code(r.error_code);
+                rep.set_message(r.detail);
+                rep.set_state(r.error_code.empty() ? "ROLLED_BACK_LKG" : r.error_code);
+                if (r.ok) {
+                  return muon::bb::RpcStatus::Ok();
+                }
+                if (r.code != muon::v1::ERROR_CODE_UNSPECIFIED) {
+                  auto st = muon::bb::RpcStatus::FromErrorCode(r.code, r.detail);
+                  if (r.status_code >= 400 && r.status_code < 600) {
+                    st.status = r.status_code;
+                  }
+                  st.request_id = rctx.request_id;
+                  return st;
+                }
+                return muon::bb::RpcStatus::Error(r.status_code, r.error_code, r.detail);
+              });
+    }
 
     impl_->inst_server = MakeBackboneInstrumentServer(isrv_cfg, std::move(icb));
     if (!impl_->inst_server->Start(error_out)) {
@@ -1159,14 +1409,32 @@ bool StationHost::Start(std::string& error_out) {
       config_service::StationConfigServiceOptions cs_opts{};
       cs_opts.config_dir =
           !eff_config_dir.empty() ? eff_config_dir : (c.db_dir + "/station_config");
+      cs_opts.conditions_dir = coord_opts.conditions_db_dir;
+      cs_opts.conditions_status_callback = [raw_coord]() {
+        muon::v1::ConditionsStatusSummary cs;
+        if (auto* p = raw_coord()) {
+          const auto st = p->SnapshotStatus();
+          cs.set_bootstrap_required(st.conditions_bootstrap_required);
+          cs.set_active_condition_set(st.conditions_active_set);
+          cs.set_probation_state(st.conditions_probation_state);
+          cs.set_probation_remaining_s(st.conditions_probation_remaining_s);
+          cs.set_pending_u2_upgrade(st.conditions_pending_u2_upgrade);
+        }
+        return cs;
+      };
+      cs_opts.on_conditions_mutated_callback = [raw_coord]() {
+        if (auto* p = raw_coord()) {
+          p->RefreshConditionsSummary();
+        }
+      };
       cs_opts.topology_path = c.topology_path;
       cs_opts.device_map_path = c.device_map_path;
       cs_opts.default_station_id = coord_opts.topology.machine_id;
-      cs_opts.safety_lock_callback = [this, safe_coord]() {
+      cs_opts.safety_lock_callback = [this, raw_coord]() {
         muon::v1::ConfigSafetyLock lock;
         bool daq_active = false;
         double max_hv_abs_v = 0.0;
-        if (auto* p = safe_coord()) {
+        if (auto* p = raw_coord()) {
           const auto st = p->SnapshotStatus();
           if (st.lifecycle != CampaignLifecycleState::kIdle &&
               st.lifecycle != CampaignLifecycleState::kManualHold) {
@@ -1244,8 +1512,8 @@ bool StationHost::Start(std::string& error_out) {
         }
       };
       cs_opts.profile_published_callback =
-          [this, safe_coord, sync_entry_to_core](const muon::v1::ApprovedProfileEntry& entry) {
-            if (auto* p = safe_coord()) {
+          [this, raw_coord, sync_entry_to_core](const muon::v1::ApprovedProfileEntry& entry) {
+            if (auto* p = raw_coord()) {
               sync_entry_to_core(p->core(), entry);
               if (impl_->inst_server) {
                 impl_->inst_server->PublishCurrentState();
@@ -1253,10 +1521,10 @@ bool StationHost::Start(std::string& error_out) {
             }
           };
       cs_opts.profile_applied_callback =
-          [this, safe_coord](const std::string& dep_profile,
-                             const std::string& active_rec,
-                             const std::string& author) {
-            if (auto* p = safe_coord()) {
+          [this, raw_coord](const std::string& dep_profile,
+                            const std::string& active_rec,
+                            const std::string& author) {
+            if (auto* p = raw_coord()) {
               std::string perr;
               (void)p->core().SetDeploymentProfile(dep_profile, active_rec, author, perr);
               if (impl_->inst_server) {
@@ -1282,6 +1550,10 @@ bool StationHost::Start(std::string& error_out) {
               ? impl_->rpc_endpoint_ptr
               : &impl_->node_host->add_endpoint("config", c.config_rpc_endpoint);
       config_service::RegisterConfigServiceRpcHandlers(*cfg_ep, *impl_->config_service);
+      if (impl_->sync2_endpoint_ptr != nullptr && impl_->sync2_endpoint_ptr != cfg_ep) {
+        config_service::RegisterConfigServiceRpcHandlers(*impl_->sync2_endpoint_ptr,
+                                                         *impl_->config_service);
+      }
     }
 
     if (c.role == StationRole::kFull) {
@@ -1348,6 +1620,7 @@ bool StationHost::Start(std::string& error_out) {
     }
 
     // 5. Bind ALL Backbone sockets BEFORE any StateSubscriber or RpcClient connects (ZMQ inproc:// rule!).
+    impl_->accepting_rpcs.store(true, std::memory_order_release);
     impl_->state_pub->start();
     impl_->node_host->start_all();
 
@@ -1558,7 +1831,13 @@ bool StationHost::Start(std::string& error_out) {
             coord_opts.active_recipe, "station_host_init", sync_err);
       }
     }
+    impl_->coordinator->RefreshConditionsSummary();
     impl_->coord_ptr.store(impl_->coordinator.get(), std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lk(impl_->coord_ready_mu);
+      impl_->coord_ready = true;
+    }
+    impl_->coord_ready_cv.notify_all();
     impl_->coordinator->AttachServer(impl_->inst_server.get());
     impl_->inst_server->AttachCore(&impl_->coordinator->core());
 
@@ -1581,6 +1860,11 @@ bool StationHost::Start(std::string& error_out) {
     return true;
   } catch (const std::exception& ex) {
     error_out = ex.what();
+    {
+      std::lock_guard<std::mutex> lk(impl_->coord_ready_mu);
+      impl_->coord_ready = true;
+    }
+    impl_->coord_ready_cv.notify_all();
     Stop();
     return false;
   }
@@ -1589,6 +1873,11 @@ bool StationHost::Start(std::string& error_out) {
 void StationHost::Stop() {
   impl_->stopping.store(true, std::memory_order_release);
   impl_->running.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lk(impl_->coord_ready_mu);
+    impl_->coord_ready = true;
+  }
+  impl_->coord_ready_cv.notify_all();
 
   // 1. Stop periodic domain/telem_tap tick thread FIRST so no new Modbus/SQLite ticks begin.
   if (impl_->domain_tick_timer) {
@@ -1672,6 +1961,7 @@ void StationHost::Stop() {
     impl_->node_host.reset();
   }
   impl_->rpc_endpoint_ptr = nullptr;
+  impl_->sync2_endpoint_ptr = nullptr;
   impl_->domains_rpc_endpoint_ptr = nullptr;
   if (impl_->state_pub) {
     impl_->state_pub->stop();
@@ -1696,6 +1986,8 @@ int StationHost::backbone_io_threads() const noexcept {
 }
 
 const std::string& StationHost::rpc_endpoint() const noexcept { return impl_->rpc_ep; }
+
+const std::string& StationHost::sync2_rpc_endpoint() const noexcept { return impl_->sync2_rpc_ep; }
 
 const std::string& StationHost::state_endpoint() const noexcept { return impl_->state_ep; }
 

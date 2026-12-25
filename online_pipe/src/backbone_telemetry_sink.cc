@@ -705,6 +705,30 @@ muon::v1::PipelineMetricsSnapshot BackboneTelemetrySink::BuildSnapshot(
       }
     }
   }
+
+  {
+    auto* cs = out.mutable_conditions_status();
+    const auto init_slice = pipe.initial_conditions_slice();
+    cs->set_bootstrap_required(init_slice == nullptr);
+    const auto& cond_set = pipe.resolved_conditions().binding.spec.defaults.condition_set;
+    cs->set_active_condition_set(
+        cond_set.empty() ? muon::conditions::v3::kConditionSetLiveOnline : cond_set);
+    cs->set_probation_state("IDLE");
+    const auto& receipt = init_slice ? init_slice->receipt : pipe.conditions_receipt();
+    for (const auto& entry : receipt.entries) {
+      auto* hd = cs->add_type_heads();
+      hd->set_condition_type(entry.condition_type);
+      if (entry.active_window.has_value()) {
+        hd->set_epoch_id(entry.active_window->epoch_id);
+        hd->set_payload_sha256_short(entry.active_window->payload_sha256.substr(0, 12));
+        hd->set_quality_grade(entry.active_window->pedigree);
+      } else if (!entry.payload_sha256s.empty()) {
+        hd->set_epoch_id(1U);
+        hd->set_payload_sha256_short(entry.payload_sha256s.front().substr(0, 12));
+      }
+      hd->set_stale(false);
+    }
+  }
   return out;
 }
 

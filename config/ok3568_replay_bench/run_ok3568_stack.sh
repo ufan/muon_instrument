@@ -30,6 +30,11 @@ mkdir -p "${IPC}" "${DB}/conditions" "${DB}/regime" "${OUT}" "${LOGS}"
 COND_SEED="${MUON_CONDITIONS_SEED_DIR:-${CONF}/conditions_seed}"
 if [[ -f "${COND_SEED}/conditions.db" ]] && [[ ! -s "${DB}/conditions/conditions.db" ]]; then
   cp "${COND_SEED}/conditions.db" "${DB}/conditions/conditions.db"
+elif [[ ! -s "${DB}/conditions/conditions.db" ]] && [[ -d "${SHARE}/muon_core/conditions/shentie" ]]; then
+  "${BIN}/muon-pipe" conditions init \
+    --conditions-package "${SHARE}/muon_core/conditions/shentie" \
+    --station-id shentie-device-3 \
+    --db "${DB}/conditions/conditions.db"
 fi
 
 DEV_MAP="${CONF}/device_map.toml"
@@ -66,6 +71,7 @@ fi
   --read-only \
   --device-map "${DEV_MAP}" \
   --topology "${TOPO}" \
+  --ipc-dir "${IPC}" \
   --rpc-endpoint tcp://0.0.0.0:5570 \
   --state-endpoint tcp://0.0.0.0:5571 \
   --daq-rpc "tcp://${SRV_IP}:5562" \
@@ -119,6 +125,7 @@ GW_ARGS=(
   --port "${GATEWAY_PORT}"
   --descriptor-file "${SHARE}/muon_contracts/contracts.pb.bin"
   --web-root "${WEB_ROOT}"
+  --rpc "sync2=ipc://${IPC}/station_sync2_rpc.ipc"
 )
 if [[ "${ROOT}" != "/tmp/muon-v3-replay" || "${SRV_IP}" != "192.168.101.200" ]]; then
   GW_ARGS+=(

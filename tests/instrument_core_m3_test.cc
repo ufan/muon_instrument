@@ -296,6 +296,7 @@ class MockCalibrationPort final : public ICalibrationPort {
  public:
   std::mutex mu;
   int build_count{0};
+  bool fail_commit_canary{false};
   CalibThresholdEpochState last_recorded{};
 
   CalibBaselineResult ExtractBaseline(const CalibBaselineRequest& req) override {
@@ -336,6 +337,25 @@ class MockCalibrationPort final : public ICalibrationPort {
                             std::string&) override {
     std::lock_guard<std::mutex> lk(mu);
     last_recorded = st;
+    return true;
+  }
+
+  bool CommitCanaryPedestalAndThresholdOnline(
+      std::uint64_t,
+      const std::string&,
+      const std::string&,
+      const std::string&,
+      const std::string&,
+      const std::string&,
+      const CalibThresholdEpochState&,
+      std::string&,
+      std::string&,
+      std::string& error_out) override {
+    std::lock_guard<std::mutex> lk(mu);
+    if (fail_commit_canary) {
+      error_out = "simulated CommitCanaryPedestalAndThresholdOnline DB failure";
+      return false;
+    }
     return true;
   }
 };
@@ -404,7 +424,7 @@ void TestControlStatechartRegionsAndTtl() {
 void TestGuardEvaluatorCatalogAndTransitionalBusy() {
   GuardEvaluator ge;
   const auto entries = ge.ListCatalogEntries();
-  EXPECT_TRUE(entries.size() == 20U);
+  EXPECT_TRUE(entries.size() == 22U);
   for (const auto& e : entries) {
     EXPECT_TRUE(!e.rpc_method().empty());
     EXPECT_TRUE(e.spec().summary().find("Lands in M3") == std::string::npos);
@@ -412,7 +432,7 @@ void TestGuardEvaluatorCatalogAndTransitionalBusy() {
 
   ControlStatechart sc;
   const auto actions = ge.BuildAllowedActions(sc.Snapshot(), "idle");
-  EXPECT_TRUE(actions.size() == 20U);
+  EXPECT_TRUE(actions.size() == 22U);
   for (const auto& a : actions) {
     EXPECT_TRUE(a.reason().find("Lands in M3") == std::string::npos);
   }
@@ -994,17 +1014,23 @@ void TestConfigServiceT2ProfilesAndSafetyLock() {
   WriteFileText(cfg_dir / "station_topology.toml",
                 "schema_version = 1\n"
                 "machine_id = \"shentie-m3-test\"\n"
-                "[site]\n"
-                "site_origin_id = \"bench\"\n"
-                "origin_lat_deg = 22.5\n"
-                "origin_lon_deg = 114.0\n"
-                "ring_pitch_m = 1.5\n"
                 "[domains.daq]\n"
                 "presence = \"required\"\n"
                 "rpc_endpoint = \"inproc://daq\"\n"
                 "[domains.hv]\n"
                 "presence = \"optional\"\n"
                 "rpc_endpoint = \"inproc://hv\"\n");
+  WriteFileText(cfg_dir / "station.extrinsics.cond.toml",
+                "format = \"muon.condition.v1\"\n"
+                "condition_type = \"station.extrinsics\"\n"
+                "schema_id = \"station.extrinsics.v1\"\n"
+                "[payload.wgs84_origin]\n"
+                "lat_deg = 22.5\n"
+                "lon_deg = 114.0\n"
+                "height_m = 0.0\n"
+                "[payload.ring_frame]\n"
+                "ring_pitch_m = 1.5\n"
+                "origin_ring_no = 0\n");
   WriteFileText(cfg_dir / "device_map.toml",
                 "schema_version = 1\n"
                 "machine_id = \"shentie-m3-test\"\n"
@@ -1144,7 +1170,7 @@ void TestStationHostCoordinatorRole() {
       "instrument", "GetStatus", qreq, ropts);
   EXPECT_TRUE(st.status.ok);
   EXPECT_TRUE(st.reply.profile().profile_id() == "field_open_sky");
-  EXPECT_TRUE(st.reply.allowed_actions_size() == 20);
+  EXPECT_TRUE(st.reply.allowed_actions_size() == 22);
 
   rpc.stop();
   host.Stop();
@@ -1964,7 +1990,56 @@ void TestM4AuditHardeningRegressions() {
     core.Shutdown();
   }
 
-  std::cout << "  [PASS] Test 15: M4 audit hardening (roles, PAUSED calib, connected stop, missing DQM canary)\n";
+  // 15d. [P2-2] CommitCanaryPedestalAndThresholdOnline failure after passed 0x04 canary MUST NOT
+  // promote LKG or enter LIFECYCLE_STATE_ACQUIRING; must fail cleanly into FAULT!
+  {
+    ScopedTempDir tmp("muon_ic_m4_audit_commit_fail");
+    auto daq = std::make_shared<MockDaqPort>();
+    daq->state = "configured";
+    daq->current_run_dir = (tmp.path / "canary_daq_run").string();
+    fs::create_directories(daq->current_run_dir);
+    auto dqm = std::make_shared<MockDqmPort>();
+    auto calib = std::make_shared<MockCalibrationPort>();
+    calib->fail_commit_canary = true;
+
+    InstrumentCoreOptions opts{};
+    opts.work_dir = (tmp.path / "work").string();
+    opts.journal_db_path = (tmp.path / "journal.db").string();
+    opts.active_deployment_profile = "field_tbm";
+    opts.startup_baseline_override = true;
+    opts.startup_baseline_value = true;
+    opts.require_lease_for_domains = false;
+    opts.poll_interval_ms = 40U;
+    opts.baseline_duration_s = 1U;
+    opts.canary_duration_s = 1U;
+    opts.canary_poll_step_ms = 50U;
+    opts.canary_min_rate_hz = 2.0;
+    opts.canary_max_rate_hz = 50.0;
+    opts.hardware_threshold_policy = "auto_drift";
+    opts.rethreshold_policy = "auto_rethreshold";
+    InstrumentCorePorts ports{};
+    ports.daq = daq;
+    ports.dqm = dqm;
+    ports.calib = calib;
+
+    InstrumentCore core(opts, ports);
+    std::string err;
+    EXPECT_TRUE(core.Start(err));
+
+    muon::v1::StartRecipeRequest sreq;
+    sreq.set_recipe_id("continuous_campaign");
+    EXPECT_TRUE(core.StartRecipe(sreq, "op1", "operator").ok);
+    EXPECT_TRUE(WaitUntil([&]() {
+      const auto t = core.GetCalibrationTelemetry();
+      return t.canaries_failed >= 1U &&
+             core.GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_FAULT;
+    }, 8000));
+    EXPECT_TRUE(core.GetCalibrationTelemetry().canaries_passed == 0U);
+    EXPECT_TRUE(core.GetCalibrationTelemetry().lkg_threshold_sha256.empty());
+    core.Shutdown();
+  }
+
+  std::cout << "  [PASS] Test 15: M4 audit hardening (roles, PAUSED calib, connected stop, missing DQM canary, commit failure)\n";
 }
 
 }  // namespace

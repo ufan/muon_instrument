@@ -23,6 +23,10 @@ struct OnlinePipeConfig {
   std::string detector{};
   std::string site_config_dir{};
   std::string conditions_db_dir{};
+  bool allow_replay_conditions_mode{false};
+  std::string replay_condition_set{};
+  std::string replay_eval_mode{};
+  std::vector<std::string> replay_overlay_db_paths{};
   std::string qc_profile{"field_target"};
   std::string qc_configs_dir{};
   std::string pedestal_csv{};
