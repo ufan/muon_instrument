@@ -847,6 +847,13 @@ bool StationHost::Start(std::string& error_out) {
       impl_->sync2_rpc_ep = c.sync2_rpc_endpoint;
     } else if (!c.ipc_dir.empty()) {
       impl_->sync2_rpc_ep = "ipc://" + c.ipc_dir + "/station_sync2_rpc.ipc";
+    } else if (impl_->rpc_ep.compare(0U, 6U, "ipc://") == 0) {
+      const auto slash = impl_->rpc_ep.rfind('/');
+      if (slash != std::string::npos && slash >= 6U) {
+        impl_->sync2_rpc_ep = impl_->rpc_ep.substr(0U, slash) + "/station_sync2_rpc.ipc";
+      } else {
+        impl_->sync2_rpc_ep = "inproc://muon/station/" + c.instance_id + "/sync2";
+      }
     } else {
       impl_->sync2_rpc_ep = "inproc://muon/station/" + c.instance_id + "/sync2";
     }

@@ -1090,7 +1090,7 @@ bool ConditionsBridge::RecordContextInterval(const ContextIntervalBridgeRecord& 
       {"noise_level", rec.noise_level.empty() ? "quiet" : rec.noise_level},
       {"motion_state", rec.motion_state.empty() ? "stationary" : rec.motion_state},
       {"regime_label", rec.regime_label.empty() ? "nominal" : rec.regime_label},
-      {"origin_tier", rec.origin_tier.empty() ? "commissioned" : rec.origin_tier},
+      {"origin_tier", rec.origin_tier.empty() ? "commissioned_default" : rec.origin_tier},
   };
   v3::ConditionMeta meta{};
   meta.author = "conditions_bridge";

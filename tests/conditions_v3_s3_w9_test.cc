@@ -732,6 +732,56 @@ void RunS3W9CoordinatorTests() {
                 pre_align_sha);
     v_bridge.Close();
     std::cout << "  [PASS] [P1] InspectCandidateBundle + ApplySync2Bundle reject schema-invalid planar.alignment with 0 online mutations\n";
+
+    // [P2-1] ConditionsBridge::RecordContextInterval with empty origin_tier defaults to
+    // schema-valid "commissioned_default" and passes Sync-2 candidate bundle validation.
+    {
+      const fs::path ctx_dir = base / "p2_1_ctx_origin_tier";
+      ConditionsBridge ctx_bridge;
+      ctx_bridge.SetAllowedStageRoots({stage_dir.string()});
+      std::string cerr;
+      EXPECT_TRUE(ctx_bridge.Open(ctx_dir.string(), "shentie-s3w9-test", cerr));
+      EXPECT_TRUE(ctx_bridge.EnsureInitGenesis(pkg_src.string(), "shentie-s3w9-test", "ctx_test",
+                                               cerr));
+      ContextIntervalBridgeRecord crec{};
+      crec.campaign_id = "camp-p2-1";
+      crec.revision = 1;
+      crec.noise_level = "quiet";
+      crec.motion_state = "stationary";
+      crec.regime_label = "nominal";
+      crec.origin_tier = "";  // empty -> must default to "commissioned_default"
+      crec.start_utc_ns = 1900000000000000000LL;
+      crec.end_utc_ns = 0;
+      std::string ctx_sha;
+      EXPECT_TRUE(ctx_bridge.RecordContextInterval(crec, "run-p2-1", ctx_sha, cerr));
+      EXPECT_TRUE(ctx_sha.size() == 64U);
+
+      const fs::path ctx_bundle = stage_dir / "p2_1_default_ctx.cond.db.zst";
+      {
+        const fs::path tmp_db = ctx_bundle.string() + ".tmp.db";
+        fs::copy_file(ctx_dir / "conditions.db", tmp_db, fs::copy_options::overwrite_existing);
+        std::unique_ptr<v3::SqliteConditionsStoreV3> bstore;
+        EXPECT_TRUE(v3::SqliteConditionsStoreV3::OpenWriter(tmp_db.string(), bstore, cerr));
+        v3::BundleMetaRecord bm{};
+        bm.bundle_seq = 1U;
+        bm.target_station_id = "shentie-s3w9-test";
+        bm.activation_policy = "auto";
+        EXPECT_TRUE(bstore->ExportZstdBundleToFile(ctx_bundle.string(), cerr, bm));
+        bstore.reset();
+        fs::remove(tmp_db);
+      }
+
+      bool ch_changed = false;
+      std::string in_ch, in_geo, ierr;
+      std::uint64_t bseq = 0U;
+      EXPECT_TRUE(ctx_bridge.InspectCandidateBundle(ctx_bundle.string(), {}, ch_changed, in_ch,
+                                                    in_geo, bseq, ierr));
+      Sync2ApplySummary csum{};
+      EXPECT_TRUE(ctx_bridge.ApplySync2Bundle(ctx_bundle.string(), {}, "auditor", "p2_1_ctx_ok",
+                                              false, csum, ierr));
+      ctx_bridge.Close();
+      std::cout << "  [PASS] [P2-1] RecordContextInterval empty origin_tier defaults to commissioned_default and passes Sync-2 validation\n";
+    }
   }
 
   // [P1-1] Sync-2 anti-rollback & target_station_id bypass hardening (including "station-default"):
