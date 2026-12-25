@@ -731,7 +731,7 @@ struct StationHost::Impl {
       }
     }
     FeedRegimeFromStationState(ref_utc_ns, cur_frame, std::move(due_tbm_obs));
-    if (inst_server) {
+    if (inst_server && coord_ptr.load(std::memory_order_acquire) != nullptr) {
       inst_server->PublishCurrentState();
     }
     if (telem_tap) {
