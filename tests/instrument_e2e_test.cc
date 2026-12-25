@@ -1074,13 +1074,17 @@ std::string ResolveSiblingBinary(const char* hint_define,
 
 void RunLiveWorkspaceProcessE2E() {
   const std::string ws = MUON_WORKSPACE_ROOT;
+  std::error_code wc_ec;
+  const std::string ws_parent =
+      std::filesystem::weakly_canonical(std::filesystem::path(ws), wc_ec).parent_path().string();
   const std::string daqd_bin = ResolveSiblingBinary(
 #ifdef MUON_DAQD_BIN_HINT
       MUON_DAQD_BIN_HINT,
 #else
       "",
 #endif
-      {ws + "/daq/build/dev/muon_daqd", ws + "/daq/build/release/muon_daqd"});
+      {ws + "/daq/build/dev/muon_daqd", ws + "/daq/build/release/muon_daqd",
+       ws_parent + "/sysroot/usr/bin/muon_daqd"});
   const std::string pipe_bin = ResolveSiblingBinary(
 #ifdef MUON_ONLINE_PIPE_BIN_HINT
       MUON_ONLINE_PIPE_BIN_HINT,
@@ -1095,7 +1099,8 @@ void RunLiveWorkspaceProcessE2E() {
       "",
 #endif
       {ws + "/core/build/dev/cli/muon-pipe",
-       ws + "/core/build/release/cli/muon-pipe"});
+       ws + "/core/build/release/cli/muon-pipe",
+       ws_parent + "/sysroot/usr/bin/muon-pipe"});
 
   const std::string contracts_dir = ws + "/core/contracts";
   const std::string channel_map_dir = ws + "/legacy/config/shentie";

@@ -1034,17 +1034,29 @@ std::string ResolveOrBuildFallbackV3PackageDir(const std::string& base_dir) {
   std::error_code ec;
   auto probe_from = [&](fs::path cur) -> std::string {
     for (int depth = 0; depth < 8 && !cur.empty(); ++depth) {
-      const fs::path cand = cur / "core/configs/conditions/shentie";
-      if (fs::is_regular_file(cand / "condition_package.toml", ec)) {
-        return cand.string();
+      for (const char* rel : {"share/muon_core/conditions/shentie",
+                              "sysroot/usr/share/muon_core/conditions/shentie",
+                              "core/configs/conditions/shentie",
+                              "src/core/configs/conditions/shentie"}) {
+        const fs::path cand = cur / rel;
+        if (fs::is_regular_file(cand / "condition_package.toml", ec)) {
+          return cand.string();
+        }
       }
-      cur = cur.parent_path();
+      const fs::path parent = cur.parent_path();
+      if (parent == cur) break;
+      cur = parent;
     }
     return {};
   };
   if (!base_dir.empty()) {
     const auto p = probe_from(fs::path(base_dir));
     if (!p.empty()) return p;
+  }
+  const fs::path exe_path = fs::read_symlink("/proc/self/exe", ec);
+  if (!ec && !exe_path.empty()) {
+    const auto p_exe = probe_from(exe_path.parent_path());
+    if (!p_exe.empty()) return p_exe;
   }
   const auto p_cwd = probe_from(fs::current_path(ec));
   if (!p_cwd.empty()) return p_cwd;
@@ -2659,16 +2671,26 @@ void StationConfigService::InitConditionsGenesis(
     fs::path pkg_dir;
     auto probe = [&](fs::path root) {
       for (int d = 0; d < 8 && !root.empty(); ++d) {
-        const fs::path c1 = root / "core/configs/conditions" / pkg_id;
-        if (fs::is_regular_file(c1 / "condition_package.toml", ec)) {
-          pkg_dir = c1;
-          return true;
+        for (const char* rel : {"share/muon_core/conditions",
+                                "sysroot/usr/share/muon_core/conditions",
+                                "core/configs/conditions",
+                                "src/core/configs/conditions"}) {
+          const fs::path c1 = root / rel / pkg_id;
+          if (fs::is_regular_file(c1 / "condition_package.toml", ec)) {
+            pkg_dir = c1;
+            return true;
+          }
         }
-        root = root.parent_path();
+        const fs::path parent = root.parent_path();
+        if (parent == root) break;
+        root = parent;
       }
       return false;
     };
-    if (!probe(impl_->config_dir) && !probe(fs::current_path(ec))) {
+    const fs::path exe_path = fs::read_symlink("/proc/self/exe", ec);
+    const fs::path exe_dir = (!ec && !exe_path.empty()) ? exe_path.parent_path() : fs::path{};
+    if (!probe(impl_->config_dir) && (exe_dir.empty() || !probe(exe_dir)) &&
+        !probe(fs::current_path(ec))) {
       if (pkg_id == "shentie") {
         pkg_dir = fs::path(ResolveOrBuildFallbackV3PackageDir(impl_->config_dir.string()));
       }

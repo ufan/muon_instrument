@@ -662,11 +662,18 @@ bool PreparePipelineConfigAndOptions(const OnlinePipeConfig& cfg,
     std::error_code ec;
     auto probe = [&](std::filesystem::path root) -> std::string {
       for (int d = 0; d < 8 && !root.empty(); ++d) {
-        const auto cand = root / "core/configs/conditions" / std::string(det_name);
-        if (std::filesystem::is_regular_file(cand / "condition_package.toml", ec)) {
-          return cand.string();
+        for (const char* rel : {"share/muon_core/conditions",
+                                "sysroot/usr/share/muon_core/conditions",
+                                "core/configs/conditions",
+                                "src/core/configs/conditions"}) {
+          const auto cand = root / rel / std::string(det_name);
+          if (std::filesystem::is_regular_file(cand / "condition_package.toml", ec)) {
+            return cand.string();
+          }
         }
-        root = root.parent_path();
+        const auto parent = root.parent_path();
+        if (parent == root) break;
+        root = parent;
       }
       return {};
     };
@@ -676,6 +683,11 @@ bool PreparePipelineConfigAndOptions(const OnlinePipeConfig& cfg,
     }
     if (!cfg.config_path.empty()) {
       auto p = probe(std::filesystem::path(cfg.config_path).parent_path());
+      if (!p.empty()) return p;
+    }
+    const auto exe_path = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec && !exe_path.empty()) {
+      auto p = probe(exe_path.parent_path());
       if (!p.empty()) return p;
     }
     return probe(std::filesystem::current_path(ec));

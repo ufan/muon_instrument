@@ -938,8 +938,11 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     "${CMAKE_CURRENT_SOURCE_DIR}/../core/build/dev/cli"
     "${CMAKE_CURRENT_SOURCE_DIR}/../core/build/release/cli"
   )
-  find_program(MUON_DAQD_BIN_HINT NAMES muon_daqd PATHS ${_muon_bin_hints} NO_DEFAULT_PATH)
-  find_program(MUON_CALIB_BIN_HINT NAMES muon-pipe PATHS ${_muon_bin_hints} NO_DEFAULT_PATH)
+  if(DEFINED MUON_CALIB_BIN_HINT AND NOT MUON_CALIB_BIN_HINT MATCHES "muon-pipe$")
+    unset(MUON_CALIB_BIN_HINT CACHE)
+  endif()
+  find_program(MUON_DAQD_BIN_HINT NAMES muon_daqd PATHS ${_muon_bin_hints} NO_DEFAULT_PATH CMAKE_FIND_ROOT_PATH_BOTH)
+  find_program(MUON_CALIB_BIN_HINT NAMES muon-pipe PATHS ${_muon_bin_hints} NO_DEFAULT_PATH CMAKE_FIND_ROOT_PATH_BOTH)
 
   add_executable(instrument_e2e_test
     tests/instrument_e2e_test.cc
