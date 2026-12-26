@@ -1267,9 +1267,12 @@ bool StationHost::Start(std::string& error_out) {
     auto safe_coord = [this]() -> InstrumentCoordinator* {
       if (impl_->accepting_rpcs.load(std::memory_order_acquire)) {
         std::unique_lock<std::mutex> lk(impl_->coord_ready_mu);
-        impl_->coord_ready_cv.wait_for(lk, std::chrono::seconds(5), [this]() {
-          return impl_->coord_ready || impl_->stopping.load(std::memory_order_acquire);
-        });
+        // Use system_clock wait_until (pthread_cond_timedwait) rather than steady_clock wait_for
+        // (pthread_cond_clockwait), which GCC 11 libtsan does not intercept cleanly.
+        impl_->coord_ready_cv.wait_until(
+            lk, std::chrono::system_clock::now() + std::chrono::seconds(5), [this]() {
+              return impl_->coord_ready || impl_->stopping.load(std::memory_order_acquire);
+            });
       }
       return impl_->coord_ptr.load(std::memory_order_acquire);
     };

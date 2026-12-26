@@ -56,8 +56,21 @@ if(NOT TARGET Muon::ContractsInstrument OR NOT TARGET Muon::WireFx3)
   endif()
 
   if(_stage_contracts_from_sibling AND NOT CMAKE_CROSSCOMPILING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../contracts/CMakeLists.txt")
+    set(_contracts_stage_flags_val
+      "${_muon_stage_cfg}|${CMAKE_C_FLAGS}|${CMAKE_CXX_FLAGS}|${CMAKE_EXE_LINKER_FLAGS}|${CMAKE_SHARED_LINKER_FLAGS}")
+    set(_contracts_stage_stamp "${_contracts_build_dir}/.muon_stage_flags")
+    set(_contracts_stage_reconfigure FALSE)
     if(NOT EXISTS "${_contracts_build_dir}/CMakeCache.txt" OR
-       NOT EXISTS "${_contracts_stage_dir}/lib/cmake/MuonContracts/MuonContractsConfig.cmake")
+       NOT EXISTS "${_contracts_stage_dir}/lib/cmake/MuonContracts/MuonContractsConfig.cmake" OR
+       NOT EXISTS "${_contracts_stage_stamp}")
+      set(_contracts_stage_reconfigure TRUE)
+    else()
+      file(READ "${_contracts_stage_stamp}" _prev_contracts_stage_flags)
+      if(NOT "${_prev_contracts_stage_flags}" STREQUAL "${_contracts_stage_flags_val}")
+        set(_contracts_stage_reconfigure TRUE)
+      endif()
+    endif()
+    if(_contracts_stage_reconfigure)
       message(STATUS "muon_instrument: configuring sibling ../contracts into ${_contracts_stage_dir}")
       execute_process(
         COMMAND "${CMAKE_COMMAND}"
@@ -65,6 +78,10 @@ if(NOT TARGET Muon::ContractsInstrument OR NOT TARGET Muon::WireFx3)
           -B "${_contracts_build_dir}"
           -G "${CMAKE_GENERATOR}"
           "-DCMAKE_BUILD_TYPE=${_muon_stage_cfg}"
+          "-DCMAKE_C_FLAGS=${CMAKE_C_FLAGS}"
+          "-DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS}"
+          "-DCMAKE_EXE_LINKER_FLAGS=${CMAKE_EXE_LINKER_FLAGS}"
+          "-DCMAKE_SHARED_LINKER_FLAGS=${CMAKE_SHARED_LINKER_FLAGS}"
           "-DCMAKE_INSTALL_RPATH=\$ORIGIN"
           -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=TRUE
           -DMUON_CONTRACTS_BUILD_WIRE=ON
@@ -76,6 +93,7 @@ if(NOT TARGET Muon::ContractsInstrument OR NOT TARGET Muon::WireFx3)
       if(NOT _contracts_cfg_rc EQUAL 0)
         message(FATAL_ERROR "muon_instrument: failed to configure sibling ../contracts (${_contracts_cfg_rc})")
       endif()
+      file(WRITE "${_contracts_stage_stamp}" "${_contracts_stage_flags_val}")
     endif()
     message(STATUS "muon_instrument: incrementally building/installing sibling ../contracts into ${_contracts_stage_dir}")
     execute_process(
@@ -129,8 +147,21 @@ if(NOT TARGET Muon::Backbone)
   endif()
 
   if(_stage_backbone_from_sibling AND NOT CMAKE_CROSSCOMPILING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../backbone/CMakeLists.txt")
+    set(_backbone_stage_flags_val
+      "${_muon_stage_cfg}|${CMAKE_PREFIX_PATH}|${CMAKE_C_FLAGS}|${CMAKE_CXX_FLAGS}|${CMAKE_EXE_LINKER_FLAGS}|${CMAKE_SHARED_LINKER_FLAGS}")
+    set(_backbone_stage_stamp "${_backbone_build_dir}/.muon_stage_flags")
+    set(_backbone_stage_reconfigure FALSE)
     if(NOT EXISTS "${_backbone_build_dir}/CMakeCache.txt" OR
-       NOT EXISTS "${_backbone_stage_dir}/lib/cmake/MuonBackbone/MuonBackboneConfig.cmake")
+       NOT EXISTS "${_backbone_stage_dir}/lib/cmake/MuonBackbone/MuonBackboneConfig.cmake" OR
+       NOT EXISTS "${_backbone_stage_stamp}")
+      set(_backbone_stage_reconfigure TRUE)
+    else()
+      file(READ "${_backbone_stage_stamp}" _prev_backbone_stage_flags)
+      if(NOT "${_prev_backbone_stage_flags}" STREQUAL "${_backbone_stage_flags_val}")
+        set(_backbone_stage_reconfigure TRUE)
+      endif()
+    endif()
+    if(_backbone_stage_reconfigure)
       message(STATUS "muon_instrument: configuring sibling ../backbone into ${_backbone_stage_dir}")
       execute_process(
         COMMAND "${CMAKE_COMMAND}"
@@ -138,6 +169,10 @@ if(NOT TARGET Muon::Backbone)
           -B "${_backbone_build_dir}"
           -G "${CMAKE_GENERATOR}"
           "-DCMAKE_BUILD_TYPE=${_muon_stage_cfg}"
+          "-DCMAKE_C_FLAGS=${CMAKE_C_FLAGS}"
+          "-DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS}"
+          "-DCMAKE_EXE_LINKER_FLAGS=${CMAKE_EXE_LINKER_FLAGS}"
+          "-DCMAKE_SHARED_LINKER_FLAGS=${CMAKE_SHARED_LINKER_FLAGS}"
           "-DCMAKE_INSTALL_RPATH=\$ORIGIN"
           -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=TRUE
           "-DCMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}"
@@ -148,6 +183,7 @@ if(NOT TARGET Muon::Backbone)
       if(NOT _bb_cfg_rc EQUAL 0)
         message(FATAL_ERROR "muon_instrument: failed to configure sibling ../backbone (${_bb_cfg_rc})")
       endif()
+      file(WRITE "${_backbone_stage_stamp}" "${_backbone_stage_flags_val}")
     endif()
     message(STATUS "muon_instrument: incrementally building/installing sibling ../backbone into ${_backbone_stage_dir}")
     execute_process(
@@ -204,10 +240,23 @@ if(NOT TARGET Muon::Component OR NOT TARGET Muon::Conditions OR
   endif()
 
   if(_stage_core_from_sibling AND NOT CMAKE_CROSSCOMPILING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../core/CMakeLists.txt")
+    set(_core_stage_flags_val
+      "${_muon_stage_cfg}|${CMAKE_PREFIX_PATH}|${CMAKE_C_FLAGS}|${CMAKE_CXX_FLAGS}|${CMAKE_EXE_LINKER_FLAGS}|${CMAKE_SHARED_LINKER_FLAGS}")
+    set(_core_stage_stamp "${_core_build_dir}/.muon_stage_flags")
+    set(_core_stage_reconfigure FALSE)
     if(NOT EXISTS "${_core_build_dir}/CMakeCache.txt" OR
        NOT EXISTS "${_core_stage_dir}/lib/cmake/MuonCore/MuonCoreConfig.cmake" OR
        NOT EXISTS "${_core_stage_dir}/lib/libmuon_core_component.so" OR
-       NOT EXISTS "${_core_stage_dir}/lib/libmuon_core_qc.so")
+       NOT EXISTS "${_core_stage_dir}/lib/libmuon_core_qc.so" OR
+       NOT EXISTS "${_core_stage_stamp}")
+      set(_core_stage_reconfigure TRUE)
+    else()
+      file(READ "${_core_stage_stamp}" _prev_core_stage_flags)
+      if(NOT "${_prev_core_stage_flags}" STREQUAL "${_core_stage_flags_val}")
+        set(_core_stage_reconfigure TRUE)
+      endif()
+    endif()
+    if(_core_stage_reconfigure)
       message(STATUS "muon_instrument: configuring sibling ../core into ${_core_stage_dir}")
       execute_process(
         COMMAND "${CMAKE_COMMAND}"
@@ -215,6 +264,10 @@ if(NOT TARGET Muon::Component OR NOT TARGET Muon::Conditions OR
           -B "${_core_build_dir}"
           -G "${CMAKE_GENERATOR}"
           "-DCMAKE_BUILD_TYPE=${_muon_stage_cfg}"
+          "-DCMAKE_C_FLAGS=${CMAKE_C_FLAGS}"
+          "-DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS}"
+          "-DCMAKE_EXE_LINKER_FLAGS=${CMAKE_EXE_LINKER_FLAGS}"
+          "-DCMAKE_SHARED_LINKER_FLAGS=${CMAKE_SHARED_LINKER_FLAGS}"
           "-DCMAKE_INSTALL_RPATH=\$ORIGIN"
           -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=TRUE
           "-DCMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}"
@@ -225,6 +278,7 @@ if(NOT TARGET Muon::Component OR NOT TARGET Muon::Conditions OR
       if(NOT _core_cfg_rc EQUAL 0)
         message(FATAL_ERROR "muon_instrument: failed to configure sibling ../core (${_core_cfg_rc})")
       endif()
+      file(WRITE "${_core_stage_stamp}" "${_core_stage_flags_val}")
     endif()
     message(STATUS "muon_instrument: incrementally building/installing sibling ../core into ${_core_stage_dir}")
     execute_process(

@@ -70,9 +70,17 @@ class SimulatedQtEventLoop {
       }
       {
         std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait_until(lk, std::min(deadline, std::chrono::steady_clock::now() +
-                                                  std::chrono::milliseconds(50)),
-                       [this]() { return drain_signaled_; });
+        const auto now = std::chrono::steady_clock::now();
+        if (now < deadline) {
+          const auto step = std::min(
+              std::chrono::duration_cast<std::chrono::system_clock::duration>(deadline - now),
+              std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                  std::chrono::milliseconds(50)));
+          // Use system_clock wait_until (pthread_cond_timedwait) rather than steady_clock
+          // (pthread_cond_clockwait), which GCC 11 libtsan does not intercept cleanly.
+          cv_.wait_until(lk, std::chrono::system_clock::now() + step,
+                         [this]() { return drain_signaled_; });
+        }
         drain_signaled_ = false;
       }
       drain_fn(gui_tid_);

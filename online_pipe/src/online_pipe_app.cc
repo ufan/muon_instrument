@@ -1943,8 +1943,10 @@ struct OnlinePipeApp::Impl {
       active_gen_->slab_source->RequestStop();
     }
 
-    const bool finished = reload_cv_.wait_for(
-        lk, std::chrono::milliseconds(5000), [&]() {
+    // Use system_clock wait_until (pthread_cond_timedwait) rather than steady_clock wait_for
+    // (pthread_cond_clockwait), which GCC 11 libtsan does not intercept cleanly.
+    const bool finished = reload_cv_.wait_until(
+        lk, std::chrono::system_clock::now() + std::chrono::milliseconds(5000), [&]() {
           return !reload_in_progress_ ||
                  shutting_down_.load(std::memory_order_acquire) ||
                  user_stop_requested_.load(std::memory_order_acquire);

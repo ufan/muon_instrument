@@ -331,9 +331,12 @@ bool BackboneSlabSource::NextBatch(muon::edm::BatchFrame& frame_out,
 
     {
       std::unique_lock<std::mutex> lk(impl_->mu);
-      const bool ready = impl_->cv.wait_for(lk, std::chrono::milliseconds(250), [&]() {
-        return !impl_->slab_queue.empty() || impl_->stop_requested;
-      });
+      // Use system_clock wait_until (pthread_cond_timedwait) rather than steady_clock wait_for
+      // (pthread_cond_clockwait), which GCC 11 libtsan does not intercept cleanly.
+      const bool ready = impl_->cv.wait_until(
+          lk, std::chrono::system_clock::now() + std::chrono::milliseconds(250), [&]() {
+            return !impl_->slab_queue.empty() || impl_->stop_requested;
+          });
       if (!impl_->slab_queue.empty()) {
         slab = std::move(impl_->slab_queue.front());
         impl_->slab_queue.pop_front();

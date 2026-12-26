@@ -362,7 +362,10 @@ void StationPoller::PollLoop(Slot* slot) {
       slot->post_poll();
     }
     std::unique_lock<std::mutex> lk(mu_);
-    if (stop_cv_.wait_for(lk, interval, [this]() { return stopping_; })) {
+    // Use system_clock wait_until (pthread_cond_timedwait) rather than steady_clock wait_for
+    // (pthread_cond_clockwait), which GCC 11 libtsan does not intercept cleanly.
+    if (stop_cv_.wait_until(lk, std::chrono::system_clock::now() + interval,
+                            [this]() { return stopping_; })) {
       return;
     }
   }
@@ -399,7 +402,10 @@ void StationPoller::AggregatorLoop() {
   while (true) {
     {
       std::unique_lock<std::mutex> lk(mu_);
-      if (stop_cv_.wait_for(lk, interval, [this]() { return stopping_; })) {
+      // Use system_clock wait_until (pthread_cond_timedwait) rather than steady_clock wait_for
+      // (pthread_cond_clockwait), which GCC 11 libtsan does not intercept cleanly.
+      if (stop_cv_.wait_until(lk, std::chrono::system_clock::now() + interval,
+                              [this]() { return stopping_; })) {
         return;
       }
       ++cycle_;
@@ -420,7 +426,10 @@ void StationPoller::Dispatch(std::function<void()> fn) {
 
 void StationPoller::WaitDispatchIdle(std::chrono::milliseconds timeout) {
   std::unique_lock<std::mutex> lk(cmd_mu_);
-  cmd_cv_.wait_for(lk, timeout, [this]() { return cmd_queue_.empty() && !cmd_busy_; });
+  // Use system_clock wait_until (pthread_cond_timedwait) rather than steady_clock wait_for
+  // (pthread_cond_clockwait), which GCC 11 libtsan does not intercept cleanly.
+  cmd_cv_.wait_until(lk, std::chrono::system_clock::now() + timeout,
+                     [this]() { return cmd_queue_.empty() && !cmd_busy_; });
 }
 
 void StationPoller::CommandLoop() {
