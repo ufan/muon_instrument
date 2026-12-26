@@ -1307,7 +1307,7 @@ struct OnlinePipeApp::Impl {
   };
 
   OnlinePipeConfig cfg_;
-  const volatile std::sig_atomic_t* external_stop_flag_{nullptr};
+  const std::atomic<std::sig_atomic_t>* external_stop_flag_{nullptr};
   std::string base_dir_;
 
   std::unique_ptr<muon::bb::BackboneContext> owned_ctx_;
@@ -2126,7 +2126,8 @@ struct OnlinePipeApp::Impl {
     auto next_tilt_refresh = std::chrono::steady_clock::now();
     bool stop_dispatched = false;
     while (!stop_bg_.load(std::memory_order_acquire)) {
-      if (!stop_dispatched && external_stop_flag_ != nullptr && *external_stop_flag_ != 0) {
+      if (!stop_dispatched && external_stop_flag_ != nullptr &&
+          external_stop_flag_->load(std::memory_order_acquire) != 0) {
         user_stop_requested_.store(true, std::memory_order_release);
         {
           std::lock_guard<std::mutex> lk(pipe_mu_);
@@ -2610,7 +2611,7 @@ OnlinePipeApp::OnlinePipeApp(OnlinePipeConfig config)
 OnlinePipeApp::~OnlinePipeApp() = default;
 
 void OnlinePipeApp::SetExternalStopFlag(
-    const volatile std::sig_atomic_t* external_stop_flag) noexcept {
+    const std::atomic<std::sig_atomic_t>* external_stop_flag) noexcept {
   impl_->external_stop_flag_ = external_stop_flag;
 }
 
@@ -2696,7 +2697,7 @@ muon::v1::GetRecordingsResponse OnlinePipeApp::GetRecordings() const {
 }
 
 int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
-                     const volatile std::sig_atomic_t* external_stop_flag,
+                     const std::atomic<std::sig_atomic_t>* external_stop_flag,
                      std::string& error_out) {
   OnlinePipeApp app(cfg);
   app.SetExternalStopFlag(external_stop_flag);

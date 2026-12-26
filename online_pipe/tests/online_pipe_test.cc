@@ -247,7 +247,7 @@ bool TestRunOnlinePipeAppEndToEnd(const fs::path& tmp_dir, const fs::path& dat_p
 
   std::atomic<int> app_rc{-1};
   std::string app_err;
-  volatile std::sig_atomic_t stop_flag = 0;
+  std::atomic<std::sig_atomic_t> stop_flag{0};
   std::thread app_thread([&]() {
     app_rc.store(muon::online::RunOnlinePipeApp(cfg, &stop_flag, app_err),
                  std::memory_order_release);
@@ -1095,14 +1095,14 @@ bool TestPipelineServiceTopologyValidateAndIdleGuardedReload(const fs::path& tmp
 
   std::atomic<int> app_rc{-1};
   std::string app_err;
-  volatile std::sig_atomic_t stop_flag = 0;
+  std::atomic<std::sig_atomic_t> stop_flag{0};
   std::thread app_thread([&]() {
     app_rc.store(muon::online::RunOnlinePipeApp(cfg, &stop_flag, app_err),
                  std::memory_order_release);
   });
 
   auto stop_and_join = [&]() {
-    stop_flag = 1;
+    stop_flag.store(1, std::memory_order_release);
     if (app_thread.joinable()) {
       app_thread.join();
     }
@@ -1595,14 +1595,14 @@ bool TestConditionsLiveWalWatchAndReload(const fs::path& tmp_dir) {
 
   std::atomic<int> app_rc{-1};
   std::string app_err;
-  volatile std::sig_atomic_t stop_flag = 0;
+  std::atomic<std::sig_atomic_t> stop_flag{0};
   std::thread app_thread([&]() {
     app_rc.store(muon::online::RunOnlinePipeApp(cfg, &stop_flag, app_err),
                  std::memory_order_release);
   });
 
   auto stop_and_join = [&]() {
-    stop_flag = 1;
+    stop_flag.store(1, std::memory_order_release);
     if (app_thread.joinable()) app_thread.join();
     pub.stop();
     ext_ctx.shutdown();

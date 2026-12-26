@@ -2596,17 +2596,21 @@ void InstrumentCore::Shutdown(const ShutdownOptions& opts) {
   impl_->shutting_down_.store(true, std::memory_order_release);
   ++impl_->recipe_run_gen;
 
-  if (impl_->tick_timer) {
-    try {
-      impl_->tick_timer->cancel();
-    } catch (...) {
-    }
-  }
-  if (impl_->lease_timer) {
-    try {
-      impl_->lease_timer->cancel();
-    } catch (...) {
-    }
+  if (impl_->strand) {
+    asio::post(*impl_->strand, [p = impl_.get()]() {
+      if (p->tick_timer) {
+        try {
+          p->tick_timer->cancel();
+        } catch (...) {
+        }
+      }
+      if (p->lease_timer) {
+        try {
+          p->lease_timer->cancel();
+        } catch (...) {
+        }
+      }
+    });
   }
   if (impl_->work_guard) impl_->work_guard->reset();
   if (impl_->worker_guard) impl_->worker_guard->reset();

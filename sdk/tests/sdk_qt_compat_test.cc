@@ -49,12 +49,12 @@ namespace {
 class SimulatedQtEventLoop {
  public:
   void WakeupFromAnyThread() {
-    if (std::this_thread::get_id() != gui_tid_) {
-      bg_wakeup_count_.fetch_add(1U, std::memory_order_relaxed);
-    }
     wakeup_edges_.fetch_add(1U, std::memory_order_relaxed);
     {
       std::lock_guard<std::mutex> lk(mu_);
+      if (gui_tid_ != std::thread::id{} && std::this_thread::get_id() != gui_tid_) {
+        bg_wakeup_count_.fetch_add(1U, std::memory_order_relaxed);
+      }
       drain_signaled_ = true;
     }
     cv_.notify_one();
@@ -62,7 +62,11 @@ class SimulatedQtEventLoop {
 
   template <typename TPred, typename TDrainFn>
   bool RunGuiLoopUntil(std::chrono::milliseconds timeout, TDrainFn&& drain_fn, TPred&& done_pred) {
-    gui_tid_ = std::this_thread::get_id();
+    const std::thread::id self_tid = std::this_thread::get_id();
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      gui_tid_ = self_tid;
+    }
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (std::chrono::steady_clock::now() < deadline) {
       if (done_pred()) {
@@ -83,7 +87,7 @@ class SimulatedQtEventLoop {
         }
         drain_signaled_ = false;
       }
-      drain_fn(gui_tid_);
+      drain_fn(self_tid);
       if (done_pred()) {
         return true;
       }

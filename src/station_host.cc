@@ -3,6 +3,7 @@
 #include <sys/stat.h>
 
 #include <asio/io_context.hpp>
+#include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
 
 #include <algorithm>
@@ -2003,11 +2004,15 @@ void StationHost::Stop() {
   impl_->coord_ready_cv.notify_all();
 
   // 1. Stop periodic domain/telem_tap tick thread FIRST so no new Modbus/SQLite ticks begin.
-  if (impl_->domain_tick_timer) {
-    try {
-      impl_->domain_tick_timer->cancel();
-    } catch (...) {
-    }
+  if (impl_->domain_io_ctx) {
+    asio::post(*impl_->domain_io_ctx, [p = impl_.get()]() {
+      if (p->domain_tick_timer) {
+        try {
+          p->domain_tick_timer->cancel();
+        } catch (...) {
+        }
+      }
+    });
   }
   if (impl_->domain_work_guard) {
     impl_->domain_work_guard->reset();
@@ -2022,11 +2027,14 @@ void StationHost::Stop() {
   impl_->domain_work_guard.reset();
   impl_->domain_io_ctx.reset();
 
-  // 2. Drain outer station RPC endpoint BEFORE nulling coord_ptr / shutting down Coordinator,
+  // 2. Drain outer station & sync2 RPC endpoints BEFORE nulling coord_ptr / shutting down Coordinator,
   // while keeping internal `domains_rpc_endpoint_ptr` alive so Coordinator/Core lease release succeeds!
   if (impl_->rpc_endpoint_ptr) {
     impl_->rpc_endpoint_ptr->set_fallback_handler(nullptr);
     impl_->rpc_endpoint_ptr->stop();
+  }
+  if (impl_->sync2_endpoint_ptr) {
+    impl_->sync2_endpoint_ptr->stop();
   }
   if (impl_->inst_server) {
     impl_->inst_server->AttachCore(nullptr);

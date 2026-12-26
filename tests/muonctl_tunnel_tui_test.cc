@@ -1435,16 +1435,17 @@ void TestM4FiveTierMuonctlCli() {
   auto& ep = host.add_endpoint("m4_station", st_ep);
   auto& hep = host.add_endpoint("m4_hv", hv_ep);
 
-  bool saw_bg_auth = false;
-  bool saw_bg_rel = false;
-  bool saw_local_bg_hv = false;
+  std::atomic<bool> saw_bg_auth{false};
+  std::atomic<bool> saw_bg_rel{false};
+  std::atomic<bool> saw_local_bg_hv{false};
 
   ep.register_handler<muon::v1::RequestAuthorityRequest, muon::v1::RequestAuthorityResponse>(
       "instrument", "RequestAuthority",
       [&](const muon::bb::RpcContext& rctx, const muon::v1::RequestAuthorityRequest& req,
           muon::v1::RequestAuthorityResponse& rep) {
         if (req.kind() == muon::v1::AUTHORITY_KIND_BREAK_GLASS) {
-          saw_bg_auth = muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx);
+          saw_bg_auth.store(muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx),
+                            std::memory_order_release);
         }
         rep.set_granted(true);
         rep.set_authority_token("tok-m4-cli");
@@ -1464,7 +1465,9 @@ void TestM4FiveTierMuonctlCli() {
       "instrument", "ReleaseAuthority",
       [&](const muon::bb::RpcContext&, const muon::v1::ReleaseAuthorityRequest& req,
           muon::v1::ReleaseAuthorityResponse& rep) {
-        if (saw_bg_auth) saw_bg_rel = true;
+        if (saw_bg_auth.load(std::memory_order_acquire)) {
+          saw_bg_rel.store(true, std::memory_order_release);
+        }
         rep.set_released(req.authority_token() == "tok-m4-cli");
         return muon::bb::RpcStatus::Ok();
       });
@@ -1480,9 +1483,10 @@ void TestM4FiveTierMuonctlCli() {
       "hv", "RampAllOff",
       [&](const muon::bb::RpcContext& rctx, const muon::v1::HvRampAllOffRequest&,
           muon::v1::CommandResponse& rep) {
-        saw_local_bg_hv = (rctx.auth_source == "local_break_glass") &&
-                          muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx);
-        rep.set_accepted(saw_local_bg_hv);
+        const bool ok = (rctx.auth_source == "local_break_glass") &&
+                        muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx);
+        saw_local_bg_hv.store(ok, std::memory_order_release);
+        rep.set_accepted(ok);
         rep.set_state("HV_STATE_OFF");
         return muon::bb::RpcStatus::Ok();
       });
@@ -1526,7 +1530,9 @@ void TestM4FiveTierMuonctlCli() {
         {"--station-rpc", st_ep, "--break-glass", "--break-glass-reason", "emergency-cut",
          "--break-glass-journal", bg_journal, "--json", "hv", "ramp-all-off", "--rpc", hv_ep});
     EXPECT_TRUE(good.exit_code == 0 && Json::parse(good.out)["accepted"].get<bool>());
-    EXPECT_TRUE(saw_local_bg_hv && saw_bg_auth && saw_bg_rel);
+    EXPECT_TRUE(saw_local_bg_hv.load(std::memory_order_acquire) &&
+                saw_bg_auth.load(std::memory_order_acquire) &&
+                saw_bg_rel.load(std::memory_order_acquire));
 
     struct stat st{};
     EXPECT_TRUE(::stat(bg_journal.c_str(), &st) == 0);

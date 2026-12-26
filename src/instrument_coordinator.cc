@@ -2542,6 +2542,13 @@ ControlActionResult InstrumentCoordinator::RequestApplyConditionsBundle(
     const std::uint64_t jid = job.job_id;
     {
       std::lock_guard<std::mutex> slk(sync2_mu_);
+      if (sync2_stop_ || shutting_down_.load(std::memory_order_acquire)) {
+        res.ok = false;
+        res.status_code = 409;
+        res.error_code = "SHUTTING_DOWN";
+        res.detail = "Coordinator shutting down";
+        return res;
+      }
       sync2_queue_.push_back(std::move(job));
     }
     sync2_cv_.notify_one();
@@ -2560,6 +2567,13 @@ ControlActionResult InstrumentCoordinator::RequestApplyConditionsBundle(
   auto fut = job.completion->get_future();
   {
     std::lock_guard<std::mutex> slk(sync2_mu_);
+    if (sync2_stop_ || shutting_down_.load(std::memory_order_acquire)) {
+      res.ok = false;
+      res.status_code = 409;
+      res.error_code = "SHUTTING_DOWN";
+      res.detail = "Coordinator shutting down";
+      return res;
+    }
     sync2_queue_.push_back(std::move(job));
   }
   sync2_cv_.notify_one();

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <csignal>
 #include <cstdint>
 #include <memory>
@@ -111,7 +112,7 @@ class OnlinePipeApp {
   OnlinePipeApp& operator=(const OnlinePipeApp&) = delete;
 
   /// Optional external signal flag polled by the background telemetry worker (for CLI SIGINT/SIGTERM).
-  void SetExternalStopFlag(const volatile std::sig_atomic_t* external_stop_flag) noexcept;
+  void SetExternalStopFlag(const std::atomic<std::sig_atomic_t>* external_stop_flag) noexcept;
 
   /// Compiles the initial pipeline generation, binds StatePublisher + PipelineService RPC endpoints,
   /// waits for BackboneSlabSource::Open() readiness, and runs the pipeline on a managed worker thread.
@@ -154,7 +155,7 @@ class OnlinePipeApp {
 
 /// Executes the online pipeline until EOS (--stop-on-eos) or external stop callback/RPC.
 [[nodiscard]] int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
-                                   const volatile std::sig_atomic_t* external_stop_flag,
+                                   const std::atomic<std::sig_atomic_t>* external_stop_flag,
                                    std::string& error_out);
 
 }  // namespace muon::online

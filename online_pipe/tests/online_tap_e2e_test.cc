@@ -85,7 +85,7 @@ int main() {
 
   std::atomic<int> app_rc{-1};
   std::string app_err;
-  volatile std::sig_atomic_t stop_flag = 0;
+  std::atomic<std::sig_atomic_t> stop_flag{0};
   std::thread app_thread([&]() {
     app_rc.store(muon::online::RunOnlinePipeApp(cfg, &stop_flag, app_err),
                  std::memory_order_release);

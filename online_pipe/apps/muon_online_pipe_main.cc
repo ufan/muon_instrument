@@ -1,5 +1,6 @@
 #include <CLI/CLI.hpp>
 
+#include <atomic>
 #include <csignal>
 #include <cstdlib>
 #include <iostream>
@@ -10,9 +11,11 @@
 
 namespace {
 
-volatile std::sig_atomic_t g_stop_requested = 0;
+std::atomic<std::sig_atomic_t> g_stop_requested{0};
+static_assert(std::atomic<std::sig_atomic_t>::is_always_lock_free,
+              "signal handler requires lock-free atomic sig_atomic_t");
 
-void HandleSignal(int) noexcept { g_stop_requested = 1; }
+void HandleSignal(int) noexcept { g_stop_requested.store(1, std::memory_order_release); }
 
 }  // namespace
 
