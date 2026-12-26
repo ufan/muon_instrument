@@ -156,30 +156,47 @@ void PopulateTapSampleFromFrame(const muon::edm::BatchFrame& frame,
     const std::size_t requested_lim =
         (max_rows_per_collection == 0U) ? n_rows : std::min(n_rows, max_rows_per_collection);
 
-    TapJsonRowVisitor visitor;
-    raw_col->VisitRows(requested_lim, visitor);
-    nlohmann::json rows_j = visitor.TakeRows();
-    std::string rows_str =
-        rows_j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-    std::size_t visit_lim = rows_j.is_array() ? rows_j.size() : requested_lim;
-    bool trunc = (visit_lim < n_rows);
-    if (max_sample_bytes > 0U && payload_bytes_used + rows_str.size() > max_sample_bytes &&
-        rows_j.is_array() && !rows_j.empty()) {
-      const std::size_t remaining =
-          (max_sample_bytes > payload_bytes_used) ? (max_sample_bytes - payload_bytes_used) : 0U;
-      const std::size_t avg_row_bytes = std::max<std::size_t>(1U, rows_str.size() / rows_j.size());
-      const std::size_t keep_rows = remaining / avg_row_bytes;
-      nlohmann::json trimmed = nlohmann::json::array();
-      for (std::size_t ri = 0; ri < keep_rows && ri < rows_j.size(); ++ri) {
-        trimmed.push_back(std::move(rows_j[ri]));
-      }
-      rows_str = trimmed.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-      while (rows_str.size() > remaining && !trimmed.empty()) {
-        trimmed.erase(trimmed.end() - 1);
-        rows_str = trimmed.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
-      }
-      visit_lim = trimmed.size();
+    std::string rows_str;
+    std::size_t visit_lim = 0U;
+    bool trunc = (n_rows > 0U);
+    if (max_sample_bytes > 0U && payload_bytes_used >= max_sample_bytes) {
+      rows_str = "[]";
+      visit_lim = 0U;
+      trunc = (n_rows > 0U);
+    } else {
+      TapJsonRowVisitor visitor;
+      raw_col->VisitRows(requested_lim, visitor);
+      nlohmann::json rows_j = visitor.TakeRows();
+      rows_str = rows_j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+      visit_lim = rows_j.is_array() ? rows_j.size() : requested_lim;
       trunc = (visit_lim < n_rows);
+      if (max_sample_bytes > 0U && payload_bytes_used + rows_str.size() > max_sample_bytes &&
+          rows_j.is_array() && !rows_j.empty()) {
+        const std::size_t remaining = max_sample_bytes - payload_bytes_used;
+        auto dump_prefix = [&](std::size_t count) -> std::string {
+          nlohmann::json sub = nlohmann::json::array();
+          for (std::size_t ri = 0; ri < count; ++ri) {
+            sub.push_back(rows_j[ri]);
+          }
+          return sub.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        };
+        std::size_t lo = 0U;
+        std::size_t hi = rows_j.size();
+        std::string best_str = "[]";
+        while (lo + 1U < hi) {
+          const std::size_t mid = lo + (hi - lo) / 2U;
+          std::string cand = dump_prefix(mid);
+          if (cand.size() <= remaining) {
+            lo = mid;
+            best_str = std::move(cand);
+          } else {
+            hi = mid;
+          }
+        }
+        rows_str = std::move(best_str);
+        visit_lim = lo;
+        trunc = (visit_lim < n_rows);
+      }
     }
     payload_bytes_used += rows_str.size();
 

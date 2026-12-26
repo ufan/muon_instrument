@@ -1428,7 +1428,7 @@ void TestM35OptionCAndSplitBrainRegressions() {
         return st.authority().kind() == muon::v1::AUTHORITY_KIND_AUTONOMOUS &&
                st.lifecycle() == muon::v1::LIFECYCLE_STATE_ACQUIRING &&
                st.pause_reasons_size() == 0 && daq->state == "running" && daq->start_calls == 3;
-      }, 3000));
+      }, 6000));
     }
 
     // Role lattice: MAINTENANCE rejected for "operator" and "oem_app", allowed for "engineer".

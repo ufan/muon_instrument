@@ -25,7 +25,19 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+
+#ifndef MUON_TEST_ASSERT
+#define MUON_TEST_ASSERT(cond)                                                  \
+  do {                                                                          \
+    if (!(cond)) {                                                              \
+      std::fprintf(stderr, "ASSERT FAILED [%s:%d]: %s\n", __FILE__, __LINE__,   \
+                   #cond);                                                      \
+      std::abort();                                                             \
+    }                                                                           \
+  } while (false)
+#endif
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -385,33 +397,33 @@ void TestP01FailClosedHardwareLiveness() {
 
   auto srv = muon::domains::MakeBackboneDomainServer(cfg, adapters);
   std::string err;
-  assert(srv->Start(err));
-  assert(srv->TickOnce(0.1, err));
+  MUON_TEST_ASSERT(srv->Start(err));
+  MUON_TEST_ASSERT(srv->TickOnce(0.1, err));
 
   muon::bb::RpcClient cli(ctx, cfg.rpc_endpoint);
   muon::v1::HvStatus st1;
-  assert(CallRpc(cli, "hv", "GetStatus", muon::v1::GetStatusRequest{}, st1));
-  assert(st1.health() == muon::v1::HEALTH_OK);
-  assert(st1.identity().backend_id() == "gen1_modbus");
+  MUON_TEST_ASSERT(CallRpc(cli, "hv", "GetStatus", muon::v1::GetStatusRequest{}, st1));
+  MUON_TEST_ASSERT(st1.health() == muon::v1::HEALTH_OK);
+  MUON_TEST_ASSERT(st1.identity().backend_id() == "gen1_modbus");
   const auto last_good_utc_ns = st1.observed_at().utc_ns();
-  assert(last_good_utc_ns > 0ULL);
-  assert(std::abs(st1.channels(0).voltage_v() - 880.0) < 0.5);
+  MUON_TEST_ASSERT(last_good_utc_ns > 0ULL);
+  MUON_TEST_ASSERT(std::abs(st1.channels(0).voltage_v() - 880.0) < 0.5);
 
   // Inject RS-485 bus dropout on unit 8: MUST fail closed immediately with frozen observed_at
   // and MUST NOT advance any simulated plant voltage ramp!
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   sim_bus->SetUnitFault(8, true);
-  assert(!srv->TickOnce(1.0, err));
+  MUON_TEST_ASSERT(!srv->TickOnce(1.0, err));
 
   muon::v1::HvStatus st2;
-  assert(CallRpc(cli, "hv", "GetStatus", muon::v1::GetStatusRequest{}, st2));
-  assert(st2.health() == muon::v1::HEALTH_FAULT);
-  assert(st2.observed_at().utc_ns() == last_good_utc_ns);
+  MUON_TEST_ASSERT(CallRpc(cli, "hv", "GetStatus", muon::v1::GetStatusRequest{}, st2));
+  MUON_TEST_ASSERT(st2.health() == muon::v1::HEALTH_FAULT);
+  MUON_TEST_ASSERT(st2.observed_at().utc_ns() == last_good_utc_ns);
   bool found_comm_lost = false;
   for (const auto& a : st2.alarms()) {
     if (a.code() == "COMM_LOST") found_comm_lost = true;
   }
-  assert(found_comm_lost);
+  MUON_TEST_ASSERT(found_comm_lost);
 
   // Unbound hardware domain (require_hardware=true, zero adapter binding) fails closed too.
   muon::domains::DomainServerConfig unbound_cfg{};
@@ -421,19 +433,19 @@ void TestP01FailClosedHardwareLiveness() {
   unbound_cfg.rpc_endpoint = "inproc://muon/test/p01/gas_rpc";
   unbound_cfg.state_endpoint = "inproc://muon/test/p01/gas_state";
   auto unbound_srv = muon::domains::MakeBackboneDomainServer(unbound_cfg);
-  assert(unbound_srv->Start(err));
-  assert(!unbound_srv->TickOnce(0.2, err));
+  MUON_TEST_ASSERT(unbound_srv->Start(err));
+  MUON_TEST_ASSERT(!unbound_srv->TickOnce(0.2, err));
 
   muon::bb::RpcClient gas_cli(ctx, unbound_cfg.rpc_endpoint);
   muon::v1::GasStatus gst;
-  assert(CallRpc(gas_cli, "gas", "GetStatus", muon::v1::GetStatusRequest{}, gst));
-  assert(gst.health() == muon::v1::HEALTH_FAULT);
-  assert(gst.observed_at().utc_ns() == 0ULL);
+  MUON_TEST_ASSERT(CallRpc(gas_cli, "gas", "GetStatus", muon::v1::GetStatusRequest{}, gst));
+  MUON_TEST_ASSERT(gst.health() == muon::v1::HEALTH_FAULT);
+  MUON_TEST_ASSERT(gst.observed_at().utc_ns() == 0ULL);
   bool found_unbound = false;
   for (const auto& a : gst.alarms()) {
     if (a.code() == "BACKEND_UNBOUND") found_unbound = true;
   }
-  assert(found_unbound);
+  MUON_TEST_ASSERT(found_unbound);
 
   unbound_srv->Stop();
   srv->Stop();
@@ -506,11 +518,11 @@ rails = [
 
   muon::hal::DeviceMap map;
   std::string err;
-  assert(muon::hal::LoadDeviceMapFromTomlString(v2_toml, map, err));
-  assert(map.schema_version == 2);
-  assert(map.boards.size() == 3U);
-  assert(map.bindings.size() == 3U);
-  assert(map.buses.at("bus_gas_can").uri.rfind("canfd://", 0U) == 0U);
+  MUON_TEST_ASSERT(muon::hal::LoadDeviceMapFromTomlString(v2_toml, map, err));
+  MUON_TEST_ASSERT(map.schema_version == 2);
+  MUON_TEST_ASSERT(map.boards.size() == 3U);
+  MUON_TEST_ASSERT(map.bindings.size() == 3U);
+  MUON_TEST_ASSERT(map.buses.at("bus_gas_can").uri.rfind("canfd://", 0U) == 0U);
 
   auto psb_transport = std::make_shared<VirtualPsbFirmwareTransport>();
   psb_transport->ConfigureHvbSlave(/*slave_id=*/1, /*with_ext_env=*/true, /*negative_ch1=*/false);
@@ -542,45 +554,45 @@ rails = [
   auto hv_srv = make_srv("hv");
   auto env_srv = make_srv("env/internal");
   auto lv_srv = make_srv("lv");
-  assert(hv_srv->Start(err) && env_srv->Start(err) && lv_srv->Start(err));
+  MUON_TEST_ASSERT(hv_srv->Start(err) && env_srv->Start(err) && lv_srv->Start(err));
   host.start_all();
 
   // Step hv and env/internal back-to-back: hvb_1 MUST only be polled ONCE on the wire!
-  assert(hv_srv->TickOnce(0.1, err));
-  assert(env_srv->TickOnce(0.1, err));
-  assert(lv_srv->TickOnce(0.1, err));
-  assert(sessions->BoardWirePollCount("hvb_1") == 1ULL);
-  assert(sessions->BoardWirePollCount("hvb_2") == 1ULL);
-  assert(sessions->BoardWirePollCount("lvb_1") == 1ULL);
+  MUON_TEST_ASSERT(hv_srv->TickOnce(0.1, err));
+  MUON_TEST_ASSERT(env_srv->TickOnce(0.1, err));
+  MUON_TEST_ASSERT(lv_srv->TickOnce(0.1, err));
+  MUON_TEST_ASSERT(sessions->BoardWirePollCount("hvb_1") == 1ULL);
+  MUON_TEST_ASSERT(sessions->BoardWirePollCount("hvb_2") == 1ULL);
+  MUON_TEST_ASSERT(sessions->BoardWirePollCount("lvb_1") == 1ULL);
 
   muon::bb::RpcClient cli(ctx, "inproc://muon/test/psb/rpc");
 
   // Verify 4-channel HV aggregation across hvb_1 + hvb_2, polarity, and picoamp current_na.
   muon::v1::HvStatus hv_st;
-  assert(CallRpc(cli, "hv", "GetStatus", muon::v1::GetStatusRequest{}, hv_st));
-  assert(hv_st.health() == muon::v1::HEALTH_OK);
-  assert(hv_st.identity().backend_id() == "psb_hv");
-  assert(hv_st.identity().backend_version().find("jw_hvb") != std::string::npos);
-  assert(hv_st.channels_size() == 4);
-  assert(hv_st.channels(0).channel_id() == "mesh_top");
-  assert(hv_st.channels(0).polarity() == muon::v1::HV_POLARITY_POSITIVE);
-  assert(std::abs(hv_st.channels(0).voltage_v() - 870.0) < 0.05);
-  assert(std::abs(hv_st.channels(0).current_na() - 12.4) < 0.05);
-  assert(hv_st.channels(3).channel_id() == "drift_cathode");
-  assert(hv_st.channels(3).polarity() == muon::v1::HV_POLARITY_NEGATIVE);
+  MUON_TEST_ASSERT(CallRpc(cli, "hv", "GetStatus", muon::v1::GetStatusRequest{}, hv_st));
+  MUON_TEST_ASSERT(hv_st.health() == muon::v1::HEALTH_OK);
+  MUON_TEST_ASSERT(hv_st.identity().backend_id() == "psb_hv");
+  MUON_TEST_ASSERT(hv_st.identity().backend_version().find("jw_hvb") != std::string::npos);
+  MUON_TEST_ASSERT(hv_st.channels_size() == 4);
+  MUON_TEST_ASSERT(hv_st.channels(0).channel_id() == "mesh_top");
+  MUON_TEST_ASSERT(hv_st.channels(0).polarity() == muon::v1::HV_POLARITY_POSITIVE);
+  MUON_TEST_ASSERT(std::abs(hv_st.channels(0).voltage_v() - 870.0) < 0.05);
+  MUON_TEST_ASSERT(std::abs(hv_st.channels(0).current_na() - 12.4) < 0.05);
+  MUON_TEST_ASSERT(hv_st.channels(3).channel_id() == "drift_cathode");
+  MUON_TEST_ASSERT(hv_st.channels(3).polarity() == muon::v1::HV_POLARITY_NEGATIVE);
   // Contract magnitudes remain non-negative >= 0 V even for negative-polarity cathode!
-  assert(std::abs(hv_st.channels(3).voltage_v() - 1450.0) < 0.05);
-  assert(std::abs(hv_st.channels(3).current_na() - 18.5) < 0.05);
+  MUON_TEST_ASSERT(std::abs(hv_st.channels(3).voltage_v() - 1450.0) < 0.05);
+  MUON_TEST_ASSERT(std::abs(hv_st.channels(3).current_na() - 18.5) < 0.05);
 
   // Verify shared EXT_ENV BME280 telemetry (1013.2 hPa -> 101.32 kPa + Magnus dewpoint).
   muon::v1::EnvStatus env_st;
-  assert(CallRpc(cli, "env/internal", "GetStatus", muon::v1::GetStatusRequest{}, env_st));
-  assert(env_st.health() == muon::v1::HEALTH_OK);
-  assert(env_st.identity().backend_id() == "psb_ext_env");
-  assert(std::abs(env_st.temperature_c() - 24.6) < 0.05);
-  assert(std::abs(env_st.humidity_rh() - 48.5) < 0.05);
-  assert(env_st.has_pressure_kpa() && std::abs(env_st.pressure_kpa() - 101.32) < 0.05);
-  assert(env_st.dewpoint_c() > 10.0 && env_st.dewpoint_c() < 16.0);
+  MUON_TEST_ASSERT(CallRpc(cli, "env/internal", "GetStatus", muon::v1::GetStatusRequest{}, env_st));
+  MUON_TEST_ASSERT(env_st.health() == muon::v1::HEALTH_OK);
+  MUON_TEST_ASSERT(env_st.identity().backend_id() == "psb_ext_env");
+  MUON_TEST_ASSERT(std::abs(env_st.temperature_c() - 24.6) < 0.05);
+  MUON_TEST_ASSERT(std::abs(env_st.humidity_rh() - 48.5) < 0.05);
+  MUON_TEST_ASSERT(env_st.has_pressure_kpa() && std::abs(env_st.pressure_kpa() - 101.32) < 0.05);
+  MUON_TEST_ASSERT(env_st.dewpoint_c() > 10.0 && env_st.dewpoint_c() < 16.0);
 
   // Verify LV capability-derived protected_on on CH0 (!hasOutputEnable), policy_protected_on on CH1,
   // nominal_voltage_v, current_limit_a, and uniform lease redaction on GetStatus.
@@ -590,26 +602,26 @@ rails = [
   acq.set_ttl_seconds(30);
   acq.set_manual_override(true);
   muon::v1::ManageLeaseResponse lv_lease_resp;
-  assert(CallRpc(cli, "lv", "ManageLease", acq, lv_lease_resp));
-  assert(lv_lease_resp.ok());
+  MUON_TEST_ASSERT(CallRpc(cli, "lv", "ManageLease", acq, lv_lease_resp));
+  MUON_TEST_ASSERT(lv_lease_resp.ok());
   const std::string lv_token = lv_lease_resp.lease().token();
-  assert(!lv_token.empty());
+  MUON_TEST_ASSERT(!lv_token.empty());
 
   muon::v1::LvStatus lv_st;
-  assert(CallRpc(cli, "lv", "GetStatus", muon::v1::GetStatusRequest{}, lv_st));
-  assert(lv_st.identity().backend_id() == "psb_lv");
-  assert(lv_st.has_lease());
-  assert(lv_st.lease().holder() == "break_glass:commissioning_eng");
-  assert(lv_st.lease().token().empty());  // Token MUST be redacted on public GetStatus!
-  assert(lv_st.rails_size() == 4);
-  assert(lv_st.rails(0).rail_id() == "ipc");
-  assert(lv_st.rails(0).protected_on());  // Auto-derived from CH0 caps=0x000C (!hasOutputEnable)
-  assert(lv_st.rails(0).enabled());
-  assert(std::abs(lv_st.rails(0).nominal_voltage_v() - 12.0) < 1e-6);
-  assert(std::abs(lv_st.rails(0).current_limit_a() - 3.0) < 1e-6);
-  assert(lv_st.rails(1).protected_on());  // policy_protected_on = true
-  assert(!lv_st.rails(2).protected_on());
-  assert(std::abs(lv_st.rails(3).nominal_voltage_v() - 24.0) < 1e-6);
+  MUON_TEST_ASSERT(CallRpc(cli, "lv", "GetStatus", muon::v1::GetStatusRequest{}, lv_st));
+  MUON_TEST_ASSERT(lv_st.identity().backend_id() == "psb_lv");
+  MUON_TEST_ASSERT(lv_st.has_lease());
+  MUON_TEST_ASSERT(lv_st.lease().holder() == "break_glass:commissioning_eng");
+  MUON_TEST_ASSERT(lv_st.lease().token().empty());  // Token MUST be redacted on public GetStatus!
+  MUON_TEST_ASSERT(lv_st.rails_size() == 4);
+  MUON_TEST_ASSERT(lv_st.rails(0).rail_id() == "ipc");
+  MUON_TEST_ASSERT(lv_st.rails(0).protected_on());  // Auto-derived from CH0 caps=0x000C (!hasOutputEnable)
+  MUON_TEST_ASSERT(lv_st.rails(0).enabled());
+  MUON_TEST_ASSERT(std::abs(lv_st.rails(0).nominal_voltage_v() - 12.0) < 1e-6);
+  MUON_TEST_ASSERT(std::abs(lv_st.rails(0).current_limit_a() - 3.0) < 1e-6);
+  MUON_TEST_ASSERT(lv_st.rails(1).protected_on());  // policy_protected_on = true
+  MUON_TEST_ASSERT(!lv_st.rails(2).protected_on());
+  MUON_TEST_ASSERT(std::abs(lv_st.rails(3).nominal_voltage_v() - 24.0) < 1e-6);
 
   // Attempting to disable protected CH0 ("ipc") MUST be rejected with 409 PROTECTED_RAIL_IMMUTABLE!
   muon::v1::LvSetRailRequest dis_ipc;
@@ -619,34 +631,34 @@ rails = [
   muon::v1::CommandResponse cmd_resp;
   const auto dis_res = cli.call<muon::v1::LvSetRailRequest, muon::v1::CommandResponse>(
       "lv", "SetRail", dis_ipc, RpcOpts());
-  assert(!dis_res.status.ok);
-  assert(dis_res.status.status == 409);
-  assert(dis_res.status.error_code == "PROTECTED_RAIL_IMMUTABLE");
+  MUON_TEST_ASSERT(!dis_res.status.ok);
+  MUON_TEST_ASSERT(dis_res.status.status == 409);
+  MUON_TEST_ASSERT(dis_res.status.error_code == "PROTECTED_RAIL_IMMUTABLE");
 
   // Enabling switchable 24 V rail ("hv_supply", CH3) succeeds and updates live readback.
   muon::v1::LvSetRailRequest en_24v;
   en_24v.set_lease_token(lv_token);
   en_24v.set_rail_id("hv_supply");
   en_24v.set_enable(true);
-  assert(CallRpc(cli, "lv", "SetRail", en_24v, cmd_resp));
-  assert(cmd_resp.accepted());
-  assert(CallRpc(cli, "lv", "GetStatus", muon::v1::GetStatusRequest{}, lv_st));
-  assert(lv_st.rails(3).enabled());
-  assert(std::abs(lv_st.rails(3).voltage_v() - 24.0) < 0.1);
+  MUON_TEST_ASSERT(CallRpc(cli, "lv", "SetRail", en_24v, cmd_resp));
+  MUON_TEST_ASSERT(cmd_resp.accepted());
+  MUON_TEST_ASSERT(CallRpc(cli, "lv", "GetStatus", muon::v1::GetStatusRequest{}, lv_st));
+  MUON_TEST_ASSERT(lv_st.rails(3).enabled());
+  MUON_TEST_ASSERT(std::abs(lv_st.rails(3).voltage_v() - 24.0) < 0.1);
 
   // Negative-polarity HV SetChannel writes signed negative mV to hvb_2 CH1 while reporting +1500 V magnitude!
   muon::v1::ManageLeaseResponse hv_lease_resp;
-  assert(CallRpc(cli, "hv", "ManageLease", acq, hv_lease_resp));
-  assert(hv_lease_resp.ok());
+  MUON_TEST_ASSERT(CallRpc(cli, "hv", "ManageLease", acq, hv_lease_resp));
+  MUON_TEST_ASSERT(hv_lease_resp.ok());
   muon::v1::HvSetChannelRequest set_neg;
   set_neg.set_lease_token(hv_lease_resp.lease().token());
   set_neg.set_channel_id("drift_cathode");
   set_neg.set_setpoint_v(1500.0);
-  assert(CallRpc(cli, "hv", "SetChannel", set_neg, cmd_resp));
-  assert(cmd_resp.accepted());
-  assert(CallRpc(cli, "hv", "GetStatus", muon::v1::GetStatusRequest{}, hv_st));
-  assert(std::abs(hv_st.channels(3).voltage_v() - 1500.0) < 0.1);
-  assert(psb_transport->mem().getHoldingReg32Signed(2, static_cast<std::uint16_t>(ChBase(1) + 4)) ==
+  MUON_TEST_ASSERT(CallRpc(cli, "hv", "SetChannel", set_neg, cmd_resp));
+  MUON_TEST_ASSERT(cmd_resp.accepted());
+  MUON_TEST_ASSERT(CallRpc(cli, "hv", "GetStatus", muon::v1::GetStatusRequest{}, hv_st));
+  MUON_TEST_ASSERT(std::abs(hv_st.channels(3).voltage_v() - 1500.0) < 0.1);
+  MUON_TEST_ASSERT(psb_transport->mem().getHoldingReg32Signed(2, static_cast<std::uint16_t>(ChBase(1) + 4)) ==
          -1500000);
 
   // Emergency SafetyCommand(ABORT) cuts HV immediately and shuts down switchable LV rails while
@@ -655,20 +667,20 @@ rails = [
   abort_req.set_verb(muon::v1::SAFETY_PREEMPTION_ABORT);
   abort_req.set_issued_by("unit_test");
   abort_req.set_reason("unit-test-abort");
-  assert(CallRpc(cli, "hv", "SafetyCommand", abort_req, cmd_resp) && cmd_resp.accepted());
-  assert(CallRpc(cli, "lv", "SafetyCommand", abort_req, cmd_resp) && cmd_resp.accepted());
-  assert(hv_srv->TickOnce(0.1, err));
-  assert(lv_srv->TickOnce(0.1, err));
+  MUON_TEST_ASSERT(CallRpc(cli, "hv", "SafetyCommand", abort_req, cmd_resp) && cmd_resp.accepted());
+  MUON_TEST_ASSERT(CallRpc(cli, "lv", "SafetyCommand", abort_req, cmd_resp) && cmd_resp.accepted());
+  MUON_TEST_ASSERT(hv_srv->TickOnce(0.1, err));
+  MUON_TEST_ASSERT(lv_srv->TickOnce(0.1, err));
 
-  assert(CallRpc(cli, "hv", "GetStatus", muon::v1::GetStatusRequest{}, hv_st));
-  assert(std::abs(hv_st.channels(0).voltage_v()) < 1e-6);
-  assert(std::abs(hv_st.channels(3).voltage_v()) < 1e-6);
+  MUON_TEST_ASSERT(CallRpc(cli, "hv", "GetStatus", muon::v1::GetStatusRequest{}, hv_st));
+  MUON_TEST_ASSERT(std::abs(hv_st.channels(0).voltage_v()) < 1e-6);
+  MUON_TEST_ASSERT(std::abs(hv_st.channels(3).voltage_v()) < 1e-6);
 
-  assert(CallRpc(cli, "lv", "GetStatus", muon::v1::GetStatusRequest{}, lv_st));
-  assert(lv_st.rails(0).enabled());   // ipc protected_on preserved
-  assert(lv_st.rails(1).enabled());   // comms protected_on preserved
-  assert(!lv_st.rails(2).enabled());  // daq cut
-  assert(!lv_st.rails(3).enabled());  // hv_supply cut
+  MUON_TEST_ASSERT(CallRpc(cli, "lv", "GetStatus", muon::v1::GetStatusRequest{}, lv_st));
+  MUON_TEST_ASSERT(lv_st.rails(0).enabled());   // ipc protected_on preserved
+  MUON_TEST_ASSERT(lv_st.rails(1).enabled());   // comms protected_on preserved
+  MUON_TEST_ASSERT(!lv_st.rails(2).enabled());  // daq cut
+  MUON_TEST_ASSERT(!lv_st.rails(3).enabled());  // hv_supply cut
 
   lv_srv->Stop();
   env_srv->Stop();
@@ -681,22 +693,22 @@ rails = [
 // ---------------------------------------------------------------------------
 void TestDynamicCotsDomainBackendPlugin() {
   const std::string plugin_so = MUON_MOCK_COTS_DOMAIN_PLUGIN_PATH;
-  assert(!plugin_so.empty() && fs::exists(plugin_so));
+  MUON_TEST_ASSERT(!plugin_so.empty() && fs::exists(plugin_so));
 
   auto& reg = muon::domains::DomainBackendRegistry::Global();
   std::string err;
-  assert(reg.LoadPlugin(plugin_so, err));
-  assert(reg.Has("mock_cots_gas"));
+  MUON_TEST_ASSERT(reg.LoadPlugin(plugin_so, err));
+  MUON_TEST_ASSERT(reg.Has("mock_cots_gas"));
   const auto meta = reg.FindMeta("mock_cots_gas");
-  assert(meta.has_value());
-  assert(meta->kind == muon::component::ComponentKind::kDomainBackend);
+  MUON_TEST_ASSERT(meta.has_value());
+  MUON_TEST_ASSERT(meta->kind == muon::component::ComponentKind::kDomainBackend);
 
   // JSON-Schema validation MUST reject unknown properties!
   muon::domains::BackendBuildContext bad_ctx{};
   bad_ctx.domain_instance = "gas/aux";
   bad_ctx.params_json = R"({"model":"alicat","bogus_field":true})";
-  assert(reg.Create("mock_cots_gas", bad_ctx, err) == nullptr);
-  assert(!err.empty());
+  MUON_TEST_ASSERT(reg.Create("mock_cots_gas", bad_ctx, err) == nullptr);
+  MUON_TEST_ASSERT(!err.empty());
 
   // Valid plugin instantiation inside BackboneDomainServer via plugin_paths:
   muon::bb::BackboneContext ctx(0);
@@ -712,34 +724,34 @@ void TestDynamicCotsDomainBackendPlugin() {
   cfg.state_endpoint = "inproc://muon/test/plugin/gas_state";
 
   auto srv = muon::domains::MakeBackboneDomainServer(cfg);
-  assert(srv->Start(err));
-  assert(srv->TickOnce(0.1, err));
+  MUON_TEST_ASSERT(srv->Start(err));
+  MUON_TEST_ASSERT(srv->TickOnce(0.1, err));
 
   muon::bb::RpcClient cli(ctx, cfg.rpc_endpoint);
   muon::v1::GasSetFlowRequest f_req;
   f_req.set_flow_set_sccm(42.5);
   muon::v1::CommandResponse f_resp;
-  assert(CallRpc(cli, "gas/aux", "SetFlow", f_req, f_resp));
-  assert(f_resp.accepted());
+  MUON_TEST_ASSERT(CallRpc(cli, "gas/aux", "SetFlow", f_req, f_resp));
+  MUON_TEST_ASSERT(f_resp.accepted());
 
   muon::v1::GasStatus gst;
-  assert(CallRpc(cli, "gas/aux", "GetStatus", muon::v1::GetStatusRequest{}, gst));
-  assert(gst.identity().backend_id() == "mock_cots_gas");
-  assert(gst.identity().backend_version() == "horiba-sec-z500@1.2.0");
-  assert(gst.identity().capabilities_size() > 0);
-  assert(std::abs(gst.flow_in_sccm() - 42.5) < 1e-6);
+  MUON_TEST_ASSERT(CallRpc(cli, "gas/aux", "GetStatus", muon::v1::GetStatusRequest{}, gst));
+  MUON_TEST_ASSERT(gst.identity().backend_id() == "mock_cots_gas");
+  MUON_TEST_ASSERT(gst.identity().backend_version() == "horiba-sec-z500@1.2.0");
+  MUON_TEST_ASSERT(gst.identity().capabilities_size() > 0);
+  MUON_TEST_ASSERT(std::abs(gst.flow_in_sccm() - 42.5) < 1e-6);
 
   // Verify GetCapabilities RPC + polymorphic custom actions & JSON-Schema parameter validation:
   muon::v1::DomainBackendCapabilities bcaps;
-  assert(CallRpc(cli, "gas/aux", "GetCapabilities", muon::v1::GetStatusRequest{}, bcaps));
-  assert(bcaps.domain_kind() == "gas");
-  assert(bcaps.instance_id() == "gas/aux");
-  assert(bcaps.backend_id() == "mock_cots_gas");
-  assert(bcaps.hardware_model() == "horiba-sec-z500");
-  assert(bcaps.supported_modes_size() == 2);
-  assert(bcaps.numeric_limits_size() == 1);
-  assert(std::abs(bcaps.numeric_limits(0).max_value() - 150.0) < 1e-6);
-  assert(bcaps.custom_actions_size() == 2);
+  MUON_TEST_ASSERT(CallRpc(cli, "gas/aux", "GetCapabilities", muon::v1::GetStatusRequest{}, bcaps));
+  MUON_TEST_ASSERT(bcaps.domain_kind() == "gas");
+  MUON_TEST_ASSERT(bcaps.instance_id() == "gas/aux");
+  MUON_TEST_ASSERT(bcaps.backend_id() == "mock_cots_gas");
+  MUON_TEST_ASSERT(bcaps.hardware_model() == "horiba-sec-z500");
+  MUON_TEST_ASSERT(bcaps.supported_modes_size() == 2);
+  MUON_TEST_ASSERT(bcaps.numeric_limits_size() == 1);
+  MUON_TEST_ASSERT(std::abs(bcaps.numeric_limits(0).max_value() - 150.0) < 1e-6);
+  MUON_TEST_ASSERT(bcaps.custom_actions_size() == 2);
 
   // Invalid custom action parameter (enum mismatch) MUST be rejected by JSON-Schema validator (400):
   muon::v1::CommandRequest bad_sp;
@@ -748,19 +760,19 @@ void TestDynamicCotsDomainBackendPlugin() {
   const auto bad_sp_res =
       cli.call<muon::v1::CommandRequest, muon::v1::CommandResponse>("gas/aux", "CustomCommand",
                                                                      bad_sp, RpcOpts());
-  assert(!bad_sp_res.status.ok);
-  assert(bad_sp_res.status.status == 400);
+  MUON_TEST_ASSERT(!bad_sp_res.status.ok);
+  MUON_TEST_ASSERT(bad_sp_res.status.status == 400);
 
   // Valid mutating custom action updates species & returns structured result_json:
   muon::v1::CommandRequest good_sp;
   good_sp.set_command("select_gas_species");
   good_sp.set_json_params(R"({"species":"Ar"})");
   muon::v1::CommandResponse good_sp_resp;
-  assert(CallRpc(cli, "gas/aux", "CustomCommand", good_sp, good_sp_resp));
-  assert(good_sp_resp.accepted());
+  MUON_TEST_ASSERT(CallRpc(cli, "gas/aux", "CustomCommand", good_sp, good_sp_resp));
+  MUON_TEST_ASSERT(good_sp_resp.accepted());
   const auto sp_j = nlohmann::json::parse(good_sp_resp.result_json());
-  assert(sp_j["gas_species"] == "Ar");
-  assert(std::abs(sp_j["gas_factor"].get<double>() - 1.45) < 1e-6);
+  MUON_TEST_ASSERT(sp_j["gas_species"] == "Ar");
+  MUON_TEST_ASSERT(std::abs(sp_j["gas_factor"].get<double>() - 1.45) < 1e-6);
 
   srv->Stop();
 
@@ -768,21 +780,21 @@ void TestDynamicCotsDomainBackendPlugin() {
   // `require_lease_for_commands = true`, while mutating custom action requires a lease!
   cfg.require_lease_for_commands = true;
   auto leased_srv = muon::domains::MakeBackboneDomainServer(cfg);
-  assert(leased_srv->Start(err));
+  MUON_TEST_ASSERT(leased_srv->Start(err));
   muon::bb::RpcClient lcli(ctx, cfg.rpc_endpoint);
 
   muon::v1::CommandRequest ro_diag;
   ro_diag.set_command("read_mfc_diagnostics");
   ro_diag.set_json_params("{}");
   muon::v1::CommandResponse ro_resp;
-  assert(CallRpc(lcli, "gas/aux", "CustomCommand", ro_diag, ro_resp));
-  assert(ro_resp.accepted());
-  assert(nlohmann::json::parse(ro_resp.result_json())["gas_species"] == "Ar/CO2-93/7");
+  MUON_TEST_ASSERT(CallRpc(lcli, "gas/aux", "CustomCommand", ro_diag, ro_resp));
+  MUON_TEST_ASSERT(ro_resp.accepted());
+  MUON_TEST_ASSERT(nlohmann::json::parse(ro_resp.result_json())["gas_species"] == "Ar/CO2-93/7");
 
   const auto unleased_mut = lcli.call<muon::v1::CommandRequest, muon::v1::CommandResponse>(
       "gas/aux", "CustomCommand", good_sp, RpcOpts());
-  assert(!unleased_mut.status.ok);
-  assert(unleased_mut.status.status == 423);
+  MUON_TEST_ASSERT(!unleased_mut.status.ok);
+  MUON_TEST_ASSERT(unleased_mut.status.status == 423);
 
   leased_srv->Stop();
 }
@@ -820,13 +832,13 @@ pose = "disabled"
 
   muon::instrument::StationTopology topo;
   std::string err;
-  assert(muon::instrument::LoadStationTopologyFromTomlFile(topo_path.string(), topo, err));
-  assert(std::abs(topo.safety.min_gain_mesh_voltage_v - 650.0) < 1e-6);
+  MUON_TEST_ASSERT(muon::instrument::LoadStationTopologyFromTomlFile(topo_path.string(), topo, err));
+  MUON_TEST_ASSERT(std::abs(topo.safety.min_gain_mesh_voltage_v - 650.0) < 1e-6);
   const auto enabled = topo.EnabledSlowControlDomains();
-  assert(std::find(enabled.begin(), enabled.end(), "hv") != enabled.end());
-  assert(std::find(enabled.begin(), enabled.end(), "hv/dut") != enabled.end());
-  assert(std::find(enabled.begin(), enabled.end(), "gas") == enabled.end());
-  assert(std::find(enabled.begin(), enabled.end(), "pose") == enabled.end());
+  MUON_TEST_ASSERT(std::find(enabled.begin(), enabled.end(), "hv") != enabled.end());
+  MUON_TEST_ASSERT(std::find(enabled.begin(), enabled.end(), "hv/dut") != enabled.end());
+  MUON_TEST_ASSERT(std::find(enabled.begin(), enabled.end(), "gas") == enabled.end());
+  MUON_TEST_ASSERT(std::find(enabled.begin(), enabled.end(), "pose") == enabled.end());
 
   muon::instrument::StationHostConfig hcfg{};
   hcfg.mode = muon::instrument::StationMode::kSim;
@@ -839,18 +851,18 @@ pose = "disabled"
   hcfg.require_lease_for_domains = false;
 
   muon::instrument::StationHost host(hcfg);
-  assert(host.Start(err));
+  MUON_TEST_ASSERT(host.Start(err));
   host.TickDomainsOnce(0.1);
 
   // [P0-2]: Disabled domains MUST NOT be spawned; extra domain "hv/dut" MUST be spawned!
-  assert(host.domain_server("hv") != nullptr);
-  assert(host.domain_server("lv") != nullptr);
-  assert(host.domain_server("env/internal") != nullptr);
-  assert(host.domain_server("hv/dut") != nullptr);
-  assert(host.domain_server("gas") == nullptr);
-  assert(host.domain_server("pose") == nullptr);
-  assert(host.domain_server("env/external") == nullptr);
-  assert(host.domain_server("vibration/internal") == nullptr);
+  MUON_TEST_ASSERT(host.domain_server("hv") != nullptr);
+  MUON_TEST_ASSERT(host.domain_server("lv") != nullptr);
+  MUON_TEST_ASSERT(host.domain_server("env/internal") != nullptr);
+  MUON_TEST_ASSERT(host.domain_server("hv/dut") != nullptr);
+  MUON_TEST_ASSERT(host.domain_server("gas") == nullptr);
+  MUON_TEST_ASSERT(host.domain_server("pose") == nullptr);
+  MUON_TEST_ASSERT(host.domain_server("env/external") == nullptr);
+  MUON_TEST_ASSERT(host.domain_server("vibration/internal") == nullptr);
 
   // Energize extra domain "hv/dut" via StationHost's unified rpc_endpoint(),
   // then trigger InstrumentCoordinator SafetyPreempt(ABORT) and confirm "hv/dut" is preempted to 0 V!
@@ -860,17 +872,17 @@ pose = "disabled"
   set_dut.set_setpoint_v(700.0);
   set_dut.set_ramp_up_v_per_s(500.0);
   muon::v1::CommandResponse dut_resp;
-  assert(CallRpc(dom_cli, "hv/dut", "SetChannel", set_dut, dut_resp) && dut_resp.accepted());
+  MUON_TEST_ASSERT(CallRpc(dom_cli, "hv/dut", "SetChannel", set_dut, dut_resp) && dut_resp.accepted());
   for (int i = 0; i < 6; ++i) {
     host.TickDomainsOnce(0.5);
   }
   muon::v1::HvStatus dut_before;
-  assert(CallRpc(dom_cli, "hv/dut", "GetStatus", muon::v1::GetStatusRequest{}, dut_before));
-  assert(dut_before.channels(0).voltage_v() > 600.0);
+  MUON_TEST_ASSERT(CallRpc(dom_cli, "hv/dut", "GetStatus", muon::v1::GetStatusRequest{}, dut_before));
+  MUON_TEST_ASSERT(dut_before.channels(0).voltage_v() > 600.0);
 
   const auto pre_res =
       host.coordinator()->RequestSafetyPreempt("abort", "test_operator", "verify-extra-preempt");
-  assert(pre_res.ok);
+  MUON_TEST_ASSERT(pre_res.ok);
 
   // Give async domain dispatch strand a brief moment to complete inproc RPCs.
   bool dut_cut = false;
@@ -884,7 +896,7 @@ pose = "disabled"
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
   }
-  assert(dut_cut);
+  MUON_TEST_ASSERT(dut_cut);
 
   // Verify GetCapabilities exposes COMPONENT_KIND_DOMAIN_BACKEND descriptors!
   const auto caps = host.coordinator()->core().GetCapabilities();
@@ -896,7 +908,7 @@ pose = "disabled"
       if (c.type_name() == "gen1_modbus") saw_gen1 = true;
     }
   }
-  assert(saw_psb_hv && saw_gen1);
+  MUON_TEST_ASSERT(saw_psb_hv && saw_gen1);
 
   host.Stop();
 
@@ -906,7 +918,7 @@ pose = "disabled"
   icfg.work_dir = (tmp / "core_bg").string();
   icfg.journal_db_path = (tmp / "bg_journal.sqlite").string();
   muon::instrument_core::InstrumentCore core(icfg, muon::instrument_core::InstrumentCorePorts{});
-  assert(core.Start(err));
+  MUON_TEST_ASSERT(core.Start(err));
 
   muon::instrument_core::StationHealthObservation obs{};
   obs.observed_utc_ns = 1700000000000000000LL;
@@ -918,8 +930,8 @@ pose = "disabled"
   core.OnStationObservation(obs);
 
   const auto c_status = core.GetStatus();
-  assert(c_status.lifecycle() == muon::v1::LIFECYCLE_STATE_FAULT);
-  assert(c_status.fault().cause() == muon::v1::FAULT_CAUSE_BREAK_GLASS);
+  MUON_TEST_ASSERT(c_status.lifecycle() == muon::v1::LIFECYCLE_STATE_FAULT);
+  MUON_TEST_ASSERT(c_status.fault().cause() == muon::v1::FAULT_CAUSE_BREAK_GLASS);
   core.Shutdown();
 
   std::error_code ec;
@@ -1034,21 +1046,21 @@ velocity_scale = 0.01
       edited_devices.dump();
   muon::v1::ApplyStationConfigResponse apply_resp;
   svc.ApplyStationConfig(apply_req, apply_resp);
-  assert(apply_resp.ok());
+  MUON_TEST_ASSERT(apply_resp.ok());
 
   muon::hal::DeviceMap reloaded;
   std::string err;
-  assert(muon::hal::LoadDeviceMapFromTomlFile(dmap_path.string(), reloaded, err));
+  MUON_TEST_ASSERT(muon::hal::LoadDeviceMapFromTomlFile(dmap_path.string(), reloaded, err));
   const auto* gas_dev = reloaded.FindComponent("gas_mfc");
   const auto* pose_dev = reloaded.FindComponent("box_inclinometer");
   const auto* vib_dev = reloaded.FindComponent("box_vib_sensor");
-  assert(gas_dev != nullptr);
-  assert(std::abs(gas_dev->flow_out_gas_factor - 1.39) < 1e-6);
-  assert(!gas_dev->pressure_sensor_installed);
-  assert(pose_dev != nullptr);
-  assert(std::abs(pose_dev->pose_mount_rpy_deg[0] - 180.0) < 1e-6);
-  assert(std::abs(pose_dev->pose_mount_rpy_deg[2] - 90.0) < 1e-6);
-  assert(vib_dev != nullptr && std::abs(vib_dev->velocity_scale - 0.01) < 1e-6);
+  MUON_TEST_ASSERT(gas_dev != nullptr);
+  MUON_TEST_ASSERT(std::abs(gas_dev->flow_out_gas_factor - 1.39) < 1e-6);
+  MUON_TEST_ASSERT(!gas_dev->pressure_sensor_installed);
+  MUON_TEST_ASSERT(pose_dev != nullptr);
+  MUON_TEST_ASSERT(std::abs(pose_dev->pose_mount_rpy_deg[0] - 180.0) < 1e-6);
+  MUON_TEST_ASSERT(std::abs(pose_dev->pose_mount_rpy_deg[2] - 90.0) < 1e-6);
+  MUON_TEST_ASSERT(vib_dev != nullptr && std::abs(vib_dev->velocity_scale - 0.01) < 1e-6);
 
   // Also verify ValidateStationConfig accepts schema_version = 2 device_map.toml with canfd://!
   muon::v1::ValidateStationConfigRequest v2_val_req;
@@ -1075,7 +1087,7 @@ board = "hvb_1"
 )toml");
   muon::v1::ValidateStationConfigResponse v2_val_resp;
   svc.ValidateStationConfig(v2_val_req, v2_val_resp);
-  assert(v2_val_resp.valid());
+  MUON_TEST_ASSERT(v2_val_resp.valid());
 
   std::error_code ec;
   fs::remove_all(tmp, ec);
@@ -1088,21 +1100,21 @@ void TestShentieDevice4ConfigCompatibility() {
   const fs::path src_dir = MUON_INSTRUMENT_SOURCE_DIR;
   const fs::path s4_dmap = src_dir / "config" / "shentie_device_4" / "device_map.toml";
   const fs::path s4_topo = src_dir / "config" / "shentie_device_4" / "station_topology.toml";
-  assert(fs::exists(s4_dmap) && fs::exists(s4_topo));
+  MUON_TEST_ASSERT(fs::exists(s4_dmap) && fs::exists(s4_topo));
 
   muon::hal::DeviceMap dmap;
   std::string err;
-  assert(muon::hal::LoadDeviceMapFromTomlFile(s4_dmap.string(), dmap, err));
-  assert(dmap.schema_version == 1);
-  assert(!dmap.devices.empty());
-  assert(!dmap.bindings.empty());
+  MUON_TEST_ASSERT(muon::hal::LoadDeviceMapFromTomlFile(s4_dmap.string(), dmap, err));
+  MUON_TEST_ASSERT(dmap.schema_version == 1);
+  MUON_TEST_ASSERT(!dmap.devices.empty());
+  MUON_TEST_ASSERT(!dmap.bindings.empty());
   for (const auto& b : dmap.bindings) {
-    assert(b.backend == "gen1_modbus");
+    MUON_TEST_ASSERT(b.backend == "gen1_modbus");
   }
 
   muon::instrument::StationTopology topo;
-  assert(muon::instrument::LoadStationTopologyFromTomlFile(s4_topo.string(), topo, err));
-  assert(topo.machine_id == "shentie-device-4");
+  MUON_TEST_ASSERT(muon::instrument::LoadStationTopologyFromTomlFile(s4_topo.string(), topo, err));
+  MUON_TEST_ASSERT(topo.machine_id == "shentie-device-4");
 
   muon::config_service::StationConfigServiceOptions opts{};
   opts.config_dir = (src_dir / "config" / "shentie_device_4").string();
@@ -1110,7 +1122,7 @@ void TestShentieDevice4ConfigCompatibility() {
   muon::v1::ValidateStationConfigRequest vreq;
   muon::v1::ValidateStationConfigResponse vresp;
   svc.ValidateStationConfig(vreq, vresp);
-  assert(vresp.valid());
+  MUON_TEST_ASSERT(vresp.valid());
 }
 
 }  // namespace

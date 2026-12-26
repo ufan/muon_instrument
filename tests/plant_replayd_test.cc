@@ -5,7 +5,19 @@
 #include <unistd.h>
 
 #include <atomic>
-#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+
+#ifndef MUON_TEST_ASSERT
+#define MUON_TEST_ASSERT(cond)                                                  \
+  do {                                                                          \
+    if (!(cond)) {                                                              \
+      std::fprintf(stderr, "ASSERT FAILED [%s:%d]: %s\n", __FILE__, __LINE__,   \
+                   #cond);                                                      \
+      std::abort();                                                             \
+    }                                                                           \
+  } while (false)
+#endif
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -81,7 +93,7 @@ int main() {
   // Fork child daemon BEFORE creating BackboneContext / ZeroMQ threads in parent.
   ChildGuard child;
   const pid_t pid = ::fork();
-  assert(pid >= 0);
+  MUON_TEST_ASSERT(pid >= 0);
   if (pid == 0) {
     const std::string bin = MUON_PLANT_REPLAYD_BIN;
     const std::string sock_s = unix_sock.string();
@@ -182,10 +194,10 @@ int main() {
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
   }
-  assert(ready.is_object() && ready.contains("port_pwr"));
+  MUON_TEST_ASSERT(ready.is_object() && ready.contains("port_pwr"));
 
   const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
-  assert(fd >= 0);
+  MUON_TEST_ASSERT(fd >= 0);
   struct sockaddr_un addr{};
   addr.sun_family = AF_UNIX;
   std::strncpy(addr.sun_path, unix_sock.c_str(), sizeof(addr.sun_path) - 1U);
@@ -195,7 +207,7 @@ int main() {
     if (conn_rc == 0) break;
     std::this_thread::sleep_for(std::chrono::milliseconds(25));
   }
-  assert(conn_rc == 0);
+  MUON_TEST_ASSERT(conn_rc == 0);
 
   const std::uint64_t t0_ns = 1781400000ULL * 1000000000ULL;
   const std::uint64_t t1_ns = t0_ns + 500000000ULL;
@@ -250,7 +262,7 @@ int main() {
           .dump() + "\n";
 
   const ssize_t wn = ::write(fd, payload.data(), payload.size());
-  assert(wn == static_cast<ssize_t>(payload.size()));
+  MUON_TEST_ASSERT(wn == static_cast<ssize_t>(payload.size()));
 
   const std::string pwr_uri = "tcp://127.0.0.1:" + std::to_string(ready["port_pwr"].get<int>());
   const std::string box_uri = "tcp://127.0.0.1:" + std::to_string(ready["port_box"].get<int>());
@@ -273,57 +285,57 @@ int main() {
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
   }
-  assert(regime_ingests.load() >= 1);
+  MUON_TEST_ASSERT(regime_ingests.load() >= 1);
   {
     std::lock_guard<std::mutex> lk(tbm_mu);
-    assert(last_shield_state == "掘进");
-    assert(last_ring_no == 1367);
+    MUON_TEST_ASSERT(last_shield_state == "掘进");
+    MUON_TEST_ASSERT(last_ring_no == 1367);
   }
 
   std::string err;
   muon::domains::Gen1HvModbusAdapter hv_ad(
       std::shared_ptr<muon::hal::IModbusClient>(muon::hal::MakeModbusClient(pwr_uri, 1000)), 8U);
   muon::domains::HvPlantInputs hvin{};
-  assert(hv_ad.PollInputs(hvin, err));
-  assert(std::abs(hvin.voltage_v[0] - 525.0) < 0.2);
-  assert(std::abs(hvin.voltage_v[3] - 845.0) < 0.2);
+  MUON_TEST_ASSERT(hv_ad.PollInputs(hvin, err));
+  MUON_TEST_ASSERT(std::abs(hvin.voltage_v[0] - 525.0) < 0.2);
+  MUON_TEST_ASSERT(std::abs(hvin.voltage_v[3] - 845.0) < 0.2);
 
   muon::domains::Gen1EnvModbusAdapter env_box_ad(
       std::shared_ptr<muon::hal::IModbusClient>(muon::hal::MakeModbusClient(box_uri, 1000)), 5U,
       "gen1_env_float100");
   muon::domains::EnvPlantInputs ebox{};
-  assert(env_box_ad.PollInputs(ebox, err));
-  assert(std::abs(ebox.temperature_c - 24.5) < 1e-3);
-  assert(std::abs(ebox.humidity_rh - 42.0) < 1e-3);
+  MUON_TEST_ASSERT(env_box_ad.PollInputs(ebox, err));
+  MUON_TEST_ASSERT(std::abs(ebox.temperature_c - 24.5) < 1e-3);
+  MUON_TEST_ASSERT(std::abs(ebox.humidity_rh - 42.0) < 1e-3);
 
   muon::domains::Gen1EnvModbusAdapter env_ext_ad(
       std::shared_ptr<muon::hal::IModbusClient>(muon::hal::MakeModbusClient(ext_uri, 1000)), 6U,
       "gen1_env_float100");
   muon::domains::EnvPlantInputs eext{};
-  assert(env_ext_ad.PollInputs(eext, err));
-  assert(std::abs(eext.temperature_c - 32.5) < 1e-3);
+  MUON_TEST_ASSERT(env_ext_ad.PollInputs(eext, err));
+  MUON_TEST_ASSERT(std::abs(eext.temperature_c - 32.5) < 1e-3);
 
   muon::domains::Gen1GasModbusAdapter gas_ad(
       std::shared_ptr<muon::hal::IModbusClient>(muon::hal::MakeModbusClient(mfc_uri, 1000)), 4U,
       std::shared_ptr<muon::hal::IModbusClient>(muon::hal::MakeModbusClient(usrio_uri, 1000)), 10U,
       0.63);
   muon::domains::GasPlantInputs gpin{};
-  assert(gas_ad.PollInputs(gpin, err));
-  assert(std::abs(gpin.flow_in_sccm - 30.0) < 0.1);
-  assert(std::abs(gpin.flow_out_sccm - 29.0) < 0.2);
+  MUON_TEST_ASSERT(gas_ad.PollInputs(gpin, err));
+  MUON_TEST_ASSERT(std::abs(gpin.flow_in_sccm - 30.0) < 0.1);
+  MUON_TEST_ASSERT(std::abs(gpin.flow_out_sccm - 29.0) < 0.2);
 
   muon::domains::Gen1PoseModbusAdapter pose_ad(
       std::shared_ptr<muon::hal::IModbusClient>(muon::hal::MakeModbusClient(box_uri, 1000)), 7U);
   muon::domains::PosePlantInputs ppin{};
-  assert(pose_ad.PollInputs(ppin, err));
-  assert(std::abs(ppin.raw_pitch_deg - 32.50) < 0.05);
+  MUON_TEST_ASSERT(pose_ad.PollInputs(ppin, err));
+  MUON_TEST_ASSERT(std::abs(ppin.raw_pitch_deg - 32.50) < 0.05);
 
   muon::domains::Gen1VibrationModbusAdapter vib_ext_ad(
       std::shared_ptr<muon::hal::IModbusClient>(muon::hal::MakeModbusClient(ext_uri, 1000)), 9U,
       0.01);
   muon::domains::VibrationPlantInputs vpin{};
-  assert(vib_ext_ad.PollInputs(vpin, err));
-  assert(std::abs(vpin.vel_mm_s.x - 1.85) < 0.02);
+  MUON_TEST_ASSERT(vib_ext_ad.PollInputs(vpin, err));
+  MUON_TEST_ASSERT(std::abs(vpin.vel_mm_s.x - 1.85) < 0.02);
 
   // Verify ScenarioReplayService pause / set_speedup / resume mirrored to daq mock
   {
@@ -331,20 +343,20 @@ int main() {
     creq.set_action("pause");
     const auto r1 = rpc.call<muon::v1::ScenarioReplayControlRequest, muon::v1::ScenarioReplayStatus>(
         "scenario_replay", "Control", creq, ropts);
-    assert(r1.status.ok && r1.reply.paused() && r1.reply.daq_frames() == 77ULL);
+    MUON_TEST_ASSERT(r1.status.ok && r1.reply.paused() && r1.reply.daq_frames() == 77ULL);
 
     creq.set_action("set_speedup");
     creq.set_speedup(25.0);
     const auto r2 = rpc.call<muon::v1::ScenarioReplayControlRequest, muon::v1::ScenarioReplayStatus>(
         "scenario_replay", "Control", creq, ropts);
-    assert(r2.status.ok && std::abs(r2.reply.speedup() - 25.0) < 1e-6);
+    MUON_TEST_ASSERT(r2.status.ok && std::abs(r2.reply.speedup() - 25.0) < 1e-6);
 
     creq.set_action("resume");
     const auto r3 = rpc.call<muon::v1::ScenarioReplayControlRequest, muon::v1::ScenarioReplayStatus>(
         "scenario_replay", "Control", creq, ropts);
-    assert(r3.status.ok && !r3.reply.paused());
+    MUON_TEST_ASSERT(r3.status.ok && !r3.reply.paused());
   }
-  assert(daq_pause.load() == 1 && daq_speedup.load() == 1 && daq_resume.load() == 1);
+  MUON_TEST_ASSERT(daq_pause.load() == 1 && daq_speedup.load() == 1 && daq_resume.load() == 1);
 
   ::close(fd);
   child.Stop();

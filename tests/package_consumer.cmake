@@ -344,12 +344,40 @@ endif()
 list(REMOVE_DUPLICATES _prefix_list)
 string(REPLACE ";" "\\;" _prefix_arg "${_prefix_list}")
 
-run("${CMAKE_COMMAND}"
-  -S "${area}/consumer"
-  -B "${area}/build"
-  "-DCMAKE_PREFIX_PATH=${_prefix_arg}"
-  "-DCONSUMER_WS_ROOT=${_ws_root_real}"
-)
+if(DEFINED CONSUMER_C_FLAGS AND NOT "${CONSUMER_C_FLAGS}" STREQUAL "" AND
+   DEFINED CONSUMER_CXX_FLAGS AND NOT "${CONSUMER_CXX_FLAGS}" STREQUAL "")
+  run("${CMAKE_COMMAND}"
+    -S "${area}/consumer"
+    -B "${area}/build"
+    "-DCMAKE_PREFIX_PATH=${_prefix_arg}"
+    "-DCONSUMER_WS_ROOT=${_ws_root_real}"
+    "-DCMAKE_C_FLAGS=${CONSUMER_C_FLAGS}"
+    "-DCMAKE_CXX_FLAGS=${CONSUMER_CXX_FLAGS}"
+  )
+elseif(DEFINED CONSUMER_CXX_FLAGS AND NOT "${CONSUMER_CXX_FLAGS}" STREQUAL "")
+  run("${CMAKE_COMMAND}"
+    -S "${area}/consumer"
+    -B "${area}/build"
+    "-DCMAKE_PREFIX_PATH=${_prefix_arg}"
+    "-DCONSUMER_WS_ROOT=${_ws_root_real}"
+    "-DCMAKE_CXX_FLAGS=${CONSUMER_CXX_FLAGS}"
+  )
+elseif(DEFINED CONSUMER_C_FLAGS AND NOT "${CONSUMER_C_FLAGS}" STREQUAL "")
+  run("${CMAKE_COMMAND}"
+    -S "${area}/consumer"
+    -B "${area}/build"
+    "-DCMAKE_PREFIX_PATH=${_prefix_arg}"
+    "-DCONSUMER_WS_ROOT=${_ws_root_real}"
+    "-DCMAKE_C_FLAGS=${CONSUMER_C_FLAGS}"
+  )
+else()
+  run("${CMAKE_COMMAND}"
+    -S "${area}/consumer"
+    -B "${area}/build"
+    "-DCMAKE_PREFIX_PATH=${_prefix_arg}"
+    "-DCONSUMER_WS_ROOT=${_ws_root_real}"
+  )
+endif()
 run("${CMAKE_COMMAND}" --build "${area}/build" --parallel)
 
 set(_saved_ld_path "$ENV{LD_LIBRARY_PATH}")

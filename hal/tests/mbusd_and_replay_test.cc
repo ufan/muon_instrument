@@ -9,7 +9,18 @@
 #include <unistd.h>
 
 #include <atomic>
-#include <cassert>
+#include <cstdlib>
+
+#ifndef MUON_TEST_ASSERT
+#define MUON_TEST_ASSERT(cond)                                                  \
+  do {                                                                          \
+    if (!(cond)) {                                                              \
+      std::fprintf(stderr, "ASSERT FAILED [%s:%d]: %s\n", __FILE__, __LINE__,   \
+                   #cond);                                                      \
+      std::abort();                                                             \
+    }                                                                           \
+  } while (false)
+#endif
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -51,32 +62,32 @@ void TestFrHal001DeviceMapParsing() {
   if (!ok) {
     std::cerr << "LoadDeviceMapFromTomlFile(" << path << ") failed: " << err << "\n";
   }
-  assert(ok);
-  assert(dmap.schema_version == 1);
-  assert(dmap.machine_id == "shentie-device-3");
-  assert(dmap.buses.size() == 5U);
-  assert(dmap.devices.size() == 9U);
+  MUON_TEST_ASSERT(ok);
+  MUON_TEST_ASSERT(dmap.schema_version == 1);
+  MUON_TEST_ASSERT(dmap.machine_id == "shentie-device-3");
+  MUON_TEST_ASSERT(dmap.buses.size() == 5U);
+  MUON_TEST_ASSERT(dmap.devices.size() == 9U);
 
   const auto* pwr_bus = dmap.FindBus("bus_pwr_rtu");
-  assert(pwr_bus != nullptr);
-  assert(pwr_bus->shared);
-  assert(pwr_bus->mux_listen_uri == "tcp://127.0.0.1:15505");
-  assert(pwr_bus->EffectiveClientUri() == "tcp://127.0.0.1:15505");
+  MUON_TEST_ASSERT(pwr_bus != nullptr);
+  MUON_TEST_ASSERT(pwr_bus->shared);
+  MUON_TEST_ASSERT(pwr_bus->mux_listen_uri == "tcp://127.0.0.1:15505");
+  MUON_TEST_ASSERT(pwr_bus->EffectiveClientUri() == "tcp://127.0.0.1:15505");
 
   const auto* mfc_bus = dmap.FindBus("bus_mfc_rtu");
-  assert(mfc_bus != nullptr);
-  assert(!mfc_bus->shared);
-  assert(mfc_bus->EffectiveClientUri() == "rtu:///dev/ttyS1?baud=9600&parity=N&data=8&stop=1");
+  MUON_TEST_ASSERT(mfc_bus != nullptr);
+  MUON_TEST_ASSERT(!mfc_bus->shared);
+  MUON_TEST_ASSERT(mfc_bus->EffectiveClientUri() == "rtu:///dev/ttyS1?baud=9600&parity=N&data=8&stop=1");
 
   const auto hv_devs = dmap.DevicesForDomain("hv");
-  assert(hv_devs.size() == 1U);
-  assert(hv_devs[0].unit_id == 8U);
-  assert(hv_devs[0].bus_id == "bus_pwr_rtu");
+  MUON_TEST_ASSERT(hv_devs.size() == 1U);
+  MUON_TEST_ASSERT(hv_devs[0].unit_id == 8U);
+  MUON_TEST_ASSERT(hv_devs[0].bus_id == "bus_pwr_rtu");
 
   const auto box_vib_devs = dmap.DevicesForDomain("vibration/internal");
-  assert(box_vib_devs.size() == 1U);
-  assert(box_vib_devs[0].unit_id == 8U);
-  assert(box_vib_devs[0].bus_id == "bus_box_tcp");
+  MUON_TEST_ASSERT(box_vib_devs.size() == 1U);
+  MUON_TEST_ASSERT(box_vib_devs[0].unit_id == 8U);
+  MUON_TEST_ASSERT(box_vib_devs[0].bus_id == "bus_box_tcp");
 
   // Also validate jw-muon-150test device_map.toml (HV1 /dev/ttyS0 uid=12 + LV 192.168.0.7:1330 uid=1)
   {
@@ -88,38 +99,38 @@ void TestFrHal001DeviceMapParsing() {
     if (!ok150) {
       std::cerr << "LoadDeviceMapFromTomlFile(" << p150 << ") failed: " << err150 << "\n";
     }
-    assert(ok150);
-    assert(d150.machine_id == "jw-muon-150test");
+    MUON_TEST_ASSERT(ok150);
+    MUON_TEST_ASSERT(d150.machine_id == "jw-muon-150test");
     const auto hv1 = d150.DevicesForDomain("hv");
-    assert(hv1.size() == 1U && hv1[0].unit_id == 12U && hv1[0].bus_id == "bus_hv1_rtu");
+    MUON_TEST_ASSERT(hv1.size() == 1U && hv1[0].unit_id == 12U && hv1[0].bus_id == "bus_hv1_rtu");
     const auto lv1 = d150.DevicesForDomain("lv");
-    assert(lv1.size() == 1U && lv1[0].unit_id == 1U && lv1[0].bus_id == "bus_lv_tcp");
+    MUON_TEST_ASSERT(lv1.size() == 1U && lv1[0].unit_id == 1U && lv1[0].bus_id == "bus_lv_tcp");
   }
 
   const auto env_int_devs = dmap.DevicesForDomain("env/internal");
-  assert(env_int_devs.size() == 1U);
-  assert(env_int_devs[0].unit_id == 5U);
-  assert(env_int_devs[0].driver_model == "gen1_env_float100");
+  MUON_TEST_ASSERT(env_int_devs.size() == 1U);
+  MUON_TEST_ASSERT(env_int_devs[0].unit_id == 5U);
+  MUON_TEST_ASSERT(env_int_devs[0].driver_model == "gen1_env_float100");
 
   const auto env_ext_devs = dmap.DevicesForDomain("env/external");
-  assert(env_ext_devs.size() == 1U);
-  assert(env_ext_devs[0].unit_id == 6U);
-  assert(env_ext_devs[0].driver_model == "gen1_env_float100");
+  MUON_TEST_ASSERT(env_ext_devs.size() == 1U);
+  MUON_TEST_ASSERT(env_ext_devs[0].unit_id == 6U);
+  MUON_TEST_ASSERT(env_ext_devs[0].driver_model == "gen1_env_float100");
 
   const auto gas_devs = dmap.DevicesForDomain("gas");
-  assert(gas_devs.size() == 2U);
+  MUON_TEST_ASSERT(gas_devs.size() == 2U);
 
   // Ensure retired uid=3 AC is absent.
   for (const auto& d : dmap.devices) {
-    assert(d.unit_id != 3U);
+    MUON_TEST_ASSERT(d.unit_id != 3U);
   }
 
   // Round-trip through JSON serialization.
   const std::string json_str = muon::hal::SerializeDeviceMapToJson(dmap);
   muon::hal::DeviceMap roundtrip{};
-  assert(muon::hal::LoadDeviceMapFromJsonString(json_str, roundtrip, err));
-  assert(roundtrip.machine_id == dmap.machine_id);
-  assert(roundtrip.devices.size() == dmap.devices.size());
+  MUON_TEST_ASSERT(muon::hal::LoadDeviceMapFromJsonString(json_str, roundtrip, err));
+  MUON_TEST_ASSERT(roundtrip.machine_id == dmap.machine_id);
+  MUON_TEST_ASSERT(roundtrip.devices.size() == dmap.devices.size());
 }
 
 // Covers requirement: instrument:FR-HAL-002 (muon_mbusd 2-lane write-priority preemption)
@@ -137,9 +148,9 @@ void TestFrHal002MbusdWritePriorityPreemption() {
 
   muon::hal::MbusdServer server(mcfg, nullptr, sim_bus);
   std::string err;
-  assert(server.Start(err));
+  MUON_TEST_ASSERT(server.Start(err));
   const int port = static_cast<int>(server.bound_port());
-  assert(port > 0);
+  MUON_TEST_ASSERT(port > 0);
 
   std::atomic<bool> stop_readers{false};
   std::atomic<int> active_readers_started{0};
@@ -149,10 +160,10 @@ void TestFrHal002MbusdWritePriorityPreemption() {
   for (int r = 0; r < 3; ++r) {
     readers.emplace_back([&]() {
       modbus_t* ctx = modbus_new_tcp("127.0.0.1", port);
-      assert(ctx != nullptr);
+      MUON_TEST_ASSERT(ctx != nullptr);
       modbus_set_response_timeout(ctx, 2U, 0U);
       modbus_set_slave(ctx, 1);
-      assert(modbus_connect(ctx) == 0);
+      MUON_TEST_ASSERT(modbus_connect(ctx) == 0);
 
       active_readers_started.fetch_add(1);
       std::uint16_t regs[8]{};
@@ -173,17 +184,17 @@ void TestFrHal002MbusdWritePriorityPreemption() {
   std::this_thread::sleep_for(std::chrono::milliseconds(25));
 
   modbus_t* wctx = modbus_new_tcp("127.0.0.1", port);
-  assert(wctx != nullptr);
+  MUON_TEST_ASSERT(wctx != nullptr);
   modbus_set_response_timeout(wctx, 2U, 0U);
   modbus_set_slave(wctx, 8);
-  assert(modbus_connect(wctx) == 0);
+  MUON_TEST_ASSERT(modbus_connect(wctx) == 0);
 
   double max_write_ms = 0.0;
   for (int w = 0; w < 6; ++w) {
     const auto t0 = std::chrono::steady_clock::now();
     const int rc = modbus_write_register(wctx, 42, static_cast<std::uint16_t>(1000 + w));
     const auto t1 = std::chrono::steady_clock::now();
-    assert(rc == 1);
+    MUON_TEST_ASSERT(rc == 1);
     const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     if (ms > max_write_ms) max_write_ms = ms;
     std::this_thread::sleep_for(std::chrono::milliseconds(8));
@@ -198,13 +209,13 @@ void TestFrHal002MbusdWritePriorityPreemption() {
   }
 
   const auto stats = server.GetStats();
-  assert(reader_errors.load() == 0);
-  assert(stats.writes_completed == 6U);
-  assert(stats.reads_completed >= 5U);
-  assert(stats.writes_preempted_reads >= 1U);
-  assert(stats.upstream_errors == 0U);
-  assert(max_write_ms < 250.0);
-  assert(sim_bus->GetHoldingRegister(8U, 42U) == 1005U);
+  MUON_TEST_ASSERT(reader_errors.load() == 0);
+  MUON_TEST_ASSERT(stats.writes_completed == 6U);
+  MUON_TEST_ASSERT(stats.reads_completed >= 5U);
+  MUON_TEST_ASSERT(stats.writes_preempted_reads >= 1U);
+  MUON_TEST_ASSERT(stats.upstream_errors == 0U);
+  MUON_TEST_ASSERT(max_write_ms < 250.0);
+  MUON_TEST_ASSERT(sim_bus->GetHoldingRegister(8U, 42U) == 1005U);
 
   server.Stop();
 }
@@ -222,17 +233,17 @@ void TestFrHal003MbusdAbruptDisconnectResilience() {
 
   muon::hal::MbusdServer server(mcfg, nullptr, sim_bus);
   std::string err;
-  assert(server.Start(err));
+  MUON_TEST_ASSERT(server.Start(err));
   const int port = static_cast<int>(server.bound_port());
 
   // Open a raw TCP client, pipeline 10 MBAP read frames, then abruptly RST/close socket!
   const int raw_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  assert(raw_fd >= 0);
+  MUON_TEST_ASSERT(raw_fd >= 0);
   sockaddr_in sin{};
   sin.sin_family = AF_INET;
   sin.sin_port = htons(static_cast<std::uint16_t>(port));
   ::inet_pton(AF_INET, "127.0.0.1", &sin.sin_addr);
-  assert(::connect(raw_fd, reinterpret_cast<sockaddr*>(&sin), sizeof(sin)) == 0);
+  MUON_TEST_ASSERT(::connect(raw_fd, reinterpret_cast<sockaddr*>(&sin), sizeof(sin)) == 0);
 
   std::vector<std::uint8_t> burst;
   for (std::uint16_t tid = 1; tid <= 10; ++tid) {
@@ -252,7 +263,7 @@ void TestFrHal003MbusdAbruptDisconnectResilience() {
     };
     burst.insert(burst.end(), req, req + sizeof(req));
   }
-  assert(::send(raw_fd, burst.data(), burst.size(), MSG_NOSIGNAL) ==
+  MUON_TEST_ASSERT(::send(raw_fd, burst.data(), burst.size(), MSG_NOSIGNAL) ==
          static_cast<ssize_t>(burst.size()));
 
   // Simulate SIGKILL abrupt RST while burst is in flight on MbusdServer.
@@ -264,45 +275,45 @@ void TestFrHal003MbusdAbruptDisconnectResilience() {
 
   // Verify healthy libmodbus client immediately operates without bus stall or error.
   modbus_t* ctx = modbus_new_tcp("127.0.0.1", port);
-  assert(ctx != nullptr);
+  MUON_TEST_ASSERT(ctx != nullptr);
   modbus_set_response_timeout(ctx, 2U, 0U);
   modbus_set_slave(ctx, 5);
-  assert(modbus_connect(ctx) == 0);
+  MUON_TEST_ASSERT(modbus_connect(ctx) == 0);
 
   for (int i = 0; i < 5; ++i) {
     std::uint16_t reg = 0U;
-    assert(modbus_read_registers(ctx, 0, 1, &reg) == 1);
-    assert(reg == 245U);
+    MUON_TEST_ASSERT(modbus_read_registers(ctx, 0, 1, &reg) == 1);
+    MUON_TEST_ASSERT(reg == 245U);
   }
-  assert(modbus_write_register(ctx, 1, 550U) == 1);
+  MUON_TEST_ASSERT(modbus_write_register(ctx, 1, 550U) == 1);
   std::uint16_t check_reg = 0U;
-  assert(modbus_read_registers(ctx, 1, 1, &check_reg) == 1);
-  assert(check_reg == 550U);
+  MUON_TEST_ASSERT(modbus_read_registers(ctx, 1, 1, &check_reg) == 1);
+  MUON_TEST_ASSERT(check_reg == 550U);
 
   modbus_close(ctx);
   modbus_free(ctx);
 
   const auto stats = server.GetStats();
-  assert(stats.client_disconnects >= 1U);
+  MUON_TEST_ASSERT(stats.client_disconnects >= 1U);
   server.Stop();
 }
 
 // Covers requirement: instrument:FR-HAL-004 (BJT->UTC ns conversion & 55-col shentie CSV replay)
 void TestFrHal004BjtTimestampAndShentieCsvReplay() {
   const auto bjt_ns = muon::hal::ParseUtcNsFromBjtDatetime("2026-06-14 12:00:00");
-  assert(bjt_ns.has_value());
-  assert(*bjt_ns == 1781409600000000000ULL);
-  assert(muon::hal::FormatUtcNsAsIso8601(*bjt_ns) == "2026-06-14T04:00:00Z");
+  MUON_TEST_ASSERT(bjt_ns.has_value());
+  MUON_TEST_ASSERT(*bjt_ns == 1781409600000000000ULL);
+  MUON_TEST_ASSERT(muon::hal::FormatUtcNsAsIso8601(*bjt_ns) == "2026-06-14T04:00:00Z");
 
   const auto iso_ns = muon::hal::ParseUtcNsFromIso8601("2026-06-14T04:00:00Z");
-  assert(iso_ns.has_value());
-  assert(*iso_ns == 1781409600000000000ULL);
+  MUON_TEST_ASSERT(iso_ns.has_value());
+  MUON_TEST_ASSERT(*iso_ns == 1781409600000000000ULL);
 
   const std::string csv_path =
       "/tmp/muon_shentie_trace_test_" + std::to_string(::getpid()) + ".csv";
   {
     std::ofstream ofs(csv_path);
-    assert(ofs.is_open());
+    MUON_TEST_ASSERT(ofs.is_open());
     ofs << "id,device_id,time,tempture,humidity,box_tempture,box_humidity,"
         << "flow,flow_set,flow_2,flow_sum,pressure,flow_switch,flow_valve,"
         << "angle_x,angle_y,angle_z,"
@@ -334,50 +345,50 @@ void TestFrHal004BjtTimestampAndShentieCsvReplay() {
 
   std::vector<muon::hal::HistoricalStationFrame> frames;
   std::string err;
-  assert(muon::hal::LoadShentieCsvTrace(csv_path, frames, err));
+  MUON_TEST_ASSERT(muon::hal::LoadShentieCsvTrace(csv_path, frames, err));
 
   // Verify default 0.01 velocity_scale converts raw WTVB01 counts (200 -> 2.00 mm/s) (P1-5).
-  assert(frames.size() == 2U);
-  assert(std::abs(frames[0].vib_external.vel_mm_s.x - 2.0) < 1e-6);
-  assert(std::abs(frames[0].vib_internal.vel_mm_s.z - 1.2) < 1e-6);
+  MUON_TEST_ASSERT(frames.size() == 2U);
+  MUON_TEST_ASSERT(std::abs(frames[0].vib_external.vel_mm_s.x - 2.0) < 1e-6);
+  MUON_TEST_ASSERT(std::abs(frames[0].vib_internal.vel_mm_s.z - 1.2) < 1e-6);
 
   // Verify custom pose_axis_map & sign remapping (P1-6).
   muon::hal::TraceLoadOptions remap_opts{};
   remap_opts.pose_axis_map = {1, 0, 2};
   remap_opts.pose_axis_sign = {-1.0, 1.0, 1.0};
   std::vector<muon::hal::HistoricalStationFrame> remapped;
-  assert(muon::hal::LoadShentieCsvTrace(csv_path, remapped, err, remap_opts));
-  assert(std::abs(remapped[0].pose_roll_deg - 0.08) < 1e-6);
-  assert(std::abs(remapped[0].pose_pitch_deg - 0.12) < 1e-6);
+  MUON_TEST_ASSERT(muon::hal::LoadShentieCsvTrace(csv_path, remapped, err, remap_opts));
+  MUON_TEST_ASSERT(std::abs(remapped[0].pose_roll_deg - 0.08) < 1e-6);
+  MUON_TEST_ASSERT(std::abs(remapped[0].pose_pitch_deg - 0.12) < 1e-6);
   std::remove(csv_path.c_str());
 
-  assert(frames[0].event_time_utc_ns == 1781409600000000000ULL);
-  assert(std::abs(frames[0].env_internal_temp_c - 34.2) < 1e-6);
-  assert(std::abs(frames[0].env_external_rh - 82.0) < 1e-6);
-  assert(std::abs(frames[0].hv_v[0] - 520.0) < 1e-6);
-  assert(std::abs(frames[0].hv_v[3] - 850.0) < 1e-6);
-  assert(std::abs(frames[0].flow_out_sccm - 29.4) < 1e-6);
-  assert(frames[0].tbm_shield_state.has_value() && *frames[0].tbm_shield_state == "停止");
-  assert(frames[0].tbm_ring_no.has_value() && *frames[0].tbm_ring_no == 412);
+  MUON_TEST_ASSERT(frames[0].event_time_utc_ns == 1781409600000000000ULL);
+  MUON_TEST_ASSERT(std::abs(frames[0].env_internal_temp_c - 34.2) < 1e-6);
+  MUON_TEST_ASSERT(std::abs(frames[0].env_external_rh - 82.0) < 1e-6);
+  MUON_TEST_ASSERT(std::abs(frames[0].hv_v[0] - 520.0) < 1e-6);
+  MUON_TEST_ASSERT(std::abs(frames[0].hv_v[3] - 850.0) < 1e-6);
+  MUON_TEST_ASSERT(std::abs(frames[0].flow_out_sccm - 29.4) < 1e-6);
+  MUON_TEST_ASSERT(frames[0].tbm_shield_state.has_value() && *frames[0].tbm_shield_state == "停止");
+  MUON_TEST_ASSERT(frames[0].tbm_ring_no.has_value() && *frames[0].tbm_ring_no == 412);
 
   // Recorded clock mode (default)
   muon::hal::TraceReplayCursor cursor(frames, 60.0);
-  assert(cursor.size() == 2U);
-  assert(cursor.current_index() == 0U);
-  assert(cursor.StepByNs(1000000000ULL));
-  assert(cursor.current_index() == 1U);
+  MUON_TEST_ASSERT(cursor.size() == 2U);
+  MUON_TEST_ASSERT(cursor.current_index() == 0U);
+  MUON_TEST_ASSERT(cursor.StepByNs(1000000000ULL));
+  MUON_TEST_ASSERT(cursor.current_index() == 1U);
   const auto cur = cursor.CurrentFrame();
-  assert(cur.has_value());
-  assert(cur->event_time_utc_ns == 1781409601000000000ULL);
-  assert(cur->tbm_shield_state.has_value() && *cur->tbm_shield_state == "掘进");
-  assert(cur->tbm_ring_no.has_value() && *cur->tbm_ring_no == 413);
+  MUON_TEST_ASSERT(cur.has_value());
+  MUON_TEST_ASSERT(cur->event_time_utc_ns == 1781409601000000000ULL);
+  MUON_TEST_ASSERT(cur->tbm_shield_state.has_value() && *cur->tbm_shield_state == "掘进");
+  MUON_TEST_ASSERT(cur->tbm_ring_no.has_value() && *cur->tbm_ring_no == 413);
 
   // Rebased clock mode (P1-1): rebases all frame timestamps onto a single station origin!
   constexpr std::uint64_t kOrigin = 1800000000000000000ULL;
   muon::hal::TraceReplayCursor rebased(frames, 1.0, muon::hal::ReplayClockMode::kRebased, kOrigin);
-  assert(rebased.CurrentFrame()->event_time_utc_ns == kOrigin);
-  assert(rebased.StepByNs(1000000000ULL));
-  assert(rebased.CurrentFrame()->event_time_utc_ns == kOrigin + 1000000000ULL);
+  MUON_TEST_ASSERT(rebased.CurrentFrame()->event_time_utc_ns == kOrigin);
+  MUON_TEST_ASSERT(rebased.StepByNs(1000000000ULL));
+  MUON_TEST_ASSERT(rebased.CurrentFrame()->event_time_utc_ns == kOrigin + 1000000000ULL);
 }
 
 // Covers P2-8: Node-RED local CSV export format (hv__1_voltage, out_tempture, out_humidity,
@@ -387,7 +398,7 @@ void TestFrHal005NodeRedLocalCsvExport() {
       "/tmp/muon_nodered_local_test_" + std::to_string(::getpid()) + ".csv";
   {
     std::ofstream ofs(csv_path);
-    assert(ofs.is_open());
+    MUON_TEST_ASSERT(ofs.is_open());
     ofs << "time,out_tempture,out_humidity,box_tempture,box_humidity,"
         << "flow,flow_set,flow_out,flow_pressure,flow_switch,flow_valve,"
         << "hv__1_voltage,hv__1_current,hv__2_voltage,hv__2_current,"
@@ -404,35 +415,35 @@ void TestFrHal005NodeRedLocalCsvExport() {
 
   std::vector<muon::hal::HistoricalStationFrame> frames;
   std::string err;
-  assert(muon::hal::LoadShentieCsvTrace(csv_path, frames, err));
+  MUON_TEST_ASSERT(muon::hal::LoadShentieCsvTrace(csv_path, frames, err));
   std::remove(csv_path.c_str());
 
-  assert(frames.size() == 1U);
-  assert(frames[0].event_time_utc_ns == 1781409600000000000ULL);
-  assert(std::abs(frames[0].env_external_temp_c - 27.3) < 1e-6);
-  assert(std::abs(frames[0].env_external_rh - 79.5) < 1e-6);
-  assert(std::abs(frames[0].flow_out_sccm - 27.9) < 1e-6);
-  assert(std::abs(frames[0].box_pressure_kpa - 0.24) < 1e-6);
-  assert(std::abs(frames[0].hv_v[0] - 518.5) < 1e-6);
-  assert(std::abs(frames[0].hv_v[3] - 849.5) < 1e-6);
-  assert(std::abs(frames[0].vib_external.vel_mm_s.x - 3.5) < 1e-6);
+  MUON_TEST_ASSERT(frames.size() == 1U);
+  MUON_TEST_ASSERT(frames[0].event_time_utc_ns == 1781409600000000000ULL);
+  MUON_TEST_ASSERT(std::abs(frames[0].env_external_temp_c - 27.3) < 1e-6);
+  MUON_TEST_ASSERT(std::abs(frames[0].env_external_rh - 79.5) < 1e-6);
+  MUON_TEST_ASSERT(std::abs(frames[0].flow_out_sccm - 27.9) < 1e-6);
+  MUON_TEST_ASSERT(std::abs(frames[0].box_pressure_kpa - 0.24) < 1e-6);
+  MUON_TEST_ASSERT(std::abs(frames[0].hv_v[0] - 518.5) < 1e-6);
+  MUON_TEST_ASSERT(std::abs(frames[0].hv_v[3] - 849.5) < 1e-6);
+  MUON_TEST_ASSERT(std::abs(frames[0].vib_external.vel_mm_s.x - 3.5) < 1e-6);
 }
 
 // Covers P2-7: rtu-tcp:// CRC16-Modbus wire framing loopback test (valid frame + bad-CRC rejection).
 void TestFrHal006RtuOverTcpWireFraming() {
   const int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
-  assert(lfd >= 0);
+  MUON_TEST_ASSERT(lfd >= 0);
   int opt = 1;
   (void)::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
   sockaddr_in sin{};
   sin.sin_family = AF_INET;
   sin.sin_port = 0;
   ::inet_pton(AF_INET, "127.0.0.1", &sin.sin_addr);
-  assert(::bind(lfd, reinterpret_cast<sockaddr*>(&sin), sizeof(sin)) == 0);
+  MUON_TEST_ASSERT(::bind(lfd, reinterpret_cast<sockaddr*>(&sin), sizeof(sin)) == 0);
   socklen_t slen = sizeof(sin);
-  assert(::getsockname(lfd, reinterpret_cast<sockaddr*>(&sin), &slen) == 0);
+  MUON_TEST_ASSERT(::getsockname(lfd, reinterpret_cast<sockaddr*>(&sin), &slen) == 0);
   const std::uint16_t port = ntohs(sin.sin_port);
-  assert(::listen(lfd, 2) == 0);
+  MUON_TEST_ASSERT(::listen(lfd, 2) == 0);
 
   std::atomic<bool> saw_valid_req_crc{false};
   std::thread srv([&]() {
@@ -479,16 +490,16 @@ void TestFrHal006RtuOverTcpWireFraming() {
 
   auto cli = muon::hal::MakeModbusClient("rtu-tcp://127.0.0.1:" + std::to_string(port), 1000);
   std::string err;
-  assert(cli->Connect(err));
+  MUON_TEST_ASSERT(cli->Connect(err));
   std::vector<std::uint16_t> regs;
-  assert(cli->ReadHoldingRegisters(5U, 100U, 2U, regs, err));
-  assert(saw_valid_req_crc.load());
-  assert(regs.size() == 2U);
-  assert(regs[0] == 0x41D8U && regs[1] == 0x0000U);
+  MUON_TEST_ASSERT(cli->ReadHoldingRegisters(5U, 100U, 2U, regs, err));
+  MUON_TEST_ASSERT(saw_valid_req_crc.load());
+  MUON_TEST_ASSERT(regs.size() == 2U);
+  MUON_TEST_ASSERT(regs[0] == 0x41D8U && regs[1] == 0x0000U);
 
   // Corrupted CRC must be rejected.
-  assert(!cli->ReadHoldingRegisters(5U, 100U, 2U, regs, err));
-  assert(err.find("CRC-16") != std::string::npos);
+  MUON_TEST_ASSERT(!cli->ReadHoldingRegisters(5U, 100U, 2U, regs, err));
+  MUON_TEST_ASSERT(err.find("CRC-16") != std::string::npos);
 
   cli->Close();
   srv.join();
@@ -508,43 +519,43 @@ void TestFrHal007HvacFieldsAndCursorReplayControls() {
 
   std::vector<muon::hal::HistoricalStationFrame> frames;
   std::string err;
-  assert(muon::hal::LoadShentieCsvTrace(csv_path, frames, err));
+  MUON_TEST_ASSERT(muon::hal::LoadShentieCsvTrace(csv_path, frames, err));
   std::filesystem::remove(csv_path);
-  assert(frames.size() == 3U);
-  assert(frames[0].hvac_running.has_value() && *frames[0].hvac_running == true);
-  assert(frames[0].hvac_inside_temp_c.has_value() &&
+  MUON_TEST_ASSERT(frames.size() == 3U);
+  MUON_TEST_ASSERT(frames[0].hvac_running.has_value() && *frames[0].hvac_running == true);
+  MUON_TEST_ASSERT(frames[0].hvac_inside_temp_c.has_value() &&
          std::abs(*frames[0].hvac_inside_temp_c - 23.2) < 1e-6);
-  assert(frames[0].hvac_outside_temp_c.has_value() &&
+  MUON_TEST_ASSERT(frames[0].hvac_outside_temp_c.has_value() &&
          std::abs(*frames[0].hvac_outside_temp_c - 27.1) < 1e-6);
-  assert(frames[0].hvac_set_temp_c.has_value() &&
+  MUON_TEST_ASSERT(frames[0].hvac_set_temp_c.has_value() &&
          std::abs(*frames[0].hvac_set_temp_c - 22.0) < 1e-6);
-  assert(frames[1].hvac_running.has_value() && *frames[1].hvac_running == false);
-  assert(frames[1].hvac_fault_code.has_value() && *frames[1].hvac_fault_code == 3U);
+  MUON_TEST_ASSERT(frames[1].hvac_running.has_value() && *frames[1].hvac_running == false);
+  MUON_TEST_ASSERT(frames[1].hvac_fault_code.has_value() && *frames[1].hvac_fault_code == 3U);
 
   muon::hal::TraceReplayCursor cursor(frames, 1.0, muon::hal::ReplayClockMode::kRecorded);
   cursor.StartMonotonicPlayback(1.0);
   cursor.SetMaxSpeed(true);
-  assert(cursor.AdvanceFromMonotonic());
-  assert(cursor.current_index() == 0U);
-  assert(cursor.frames_emitted() == 1U);
-  assert(cursor.AdvanceFromMonotonic());
-  assert(cursor.current_index() == 1U);
+  MUON_TEST_ASSERT(cursor.AdvanceFromMonotonic());
+  MUON_TEST_ASSERT(cursor.current_index() == 0U);
+  MUON_TEST_ASSERT(cursor.frames_emitted() == 1U);
+  MUON_TEST_ASSERT(cursor.AdvanceFromMonotonic());
+  MUON_TEST_ASSERT(cursor.current_index() == 1U);
   cursor.Pause();
-  assert(cursor.is_paused());
-  assert(!cursor.AdvanceFromMonotonic());
-  assert(cursor.current_index() == 1U);
+  MUON_TEST_ASSERT(cursor.is_paused());
+  MUON_TEST_ASSERT(!cursor.AdvanceFromMonotonic());
+  MUON_TEST_ASSERT(cursor.current_index() == 1U);
   cursor.Resume();
-  assert(cursor.SeekToProgress(1.0));
-  assert(cursor.current_index() == 2U);
-  assert(cursor.AdvanceFromMonotonic() == false);
-  assert(cursor.is_at_eof());
+  MUON_TEST_ASSERT(cursor.SeekToProgress(1.0));
+  MUON_TEST_ASSERT(cursor.current_index() == 2U);
+  MUON_TEST_ASSERT(cursor.AdvanceFromMonotonic() == false);
+  MUON_TEST_ASSERT(cursor.is_at_eof());
   cursor.SetLoop(true);
-  assert(cursor.AdvanceFromMonotonic());
-  assert(cursor.current_index() == 0U);
-  assert(!cursor.is_at_eof());
-  assert(cursor.SeekToUtcNs(frames[1].event_time_utc_ns));
-  assert(cursor.current_index() == 1U);
-  assert(cursor.virtual_utc_ns() == frames[1].event_time_utc_ns);
+  MUON_TEST_ASSERT(cursor.AdvanceFromMonotonic());
+  MUON_TEST_ASSERT(cursor.current_index() == 0U);
+  MUON_TEST_ASSERT(!cursor.is_at_eof());
+  MUON_TEST_ASSERT(cursor.SeekToUtcNs(frames[1].event_time_utc_ns));
+  MUON_TEST_ASSERT(cursor.current_index() == 1U);
+  MUON_TEST_ASSERT(cursor.virtual_utc_ns() == frames[1].event_time_utc_ns);
 }
 
 }  // namespace

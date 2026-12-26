@@ -1,7 +1,19 @@
 #include <unistd.h>
 
 #include <atomic>
-#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+
+#ifndef MUON_TEST_ASSERT
+#define MUON_TEST_ASSERT(cond)                                                  \
+  do {                                                                          \
+    if (!(cond)) {                                                              \
+      std::fprintf(stderr, "ASSERT FAILED [%s:%d]: %s\n", __FILE__, __LINE__,   \
+                   #cond);                                                      \
+      std::abort();                                                             \
+    }                                                                           \
+  } while (false)
+#endif
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -45,26 +57,26 @@ void TestTbmReplaySchemasAndRealFixtures(const fs::path& tmp_dir) {
   if (fs::exists(rings_json)) {
     muon::regime::TbmReplaySource src;
     std::string err;
-    assert(src.LoadFromFile(rings_json.string(), err));
-    assert(src.size() >= 2U);
+    MUON_TEST_ASSERT(src.LoadFromFile(rings_json.string(), err));
+    MUON_TEST_ASSERT(src.size() >= 2U);
     auto obs = src.CollectUpTo(src.last_recorded_utc_ns(), false, src.first_recorded_utc_ns(), 0ULL);
-    assert(obs.size() == src.size());
+    MUON_TEST_ASSERT(obs.size() == src.size());
     muon::regime::ExtractedTierEstimate est{};
-    assert(muon::regime::OfficialLogExtractor::ParsePayload(obs.front(), est, err));
-    assert(est.valid && est.has_ring_no && est.ring_no == 1367);
+    MUON_TEST_ASSERT(muon::regime::OfficialLogExtractor::ParsePayload(obs.front(), est, err));
+    MUON_TEST_ASSERT(est.valid && est.has_ring_no && est.ring_no == 1367);
   }
 
   if (fs::exists(api_json)) {
     muon::regime::TbmReplaySource src;
     std::string err;
-    assert(src.LoadFromFile(api_json.string(), err));
-    assert(!src.empty());
+    MUON_TEST_ASSERT(src.LoadFromFile(api_json.string(), err));
+    MUON_TEST_ASSERT(!src.empty());
     auto obs = src.CollectUpTo(src.first_recorded_utc_ns(), false, src.first_recorded_utc_ns(), 0ULL);
-    assert(!obs.empty());
+    MUON_TEST_ASSERT(!obs.empty());
     muon::regime::ExtractedTierEstimate est{};
-    assert(muon::regime::OfficialLogExtractor::ParsePayload(obs.front(), est, err));
-    assert(est.valid && est.has_ring_no && est.ring_no == 766);
-    assert(est.regime_label == "tbm_excavating");
+    MUON_TEST_ASSERT(muon::regime::OfficialLogExtractor::ParsePayload(obs.front(), est, err));
+    MUON_TEST_ASSERT(est.valid && est.has_ring_no && est.ring_no == 766);
+    MUON_TEST_ASSERT(est.regime_label == "tbm_excavating");
   }
 
   // Test stringified shield_raw + is_valid=0 rejection + CSV TBM schema.
@@ -78,22 +90,22 @@ void TestTbmReplaySchemasAndRealFixtures(const fs::path& tmp_dir) {
   }
   muon::regime::TbmReplaySource mixed;
   std::string err;
-  assert(mixed.LoadFromFile(tbm_mixed.string(), err));
-  assert(mixed.size() == 1U);
+  MUON_TEST_ASSERT(mixed.LoadFromFile(tbm_mixed.string(), err));
+  MUON_TEST_ASSERT(mixed.size() == 1U);
   auto obs = mixed.CollectUpTo(1781400020ULL * 1000000000ULL, false, 0ULL, 0ULL);
-  assert(obs.size() == 1U);
+  MUON_TEST_ASSERT(obs.size() == 1U);
   muon::regime::ExtractedTierEstimate est{};
-  assert(muon::regime::OfficialLogExtractor::ParsePayload(obs.front(), est, err));
-  assert(est.ring_no == 1367);
-  assert(est.regime_label == "tbm_ring_build");
-  assert(est.has_chainage_m && std::abs(est.chainage_m - 512.4) < 1e-6);
+  MUON_TEST_ASSERT(muon::regime::OfficialLogExtractor::ParsePayload(obs.front(), est, err));
+  MUON_TEST_ASSERT(est.ring_no == 1367);
+  MUON_TEST_ASSERT(est.regime_label == "tbm_ring_build");
+  MUON_TEST_ASSERT(est.has_chainage_m && std::abs(est.chainage_m - 512.4) < 1e-6);
 
   // Explicit is_valid=0 observation passed directly to OfficialLogExtractor must be rejected cleanly.
   muon::regime::SignalObservation invalid_obs{};
   invalid_obs.origin_tier = muon::regime::OriginTier::kOfficialLog;
   invalid_obs.event_time_utc_ns = 1781400010ULL * 1000000000ULL;
   invalid_obs.payload_json = R"({"ring_number":9999,"is_valid":0,"state":"掘进"})";
-  assert(!muon::regime::OfficialLogExtractor::ParsePayload(invalid_obs, est, err));
+  MUON_TEST_ASSERT(!muon::regime::OfficialLogExtractor::ParsePayload(invalid_obs, est, err));
 }
 
 void TestStationHostSynchronizedScenarioReplay(const fs::path& tmp_dir) {
@@ -218,7 +230,7 @@ presence = "optional"
 
   muon::instrument::StationHost host(hcfg);
   std::string err;
-  assert(host.Start(err));
+  MUON_TEST_ASSERT(host.Start(err));
 
   muon::bb::RpcClient rpc(mock_ctx, host.rpc_endpoint());
   muon::bb::RpcCallOptions ropts{};
@@ -229,18 +241,18 @@ presence = "optional"
     muon::v1::GetStatusRequest greq;
     const auto sres = rpc.call<muon::v1::GetStatusRequest, muon::v1::ScenarioReplayStatus>(
         "scenario_replay", "GetStatus", greq, ropts);
-    assert(sres.status.ok);
-    assert(sres.reply.sensor_frames() == 1U);
-    assert(sres.reply.daq_frames() == 42U);
-    assert(sres.reply.tbm_events() >= 1U);
+    MUON_TEST_ASSERT(sres.status.ok);
+    MUON_TEST_ASSERT(sres.reply.sensor_frames() == 1U);
+    MUON_TEST_ASSERT(sres.reply.daq_frames() == 42U);
+    MUON_TEST_ASSERT(sres.reply.tbm_events() >= 1U);
 
     const auto eres = rpc.call<muon::v1::GetStatusRequest, muon::v1::EnvStatus>(
         "env/internal", "GetStatus", greq, ropts);
-    assert(eres.status.ok);
-    assert(eres.reply.has_hvac_running() && eres.reply.hvac_running() == true);
-    assert(eres.reply.has_hvac_set_temp_c() &&
+    MUON_TEST_ASSERT(eres.status.ok);
+    MUON_TEST_ASSERT(eres.reply.has_hvac_running() && eres.reply.hvac_running() == true);
+    MUON_TEST_ASSERT(eres.reply.has_hvac_set_temp_c() &&
            std::abs(eres.reply.hvac_set_temp_c() - 22.0) < 1e-6);
-    assert(eres.reply.has_hvac_fault_code() && eres.reply.hvac_fault_code() == 0U);
+    MUON_TEST_ASSERT(eres.reply.has_hvac_fault_code() && eres.reply.hvac_fault_code() == 0U);
   }
 
   // 2. Enable max_speed=true and tick once -> advances strictly by +1 frame (sensor_frames == 2)!
@@ -252,20 +264,20 @@ presence = "optional"
     const auto cres =
         rpc.call<muon::v1::ScenarioReplayControlRequest, muon::v1::ScenarioReplayStatus>(
             "scenario_replay", "Control", creq, ropts);
-    assert(cres.status.ok && cres.reply.max_speed());
-    assert(daq_speedup_calls.load() == 1);
+    MUON_TEST_ASSERT(cres.status.ok && cres.reply.max_speed());
+    MUON_TEST_ASSERT(daq_speedup_calls.load() == 1);
 
     host.TickDomainsOnce(0.1);
     muon::v1::GetStatusRequest greq;
     const auto sres = rpc.call<muon::v1::GetStatusRequest, muon::v1::ScenarioReplayStatus>(
         "scenario_replay", "GetStatus", greq, ropts);
-    assert(sres.status.ok && sres.reply.sensor_frames() == 2U);
+    MUON_TEST_ASSERT(sres.status.ok && sres.reply.sensor_frames() == 2U);
 
     const auto rres = rpc.call<muon::v1::GetStatusRequest, muon::v1::RegimeStatus>(
         "regime", "GetStatus", greq, ropts);
-    assert(rres.status.ok);
-    assert(rres.reply.state().regime_label() == "tbm_ring_build");
-    assert(rres.reply.state().ring_no() == 1367);
+    MUON_TEST_ASSERT(rres.status.ok);
+    MUON_TEST_ASSERT(rres.reply.state().regime_label() == "tbm_ring_build");
+    MUON_TEST_ASSERT(rres.reply.state().ring_no() == 1367);
   }
 
   // 3. Publish external pipeline/metrics (kMuonIntrinsic) & seek to frame 2 ("掘进", ring 1368, HVAC fault=4).
@@ -279,7 +291,7 @@ presence = "optional"
     pms.set_event_rate_hz(120.0);
     pms.set_track_rate_hz(24.0);
     pms.set_clean_track_rate_hz(20.0);
-    assert(mock_pipe_pub.publish_proto("pipeline/metrics", pms));
+    MUON_TEST_ASSERT(mock_pipe_pub.publish_proto("pipeline/metrics", pms));
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
 
     muon::v1::ScenarioReplayControlRequest creq;
@@ -288,21 +300,21 @@ presence = "optional"
     const auto cres =
         rpc.call<muon::v1::ScenarioReplayControlRequest, muon::v1::ScenarioReplayStatus>(
             "scenario_replay", "Control", creq, ropts);
-    assert(cres.status.ok);
-    assert(daq_seek_calls.load() == 1);
+    MUON_TEST_ASSERT(cres.status.ok);
+    MUON_TEST_ASSERT(daq_seek_calls.load() == 1);
 
     muon::v1::GetStatusRequest greq;
     const auto eres = rpc.call<muon::v1::GetStatusRequest, muon::v1::EnvStatus>(
         "env/internal", "GetStatus", greq, ropts);
-    assert(eres.status.ok);
-    assert(eres.reply.has_hvac_running() && eres.reply.hvac_running() == false);
-    assert(eres.reply.has_hvac_fault_code() && eres.reply.hvac_fault_code() == 4U);
+    MUON_TEST_ASSERT(eres.status.ok);
+    MUON_TEST_ASSERT(eres.reply.has_hvac_running() && eres.reply.hvac_running() == false);
+    MUON_TEST_ASSERT(eres.reply.has_hvac_fault_code() && eres.reply.hvac_fault_code() == 4U);
 
     const auto rres = rpc.call<muon::v1::GetStatusRequest, muon::v1::RegimeStatus>(
         "regime", "GetStatus", greq, ropts);
-    assert(rres.status.ok);
-    assert(rres.reply.state().regime_label() == "tbm_excavating");
-    assert(rres.reply.state().ring_no() == 1368);
+    MUON_TEST_ASSERT(rres.status.ok);
+    MUON_TEST_ASSERT(rres.reply.state().regime_label() == "tbm_excavating");
+    MUON_TEST_ASSERT(rres.reply.state().ring_no() == 1368);
   }
 
   // 4. Pause & sleep > default_max_age_s (0.12s): Coordinator MUST NOT raise frozen_value stale alarm!
@@ -312,8 +324,8 @@ presence = "optional"
     const auto pres =
         rpc.call<muon::v1::ScenarioReplayControlRequest, muon::v1::ScenarioReplayStatus>(
             "scenario_replay", "Control", preq, ropts);
-    assert(pres.status.ok && pres.reply.paused() && pres.reply.state() == "paused");
-    assert(daq_pause_calls.load() == 1);
+    MUON_TEST_ASSERT(pres.status.ok && pres.reply.paused() && pres.reply.state() == "paused");
+    MUON_TEST_ASSERT(daq_pause_calls.load() == 1);
 
     const std::uint64_t frozen_frames = pres.reply.sensor_frames();
     std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -322,12 +334,12 @@ presence = "optional"
     muon::v1::GetStatusRequest greq;
     const auto sres = rpc.call<muon::v1::GetStatusRequest, muon::v1::ScenarioReplayStatus>(
         "scenario_replay", "GetStatus", greq, ropts);
-    assert(sres.status.ok && sres.reply.sensor_frames() == frozen_frames);
+    MUON_TEST_ASSERT(sres.status.ok && sres.reply.sensor_frames() == frozen_frames);
 
     const auto cst = rpc.call<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
         "instrument", "GetStatus", greq, ropts);
-    assert(cst.status.ok);
-    assert(cst.reply.degraded_domains().empty());
+    MUON_TEST_ASSERT(cst.status.ok);
+    MUON_TEST_ASSERT(cst.reply.degraded_domains().empty());
 
     muon::v1::ScenarioReplayControlRequest rreq;
     rreq.set_action("resume");
@@ -335,8 +347,8 @@ presence = "optional"
     const auto rres =
         rpc.call<muon::v1::ScenarioReplayControlRequest, muon::v1::ScenarioReplayStatus>(
             "scenario_replay", "Control", rreq, ropts);
-    assert(rres.status.ok && !rres.reply.paused() && rres.reply.loop());
-    assert(daq_resume_calls.load() == 1);
+    MUON_TEST_ASSERT(rres.status.ok && !rres.reply.paused() && rres.reply.loop());
+    MUON_TEST_ASSERT(daq_resume_calls.load() == 1);
   }
 
   host.Stop();
@@ -365,7 +377,7 @@ void TestStationHostRebasedClockMode(const fs::path& tmp_dir) {
 
   muon::instrument::StationHost host(hcfg);
   std::string err;
-  assert(host.Start(err));
+  MUON_TEST_ASSERT(host.Start(err));
 
   muon::bb::RpcClient rpc(*host.backbone_context(), host.rpc_endpoint());
   muon::bb::RpcCallOptions ropts{};
@@ -374,9 +386,9 @@ void TestStationHostRebasedClockMode(const fs::path& tmp_dir) {
   muon::v1::GetStatusRequest greq;
   const auto sres = rpc.call<muon::v1::GetStatusRequest, muon::v1::ScenarioReplayStatus>(
       "scenario_replay", "GetStatus", greq, ropts);
-  assert(sres.status.ok);
-  assert(sres.reply.clock_policy() == "rebased");
-  assert(sres.reply.end_utc_ns() - sres.reply.start_utc_ns() == 60ULL * 1000000000ULL);
+  MUON_TEST_ASSERT(sres.status.ok);
+  MUON_TEST_ASSERT(sres.reply.clock_policy() == "rebased");
+  MUON_TEST_ASSERT(sres.reply.end_utc_ns() - sres.reply.start_utc_ns() == 60ULL * 1000000000ULL);
   // Seek via rebased virtual UTC timestamp halfway (30s -> still frame 0) vs end -> frame 1.
   muon::v1::ScenarioReplayControlRequest creq;
   creq.set_action("seek");
@@ -384,14 +396,14 @@ void TestStationHostRebasedClockMode(const fs::path& tmp_dir) {
   const auto sres2 =
       rpc.call<muon::v1::ScenarioReplayControlRequest, muon::v1::ScenarioReplayStatus>(
           "scenario_replay", "Control", creq, ropts);
-  assert(sres2.status.ok);
-  assert(sres2.reply.virtual_utc_ns() == sres.reply.end_utc_ns());
+  MUON_TEST_ASSERT(sres2.status.ok);
+  MUON_TEST_ASSERT(sres2.reply.virtual_utc_ns() == sres.reply.end_utc_ns());
 
   const auto rres = rpc.call<muon::v1::GetStatusRequest, muon::v1::RegimeStatus>(
       "regime", "GetStatus", greq, ropts);
-  assert(rres.status.ok);
-  assert(rres.reply.state().regime_label() == "tbm_excavating");
-  assert(rres.reply.state().ring_no() == 1368);
+  MUON_TEST_ASSERT(rres.status.ok);
+  MUON_TEST_ASSERT(rres.reply.state().regime_label() == "tbm_excavating");
+  MUON_TEST_ASSERT(rres.reply.state().ring_no() == 1368);
 
   host.Stop();
 }
