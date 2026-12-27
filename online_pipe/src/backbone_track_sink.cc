@@ -77,6 +77,7 @@ struct BackboneTrackSink::Impl {
   std::string format_hint;
   TrackRotationPolicy rotation{};
   std::uint64_t next_segment_index{0ULL};
+  bool existing_segments_scanned{false};
   std::string active_segment_path;
   std::chrono::steady_clock::time_point active_segment_opened_tp{};
   std::uint64_t frames_in_segment{0ULL};
@@ -137,10 +138,63 @@ struct BackboneTrackSink::Impl {
     }
   }
 
+  void DiscoverExistingSegmentsOnce() {
+    if (existing_segments_scanned || !IsSegmented()) {
+      return;
+    }
+    existing_segments_scanned = true;
+    const std::filesystem::path p(base_out_path);
+    const std::filesystem::path dir = p.has_parent_path() ? p.parent_path() : std::filesystem::path(".");
+    const std::string prefix = p.stem().string() + "_seg_";
+    const std::string suffix = p.extension().string();
+    std::vector<std::pair<std::uint64_t, std::string>> found;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) {
+      return;
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+      if (!entry.is_regular_file(ec)) continue;
+      const std::string fname = entry.path().filename().string();
+      if (fname.size() <= prefix.size() + suffix.size()) continue;
+      if (fname.compare(0U, prefix.size(), prefix) != 0) continue;
+      if (!suffix.empty() &&
+          fname.compare(fname.size() - suffix.size(), suffix.size(), suffix) != 0) {
+        continue;
+      }
+      const std::string digits =
+          fname.substr(prefix.size(), fname.size() - prefix.size() - suffix.size());
+      if (digits.empty() || !std::all_of(digits.begin(), digits.end(), [](unsigned char c) {
+            return std::isdigit(c) != 0;
+          })) {
+        continue;
+      }
+      std::uint64_t idx = 0ULL;
+      try {
+        idx = std::stoull(digits);
+      } catch (...) {
+        continue;
+      }
+      found.emplace_back(idx, entry.path().string());
+    }
+    if (found.empty()) {
+      return;
+    }
+    std::sort(found.begin(), found.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (auto& [idx, path] : found) {
+      closed_segments.push_back(std::move(path));
+      if (idx >= next_segment_index) {
+        next_segment_index = idx + 1ULL;
+      }
+    }
+    EvictClosedSegments();
+  }
+
   bool OpenSegmentSink(const muon::edm::BatchSchema& sc, std::string& error_out) {
     if (base_out_path.empty()) {
       return true;
     }
+    DiscoverExistingSegmentsOnce();
     std::string rid_copy;
     {
       std::lock_guard<std::mutex> lk(run_mu);

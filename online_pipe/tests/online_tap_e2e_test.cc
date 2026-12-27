@@ -207,12 +207,12 @@ int main() {
            saw_digis.load() && saw_clusters.load();
   };
 
-  // If XPUB subscription or TapDispatcher startup took > 60ms under CPU load, continue
-  // streaming passes with a short pause until all tap conditions are met or deadline expires.
-  const auto tap_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  // If XPUB subscription or TapDispatcher startup (or unlimited-row JSON dump under sanitizers)
+  // took longer than 60ms, continue streaming passes gently until all tap conditions are met.
+  const auto tap_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
   while (!all_taps_ready() && std::chrono::steady_clock::now() < tap_deadline &&
          app_rc.load(std::memory_order_acquire) == -1) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     if (!all_taps_ready() && std::chrono::steady_clock::now() < tap_deadline) {
       stream_pass();
     }

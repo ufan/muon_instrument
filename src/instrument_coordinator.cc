@@ -228,6 +228,12 @@ class DaqPortAdapter final : public muon::instrument_core::IDaqPort {
     p.run_type = params.run_type;
     p.trigger_threshold_config_sha256 = params.trigger_threshold_config_sha256;
     p.threshold_epoch_id = params.threshold_epoch_id;
+    p.threshold_convention = params.threshold_convention;
+    p.chips_per_adm_list = params.chips_per_adm_list;
+    p.adm_enable_mask = params.adm_enable_mask;
+    p.detector_id = params.detector_id;
+    p.site_id = params.site_id;
+    p.device_id = params.device_id;
     const auto r = client_->Configure(p, lease_token);
     return {r.ok, r.lease_locked, r.status_code, r.error, r.error, r.previous_state, r.state};
   }
@@ -843,6 +849,7 @@ InstrumentCoordinator::InstrumentCoordinator(asio::io_context& io_ctx,
   copts.rate_runaway_hold_seconds = config_.rate_bands.runaway_hold_seconds;
   copts.trigger_fired_strips = config_.trigger.fired_strips;
   copts.trigger_layers = config_.trigger.trigger_layers;
+  copts.device_id = options_.topology.machine_id;
   copts.drift_deadband_mean_adc = config_.thresholds.drift_deadband_mean_adc;
   copts.drift_deadband_sigma_ratio = config_.thresholds.drift_deadband_sigma_ratio;
   copts.hardware_threshold_policy = ToString(config_.hardware_threshold_policy);
@@ -2704,6 +2711,7 @@ bool InstrumentCoordinator::PushOnlineTriggerThresholdsToDaq(std::uint64_t epoch
   cp.campaign_id = options_.campaign_id;
   cp.trigger_threshold_config_sha256 = doc_sha;
   cp.threshold_epoch_id = epoch_id;
+  cp.device_id = options_.topology.machine_id;
   auto cfg_res = daq_client_->Configure(cp, tok);
   if (!cfg_res.ok && cfg_res.lease_locked) {
     const auto l = daq_client_->ForceReclaimLease("sync2_thresholds", 30.0);

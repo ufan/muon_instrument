@@ -889,6 +889,20 @@ IngestResult RegimeEngine::IngestObservations(const std::vector<SignalObservatio
         res.state = live_state_;
         return res;
       }
+      if (cfg_.observation_retention_ns > 0ULL && cfg_.observation_prune_interval_rows > 0U) {
+        ++observations_since_last_prune_;
+        if (observations_since_last_prune_ >= cfg_.observation_prune_interval_rows) {
+          observations_since_last_prune_ = 0U;
+          const std::uint64_t prune_now =
+              (replay_mode && reference_utc_ns > 0ULL) ? reference_utc_ns : obs.ingested_at_utc_ns;
+          if (prune_now > cfg_.observation_retention_ns) {
+            std::uint64_t pruned = 0U;
+            std::string prune_err;
+            (void)store_->PruneObservationsOlderThan(
+                prune_now - cfg_.observation_retention_ns, pruned, prune_err);
+          }
+        }
+      }
     }
 
     const std::uint64_t effective_now =

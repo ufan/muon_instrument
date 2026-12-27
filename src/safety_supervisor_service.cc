@@ -41,8 +41,9 @@ bool SafetySupervisorService::ScopeCoversHazardKey(const std::vector<std::string
         key.substr(key.size() - 6U) == "_stale") {
       // Blanket "staleness" bypass must not silently blind safety-critical physical-interlock
       // domains; operators must explicitly name e.g. "required_env_internal_stale" if needed.
-      if (key == "required_env_internal_stale" || key == "required_hv_stale" ||
-          key == "required_gas_stale") {
+      if (key.rfind("required_env_internal", 0U) == 0U ||
+          key.rfind("required_hv", 0U) == 0U ||
+          key.rfind("required_gas", 0U) == 0U) {
         continue;
       }
       return true;
@@ -102,14 +103,24 @@ HazardAssessment SafetySupervisorService::AssessHazards(const StationSnapshot& s
                          bool bypassable) {
     a.hazards.push_back(ActiveHazard{key, detail, hard, bypassable});
   };
+  auto sanitize_name = [](std::string_view raw) {
+    std::string out(raw);
+    std::replace(out.begin(), out.end(), '/', '_');
+    return out;
+  };
+  auto is_external_instance = [](std::string_view name) {
+    return name.find("external") != std::string_view::npos ||
+           name.find("ambient") != std::string_view::npos;
+  };
   // Staleness supervision (ADR-018 P0-3): required -> bypassable hazard, optional -> degraded.
-  auto check_fresh = [&](const auto& view, const char* name) {
+  auto check_fresh = [&](const auto& view, std::string_view name) {
     if (!view.configured || view.fresh) {
       return;
     }
+    const std::string key_name = sanitize_name(name);
     const std::string why = view.stale_reason.empty() ? "stale" : view.stale_reason;
     if (view.required) {
-      add_hazard(std::string("required_") + name + "_stale", why, /*hard=*/false,
+      add_hazard("required_" + key_name + "_stale", why, /*hard=*/false,
                  /*bypassable=*/true);
     } else {
       a.degraded.push_back(std::string(name) + ":" + why);
@@ -125,68 +136,103 @@ HazardAssessment SafetySupervisorService::AssessHazards(const StationSnapshot& s
   check_fresh(snap.vibration_internal, "vibration_internal");
   check_fresh(snap.vibration_external, "vibration_external");
   check_fresh(snap.pose, "pose");
+  for (const auto& [inst, view] : snap.extra_lv) check_fresh(view, inst);
+  for (const auto& [inst, view] : snap.extra_hv) check_fresh(view, inst);
+  for (const auto& [inst, view] : snap.extra_gas) check_fresh(view, inst);
+  for (const auto& [inst, view] : snap.extra_env) check_fresh(view, inst);
+  for (const auto& [inst, view] : snap.extra_vibration) check_fresh(view, inst);
+  for (const auto& [inst, view] : snap.extra_pose) check_fresh(view, inst);
 
   // Physical hazards are evaluated ONLY from fresh values (never trust stale data).
   // ADR-018 P0-4: extreme overtemp, overtemp, condensation, overpressure, and HV trips/local
   // env interlocks are NON-BYPASSABLE physical safety interlocks.
-  if (snap.hv.configured && snap.hv.fresh) {
-    if (snap.hv.value.local_env_interlocked) {
-      add_hazard("hv_local_env_interlock", snap.hv.value.local_env_interlock_reason,
+  auto check_hv = [&](const auto& view, std::string_view label) {
+    if (!view.configured || !view.fresh) return;
+    const std::string pfx = label.empty() ? std::string{} : (std::string(label) + ":");
+    if (view.value.local_env_interlocked) {
+      add_hazard("hv_local_env_interlock", pfx + view.value.local_env_interlock_reason,
                  /*hard=*/false, /*bypassable=*/false);
     }
-    for (const auto& ch : snap.hv.value.channels) {
+    for (const auto& ch : view.value.channels) {
       if (ch.tripped || ch.state == "tripped") {
-        add_hazard("hv_channel_tripped", ch.channel_id, /*hard=*/false, /*bypassable=*/false);
+        add_hazard("hv_channel_tripped", pfx + ch.channel_id, /*hard=*/false,
+                   /*bypassable=*/false);
         break;
       }
     }
-  }
-  if (snap.gas.configured && snap.gas.fresh) {
-    const auto& g = snap.gas.value;
+  };
+  auto check_gas = [&](const auto& view, std::string_view label) {
+    if (!view.configured || !view.fresh) return;
+    const std::string pfx = label.empty() ? std::string{} : (std::string(label) + ":");
+    const auto& g = view.value;
     if (!std::isfinite(g.box_pressure_kpa)) {
-      add_hazard("gas_pressure_sensor_nan", "non-finite box_pressure_kpa",
+      add_hazard("gas_pressure_sensor_nan", pfx + "non-finite box_pressure_kpa",
                  /*hard=*/false, /*bypassable=*/false);
     } else if (g.pressure_protection_state == "inlet_forced_closed" ||
                g.box_pressure_kpa >= 2.0) {
       add_hazard("gas_overpressure_inlet_closed",
-                 "box_pressure_kpa=" + std::to_string(g.box_pressure_kpa),
+                 pfx + "box_pressure_kpa=" + std::to_string(g.box_pressure_kpa),
                  /*hard=*/false, /*bypassable=*/false);
     }
-  }
-  if (snap.env_internal.configured && snap.env_internal.fresh) {
-    const auto& e = snap.env_internal.value;
+  };
+  auto check_env_internal = [&](const auto& view, std::string_view label) {
+    if (!view.configured || !view.fresh) return;
+    const std::string pfx = label.empty() ? std::string{} : (std::string(label) + ":");
+    const auto& e = view.value;
     if (!std::isfinite(e.temperature_c) || !std::isfinite(e.humidity_rh) ||
         !std::isfinite(e.dewpoint_c)) {
-      add_hazard("env_internal_sensor_nan", "non-finite internal env telemetry",
+      add_hazard("env_internal_sensor_nan", pfx + "non-finite internal env telemetry",
                  /*hard=*/false, /*bypassable=*/false);
     } else if (e.temperature_c >= 65.0) {
       add_hazard("env_internal_extreme_overtemp",
-                 "temperature_c=" + std::to_string(e.temperature_c),
+                 pfx + "temperature_c=" + std::to_string(e.temperature_c),
                  /*hard=*/true, /*bypassable=*/false);
     } else if (e.temperature_c >= 55.0) {
       add_hazard("env_internal_overtemp",
-                 "temperature_c=" + std::to_string(e.temperature_c),
+                 pfx + "temperature_c=" + std::to_string(e.temperature_c),
                  /*hard=*/false, /*bypassable=*/false);
     } else if (e.humidity_rh >= 85.0 || (e.temperature_c - e.dewpoint_c) < 2.0) {
       add_hazard("env_internal_condensation_risk",
-                 "rh=" + std::to_string(e.humidity_rh) +
+                 pfx + "rh=" + std::to_string(e.humidity_rh) +
                      " dewpoint_margin_c=" + std::to_string(e.temperature_c - e.dewpoint_c),
                  /*hard=*/false, /*bypassable=*/false);
     }
-  }
-  if (snap.vibration_internal.configured && snap.vibration_internal.fresh &&
-      snap.vibration_internal.value.shock_detected) {
+  };
+  auto check_vib_internal = [&](const auto& view, std::string_view label) {
+    if (!view.configured || !view.fresh || !view.value.shock_detected) return;
+    const std::string pfx = label.empty() ? std::string{} : (std::string(label) + ":");
     add_hazard("vibration_internal_acute_shock",
-               "peak_g=" + std::to_string(snap.vibration_internal.value.peak_g),
+               pfx + "peak_g=" + std::to_string(view.value.peak_g),
                /*hard=*/false, /*bypassable=*/true);
+  };
+  auto check_pose = [&](const auto& view, std::string_view label) {
+    if (view.configured && view.fresh && view.value.tilt_shifted) {
+      a.degraded.push_back(std::string(label) + ":tilt_shifted");
+    }
+  };
+
+  check_hv(snap.hv, "");
+  for (const auto& [inst, view] : snap.extra_hv) check_hv(view, inst);
+  check_gas(snap.gas, "");
+  for (const auto& [inst, view] : snap.extra_gas) check_gas(view, inst);
+  check_env_internal(snap.env_internal, "");
+  for (const auto& [inst, view] : snap.extra_env) {
+    if (!is_external_instance(inst)) {
+      check_env_internal(view, inst);
+    }
+  }
+  check_vib_internal(snap.vibration_internal, "");
+  for (const auto& [inst, view] : snap.extra_vibration) {
+    if (!is_external_instance(inst)) {
+      check_vib_internal(view, inst);
+    }
   }
   // ADR-018 P2-4: unexpected structural tilt shift degrades SafetySupervisor without halting DAQ.
-  if (snap.pose.configured && snap.pose.fresh && snap.pose.value.tilt_shifted) {
-    a.degraded.push_back("pose:tilt_shifted");
-  }
+  check_pose(snap.pose, "pose");
+  for (const auto& [inst, view] : snap.extra_pose) check_pose(view, inst);
   // Roll up fresh domain-level HEALTH_DEGRADED / HEALTH_FAULT so InstrumentStatus never reports
   // HEALTH_OK with empty degraded_domains while a configured domain is degraded or faulted.
-  auto check_domain_health = [&](const auto& view, const char* name) {
+  auto check_domain_health = [&](const auto& view, std::string_view name) {
     if (!view.configured || !view.fresh) return;
     if (view.value.health == "degraded" || view.value.health == "fault") {
       a.degraded.push_back(std::string(name) + ":" + view.value.health);
@@ -202,6 +248,12 @@ HazardAssessment SafetySupervisorService::AssessHazards(const StationSnapshot& s
   check_domain_health(snap.pose, "pose");
   check_domain_health(snap.context, "regimed");
   check_domain_health(snap.dqm, "dqm");
+  for (const auto& [inst, view] : snap.extra_lv) check_domain_health(view, inst);
+  for (const auto& [inst, view] : snap.extra_hv) check_domain_health(view, inst);
+  for (const auto& [inst, view] : snap.extra_gas) check_domain_health(view, inst);
+  for (const auto& [inst, view] : snap.extra_env) check_domain_health(view, inst);
+  for (const auto& [inst, view] : snap.extra_vibration) check_domain_health(view, inst);
+  for (const auto& [inst, view] : snap.extra_pose) check_domain_health(view, inst);
   return a;
 }
 

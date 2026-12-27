@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -56,6 +57,12 @@ struct DaqPortConfigureParams {
   std::string run_type{"cosmic"};
   std::string trigger_threshold_config_sha256{};
   std::uint64_t threshold_epoch_id{0};
+  std::string threshold_convention{};
+  std::vector<std::uint32_t> chips_per_adm_list{};
+  std::optional<std::uint32_t> adm_enable_mask{};
+  std::string detector_id{};
+  std::string site_id{};
+  std::string device_id{};
 };
 
 struct DaqPortRunManifest {
@@ -111,19 +118,37 @@ class IDaqPort {
       case muon::v1::DomainCommandRequest::kDaqPrepare:
         return Connect(lease_token);
       case muon::v1::DomainCommandRequest::kDaqConfigure: {
+        const auto& dc = req.daq_configure();
         DaqPortConfigureParams cp{};
-        cp.run_type = req.daq_configure().has_run_type() ? req.daq_configure().run_type()
-                                                         : std::string{"cosmic"};
+        cp.run_type = dc.has_run_type() ? dc.run_type() : std::string{"cosmic"};
         cp.work_mode =
             (cp.run_type == "baseline" || cp.run_type == "baseline_calib") ? "baseline" : "cosmic";
-        if (req.daq_configure().has_thresholds_file()) {
-          cp.threshold_file = req.daq_configure().thresholds_file();
+        if (dc.has_thresholds_file()) {
+          cp.threshold_file = dc.thresholds_file();
         }
-        if (req.daq_configure().has_fired_strips()) {
-          cp.fired_strips = req.daq_configure().fired_strips();
+        if (dc.has_fired_strips()) {
+          cp.fired_strips = dc.fired_strips();
         }
-        if (req.daq_configure().has_trigger_layers()) {
-          cp.trigger_layers = req.daq_configure().trigger_layers();
+        if (dc.has_trigger_layers()) {
+          cp.trigger_layers = dc.trigger_layers();
+        }
+        if (dc.has_threshold_convention()) {
+          cp.threshold_convention = dc.threshold_convention();
+        }
+        for (const auto chips : dc.chips_per_adm_list()) {
+          cp.chips_per_adm_list.push_back(chips);
+        }
+        if (dc.has_adm_enable_mask()) {
+          cp.adm_enable_mask = dc.adm_enable_mask();
+        }
+        if (dc.has_detector_id()) {
+          cp.detector_id = dc.detector_id();
+        }
+        if (dc.has_site_id()) {
+          cp.site_id = dc.site_id();
+        }
+        if (const auto it = dc.extra_params().find("device_id"); it != dc.extra_params().end()) {
+          cp.device_id = it->second;
         }
         return Configure(cp, lease_token);
       }

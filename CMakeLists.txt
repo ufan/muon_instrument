@@ -986,7 +986,8 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
   )
   add_test(NAME instrument.instrument_core_m3_test COMMAND instrument_core_m3_test)
 
-  # Optional hints for sibling v3 binaries (muon_daqd & muon-pipe) for full live E2E.
+  # Optional hints for sibling v3 binaries (muon_daqd, muon-pipe, muon_gatewayd) for live E2E.
+  get_filename_component(_active_preset_name "${CMAKE_CURRENT_BINARY_DIR}" NAME)
   set(_muon_bin_hints "")
   foreach(_pfx IN LISTS CMAKE_PREFIX_PATH)
     list(APPEND _muon_bin_hints "${_pfx}/bin")
@@ -998,8 +999,13 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     list(APPEND _muon_bin_hints "${MuonContracts_DIR}/../../../bin")
   endif()
   list(APPEND _muon_bin_hints
+    "${CMAKE_CURRENT_SOURCE_DIR}/../daq/build/${_active_preset_name}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../gateway/build/${_active_preset_name}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../core/build/${_active_preset_name}/cli"
     "${CMAKE_CURRENT_SOURCE_DIR}/../daq/build/dev"
     "${CMAKE_CURRENT_SOURCE_DIR}/../daq/build/release"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../gateway/build/dev"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../gateway/build/release"
     "${CMAKE_CURRENT_SOURCE_DIR}/../core/build/dev/cli"
     "${CMAKE_CURRENT_SOURCE_DIR}/../core/build/release/cli"
   )
@@ -1008,6 +1014,7 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
   endif()
   find_program(MUON_DAQD_BIN_HINT NAMES muon_daqd PATHS ${_muon_bin_hints} NO_DEFAULT_PATH CMAKE_FIND_ROOT_PATH_BOTH)
   find_program(MUON_CALIB_BIN_HINT NAMES muon-pipe PATHS ${_muon_bin_hints} NO_DEFAULT_PATH CMAKE_FIND_ROOT_PATH_BOTH)
+  find_program(MUON_GATEWAYD_BIN_HINT NAMES muon_gatewayd PATHS ${_muon_bin_hints} NO_DEFAULT_PATH CMAKE_FIND_ROOT_PATH_BOTH)
 
   add_executable(instrument_e2e_test
     tests/instrument_e2e_test.cc
@@ -1021,6 +1028,7 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
   target_compile_definitions(instrument_e2e_test PRIVATE
     MUON_INSTRUMENT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     MUON_WORKSPACE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/.."
+    MUON_ACTIVE_BUILD_PRESET_DIR="${_active_preset_name}"
     MUON_DAQD_BIN_HINT="$<IF:$<BOOL:${MUON_DAQD_BIN_HINT}>,${MUON_DAQD_BIN_HINT},>"
     MUON_CALIB_BIN_HINT="$<IF:$<BOOL:${MUON_CALIB_BIN_HINT}>,${MUON_CALIB_BIN_HINT},>"
     MUON_ONLINE_PIPE_BIN_HINT="$<IF:$<TARGET_EXISTS:muon_online_pipe>,$<TARGET_FILE:muon_online_pipe>,>"
@@ -1056,9 +1064,11 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
   muon_apply_compile_options(instrument_conditions_v3_s3_w9_test PEDANTIC)
   target_compile_definitions(instrument_conditions_v3_s3_w9_test PRIVATE
     MUON_WORKSPACE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/.."
+    MUON_ACTIVE_BUILD_PRESET_DIR="${_active_preset_name}"
     MUON_CTL_BIN_HINT="$<TARGET_FILE:muonctl>"
     MUON_DAQD_BIN_HINT="$<IF:$<BOOL:${MUON_DAQD_BIN_HINT}>,${MUON_DAQD_BIN_HINT},>"
     MUON_CALIB_BIN_HINT="$<IF:$<BOOL:${MUON_CALIB_BIN_HINT}>,${MUON_CALIB_BIN_HINT},>"
+    MUON_GATEWAYD_BIN_HINT="$<IF:$<BOOL:${MUON_GATEWAYD_BIN_HINT}>,${MUON_GATEWAYD_BIN_HINT},>"
     MUON_ONLINE_PIPE_BIN_HINT="$<IF:$<TARGET_EXISTS:muon_online_pipe>,$<TARGET_FILE:muon_online_pipe>,>"
   )
   add_test(NAME instrument.conditions_v3_s3_w9_test COMMAND instrument_conditions_v3_s3_w9_test)

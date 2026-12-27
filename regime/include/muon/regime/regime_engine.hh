@@ -43,6 +43,10 @@ struct RegimeEngineConfig {
 
   // Maximum retained items in in-memory PendingBackfill cursor buffer.
   std::size_t max_pending_backfill_items{10000};
+
+  // Observation retention & WAL truncation policy (0 disables automatic pruning).
+  std::uint64_t observation_retention_ns{7ULL * 24ULL * 3600ULL * 1000000000ULL};
+  std::size_t observation_prune_interval_rows{1000};
 };
 
 struct ExtractedTierEstimate {
@@ -226,6 +230,7 @@ class RegimeEngine {
 
   RegimeCounters counters_{};
   std::uint64_t event_seq_{0};
+  std::size_t observations_since_last_prune_{0};
 };
 
 }  // namespace muon::regime

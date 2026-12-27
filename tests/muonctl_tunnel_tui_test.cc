@@ -1545,6 +1545,51 @@ void TestM4FiveTierMuonctlCli() {
   std::cout << "  [PASS] Tier 2/3/4 muonctl CLI (maint, safety, local ipc:// --break-glass + 0600 journal)\n";
 }
 
+void TestIpcDirAndSockDiscovery() {
+  const fs::path base =
+      fs::path("/tmp") / ("muon_ctl_ipcdir_" + std::to_string(static_cast<long>(::getpid())));
+  std::error_code ec;
+  fs::remove_all(base, ec);
+  fs::create_directories(base, ec);
+  // Create empty placeholder .sock files to verify discovery prefers MUON_IPC_DIR/*.sock.
+  for (const char* name : {"station_rpc.sock", "daq_rpc.sock"}) {
+    std::ofstream(base / name).close();
+  }
+  ::setenv("MUON_IPC_DIR", base.c_str(), 1);
+  muon::ctl::MuonctlEndpointOverrides ov{};
+  muon::ctl::MuonctlResolvedTopology topo{};
+  std::string err;
+  EXPECT_TRUE(muon::ctl::ResolveMuonctlEndpoints(ov, topo, err));
+  EXPECT_TRUE(topo.station_rpc == "ipc://" + (base / "station_rpc.sock").string());
+  EXPECT_TRUE(topo.daq_rpc == "ipc://" + (base / "daq_rpc.sock").string());
+  ::unsetenv("MUON_IPC_DIR");
+
+  // Verify `muonctl safety abort --direct-ipc-dir <dir>` probes `<dir>/daq_rpc.sock`.
+  muon::bb::BackboneContext ctx(1);
+  const std::string daq_ep = "ipc://" + (base / "daq_rpc.sock").string();
+  std::atomic<bool> daq_aborted{false};
+  muon::bb::ServiceEndpoint daq_svc(ctx, daq_ep);
+  daq_svc.register_handler<muon::v1::DaqLifecycleRequest, muon::v1::CommandResponse>(
+      "daq", "Abort",
+      [&](const muon::bb::RpcContext&, const muon::v1::DaqLifecycleRequest&,
+          muon::v1::CommandResponse& rep) {
+        daq_aborted.store(true);
+        rep.set_accepted(true);
+        rep.set_state("IDLE");
+        return muon::bb::RpcStatus::Ok();
+      });
+  daq_svc.start();
+  const auto res = RunMuonctlProcess(
+      {"--station-rpc", "ipc://" + (base / "missing_station.sock").string(),
+       "--json", "safety", "abort", "--direct-ipc-dir", base.string()});
+  EXPECT_TRUE(res.exit_code == 0);
+  EXPECT_TRUE(daq_aborted.load());
+  daq_svc.stop();
+  ctx.shutdown();
+  fs::remove_all(base, ec);
+  std::cout << "  [PASS] MUON_IPC_DIR .sock auto-discovery + safety abort direct daq_rpc.sock\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1554,6 +1599,7 @@ int main() {
   TestStandaloneDomainEndpointsWithoutStationd();
   TestDualPlaneHwAndConfigCli();
   TestM4FiveTierMuonctlCli();
+  TestIpcDirAndSockDiscovery();
   std::cout << "instrument.muonctl_tunnel_tui_test PASS\n";
   return 0;
 }

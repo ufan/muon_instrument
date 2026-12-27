@@ -1010,6 +1010,7 @@ void WorkbenchReplayService::StartReplaySession(
 
   // Resolve source bytes (read-only from catalog entry, custom_uri, or synthetic fallback).
   std::vector<std::byte> raw_bytes;
+  std::vector<std::pair<std::size_t, std::uint64_t>> chunk_utc_schedule;
   bool using_synthetic = false;
   fs::path resolved_file_path;
 
@@ -1114,11 +1115,29 @@ void WorkbenchReplayService::StartReplaySession(
         return;
       }
       muon::preprocess::RawStreamChunk chunk;
+      constexpr std::uint64_t kMinEpochUtcNs = 946'684'800'000'000'000ULL;
+      std::uint64_t first_chunk_utc_ns = 0ULL;
+      std::uint64_t last_chunk_utc_ns = 0ULL;
       while (msrc.Read(chunk, 50) == muon::preprocess::RawReadStatus::kOk) {
+        const std::uint64_t chunk_utc_ns =
+            (chunk.recorded_mono_ns >= kMinEpochUtcNs)
+                ? chunk.recorded_mono_ns
+                : ((chunk.observed_mono_ns >= kMinEpochUtcNs) ? chunk.observed_mono_ns : 0ULL);
+        if (chunk_utc_ns >= kMinEpochUtcNs) {
+          chunk_utc_schedule.emplace_back(raw_bytes.size(), chunk_utc_ns);
+          if (first_chunk_utc_ns == 0ULL) first_chunk_utc_ns = chunk_utc_ns;
+          last_chunk_utc_ns = chunk_utc_ns;
+        }
         const auto* b = reinterpret_cast<const std::byte*>(chunk.bytes.data());
         raw_bytes.insert(raw_bytes.end(), b, b + chunk.bytes.size());
       }
       msrc.Close();
+      if (first_chunk_utc_ns >= kMinEpochUtcNs) {
+        sess->start_utc_ms = static_cast<std::int64_t>(first_chunk_utc_ns / 1'000'000ULL);
+        sess->end_utc_ms = static_cast<std::int64_t>(
+            std::max<std::uint64_t>(first_chunk_utc_ns, last_chunk_utc_ns) / 1'000'000ULL);
+        sess->virtual_clock_utc_ms = sess->start_utc_ms;
+      }
     } else {
       std::ifstream ifs(resolved_file_path, std::ios::binary | std::ios::ate);
       if (!ifs) {
@@ -1423,7 +1442,8 @@ void WorkbenchReplayService::StartReplaySession(
   }
 
   muon::bb::StatePublisher* ext_pub = impl_->cfg.shared_state_pub;
-  sess->worker = std::thread([sess, bytes = std::move(raw_bytes), ext_pub]() {
+  sess->worker = std::thread([sess, bytes = std::move(raw_bytes),
+                              utc_sched = std::move(chunk_utc_schedule), ext_pub]() {
     auto wait_pushpull = [](muon::bb::SlabPublisher& pub, muon::bb::SlabStore& store) {
       for (int i = 0; i < 200; ++i) {
         const auto before = pub.published_count();
@@ -1447,8 +1467,36 @@ void WorkbenchReplayService::StartReplaySession(
       (void)wait_pushpull(*sess->pub_b, *sess->store_b);
     }
 
+    auto resolve_chunk_utc_ns = [&](std::size_t byte_off) -> std::uint64_t {
+      constexpr std::int64_t kMinEpochUtcMs = 946'684'800'000LL;
+      if (!utc_sched.empty()) {
+        auto it = std::upper_bound(
+            utc_sched.begin(), utc_sched.end(), byte_off,
+            [](std::size_t off_val, const std::pair<std::size_t, std::uint64_t>& entry) {
+              return off_val < entry.first;
+            });
+        if (it == utc_sched.begin()) {
+          return utc_sched.front().second;
+        }
+        return std::prev(it)->second;
+      }
+      if (sess->start_utc_ms >= kMinEpochUtcMs) {
+        const double ratio =
+            bytes.empty() ? 0.0
+                          : std::clamp(static_cast<double>(byte_off) /
+                                           static_cast<double>(bytes.size()),
+                                       0.0, 1.0);
+        const std::int64_t span_ms = std::max<std::int64_t>(0, sess->end_utc_ms - sess->start_utc_ms);
+        const std::int64_t interp_ms =
+            sess->start_utc_ms + static_cast<std::int64_t>(std::llround(ratio * span_ms));
+        return static_cast<std::uint64_t>(interp_ms) * 1'000'000ULL;
+      }
+      return NowMonoNs();
+    };
+
     auto publish_chunk_to = [&](muon::bb::SlabPublisher& pub, muon::bb::SlabStore& store,
-                                const std::byte* ptr, std::size_t len, std::uint64_t s_no) {
+                                const std::byte* ptr, std::size_t len, std::uint64_t s_no,
+                                std::uint64_t ts_ns) {
       while (!sess->stop_flag.load(std::memory_order_acquire)) {
         auto slab = store.acquire();
         if (!slab) {
@@ -1457,7 +1505,7 @@ void WorkbenchReplayService::StartReplaySession(
         }
         std::memcpy(slab.data(), ptr, len);
         slab.set_size(len);
-        if (pub.publish(std::move(slab), 1U, s_no, NowMonoNs(), muon::online::kSlabFlagNone,
+        if (pub.publish(std::move(slab), 1U, s_no, ts_ns, muon::online::kSlabFlagNone,
                         0x46583331U)) {
           break;
         }
@@ -1501,9 +1549,12 @@ void WorkbenchReplayService::StartReplaySession(
       }
 
       const std::size_t len = std::min(chunk_bytes, bytes.size() - off);
-      publish_chunk_to(*sess->pub_a, *sess->store_a, bytes.data() + off, len, slab_no);
+      const std::uint64_t chunk_ts_ns = resolve_chunk_utc_ns(off);
+      publish_chunk_to(*sess->pub_a, *sess->store_a, bytes.data() + off, len, slab_no,
+                       chunk_ts_ns);
       if (sess->has_comparison && sess->pub_b && sess->store_b) {
-        publish_chunk_to(*sess->pub_b, *sess->store_b, bytes.data() + off, len, slab_no);
+        publish_chunk_to(*sess->pub_b, *sess->store_b, bytes.data() + off, len, slab_no,
+                         chunk_ts_ns);
       }
       ++slab_no;
       off += len;

@@ -1602,7 +1602,24 @@ void RunS3W9CoordinatorTests() {
 
     // Real muon_gatewayd HTTP E2E verifying auto-derived station_sync2_rpc.ipc (suffix-less upload)
     // + 400 + 409 + 200 + conditions.db mutation!
-    fs::path gw_exe = fs::path(MUON_WORKSPACE_ROOT) / "gateway/build/dev/muon_gatewayd";
+    fs::path gw_exe;
+#ifdef MUON_GATEWAYD_BIN_HINT
+    if (MUON_GATEWAYD_BIN_HINT[0] != '\0' && fs::is_regular_file(MUON_GATEWAYD_BIN_HINT)) {
+      gw_exe = MUON_GATEWAYD_BIN_HINT;
+    }
+#endif
+#ifdef MUON_ACTIVE_BUILD_PRESET_DIR
+    if (gw_exe.empty()) {
+      const fs::path preset_gw = fs::path(MUON_WORKSPACE_ROOT) / "gateway/build" /
+                                 MUON_ACTIVE_BUILD_PRESET_DIR / "muon_gatewayd";
+      if (fs::is_regular_file(preset_gw)) {
+        gw_exe = preset_gw;
+      }
+    }
+#endif
+    if (gw_exe.empty()) {
+      gw_exe = fs::path(MUON_WORKSPACE_ROOT) / "gateway/build/dev/muon_gatewayd";
+    }
     if (!fs::is_regular_file(gw_exe)) {
       std::error_code wc_ec;
       const fs::path ws_parent =
@@ -2209,6 +2226,12 @@ void RunCrossModuleRealDaqWireThresholdTests() {
   daqd_bin = MUON_DAQD_BIN_HINT;
 #endif
   if (daqd_bin.empty() || ::access(daqd_bin.c_str(), X_OK) != 0) {
+#ifdef MUON_ACTIVE_BUILD_PRESET_DIR
+    const std::string p = ws + "/daq/build/" + MUON_ACTIVE_BUILD_PRESET_DIR + "/muon_daqd";
+    if (::access(p.c_str(), X_OK) == 0) daqd_bin = p;
+#endif
+  }
+  if (daqd_bin.empty() || ::access(daqd_bin.c_str(), X_OK) != 0) {
     daqd_bin = ws + "/daq/build/dev/muon_daqd";
   }
   if (::access(daqd_bin.c_str(), X_OK) != 0) {
@@ -2224,6 +2247,12 @@ void RunCrossModuleRealDaqWireThresholdTests() {
 #ifdef MUON_CALIB_BIN_HINT
   calib_bin = MUON_CALIB_BIN_HINT;
 #endif
+  if (calib_bin.empty() || ::access(calib_bin.c_str(), X_OK) != 0) {
+#ifdef MUON_ACTIVE_BUILD_PRESET_DIR
+    const std::string p = ws + "/core/build/" + MUON_ACTIVE_BUILD_PRESET_DIR + "/cli/muon-pipe";
+    if (::access(p.c_str(), X_OK) == 0) calib_bin = p;
+#endif
+  }
   if (calib_bin.empty() || ::access(calib_bin.c_str(), X_OK) != 0) {
     calib_bin = ws + "/core/build/dev/cli/muon-pipe";
   }
@@ -2579,6 +2608,12 @@ void RunSecS3Round3HardwareLifecycleTests() {
 #ifdef MUON_DAQD_BIN_HINT
   daqd_bin = MUON_DAQD_BIN_HINT;
 #endif
+  if (daqd_bin.empty() || ::access(daqd_bin.c_str(), X_OK) != 0) {
+#ifdef MUON_ACTIVE_BUILD_PRESET_DIR
+    const std::string p = ws + "/daq/build/" + MUON_ACTIVE_BUILD_PRESET_DIR + "/muon_daqd";
+    if (::access(p.c_str(), X_OK) == 0) daqd_bin = p;
+#endif
+  }
   if (daqd_bin.empty() || ::access(daqd_bin.c_str(), X_OK) != 0) {
     daqd_bin = ws + "/daq/build/dev/muon_daqd";
   }

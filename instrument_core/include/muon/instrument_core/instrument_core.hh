@@ -55,6 +55,12 @@ struct InstrumentCoreOptions {
   std::string campaign_config_resolved_json{};
   std::uint32_t trigger_fired_strips{2U};
   std::uint32_t trigger_layers{2U};
+  std::string threshold_convention{};
+  std::vector<std::uint32_t> chips_per_adm_list{};
+  std::optional<std::uint32_t> adm_enable_mask{};
+  std::string detector_id{};
+  std::string site_id{};
+  std::string device_id{};
   std::string hardware_threshold_policy{"frozen"};
   std::string rethreshold_policy{"frozen"};
   std::string hot_strip_policy{"bounded_mask_overlay"};

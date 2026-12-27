@@ -408,6 +408,10 @@ bool RegimeStore::PruneObservationsOlderThan(std::uint64_t cutoff_utc_ns,
   }
   deleted_rows_out = static_cast<std::uint64_t>(sqlite3_changes(db_));
   sqlite3_finalize(stmt);
+  if (deleted_rows_out > 0U) {
+    // Best-effort WAL truncate so freed pages return cleanly on embedded eMMC.
+    (void)sqlite3_exec(db_, "PRAGMA wal_checkpoint(TRUNCATE);", nullptr, nullptr, nullptr);
+  }
   return true;
 }
 

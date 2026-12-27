@@ -314,6 +314,7 @@ class BackboneRegimeServer final : public IRegimeServer {
   const std::string& state_endpoint() const noexcept override { return cfg_.state_endpoint; }
 
   void PublishEvent(const RegimeCloudEvent& event) override {
+    std::lock_guard<std::mutex> lk(pub_mu_);
     if (!state_pub_ || !running_.load(std::memory_order_acquire)) {
       return;
     }
@@ -333,11 +334,15 @@ class BackboneRegimeServer final : public IRegimeServer {
   }
 
   void PublishCurrentStatus() override {
-    if (!state_pub_ || !cb_.get_status) {
+    if (!running_.load(std::memory_order_acquire) || !cb_.get_status) {
       return;
     }
     const auto snap = cb_.get_status();
     const auto proto = RegimeSnapshotToProto(snap);
+    std::lock_guard<std::mutex> lk(pub_mu_);
+    if (!state_pub_ || !running_.load(std::memory_order_acquire)) {
+      return;
+    }
     state_pub_->publish_proto("regime/status", proto);
     state_pub_->publish_proto("station/context", proto.state());
   }
@@ -349,6 +354,10 @@ class BackboneRegimeServer final : public IRegimeServer {
       owned_host_->stop_all();
       owned_host_.reset();
     }
+    {
+      std::lock_guard<std::mutex> lk(pub_mu_);
+      state_pub_ = nullptr;
+    }
     if (owned_state_pub_) {
       owned_state_pub_->stop();
       owned_state_pub_.reset();
@@ -357,7 +366,6 @@ class BackboneRegimeServer final : public IRegimeServer {
       owned_ctx_->shutdown();
       owned_ctx_.reset();
     }
-    state_pub_ = nullptr;
     ctx_ = nullptr;
   }
 
@@ -619,6 +627,7 @@ class BackboneRegimeServer final : public IRegimeServer {
   RegimeServerConfig cfg_;
   RegimeServerCallbacks cb_;
   std::mutex life_mu_;
+  std::mutex pub_mu_;
   std::mutex lease_mu_;
   bool lease_active_{false};
   muon::v1::ControlLease lease_{};

@@ -7,6 +7,7 @@
 #include "muon/instrument/instrument_coordinator.hh"
 #include "muon/instrument/instrument_server.hh"
 #include "muon/instrument/overview_helpers.hh"
+#include "muon/instrument/safety_supervisor_service.hh"
 #include "muon/v1/common.pb.h"
 #include "muon/v1/daq.pb.h"
 #include "muon/v1/env.pb.h"
@@ -1083,7 +1084,11 @@ void RunLiveWorkspaceProcessE2E() {
 #else
       "",
 #endif
-      {ws + "/daq/build/dev/muon_daqd", ws + "/daq/build/release/muon_daqd",
+      {
+#ifdef MUON_ACTIVE_BUILD_PRESET_DIR
+       ws + "/daq/build/" + MUON_ACTIVE_BUILD_PRESET_DIR + "/muon_daqd",
+#endif
+       ws + "/daq/build/dev/muon_daqd", ws + "/daq/build/release/muon_daqd",
        ws_parent + "/sysroot/usr/bin/muon_daqd"});
   const std::string pipe_bin = ResolveSiblingBinary(
 #ifdef MUON_ONLINE_PIPE_BIN_HINT
@@ -1098,7 +1103,11 @@ void RunLiveWorkspaceProcessE2E() {
 #else
       "",
 #endif
-      {ws + "/core/build/dev/cli/muon-pipe",
+      {
+#ifdef MUON_ACTIVE_BUILD_PRESET_DIR
+       ws + "/core/build/" + MUON_ACTIVE_BUILD_PRESET_DIR + "/cli/muon-pipe",
+#endif
+       ws + "/core/build/dev/cli/muon-pipe",
        ws + "/core/build/release/cli/muon-pipe",
        ws_parent + "/sysroot/usr/bin/muon-pipe"});
 
@@ -1455,6 +1464,7 @@ void RunBackboneInstrumentServerTest() {
   cfg.rpc_endpoint = "ipc://" + dir + "/inst_rpc.ipc";
   cfg.state_endpoint = "ipc://" + dir + "/inst_state.ipc";
 
+  std::mutex snap_mu;
   InstrumentStatusSnapshot snap{};
   snap.instance_id = "inst-bb-01";
   snap.machine_id = "shentie-device-3";
@@ -1463,12 +1473,17 @@ void RunBackboneInstrumentServerTest() {
   snap.health = "ok";
 
   InstrumentServerCallbacks cb{};
-  cb.get_status = [&]() { return snap; };
+  cb.get_status = [&]() {
+    std::lock_guard<std::mutex> lk(snap_mu);
+    return snap;
+  };
   cb.stop_campaign = [&]() {
+    std::lock_guard<std::mutex> lk(snap_mu);
     snap.lifecycle = CampaignLifecycleState::kIdle;
     return ControlActionResult{true, 200, "", "stopped", snap};
   };
   cb.safety_preempt = [&](const std::string& verb, const std::string&, const std::string& reason) {
+    std::lock_guard<std::mutex> lk(snap_mu);
     snap.safety = SafetySupervisorState::kInterlocked;
     snap.health = "fault";
     snap.safety_reason = verb + ":" + reason;
@@ -1522,7 +1537,10 @@ void RunBackboneInstrumentServerTest() {
     const auto sres = rpc.call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
         "instrument", "SafetyPreempt", sreq, ropts);
     EXPECT_TRUE(sres.status.ok && sres.reply.accepted());
-    EXPECT_TRUE(snap.safety == SafetySupervisorState::kInterlocked);
+    {
+      std::lock_guard<std::mutex> lk(snap_mu);
+      EXPECT_TRUE(snap.safety == SafetySupervisorState::kInterlocked);
+    }
   }
 
   sub.stop();
@@ -2189,6 +2207,138 @@ void RunConditionsBridgePromoteActiveTagTest() {
   std::cout << "  [PASS] ConditionsBridge::PromoteStagedCandidate v3 online promotion (0x4D434E33)\n";
 }
 
+void RunPhase1SubWave1BRegressionsTest() {
+  // 1. TD-P0-04: SafetySupervisorService evaluates extra_{hv,gas,env,vibration,pose}.
+  {
+    StationSnapshot snap{};
+    auto& ehv = snap.extra_hv["hv/dut"];
+    ehv.configured = true;
+    ehv.fresh = true;
+    ehv.required = true;
+    HvChannelDto ch{};
+    ch.channel_id = "mesh_top";
+    ch.tripped = true;
+    ch.state = "tripped";
+    ehv.value.channels.push_back(ch);
+    const auto a_hv = SafetySupervisorService::AssessHazards(snap);
+    EXPECT_TRUE(!a_hv.hazards.empty());
+    EXPECT_TRUE(a_hv.hazards.front().key == "hv_channel_tripped");
+    EXPECT_TRUE(!a_hv.hazards.front().bypassable);
+
+    StationSnapshot snap_gas{};
+    auto& egas = snap_gas.extra_gas["gas/dut"];
+    egas.configured = true;
+    egas.fresh = true;
+    egas.value.box_pressure_kpa = 2.5;
+    const auto a_gas = SafetySupervisorService::AssessHazards(snap_gas);
+    EXPECT_TRUE(!a_gas.hazards.empty());
+    EXPECT_TRUE(a_gas.hazards.front().key == "gas_overpressure_inlet_closed");
+    EXPECT_TRUE(!a_gas.hazards.front().bypassable);
+
+    StationSnapshot snap_env{};
+    auto& eenv = snap_env.extra_env["env/dut"];
+    eenv.configured = true;
+    eenv.fresh = true;
+    eenv.value.temperature_c = 70.0;
+    eenv.value.humidity_rh = 30.0;
+    eenv.value.dewpoint_c = 10.0;
+    const auto a_env = SafetySupervisorService::AssessHazards(snap_env);
+    EXPECT_TRUE(!a_env.hazards.empty());
+    EXPECT_TRUE(a_env.hazards.front().key == "env_internal_extreme_overtemp");
+    EXPECT_TRUE(a_env.hazards.front().hard_shutdown && !a_env.hazards.front().bypassable);
+    // Blanket "staleness" must NOT bypass extra required HV domains.
+    EXPECT_TRUE(!SafetySupervisorService::ScopeCoversHazardKey({"staleness"},
+                                                               "required_hv_dut_stale"));
+  }
+
+  // 2. TD-P1-04: Negative Micromegas HV (-880 V / -930 V) records hv_state="on" and magnitudes.
+  {
+    const std::string dir =
+        "/tmp/muon_neg_hv_" + std::to_string(static_cast<long>(::getpid()));
+    std::filesystem::remove_all(dir);
+    ConditionsBridge br;
+    std::string err;
+    EXPECT_TRUE(br.Open(dir, "neg-hv-station", err));
+    GasGainBridgeSample s{};
+    s.observed_utc_ns = 1'700'000'100'000'000'000LL;
+    s.box_temperature_c = 24.0;
+    s.box_humidity_rh = 35.0;
+    s.ambient_baro_kpa = 101.0;
+    s.box_pressure_gauge_kpa = 0.2;
+    s.mesh_voltages_v = {-880.0, -880.0, -880.0};
+    s.drift_voltage_v = -930.0;
+    bool emitted = false;
+    std::string sha;
+    EXPECT_TRUE(br.MaybeRecordGasGainEnv(s, "camp-neg", "run-neg", emitted, sha, err));
+    EXPECT_TRUE(emitted && !sha.empty());
+    br.Close();
+    namespace v3 = muon::conditions::v3;
+    std::unique_ptr<v3::SqliteConditionsStoreV3> st;
+    EXPECT_TRUE(v3::SqliteConditionsStoreV3::OpenReadOnly(dir + "/conditions.db", st, err));
+    v3::ConditionDocument doc;
+    EXPECT_TRUE(st->LoadDocument(sha, "{}", doc, err));
+    std::string pjson;
+    EXPECT_TRUE(doc.ExportParamsJsonString(pjson, err));
+    const auto pj = nlohmann::json::parse(pjson);
+    EXPECT_TRUE(pj["hv_state"] == "on");
+    EXPECT_TRUE(pj["drift_hv_v"].get<double>() == 930.0);
+    EXPECT_TRUE(pj["chamber_mesh_hv_v"][0].get<double>() == 880.0);
+    st.reset();
+    std::filesystem::remove_all(dir);
+  }
+
+  // 3. TD-P0-05: BackboneDaqServiceClient::Connect calls "Prepare" and Configure forwards 6 fields.
+  {
+    muon::bb::BackboneContext ctx(1);
+    const std::string ep = "inproc://p1_1b_daq_" + std::to_string(::getpid());
+    std::atomic<bool> saw_prepare{false};
+    std::atomic<bool> saw_cfg{false};
+    muon::bb::ServiceEndpoint svc(ctx, ep);
+    svc.register_handler<muon::v1::DaqPrepareRequest, muon::v1::CommandResponse>(
+        "daq", "Prepare",
+        [&](const muon::bb::RpcContext&, const muon::v1::DaqPrepareRequest&,
+            muon::v1::CommandResponse& rep) {
+          saw_prepare.store(true);
+          rep.set_accepted(true);
+          rep.set_state("IDLE");
+          return muon::bb::RpcStatus::Ok();
+        });
+    svc.register_handler<muon::v1::DaqConfigureRequest, muon::v1::CommandResponse>(
+        "daq", "Configure",
+        [&](const muon::bb::RpcContext&, const muon::v1::DaqConfigureRequest& req,
+            muon::v1::CommandResponse& rep) {
+          saw_cfg.store(req.adm_enable_mask() == 0x7U &&
+                        req.chips_per_adm_list_size() == 2 &&
+                        req.chips_per_adm_list(0) == 4U &&
+                        req.chips_per_adm_list(1) == 6U &&
+                        req.threshold_convention() == "delta_above_pedestal" &&
+                        req.detector_id() == "det-01" &&
+                        req.site_id() == "site-a" &&
+                        req.extra_params().count("device_id") == 0U);
+          rep.set_accepted(true);
+          rep.set_state("CONFIGURED");
+          return muon::bb::RpcStatus::Ok();
+        });
+    svc.start();
+    auto cli = MakeBackboneDaqServiceClient(ctx, ep, 2000, "");
+    EXPECT_TRUE(cli->Connect("lease-1").ok);
+    EXPECT_TRUE(saw_prepare.load());
+    DaqConfigureParams cp{};
+    cp.adm_enable_mask = 0x7U;
+    cp.chips_per_adm_list = {4U, 6U};
+    cp.threshold_convention = "delta_above_pedestal";
+    cp.detector_id = "det-01";
+    cp.site_id = "site-a";
+    cp.device_id = "dev-x";
+    EXPECT_TRUE(cli->Configure(cp, "lease-1").ok);
+    EXPECT_TRUE(saw_cfg.load());
+    cli.reset();
+    svc.stop();
+    ctx.shutdown();
+  }
+  std::cout << "  [PASS] Phase-1 Sub-Wave 1B (extra_* safety, neg HV, DAQ Prepare + config fields)\n";
+}
+
 int main() {
   RunCampaignConfigSchemaParityAndValidationTest();
   RunMuon150TestConfigAndQcRecalibAuditTest();
@@ -2196,6 +2346,7 @@ int main() {
   RunM0SafetyPreemptAndLeaseRedactionTest();
   RunCoordinatorV1GoldenTraceParityTest();
   RunConditionsBridgePromoteActiveTagTest();
+  RunPhase1SubWave1BRegressionsTest();
   RunDeterministicScenarios();
   RunConditionsBridgeAppendOnlyAndMonotonicTest();
   RunThresholdEpochPersistenceAcrossRestartTest();

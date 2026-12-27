@@ -1270,16 +1270,16 @@ void InstrumentRuntime::Stop() noexcept {
     impl_->pipe_app->Stop();
     impl_->pipe_app.reset();
   }
-  if (impl_->hv_server) {
-    impl_->hv_server->Stop();
-    impl_->hv_server.reset();
-  }
-  impl_->config_service.reset();
   if (impl_->node_host) {
     impl_->node_host->stop_all();
     impl_->node_host.reset();
   }
   impl_->shared_rpc_ep = nullptr;
+  if (impl_->hv_server) {
+    impl_->hv_server->Stop();
+    impl_->hv_server.reset();
+  }
+  impl_->config_service.reset();
   if (impl_->slab_pub) {
     impl_->slab_pub->stop();
     impl_->slab_pub.reset();

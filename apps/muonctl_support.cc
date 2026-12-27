@@ -271,6 +271,31 @@ bool ResolveMuonctlEndpoints(const MuonctlEndpointOverrides& ov,
                              std::string& error_out) {
   MuonctlResolvedTopology resolved{};
 
+  // Prefer MUON_IPC_DIR or systemd /run/muon/*.sock when present before /tmp/*.ipc defaults.
+  auto pick_default_sock = [](std::string_view sock_name, std::string_view tmp_fallback) {
+    if (const char* env_dir = std::getenv("MUON_IPC_DIR"); env_dir != nullptr && env_dir[0] != '\0') {
+      const std::string sock_cand = std::string(env_dir) + "/" + std::string(sock_name);
+      if (::access(sock_cand.c_str(), F_OK) == 0) {
+        return "ipc://" + sock_cand;
+      }
+      return "ipc://" + sock_cand;
+    }
+    const std::string run_sock = "/run/muon/" + std::string(sock_name);
+    if (::access(run_sock.c_str(), F_OK) == 0) {
+      return "ipc://" + run_sock;
+    }
+    return std::string(tmp_fallback);
+  };
+  resolved.station_rpc = pick_default_sock("station_rpc.sock", resolved.station_rpc);
+  resolved.station_state = pick_default_sock("station_state.sock", resolved.station_state);
+  resolved.daq_rpc = pick_default_sock("daq_rpc.sock", resolved.daq_rpc);
+  resolved.daq_state = pick_default_sock("daq_state.sock", resolved.daq_state);
+  resolved.pipe_rpc = pick_default_sock("pipe_rpc.sock", resolved.pipe_rpc);
+  resolved.pipe_state = pick_default_sock("pipe_state.sock", resolved.pipe_state);
+  resolved.regime_rpc = resolved.station_rpc;
+  resolved.replay_rpc = pick_default_sock("replay_rpc.sock", resolved.replay_rpc);
+  resolved.replay_state = pick_default_sock("replay_state.sock", resolved.replay_state);
+
   std::string chosen_topo_path = ov.explicit_topology_path;
   bool topo_required = !chosen_topo_path.empty();
   if (chosen_topo_path.empty()) {

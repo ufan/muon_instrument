@@ -1603,8 +1603,24 @@ int main(int argc, char** argv) {
       Json dir_rep = Json::object();
       auto direct_ep = [&](std::string_view svc) {
         if (!safety_direct_dir.empty()) {
-          if (svc == "daq") return "ipc://" + safety_direct_dir + "/muon_daq_rpc.ipc";
-          return "ipc://" + safety_direct_dir + "/muon_domain_" + std::string(svc) + "_rpc.ipc";
+          std::vector<std::string> candidates;
+          if (svc == "daq") {
+            candidates = {
+                "ipc://" + safety_direct_dir + "/daq_rpc.sock",
+                "ipc://" + safety_direct_dir + "/muon_daq_rpc.ipc",
+            };
+          } else {
+            const std::string s(svc);
+            candidates = {
+                "ipc://" + safety_direct_dir + "/" + s + "_rpc.sock",
+                "ipc://" + safety_direct_dir + "/domain_" + s + "_rpc.sock",
+                "ipc://" + safety_direct_dir + "/muon_domain_" + s + "_rpc.ipc",
+            };
+          }
+          for (const auto& cand : candidates) {
+            if (muon::ctl::IsEndpointLikelyReachable(cand)) return cand;
+          }
+          return candidates.back();
         }
         return topo.RpcForService(svc);
       };

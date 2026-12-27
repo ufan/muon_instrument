@@ -806,7 +806,7 @@ void TestConditionsV3ConfigServiceRpcsAndLegacySiteRejection() {
         muon::v1::ExportConditionsBundleRequest ereq;
         ereq.set_condition_set("LIVE_ONLINE");
         ereq.set_timeline("online");
-        ereq.set_inline_bytes(true);
+        ereq.set_inline_bytes(false);
         svc.ExportConditionsBundle(ereq, resps[i]);
       });
     }
@@ -818,10 +818,13 @@ void TestConditionsV3ConfigServiceRpcsAndLegacySiteRejection() {
       EXPECT_TRUE(!resps[i].staged_bundle_path().empty());
       EXPECT_TRUE(fs::is_regular_file(resps[i].staged_bundle_path()));
       EXPECT_TRUE(unique_paths.insert(resps[i].staged_bundle_path()).second);
+      std::ifstream ifs(resps[i].staged_bundle_path(), std::ios::binary);
+      std::string file_bytes((std::istreambuf_iterator<char>(ifs)),
+                             std::istreambuf_iterator<char>());
       std::unique_ptr<muon::conditions::v3::SqliteConditionsStoreV3> mem;
       std::string merr;
       EXPECT_TRUE(muon::conditions::v3::SqliteConditionsStoreV3::OpenInMemoryFromZstd(
-          resps[i].inline_zstd_bytes(), mem, merr));
+          file_bytes, mem, merr));
     }
   }
 
@@ -1090,6 +1093,70 @@ void TestConditionsV3ConfigServiceRpcsAndLegacySiteRejection() {
   }
 }
 
+void TestInlineExportAndActiveProfileSafetyLock() {
+  const fs::path base =
+      fs::path("/tmp") / ("muon_cfg_p1_sub1b_" + std::to_string(static_cast<long>(::getpid())));
+  std::error_code ec;
+  fs::remove_all(base, ec);
+  fs::create_directories(base / "cfg", ec);
+  fs::create_directories(base / "cond", ec);
+
+  std::atomic<bool> hv_locked{false};
+  muon::config_service::StationConfigServiceOptions opts{};
+  opts.config_dir = (base / "cfg").string();
+  opts.conditions_dir = (base / "cond").string();
+  opts.default_station_id = "station-p1-1b";
+  opts.safety_lock_callback = [&]() {
+    muon::v1::ConfigSafetyLock lk;
+    lk.set_locked(hv_locked.load());
+    lk.set_hv_active(hv_locked.load());
+    lk.set_max_hv_abs_v(hv_locked.load() ? 880.0 : 0.0);
+    lk.set_reason(hv_locked.load() ? "|HV|=880 V > 50 V" : "idle");
+    return lk;
+  };
+  muon::config_service::StationConfigService svc(std::move(opts));
+
+  // Initialize a minimal v3 conditions store for ExportConditionsBundle(inline_bytes=true).
+  {
+    muon::instrument::ConditionsBridge br;
+    std::string err;
+    EXPECT_TRUE(br.Open((base / "cond").string(), "station-p1-1b", err));
+    muon::instrument::GasGainBridgeSample g{};
+    g.observed_utc_ns = 1'700'000'000'000'000'000LL;
+    g.box_temperature_c = 23.0;
+    g.ambient_baro_kpa = 101.2;
+    g.drift_voltage_v = 975.0;
+    g.mesh_voltages_v = {495.0, 495.0, 495.0};
+    bool emitted = false;
+    std::string sha;
+    EXPECT_TRUE(br.MaybeRecordGasGainEnv(g, "camp-1b", "run-1b", emitted, sha, err));
+    br.Close();
+  }
+  muon::v1::ExportConditionsBundleRequest ereq;
+  ereq.set_inline_bytes(true);
+  muon::v1::ExportConditionsBundleResponse eresp;
+  svc.ExportConditionsBundle(ereq, eresp);
+  EXPECT_TRUE(eresp.ok());
+  EXPECT_TRUE(eresp.staged_bundle_path().empty());
+  EXPECT_TRUE(!eresp.inline_zstd_bytes().empty());
+  EXPECT_TRUE(!fs::exists(base / "cond" / "exports"));
+
+  // PublishApprovedProfile rejects overwriting active deployment_profile while safety lock is on.
+  hv_locked.store(true);
+  muon::v1::PublishApprovedProfileRequest preq;
+  auto* prof = preq.mutable_profile();
+  prof->set_profile_id("field_tbm");
+  prof->set_kind("deployment_profile");
+  prof->set_content_toml("[deployment_profile]\nid = \"field_tbm\"\nlabel = \"Field TBM\"\n");
+  muon::v1::PublishApprovedProfileResponse presp;
+  svc.PublishApprovedProfile(preq, presp);
+  EXPECT_TRUE(!presp.ok());
+  EXPECT_TRUE(presp.message().find("safety lock") != std::string::npos);
+
+  fs::remove_all(base, ec);
+  std::cout << "  [PASS] inline ExportConditionsBundle leaves no export files + active profile safety lock\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1098,6 +1165,7 @@ int main() {
   TestShippedGatewayTomlConfigs();
   TestStructuredSiteParamsPatching();
   TestConditionsV3ConfigServiceRpcsAndLegacySiteRejection();
+  TestInlineExportAndActiveProfileSafetyLock();
   std::cout << "instrument.config_service_test PASS\n";
   return 0;
 }

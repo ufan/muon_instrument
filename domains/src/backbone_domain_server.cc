@@ -497,17 +497,22 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
     if (bg_thread_.joinable()) {
       bg_thread_.join();
     }
-    if (backend_) {
-      backend_->SetEventSink(nullptr);
-      backend_->Shutdown();
-    }
-    if (local_env_rpc_client_) {
-      local_env_rpc_client_->stop();
-      local_env_rpc_client_.reset();
-    }
     if (owned_host_) {
       owned_host_->stop_all();
       owned_host_.reset();
+    }
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (backend_) {
+        backend_->SetEventSink(nullptr);
+        backend_->Shutdown();
+      }
+      if (local_env_rpc_client_) {
+        local_env_rpc_client_->stop();
+        local_env_rpc_client_.reset();
+      }
+      state_pub_ = nullptr;
+      ctx_ = nullptr;
     }
     if (owned_state_pub_) {
       owned_state_pub_->stop();
@@ -517,8 +522,6 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
       owned_ctx_->shutdown();
       owned_ctx_.reset();
     }
-    state_pub_ = nullptr;
-    ctx_ = nullptr;
   }
 
   bool PollRemoteLocalEnv(double& temp_c, double& rh) {
@@ -1856,16 +1859,16 @@ bool StationDomainBundle::StartAll(const std::string& target_id,
 }
 
 void StationDomainBundle::StopAll() {
-  for (auto& kv : servers_) {
-    if (kv.second) kv.second->Stop();
-  }
-  servers_.clear();
-  board_sessions_.reset();
   if (node_host_) {
     node_host_->stop_all();
     node_host_.reset();
   }
   endpoint_ = nullptr;
+  for (auto& kv : servers_) {
+    if (kv.second) kv.second->Stop();
+  }
+  servers_.clear();
+  board_sessions_.reset();
   if (state_pub_) {
     state_pub_->stop();
     state_pub_.reset();

@@ -803,6 +803,16 @@ bool ConditionsBridge::MaybeRecordGasGainEnv(const GasGainBridgeSample& sample,
   const std::int64_t mono_ns =
       1'000'000'000LL + std::max<std::int64_t>(0, utc_ns - impl_->first_gas_utc_ns);
 
+  std::vector<double> mesh_hv_abs;
+  mesh_hv_abs.reserve(sample.mesh_voltages_v.size());
+  bool any_mesh_hv_on = false;
+  for (double v : sample.mesh_voltages_v) {
+    const double mag = std::abs(v);
+    mesh_hv_abs.push_back(mag);
+    if (mag > 10.0) {
+      any_mesh_hv_on = true;
+    }
+  }
   Json p = {
       {"box_temp_c", sample.box_temperature_c},
       {"box_humidity_rh", sample.box_humidity_rh},
@@ -812,10 +822,10 @@ bool ConditionsBridge::MaybeRecordGasGainEnv(const GasGainBridgeSample& sample,
       {"effective_flow_in_sccm", 0.0},
       {"effective_flow_out_sccm", 0.0},
       {"gas_protection_state", "normal"},
-      {"chamber_mesh_hv_v", sample.mesh_voltages_v},
+      {"chamber_mesh_hv_v", std::move(mesh_hv_abs)},
       {"chamber_mesh_current_na", std::vector<double>(sample.mesh_voltages_v.size(), 0.0)},
-      {"drift_hv_v", sample.drift_voltage_v},
-      {"hv_state", (!sample.mesh_voltages_v.empty() && sample.mesh_voltages_v.front() > 10.0) ? "on" : "off"},
+      {"drift_hv_v", std::abs(sample.drift_voltage_v)},
+      {"hv_state", any_mesh_hv_on ? "on" : "off"},
   };
 
   v3::ConditionMeta meta{};

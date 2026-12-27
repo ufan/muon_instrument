@@ -129,6 +129,10 @@ class VirtualPsbFirmwareTransport final : public psb::IModbusTransport {
   VirtualPsbFirmwareTransport() = default;
 
   psb::MemoryModbusTransport& mem() noexcept { return mem_; }
+  std::int32_t getHoldingReg32SignedLocked(int slave_id, std::uint16_t addr) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return mem_.getHoldingReg32Signed(slave_id, addr);
+  }
 
   void SetSlaveFault(int slave_id, bool faulted) {
     std::lock_guard<std::mutex> lock(mu_);
@@ -658,8 +662,9 @@ rails = [
   MUON_TEST_ASSERT(cmd_resp.accepted());
   MUON_TEST_ASSERT(CallRpc(cli, "hv", "GetStatus", muon::v1::GetStatusRequest{}, hv_st));
   MUON_TEST_ASSERT(std::abs(hv_st.channels(3).voltage_v() - 1500.0) < 0.1);
-  MUON_TEST_ASSERT(psb_transport->mem().getHoldingReg32Signed(2, static_cast<std::uint16_t>(ChBase(1) + 4)) ==
-         -1500000);
+  MUON_TEST_ASSERT(
+      psb_transport->getHoldingReg32SignedLocked(2, static_cast<std::uint16_t>(ChBase(1) + 4)) ==
+      -1500000);
 
   // Emergency SafetyCommand(ABORT) cuts HV immediately and shuts down switchable LV rails while
   // keeping protected_on rails (CH0 ipc & CH1 comms) energized!

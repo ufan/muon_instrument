@@ -535,6 +535,47 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
   std::cout << "  [PASS] Test 3 & 4: 24h backfill isolation + BackboneRegimeServer RPC/StateBus E2E\n";
 }
 
+void TestAutomaticObservationRetentionPruning() {
+  const std::string dir =
+      "/tmp/muon_regime_prune_" + std::to_string(static_cast<long>(::getpid()));
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  RegimeStore store;
+  std::string err;
+  EXPECT_TRUE(store.Open(dir, err));
+
+  RegimeEngineConfig cfg{};
+  cfg.campaign_id = "prune-test";
+  cfg.observation_retention_ns = 3600ULL * 1000000000ULL;
+  cfg.observation_prune_interval_rows = 2U;
+  RegimeEngine engine(cfg, &store);
+
+  const std::uint64_t t_old = 1'700'000'000'000'000'000ULL;
+  const std::uint64_t t_new = t_old + 7200ULL * 1000000000ULL;
+  SignalObservation old_obs{};
+  old_obs.source_id = "vib-int";
+  old_obs.origin_tier = OriginTier::kExternalSensor;
+  old_obs.event_time_utc_ns = t_old;
+  old_obs.ingested_at_utc_ns = t_old;
+  old_obs.payload_json = R"({"vel_norm_mm_s":0.1,"max_dom_freq_hz":10.0,"shock_detected":false})";
+  EXPECT_TRUE(engine.IngestObservation(old_obs).ok);
+
+  SignalObservation new_obs = old_obs;
+  new_obs.event_time_utc_ns = t_new;
+  new_obs.ingested_at_utc_ns = t_new;
+  EXPECT_TRUE(engine.IngestObservation(new_obs).ok);
+
+  // Calling PruneObservationsOlderThan with t_new returns 0 because automatic retention already
+  // pruned t_old on the 2nd observation.
+  std::uint64_t pruned = 99U;
+  EXPECT_TRUE(store.PruneObservationsOlderThan(t_new - 10ULL, pruned, err));
+  EXPECT_TRUE(pruned == 0ULL);
+
+  store.Close();
+  std::filesystem::remove_all(dir, ec);
+  std::cout << "  [PASS] Test 5: automatic RegimeStore retention pruning + WAL truncate\n";
+}
+
 }  // namespace
 
 int main() {
@@ -542,6 +583,7 @@ int main() {
   TestVibrationStaLtaAndHysteresis();
   TestScaledDevice3RegimeThresholds();
   TestDelayed24hBackfillAndHttpServerE2E();
+  TestAutomaticObservationRetentionPruning();
   std::cout << "regime_engine_test PASS\n";
   return 0;
 }

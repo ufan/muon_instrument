@@ -47,7 +47,11 @@ struct FramedBatch {
   std::vector<std::byte> bytes{};
   std::vector<FramedSubSlice> slices{};
   std::uint32_t frame_count{0};
+  std::uint64_t first_recorded_utc_ns{0};
 };
+
+// 2000-01-01T00:00:00Z in nanoseconds; timestamps below this are treated as monotonic uptime.
+inline constexpr std::uint64_t kMinAuthoritativeEpochUtcNs = 946'684'800'000'000'000ULL;
 
 }  // namespace
 
@@ -311,6 +315,9 @@ bool BackboneSlabSource::NextBatch(muon::edm::BatchFrame& frame_out,
         sub.host_mono_ns = obs_ns;
         im.current_batch.slices.push_back(sub);
       }
+      if (im.current_batch.first_recorded_utc_ns == 0U && obs_ns >= kMinAuthoritativeEpochUtcNs) {
+        im.current_batch.first_recorded_utc_ns = obs_ns;
+      }
       auto& cur = im.current_batch.slices.back();
       im.current_batch.bytes.insert(im.current_batch.bytes.end(), bytes.data, bytes.data + bytes.size);
       cur.byte_length += bytes.size;
@@ -426,11 +433,15 @@ bool BackboneSlabSource::NextBatch(muon::edm::BatchFrame& frame_out,
       frame_out.set_run_id(std::move(rid));
     }
   }
-  const auto utc_ns = static_cast<std::uint64_t>(
+  const std::uint64_t wall_utc_ns = static_cast<std::uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::system_clock::now().time_since_epoch())
           .count());
-  frame_out.set_timestamp_ns(utc_ns);
+  const std::uint64_t stamp_ns =
+      (batch.first_recorded_utc_ns >= kMinAuthoritativeEpochUtcNs)
+          ? batch.first_recorded_utc_ns
+          : wall_utc_ns;
+  frame_out.set_timestamp_ns(stamp_ns);
   batch_id_out = id;
   seq_no_out = id;
   event_key_out = id;

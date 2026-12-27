@@ -2532,6 +2532,28 @@ void StationConfigService::PublishApprovedProfile(
     }
   }
 
+  bool is_existing_overwrite = false;
+  for (const auto& existing : impl_->approved_profiles) {
+    if (existing.profile_id() == in.profile_id() && existing.kind() == in.kind()) {
+      is_existing_overwrite = true;
+      break;
+    }
+  }
+  const bool is_active_profile =
+      (in.kind() == "deployment_profile" && in.profile_id() == impl_->active_deployment_profile) ||
+      (in.kind() == "recipe" && in.profile_id() == impl_->active_recipe) ||
+      (is_existing_overwrite &&
+       (in.kind() == "pipeline" || in.kind() == "operating" || in.kind() == "qc" ||
+        in.kind() == "conditions"));
+  if (is_active_profile) {
+    const muon::v1::ConfigSafetyLock lock = impl_->EvaluateSafetyLock();
+    if (lock.locked()) {
+      resp.set_ok(false);
+      resp.set_message("Rejected by active safety lock: " + lock.reason());
+      return;
+    }
+  }
+
   muon::v1::ApprovedProfileEntry pub = in;
   if (pub.label().empty()) {
     pub.set_label(pub.profile_id());
@@ -3495,11 +3517,41 @@ void StationConfigService::ExportConditionsBundle(
   (void)v3::Sha256Hex(
       std::string_view(reinterpret_cast<const char*>(zbytes.data()), zbytes.size()), sha);
 
+  if (req.inline_bytes()) {
+    constexpr std::size_t kMaxInlineExportBytes = 16U * 1024U * 1024U;
+    if (zbytes.size() > kMaxInlineExportBytes) {
+      resp.set_ok(false);
+      resp.set_message("Inline exported bundle exceeds 16 MiB limit");
+      return;
+    }
+    resp.set_ok(true);
+    resp.set_message("Exported v3 .cond.db.zst snapshot (inline)");
+    resp.set_bundle_sha256(sha);
+    resp.set_byte_size(static_cast<std::uint64_t>(zbytes.size()));
+    resp.set_inline_zstd_bytes(zbytes.data(), zbytes.size());
+    return;
+  }
+
   static std::atomic<std::uint64_t> g_export_bundle_seq{0};
   const std::uint64_t uniq = g_export_bundle_seq.fetch_add(1ULL, std::memory_order_relaxed);
   std::error_code ec;
   const fs::path export_dir = impl_->conditions_dir / "exports";
   fs::create_directories(export_dir, ec);
+  // Best-effort cleanup of stale export files older than 15 minutes.
+  {
+    const auto now_ft = fs::file_time_type::clock::now();
+    std::error_code dec;
+    for (const auto& entry : fs::directory_iterator(export_dir, dec)) {
+      if (!entry.is_regular_file(dec)) continue;
+      const std::string fname = entry.path().filename().string();
+      if (fname.rfind("conditions_", 0U) != 0U) continue;
+      const auto mtime = entry.last_write_time(dec);
+      if (!dec && (now_ft - mtime) > std::chrono::minutes(15)) {
+        std::error_code rec;
+        fs::remove(entry.path(), rec);
+      }
+    }
+  }
   const std::string tag = std::to_string(NowUtcMs()) + "_" + std::to_string(::getpid()) + "_" +
                           std::to_string(uniq);
   const fs::path tmp_file = export_dir / ("conditions_" + tag + ".tmp");
@@ -3529,9 +3581,6 @@ void StationConfigService::ExportConditionsBundle(
   resp.set_staged_bundle_path(out_file.string());
   resp.set_bundle_sha256(sha);
   resp.set_byte_size(static_cast<std::uint64_t>(zbytes.size()));
-  if (req.inline_bytes()) {
-    resp.set_inline_zstd_bytes(zbytes.data(), zbytes.size());
-  }
 }
 
 void RegisterConfigServiceRpcHandlers(muon::bb::ServiceEndpoint& endpoint,

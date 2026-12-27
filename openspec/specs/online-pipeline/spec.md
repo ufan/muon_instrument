@@ -29,3 +29,10 @@ Defines `muon_online_pipe` live `SlabSubscriber` → `MuonCore` reconstruction, 
 #### Scenario: Side-by-side A/B replay feeds identical raw frames to primary and comparison pipelines
 - **WHEN** `StartReplaySession` is called with both `primary_topology_toml` and `comparison_topology_toml`
 - **THEN** `WorkbenchReplayService` executes both `MuonCore` pipelines over the exact same raw frame batches and populates both `primary_metrics` and `comparison_metrics` without mutating the source dataset
+
+### Requirement: Live `ConditionsProvider` WAL watch and immediate `ProbeNow()` reload
+`OnlinePipeApp` SHALL bind `ConditionsProvider` in `kLiveWalWatch` mode invariant-locked to `(LIVE_ONLINE, step_hold)`, publish `ConditionsStatusSummary` on `PipelineMetricsSnapshot`, and implement `PipelineService/ReloadConditions` by invoking `ConditionsProvider::ProbeNow()` (`0 ms` immediate WAL check poke). Refines `FR-003`, `FR-006` (`ADR-026`).
+
+#### Scenario: ReloadConditions triggers immediate ProbeNow() without stopping active acquisition
+- **WHEN** `muon_stationd` commits a `U1` or `pedestal_calib` promotion to `online` and calls `PipelineService/ReloadConditions`
+- **THEN** `muon_online_pipe` calls `ConditionsProvider::ProbeNow()`, adopts the new `online` window on the next slice check without halting acquisition, and updates `PipelineMetricsSnapshot.conditions_status`

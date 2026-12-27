@@ -1021,6 +1021,12 @@ struct InstrumentCore::Impl {
     cp.run_type = run_type;
     cp.trigger_threshold_config_sha256 = threshold_sha256;
     cp.threshold_epoch_id = next_ep;
+    cp.threshold_convention = opts.threshold_convention;
+    cp.chips_per_adm_list = opts.chips_per_adm_list;
+    cp.adm_enable_mask = opts.adm_enable_mask;
+    cp.detector_id = opts.detector_id;
+    cp.site_id = opts.site_id;
+    cp.device_id = opts.device_id;
     {
       std::lock_guard<std::mutex> lk(state_mu);
       last_daq_cfg = cp;
@@ -1333,6 +1339,12 @@ struct InstrumentCore::Impl {
     cp.campaign_id = opts.identity.campaign_id;
     cp.target_id = opts.identity.station_id;
     cp.run_type = "baseline_calib";
+    cp.threshold_convention = opts.threshold_convention;
+    cp.chips_per_adm_list = opts.chips_per_adm_list;
+    cp.adm_enable_mask = opts.adm_enable_mask;
+    cp.detector_id = opts.detector_id;
+    cp.site_id = opts.site_id;
+    cp.device_id = opts.device_id;
 
     const auto cfg_res = ports.daq->Configure(cp, daq_tok);
     (void)WaitDaqSettledInternal(5000U, nullptr);

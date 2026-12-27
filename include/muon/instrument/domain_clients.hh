@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -85,6 +86,12 @@ struct DaqConfigureParams {
   std::string run_type{"cosmic"};   // "cosmic" | "baseline_calib" | "canary"
   std::string trigger_threshold_config_sha256{};
   std::uint64_t threshold_epoch_id{0};
+  std::string threshold_convention{};
+  std::vector<std::uint32_t> chips_per_adm_list{};
+  std::optional<std::uint32_t> adm_enable_mask{};
+  std::string detector_id{};
+  std::string site_id{};
+  std::string device_id{};
 };
 
 class IDaqServiceClient {

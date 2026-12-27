@@ -153,6 +153,8 @@ struct StationHost::Impl {
   std::shared_ptr<hal::TraceReplayCursor> trace_cursor;
   std::unique_ptr<regime::TbmReplaySource> tbm_replay;
   std::mutex replay_mu;
+  std::mutex replay_rpc_client_mu;
+  std::unique_ptr<muon::bb::RpcClient> replay_daq_rpc_client;
   bool replay_stopped{false};
   bool has_prev_replay_rec_utc{false};
   std::uint64_t prev_replay_rec_utc_ns{0};
@@ -493,17 +495,30 @@ struct StationHost::Impl {
     return out;
   }
 
-  void PollDaqReplayStatusBestEffort() {
+  muon::bb::RpcClient* GetOrCreateReplayDaqRpcClientLocked() {
     if (cfg.replay_daq_rpc_endpoint.empty() || cfg.replay_daq_rpc_endpoint == "none" || !bb_ctx) {
-      return;
+      return nullptr;
     }
-    muon::bb::RpcClient cli(*bb_ctx, cfg.replay_daq_rpc_endpoint);
-    muon::v1::GetStatusRequest req;
-    req.set_request_id("scenario-replay-poll");
+    if (!replay_daq_rpc_client) {
+      replay_daq_rpc_client =
+          std::make_unique<muon::bb::RpcClient>(*bb_ctx, cfg.replay_daq_rpc_endpoint);
+    }
+    return replay_daq_rpc_client.get();
+  }
+
+  void PollDaqReplayStatusBestEffort() {
     muon::bb::RpcCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(150);
-    const auto res = cli.call<muon::v1::GetStatusRequest, muon::v1::ReplayStatus>(
-        "replay", "GetReplayStatus", req, ropts);
+    muon::v1::GetStatusRequest req;
+    req.set_request_id("scenario-replay-poll");
+    muon::bb::TypedRpcResult<muon::v1::ReplayStatus> res{};
+    {
+      std::lock_guard<std::mutex> clk(replay_rpc_client_mu);
+      auto* cli = GetOrCreateReplayDaqRpcClientLocked();
+      if (cli == nullptr) return;
+      res = cli->call<muon::v1::GetStatusRequest, muon::v1::ReplayStatus>(
+          "replay", "GetReplayStatus", req, ropts);
+    }
     std::lock_guard<std::mutex> rlk(replay_mu);
     if (res.status.ok) {
       replay_daq_frames = res.reply.frames_published();
@@ -511,57 +526,58 @@ struct StationHost::Impl {
   }
 
   void ForwardDaqReplayControlBestEffort(const ScenarioReplayCommand& cmd) {
-    if (cfg.replay_daq_rpc_endpoint.empty() || cfg.replay_daq_rpc_endpoint == "none" || !bb_ctx) {
-      return;
-    }
-    muon::bb::RpcClient cli(*bb_ctx, cfg.replay_daq_rpc_endpoint);
     muon::bb::RpcCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(500);
     std::string sync_err;
-    if (cmd.action == "start") {
-      muon::v1::ReplayStartRequest req;
-      if (cmd.has_speedup) req.set_speedup(cmd.speedup);
-      if (cmd.has_max_speed) req.set_pacing_mode(cmd.max_speed ? "max_speed" : "realtime");
-      if (cmd.has_loop) req.set_loop(cmd.loop);
-      if (trace_cursor) {
-        req.set_clock_policy(
-            trace_cursor->clock_mode() == hal::ReplayClockMode::kRebased ? "rebased" : "recorded");
+    {
+      std::lock_guard<std::mutex> clk(replay_rpc_client_mu);
+      auto* cli = GetOrCreateReplayDaqRpcClientLocked();
+      if (cli == nullptr) return;
+      if (cmd.action == "start") {
+        muon::v1::ReplayStartRequest req;
+        if (cmd.has_speedup) req.set_speedup(cmd.speedup);
+        if (cmd.has_max_speed) req.set_pacing_mode(cmd.max_speed ? "max_speed" : "realtime");
+        if (cmd.has_loop) req.set_loop(cmd.loop);
+        if (trace_cursor) {
+          req.set_clock_policy(
+              trace_cursor->clock_mode() == hal::ReplayClockMode::kRebased ? "rebased" : "recorded");
+        }
+        const auto res = cli->call<muon::v1::ReplayStartRequest, muon::v1::CommandResponse>(
+            "replay", "Start", req, ropts);
+        if (!res.status.ok) sync_err = "daq replay Start: " + res.status.detail;
+      } else if (cmd.action == "pause") {
+        muon::v1::ReplaySimpleRequest req;
+        req.set_reason("scenario_replay_pause");
+        const auto res = cli->call<muon::v1::ReplaySimpleRequest, muon::v1::CommandResponse>(
+            "replay", "Pause", req, ropts);
+        if (!res.status.ok) sync_err = "daq replay Pause: " + res.status.detail;
+      } else if (cmd.action == "resume") {
+        muon::v1::ReplaySimpleRequest req;
+        req.set_reason("scenario_replay_resume");
+        const auto res = cli->call<muon::v1::ReplaySimpleRequest, muon::v1::CommandResponse>(
+            "replay", "Resume", req, ropts);
+        if (!res.status.ok) sync_err = "daq replay Resume: " + res.status.detail;
+      } else if (cmd.action == "stop") {
+        muon::v1::ReplaySimpleRequest req;
+        req.set_reason("scenario_replay_stop");
+        const auto res = cli->call<muon::v1::ReplaySimpleRequest, muon::v1::CommandResponse>(
+            "replay", "Stop", req, ropts);
+        if (!res.status.ok) sync_err = "daq replay Stop: " + res.status.detail;
+      } else if (cmd.action == "seek") {
+        muon::v1::ReplaySeekRequest req;
+        if (cmd.has_seek_utc_ns) req.set_utc_ns(cmd.seek_utc_ns);
+        if (cmd.has_seek_progress_ratio) req.set_progress_ratio(cmd.seek_progress_ratio);
+        const auto res = cli->call<muon::v1::ReplaySeekRequest, muon::v1::CommandResponse>(
+            "replay", "Seek", req, ropts);
+        if (!res.status.ok) sync_err = "daq replay Seek: " + res.status.detail;
+      } else if (cmd.action == "set_speedup") {
+        muon::v1::ReplaySpeedupRequest req;
+        if (cmd.has_speedup) req.set_speedup(cmd.speedup);
+        if (cmd.has_max_speed) req.set_pacing_mode(cmd.max_speed ? "max_speed" : "realtime");
+        const auto res = cli->call<muon::v1::ReplaySpeedupRequest, muon::v1::CommandResponse>(
+            "replay", "SetSpeedup", req, ropts);
+        if (!res.status.ok) sync_err = "daq replay SetSpeedup: " + res.status.detail;
       }
-      const auto res = cli.call<muon::v1::ReplayStartRequest, muon::v1::CommandResponse>(
-          "replay", "Start", req, ropts);
-      if (!res.status.ok) sync_err = "daq replay Start: " + res.status.detail;
-    } else if (cmd.action == "pause") {
-      muon::v1::ReplaySimpleRequest req;
-      req.set_reason("scenario_replay_pause");
-      const auto res = cli.call<muon::v1::ReplaySimpleRequest, muon::v1::CommandResponse>(
-          "replay", "Pause", req, ropts);
-      if (!res.status.ok) sync_err = "daq replay Pause: " + res.status.detail;
-    } else if (cmd.action == "resume") {
-      muon::v1::ReplaySimpleRequest req;
-      req.set_reason("scenario_replay_resume");
-      const auto res = cli.call<muon::v1::ReplaySimpleRequest, muon::v1::CommandResponse>(
-          "replay", "Resume", req, ropts);
-      if (!res.status.ok) sync_err = "daq replay Resume: " + res.status.detail;
-    } else if (cmd.action == "stop") {
-      muon::v1::ReplaySimpleRequest req;
-      req.set_reason("scenario_replay_stop");
-      const auto res = cli.call<muon::v1::ReplaySimpleRequest, muon::v1::CommandResponse>(
-          "replay", "Stop", req, ropts);
-      if (!res.status.ok) sync_err = "daq replay Stop: " + res.status.detail;
-    } else if (cmd.action == "seek") {
-      muon::v1::ReplaySeekRequest req;
-      if (cmd.has_seek_utc_ns) req.set_utc_ns(cmd.seek_utc_ns);
-      if (cmd.has_seek_progress_ratio) req.set_progress_ratio(cmd.seek_progress_ratio);
-      const auto res = cli.call<muon::v1::ReplaySeekRequest, muon::v1::CommandResponse>(
-          "replay", "Seek", req, ropts);
-      if (!res.status.ok) sync_err = "daq replay Seek: " + res.status.detail;
-    } else if (cmd.action == "set_speedup") {
-      muon::v1::ReplaySpeedupRequest req;
-      if (cmd.has_speedup) req.set_speedup(cmd.speedup);
-      if (cmd.has_max_speed) req.set_pacing_mode(cmd.max_speed ? "max_speed" : "realtime");
-      const auto res = cli.call<muon::v1::ReplaySpeedupRequest, muon::v1::CommandResponse>(
-          "replay", "SetSpeedup", req, ropts);
-      if (!res.status.ok) sync_err = "daq replay SetSpeedup: " + res.status.detail;
     }
     PollDaqReplayStatusBestEffort();
     std::lock_guard<std::mutex> rlk(replay_mu);
@@ -1531,27 +1547,33 @@ bool StationHost::Start(std::string& error_out) {
         }
         {
           std::lock_guard<std::mutex> lk(impl_->cache_mu);
-          auto dit = impl_->cached_topic_bytes.find("daq/status");
-          if (dit != impl_->cached_topic_bytes.end()) {
-            muon::v1::DaqStatus ds;
-            if (ds.ParseFromString(dit->second) &&
-                (ds.state() == muon::v1::DAQ_STATE_RUNNING ||
-                 ds.state() == muon::v1::DAQ_STATE_INITIALIZING ||
-                 ds.state() == muon::v1::DAQ_STATE_CONFIGURING ||
-                 ds.state() == muon::v1::DAQ_STATE_STARTING ||
-                 ds.state() == muon::v1::DAQ_STATE_STOPPING)) {
-              daq_active = true;
-            }
-          }
-          auto hit = impl_->cached_topic_bytes.find("domains/hv/status");
-          if (hit != impl_->cached_topic_bytes.end()) {
-            muon::v1::HvStatus hs;
-            if (hs.ParseFromString(hit->second)) {
-              for (const auto& ch : hs.channels()) {
-                max_hv_abs_v = std::max(max_hv_abs_v, std::abs(ch.voltage_v()));
-                if (ch.state() == muon::v1::HV_STATE_ON ||
-                    ch.state() == muon::v1::HV_STATE_RAMPING_UP) {
-                  max_hv_abs_v = std::max(max_hv_abs_v, std::abs(ch.setpoint_v()));
+          auto ends_with_status = [](std::string_view s) noexcept {
+            static constexpr std::string_view kSfx = "/status";
+            return s.size() >= kSfx.size() &&
+                   s.compare(s.size() - kSfx.size(), kSfx.size(), kSfx) == 0;
+          };
+          for (const auto& [topic, payload] : impl_->cached_topic_bytes) {
+            if (topic == "daq/status" ||
+                (topic.rfind("daq/", 0U) == 0U && ends_with_status(topic))) {
+              muon::v1::DaqStatus ds;
+              if (ds.ParseFromString(payload) &&
+                  (ds.state() == muon::v1::DAQ_STATE_RUNNING ||
+                   ds.state() == muon::v1::DAQ_STATE_INITIALIZING ||
+                   ds.state() == muon::v1::DAQ_STATE_CONFIGURING ||
+                   ds.state() == muon::v1::DAQ_STATE_STARTING ||
+                   ds.state() == muon::v1::DAQ_STATE_STOPPING)) {
+                daq_active = true;
+              }
+            } else if (topic == "domains/hv/status" ||
+                       (topic.rfind("domains/hv/", 0U) == 0U && ends_with_status(topic))) {
+              muon::v1::HvStatus hs;
+              if (hs.ParseFromString(payload)) {
+                for (const auto& ch : hs.channels()) {
+                  max_hv_abs_v = std::max(max_hv_abs_v, std::abs(ch.voltage_v()));
+                  if (ch.state() == muon::v1::HV_STATE_ON ||
+                      ch.state() == muon::v1::HV_STATE_RAMPING_UP) {
+                    max_hv_abs_v = std::max(max_hv_abs_v, std::abs(ch.setpoint_v()));
+                  }
                 }
               }
             }
@@ -2063,6 +2085,15 @@ void StationHost::Stop() {
   }
   impl_->overview_subs.clear();
 
+  // Stop shared NodeHost BEFORE destroying services/handlers registered on its endpoints!
+  if (impl_->node_host) {
+    impl_->node_host->stop_all();
+    impl_->node_host.reset();
+  }
+  impl_->rpc_endpoint_ptr = nullptr;
+  impl_->sync2_endpoint_ptr = nullptr;
+  impl_->domains_rpc_endpoint_ptr = nullptr;
+
   if (impl_->telem_tap) {
     impl_->telem_tap->Stop();
   }
@@ -2070,6 +2101,13 @@ void StationHost::Stop() {
   if (impl_->inst_server) {
     impl_->inst_server->Stop();
     impl_->inst_server.reset();
+  }
+  {
+    std::lock_guard<std::mutex> rclk(impl_->replay_rpc_client_mu);
+    if (impl_->replay_daq_rpc_client) {
+      impl_->replay_daq_rpc_client->stop();
+      impl_->replay_daq_rpc_client.reset();
+    }
   }
   {
     std::lock_guard<std::mutex> dlk(impl_->domain_proxy_mu);
@@ -2087,13 +2125,6 @@ void StationHost::Stop() {
   }
   impl_->domain_servers.clear();
 
-  if (impl_->node_host) {
-    impl_->node_host->stop_all();
-    impl_->node_host.reset();
-  }
-  impl_->rpc_endpoint_ptr = nullptr;
-  impl_->sync2_endpoint_ptr = nullptr;
-  impl_->domains_rpc_endpoint_ptr = nullptr;
   if (impl_->state_pub) {
     impl_->state_pub->stop();
     impl_->state_pub.reset();

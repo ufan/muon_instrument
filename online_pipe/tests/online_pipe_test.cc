@@ -1706,6 +1706,114 @@ bool TestConditionsLiveWalWatchAndReload(const fs::path& tmp_dir) {
   return true;
 }
 
+bool TestSlabSourcePreservesHistoricalEpochUtcTimestamp(const fs::path& tmp_dir,
+                                                       const fs::path& dat_path) {
+  muon::edm::RegisterBuiltinEdmColumns();
+  const std::vector<std::byte> raw_bytes = ReadFileBytes(dat_path);
+  constexpr std::uint64_t kHistoricalUtcNs = 1'700'000'123'456'000'000ULL;
+  const std::string ep = "inproc://slab_hist_utc_" + std::to_string(static_cast<long>(::getpid()));
+
+  muon::bb::BackboneContext ctx(0);
+  muon::bb::SlabStore store(16U, 16384U);
+  muon::bb::SlabPublisherOptions popts{};
+  popts.pattern = muon::bb::SlabTransportPattern::PushPull;
+  muon::bb::SlabPublisher pub(ctx, store, ep, popts);
+  pub.start();
+
+  muon::online::SlabSourceConfig scfg{};
+  scfg.endpoint = ep;
+  scfg.pattern = muon::bb::SlabTransportPattern::PushPull;
+  scfg.frames_per_batch = 16U;
+  scfg.stop_on_eos = true;
+  muon::online::BackboneSlabSource src(ctx, scfg);
+  muon::edm::BatchSchema schema;
+  std::string err;
+  if (!src.DeclareOutputColumns(schema, "primary", err) || !src.Open(schema, err)) {
+    std::cerr << "hist_utc Open failed: " << err << "\n";
+    return false;
+  }
+  for (int i = 0; i < 100; ++i) {
+    const auto before = pub.published_count();
+    auto s = store.acquire();
+    s.set_size(0U);
+    (void)pub.publish(std::move(s), 1U, 0U, 0U, muon::online::kSlabFlagSync, 0x46583331U);
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    if (pub.published_count() > before) break;
+  }
+  {
+    auto s = store.acquire();
+    const std::size_t n = std::min<std::size_t>(raw_bytes.size(), 16384U);
+    std::memcpy(s.data(), raw_bytes.data(), n);
+    s.set_size(n);
+    (void)pub.publish(std::move(s), 1U, 1U, kHistoricalUtcNs,
+                      muon::online::kSlabFlagNone, 0x46583331U);
+  }
+  {
+    auto eos = store.acquire();
+    eos.set_size(0U);
+    (void)pub.publish(std::move(eos), 1U, 2U, kHistoricalUtcNs,
+                      muon::online::kSlabFlagEndOfStream, 0x46583331U);
+  }
+  muon::edm::BatchFrame fr(schema);
+  std::uint64_t bid = 0, sno = 0, ekey = 0;
+  bool eof = false;
+  const bool ok = src.NextBatch(fr, bid, sno, ekey, eof, err);
+  const std::uint64_t got_ts = fr.timestamp_ns();
+  src.Close();
+  pub.stop();
+  ctx.shutdown();
+  (void)tmp_dir;
+  if (!ok || eof || got_ts != kHistoricalUtcNs) {
+    std::cerr << "historical UTC timestamp not preserved: ok=" << ok << " eof=" << eof
+              << " got=" << got_ts << " expected=" << kHistoricalUtcNs << "\n";
+    return false;
+  }
+  return true;
+}
+
+bool TestTrackSinkRecoversExistingSegmentsAcrossRestart(const fs::path& tmp_dir) {
+  const fs::path out_dir = tmp_dir / "track_restart_ring";
+  fs::create_directories(out_dir);
+  const fs::path base_path = out_dir / "tracks.jsonl";
+  for (const char* name : {"tracks_seg_000000.jsonl", "tracks_seg_000001.jsonl",
+                           "tracks_seg_000002.jsonl"}) {
+    std::ofstream(out_dir / name) << "{}\n";
+  }
+
+  muon::edm::BatchSchema schema;
+  std::string err;
+  const auto trk_slot =
+      schema.DeclareColumn("tracks", muon::edm::Track::kTypeName, "fitter", &err);
+  if (trk_slot == muon::edm::kInvalidSlotId) return false;
+
+  muon::online::BackboneTrackSink sink(
+      nullptr, "fitter", "run-restart", base_path.string(), {"tracks"}, "jsonl");
+  muon::online::TrackRotationPolicy rot{};
+  rot.max_segment_bytes = 4096ULL;
+  rot.max_retained_segments = 2U;
+  sink.SetRotationPolicy(rot);
+  if (!sink.Open(schema, err)) {
+    std::cerr << "track_restart Open failed: " << err << "\n";
+    return false;
+  }
+  muon::edm::BatchFrame fr(schema);
+  muon::edm::Track t{};
+  t.event_key = 42U;
+  fr.MutableColumn<muon::edm::Track>(trk_slot).push_back(t);
+  if (!sink.Consume(fr, err) || !sink.Close(err)) {
+    std::cerr << "track_restart Consume/Close failed: " << err << "\n";
+    return false;
+  }
+  if (fs::exists(out_dir / "tracks_seg_000000.jsonl") ||
+      fs::exists(out_dir / "tracks_seg_000001.jsonl") ||
+      !fs::exists(out_dir / "tracks_seg_000002.jsonl") ||
+      !fs::exists(out_dir / "tracks_seg_000003.jsonl")) {
+    std::cerr << "track_restart segment recovery/eviction mismatch\n";
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1720,6 +1828,12 @@ int main() {
       fs::path("/tmp") / ("muon_online_pipe_test_" + std::to_string(static_cast<long>(::getpid()))));
 
   if (!TestSlabSourceFramingParity(tmp_dir.path, shentie_dat)) {
+    return EXIT_FAILURE;
+  }
+  if (!TestSlabSourcePreservesHistoricalEpochUtcTimestamp(tmp_dir.path, shentie_dat)) {
+    return EXIT_FAILURE;
+  }
+  if (!TestTrackSinkRecoversExistingSegmentsAcrossRestart(tmp_dir.path)) {
     return EXIT_FAILURE;
   }
   if (!TestSlabSourcePerSlabHostMonoPreservation(tmp_dir.path, shentie_dat)) {

@@ -456,8 +456,12 @@ class BackboneDaqServiceClient final : public IDaqServiceClient, public RpcEndpo
     muon::v1::DaqPrepareRequest req;
     req.set_issued_by("muon_instrumentd");
     req.set_lease_token(lease_id);
-    const auto res =
-        Call<muon::v1::DaqPrepareRequest, muon::v1::CommandResponse>("daq", "Connect", req);
+    auto res =
+        Call<muon::v1::DaqPrepareRequest, muon::v1::CommandResponse>("daq", "Prepare", req);
+    if (!res.status.ok && (res.status.status == 404 || res.status.error_code == "UNKNOWN_METHOD" ||
+                           res.status.error_code == "NOT_FOUND")) {
+      res = Call<muon::v1::DaqPrepareRequest, muon::v1::CommandResponse>("daq", "Connect", req);
+    }
     return MapCommandReply(res);
   }
 
@@ -467,6 +471,19 @@ class BackboneDaqServiceClient final : public IDaqServiceClient, public RpcEndpo
     req.set_fired_strips(params.fired_strips);
     req.set_trigger_layers(params.trigger_layers);
     if (!params.run_type.empty()) req.set_run_type(params.run_type);
+    if (params.adm_enable_mask.has_value()) req.set_adm_enable_mask(*params.adm_enable_mask);
+    if (!params.detector_id.empty()) {
+      req.set_detector_id(params.detector_id);
+    } else if (!params.device_id.empty()) {
+      req.set_detector_id(params.device_id);
+    }
+    if (!params.site_id.empty()) req.set_site_id(params.site_id);
+    if (!params.threshold_convention.empty()) {
+      req.set_threshold_convention(params.threshold_convention);
+    }
+    for (const auto chips : params.chips_per_adm_list) {
+      req.add_chips_per_adm_list(chips);
+    }
     if (!params.threshold_file.empty()) {
       muon::v1::TriggerThresholdConfig th_cfg;
       std::string th_err;
