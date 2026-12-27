@@ -1,17 +1,59 @@
 #pragma once
 
+#include <chrono>
+#include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "muon/instrument/domain_clients.hh"
 #include "muon/instrument/instrument_server.hh"
-#include "muon/instrument/station_poller.hh"
 
 namespace muon::instrument {
 
-// Pure, standalone (zero-Asio, zero-libhv) safety hazard, staleness, tilt-shift, and
-// scoped-bypass evaluation service (ADR-018 P0-3, P0-4, P2-4, P2-6).
+/// Freshness-evaluated view of one polled domain (`ADR-018` P0-3 staleness supervision).
+template <typename Dto>
+struct DomainView {
+  bool configured{false};
+  bool required{false};
+  bool reachable{false};  // last poll returned ok
+  bool fresh{false};      // reachable, recent, value advancing and (live) clock-consistent
+  double age_s{0.0};      // since last ok poll (monotonic); large if never ok
+  std::uint32_t consecutive_failures{0};
+  std::string stale_reason{};
+  Dto value{};
+};
+
+/// Immutable point-in-time snapshot across all configured station domains (`ADR-018`, `ADR-023`).
+struct StationSnapshot {
+  std::chrono::steady_clock::time_point taken_mono{};
+  std::int64_t taken_utc_ns{0};
+  std::uint64_t cycle{0};
+
+  DomainView<DqmStatusDto> dqm{};
+  DomainView<DaqStatusDto> daq{};
+  DomainView<ContextStateDto> context{};
+  DomainView<LvStatusDto> lv{};
+  DomainView<HvStatusDto> hv{};
+  DomainView<GasStatusDto> gas{};
+  DomainView<EnvStatusDto> env_internal{};
+  DomainView<EnvStatusDto> env_external{};
+  DomainView<VibrationStatusDto> vibration_internal{};
+  DomainView<VibrationStatusDto> vibration_external{};
+  DomainView<PoseStatusDto> pose{};
+
+  std::map<std::string, DomainView<LvStatusDto>> extra_lv{};
+  std::map<std::string, DomainView<HvStatusDto>> extra_hv{};
+  std::map<std::string, DomainView<GasStatusDto>> extra_gas{};
+  std::map<std::string, DomainView<EnvStatusDto>> extra_env{};
+  std::map<std::string, DomainView<VibrationStatusDto>> extra_vibration{};
+  std::map<std::string, DomainView<PoseStatusDto>> extra_pose{};
+};
+
+/// Pure, standalone (zero-Asio, zero-libhv) safety hazard, staleness, tilt-shift, and
+/// scoped-bypass evaluation service (`ADR-018` P0-3, P0-4, P2-4, P2-6).
 struct ActiveHazard {
   std::string key{};
   std::string detail{};

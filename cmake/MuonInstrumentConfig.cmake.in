@@ -9,6 +9,7 @@ set(_muon_instrument_supported
   ConfigService
   OnlinePipe
   InstrumentSdk
+  InstrumentSdkFx3
   WorkbenchReplay
 )
 
@@ -18,6 +19,7 @@ set(_muon_inst_want_instrument_core FALSE)
 set(_muon_inst_want_config_service FALSE)
 set(_muon_inst_want_online_pipe FALSE)
 set(_muon_inst_want_sdk FALSE)
+set(_muon_inst_want_sdk_fx3 FALSE)
 set(_muon_inst_want_wb_replay FALSE)
 
 if(NOT MuonInstrument_FIND_COMPONENTS)
@@ -45,6 +47,10 @@ else()
       set(_muon_inst_want_online_pipe TRUE)
     elseif(_c STREQUAL "InstrumentSdk")
       set(_muon_inst_want_sdk TRUE)
+      set(_muon_inst_want_instrument_core TRUE)
+    elseif(_c STREQUAL "InstrumentSdkFx3")
+      set(_muon_inst_want_sdk TRUE)
+      set(_muon_inst_want_sdk_fx3 TRUE)
       set(_muon_inst_want_instrument_core TRUE)
     elseif(_c STREQUAL "WorkbenchReplay")
       set(_muon_inst_want_wb_replay TRUE)
@@ -79,6 +85,15 @@ if(_muon_inst_want_domains OR _muon_inst_want_telem_tap OR _muon_inst_want_confi
 endif()
 
 if("@_muon_instrument_has_online_pipe@" STREQUAL "ON")
+  if(_muon_inst_want_sdk_fx3)
+    if(NOT TARGET Muon::DaqCore OR NOT TARGET Muon::DaqFx3)
+      find_dependency(MuonDaq CONFIG COMPONENTS DaqCore DaqFx3)
+    endif()
+  elseif(_muon_inst_want_sdk)
+    if(NOT TARGET Muon::DaqCore)
+      find_dependency(MuonDaq CONFIG COMPONENTS DaqCore)
+    endif()
+  endif()
   if(_muon_inst_want_online_pipe OR _muon_inst_want_sdk OR _muon_inst_want_wb_replay)
     if(NOT TARGET Muon::Core OR NOT TARGET Muon::Component)
       find_dependency(MuonCore CONFIG COMPONENTS
@@ -95,6 +110,11 @@ endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/MuonInstrumentTargets.cmake")
 
+if(TARGET Muon::InstrumentSdkFx3 AND NOT TARGET Muon::InstrumentSdk::Fx3)
+  set_target_properties(Muon::InstrumentSdkFx3 PROPERTIES IMPORTED_GLOBAL TRUE)
+  add_library(Muon::InstrumentSdk::Fx3 ALIAS Muon::InstrumentSdkFx3)
+endif()
+
 foreach(_comp IN LISTS _muon_instrument_supported)
   if(TARGET "Muon::${_comp}")
     set("MuonInstrument_${_comp}_FOUND" TRUE)
@@ -109,6 +129,7 @@ unset(_muon_inst_want_instrument_core)
 unset(_muon_inst_want_config_service)
 unset(_muon_inst_want_online_pipe)
 unset(_muon_inst_want_sdk)
+unset(_muon_inst_want_sdk_fx3)
 unset(_muon_inst_want_wb_replay)
 
 check_required_components(MuonInstrument)

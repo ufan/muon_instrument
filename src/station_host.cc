@@ -170,15 +170,13 @@ struct StationHost::Impl {
   std::unique_ptr<regime::RegimeEngine> regime_engine;
   std::unique_ptr<regime::IRegimeServer> regime_server;
 
-  std::unique_ptr<asio::io_context> io_ctx;
-  std::unique_ptr<asio::executor_work_guard<asio::io_context::executor_type>> work_guard;
   std::unique_ptr<asio::io_context> domain_io_ctx;
   std::unique_ptr<asio::executor_work_guard<asio::io_context::executor_type>> domain_work_guard;
   std::unique_ptr<asio::steady_timer> domain_tick_timer;
 
   std::unique_ptr<IInstrumentServer> inst_server;
-  std::unique_ptr<InstrumentCoordinator> coordinator;
-  std::atomic<InstrumentCoordinator*> coord_ptr{nullptr};
+  std::unique_ptr<StationCoreHost> core_host;
+  std::atomic<StationCoreHost*> coord_ptr{nullptr};
   std::atomic<bool> accepting_rpcs{false};
   std::mutex coord_ready_mu;
   std::condition_variable coord_ready_cv;
@@ -193,7 +191,6 @@ struct StationHost::Impl {
   std::uint64_t pipe_metrics_seq{0};
   std::uint64_t last_fed_pipe_metrics_seq{0};
 
-  std::thread io_thread;
   std::thread domain_io_thread;
   std::atomic<bool> running{false};
   std::atomic<bool> stopping{false};
@@ -212,7 +209,7 @@ struct StationHost::Impl {
     }
   }
 
-  std::string BuildOverviewProtoBytes(InstrumentCoordinator* c) {
+  std::string BuildOverviewProtoBytes(StationCoreHost* c) {
     if (!c) return {};
     const auto s = c->SnapshotStatus();
     muon::v1::StationOverview ov;
@@ -959,7 +956,7 @@ bool StationHost::Start(std::string& error_out) {
       }
     }
 
-    CoordinatorOptions coord_opts{};
+    StationCoreHostOptions coord_opts{};
     coord_opts.campaign_id = c.campaign_id;
     coord_opts.instance_id = c.instance_id;
     coord_opts.daq_output_dir = c.daq_output_dir;
@@ -1278,10 +1275,10 @@ bool StationHost::Start(std::string& error_out) {
       std::lock_guard<std::mutex> lk(impl_->coord_ready_mu);
       impl_->coord_ready = false;
     }
-    auto raw_coord = [this]() -> InstrumentCoordinator* {
+    auto raw_coord = [this]() -> StationCoreHost* {
       return impl_->coord_ptr.load(std::memory_order_acquire);
     };
-    auto safe_coord = [this]() -> InstrumentCoordinator* {
+    auto safe_coord = [this]() -> StationCoreHost* {
       if (impl_->accepting_rpcs.load(std::memory_order_acquire)) {
         std::unique_lock<std::mutex> lk(impl_->coord_ready_mu);
         // Use system_clock wait_until (pthread_cond_timedwait) rather than steady_clock wait_for
@@ -1820,7 +1817,7 @@ bool StationHost::Start(std::string& error_out) {
       impl_->overview_subs.push_back(std::move(sub));
     }
 
-    // 7. Wire InstrumentCoordinator clients pointing at internal_domains_rpc_ep (kFull) or external endpoints (kCoordinator).
+    // 7. Wire StationCoreHost clients pointing at internal_domains_rpc_ep (kFull) or external endpoints (kCoordinator).
     if (c.role == StationRole::kFull) {
       coord_opts.topology.lv.rpc_endpoint = impl_->internal_domains_rpc_ep;
       coord_opts.topology.hv.rpc_endpoint = impl_->internal_domains_rpc_ep;
@@ -1943,12 +1940,8 @@ bool StationHost::Start(std::string& error_out) {
         c.calib_runner_factory ? c.calib_runner_factory()
                                : MakeSubprocessCalibrationRunner(c.calib_bin);
 
-    impl_->io_ctx = std::make_unique<asio::io_context>();
-    impl_->work_guard = std::make_unique<asio::executor_work_guard<asio::io_context::executor_type>>(
-        asio::make_work_guard(*impl_->io_ctx));
-
-    impl_->coordinator = std::make_unique<InstrumentCoordinator>(
-        *impl_->io_ctx, coord_opts, camp_cfg, std::move(daq_client), std::move(dqm_client),
+    impl_->core_host = std::make_unique<StationCoreHost>(
+        coord_opts, camp_cfg, std::move(daq_client), std::move(dqm_client),
         std::move(calib_runner), nullptr, std::move(dom_clients));
     if (impl_->config_service) {
       std::string sync_err;
@@ -1959,7 +1952,7 @@ bool StationHost::Start(std::string& error_out) {
           if (muon::instrument_core::ValidateRecipeToml(
                   entry.content_toml(), muon::v1::PRODUCT_PROFILE_UNSPECIFIED, &parsed, vrep)) {
             if (parsed.recipe_id.empty()) parsed.recipe_id = entry.profile_id();
-            (void)impl_->coordinator->core().RegisterOrUpdateRecipe(parsed, sync_err);
+            (void)impl_->core_host->core().RegisterOrUpdateRecipe(parsed, sync_err);
           }
         } else if (entry.kind() == "deployment_profile") {
           muon::instrument_core::DeploymentProfileDefinition dp{};
@@ -1967,27 +1960,26 @@ bool StationHost::Start(std::string& error_out) {
           if (muon::instrument_core::ValidateDeploymentProfileToml(entry.content_toml(), dp,
                                                                    diags)) {
             if (dp.profile_id.empty()) dp.profile_id = entry.profile_id();
-            (void)impl_->coordinator->core().RegisterOrUpdateDeploymentProfile(dp, sync_err);
+            (void)impl_->core_host->core().RegisterOrUpdateDeploymentProfile(dp, sync_err);
           }
         }
       }
       if (!coord_opts.deployment_profile.empty() || !coord_opts.active_recipe.empty()) {
-        (void)impl_->coordinator->core().SetDeploymentProfile(
+        (void)impl_->core_host->core().SetDeploymentProfile(
             coord_opts.deployment_profile.empty() ? "field_tbm" : coord_opts.deployment_profile,
             coord_opts.active_recipe, "station_host_init", sync_err);
       }
     }
-    impl_->coordinator->RefreshConditionsSummary();
-    impl_->coord_ptr.store(impl_->coordinator.get(), std::memory_order_release);
+    impl_->core_host->RefreshConditionsSummary();
+    impl_->coord_ptr.store(impl_->core_host.get(), std::memory_order_release);
     {
       std::lock_guard<std::mutex> lk(impl_->coord_ready_mu);
       impl_->coord_ready = true;
     }
     impl_->coord_ready_cv.notify_all();
-    impl_->coordinator->AttachServer(impl_->inst_server.get());
-    impl_->inst_server->AttachCore(&impl_->coordinator->core());
+    impl_->core_host->AttachServer(impl_->inst_server.get());
+    impl_->inst_server->AttachCore(&impl_->core_host->core());
 
-    impl_->io_thread = std::thread([this]() { impl_->io_ctx->run(); });
     if (c.role == StationRole::kFull) {
       impl_->domain_io_ctx = std::make_unique<asio::io_context>();
       impl_->domain_work_guard =
@@ -2001,7 +1993,7 @@ bool StationHost::Start(std::string& error_out) {
     impl_->running.store(true, std::memory_order_release);
 
     if (c.auto_start) {
-      (void)impl_->coordinator->RequestStartCampaign();
+      (void)impl_->core_host->RequestStartCampaign();
     }
     return true;
   } catch (const std::exception& ex) {
@@ -2063,22 +2055,11 @@ void StationHost::Stop() {
   }
   impl_->coord_ptr.store(nullptr, std::memory_order_release);
 
-  // 3. Shut down Coordinator + InstrumentCore while coordinator io_thread and internal domains RPC remain live.
-  if (impl_->coordinator) {
-    impl_->coordinator->Shutdown();
+  // 3. Shut down StationCoreHost + InstrumentCore while internal domains RPC remains live.
+  if (impl_->core_host) {
+    impl_->core_host->Shutdown();
+    impl_->core_host.reset();
   }
-  if (impl_->work_guard) {
-    impl_->work_guard->reset();
-  }
-  if (impl_->io_ctx) {
-    impl_->io_ctx->stop();
-  }
-  if (impl_->io_thread.joinable()) {
-    impl_->io_thread.join();
-  }
-  impl_->coordinator.reset();
-  impl_->work_guard.reset();
-  impl_->io_ctx.reset();
 
   for (auto& sub : impl_->overview_subs) {
     if (sub) sub->stop();
@@ -2153,7 +2134,11 @@ const std::string& StationHost::sync2_rpc_endpoint() const noexcept { return imp
 
 const std::string& StationHost::state_endpoint() const noexcept { return impl_->state_ep; }
 
-InstrumentCoordinator* StationHost::coordinator() noexcept { return impl_->coordinator.get(); }
+StationCoreHost* StationHost::core_host() noexcept { return impl_->core_host.get(); }
+
+muon::instrument_core::InstrumentCore* StationHost::instrument_core() noexcept {
+  return impl_->core_host ? &impl_->core_host->core() : nullptr;
+}
 
 domains::IDomainServer* StationHost::domain_server(std::string_view domain) const {
   const auto it = impl_->domain_servers.find(std::string(domain));

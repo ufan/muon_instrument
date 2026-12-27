@@ -17,6 +17,7 @@ else()
 endif()
 
 option(MUON_INSTRUMENT_BUILD_ONLINE_PIPE "Build integrated online_pipe targets when MuonCore is available" ON)
+option(MUON_INSTRUMENT_BUILD_PYTHON "Build nanobind Python SDK (_muon_sdk) when Python3 Development.Module is available" ON)
 option(MUON_INSTRUMENT_BUILD_TESTS "Build instrument unit and integration tests" ${BUILD_TESTING})
 muon_provide_quill()
 
@@ -48,6 +49,10 @@ if(NOT TARGET Muon::Component OR NOT TARGET Muon::Conditions OR
     set(_core_req_comps Component Conditions)
   endif()
   find_package(MuonCore CONFIG REQUIRED COMPONENTS ${_core_req_comps})
+endif()
+
+if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND NOT TARGET Muon::DaqCore)
+  find_package(MuonDaq CONFIG REQUIRED COMPONENTS DaqCore OPTIONAL_COMPONENTS DaqFx3)
 endif()
 
 # ---------------- Vendored Third-Party Deps via MuonCMake ----------------
@@ -271,13 +276,11 @@ add_library(muon_instrument_core SHARED
   instrument_core/src/instrument_core.cc
   src/campaign_config.cc
   src/station_topology.cc
-  src/station_poller.cc
   src/safety_supervisor_service.cc
   src/feedback_controller.cc
   src/extrinsics_synthesizer.cc
   src/conditions_bridge.cc
-  src/instrument_coordinator.cc
-  src/instrument_coordinator_bridge.cc
+  src/station_core_host.cc
 )
 add_library(Muon::InstrumentCore ALIAS muon_instrument_core)
 set_target_properties(muon_instrument_core PROPERTIES
@@ -354,6 +357,9 @@ muon_apply_compile_options(muon_config_service_lib PEDANTIC)
 add_library(muon_instrument_adapters STATIC
   src/backbone_domain_clients.cc
   src/backbone_instrument_server.cc
+)
+set_target_properties(muon_instrument_adapters PROPERTIES
+  POSITION_INDEPENDENT_CODE ON
 )
 target_include_directories(muon_instrument_adapters
   PUBLIC
@@ -498,9 +504,10 @@ if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND TARGET Muon::Core)
   unset(_online_pipe_tests)
   add_subdirectory(online_pipe)
 
-  # 6b. Muon::InstrumentSdk — C++17 + C99/C11 ABI Host Instrument Runtime SDK (libmuon_instrument_sdk.so)
+  # 6b. Muon::InstrumentSdk — C++17 + C99/C11 ABI v1 Host Instrument Runtime SDK (libmuon_instrument_sdk.so.1)
   add_library(muon_instrument_sdk SHARED
     sdk/src/client_session.cc
+    sdk/src/instrument_client.cc
     sdk/src/instrument_runtime.cc
   )
   add_library(Muon::InstrumentSdk ALIAS muon_instrument_sdk)
@@ -508,7 +515,7 @@ if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND TARGET Muon::Core)
     OUTPUT_NAME muon_instrument_sdk
     EXPORT_NAME InstrumentSdk
     VERSION "${PROJECT_VERSION}"
-    SOVERSION 0
+    SOVERSION 1
   )
   target_include_directories(muon_instrument_sdk
     PUBLIC
@@ -519,10 +526,13 @@ if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND TARGET Muon::Core)
     PUBLIC
       Threads::Threads
     PRIVATE
+      muon_instrument_core
+      $<BUILD_INTERFACE:muon_instrument_adapters>
       muon_online_pipe_lib
       muon_domains
       muon_hal
       muon_config_service_lib
+      Muon::DaqCore
       Muon::Backbone
       Muon::Core
       Muon::ContractsProto
@@ -530,6 +540,65 @@ if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND TARGET Muon::Core)
       $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>
   )
   muon_apply_compile_options(muon_instrument_sdk PEDANTIC)
+
+  # 6b-fx3. Optional separate Muon::InstrumentSdk::Fx3 (`libmuon_instrument_sdk_fx3.so.1`)
+  # isolating libusb-1.0 / Muon::DaqFx3 linkage out of base libmuon_instrument_sdk.so.1 (ADR-019 §3, ADR-023 §3).
+  if(TARGET Muon::DaqFx3)
+    add_library(muon_instrument_sdk_fx3 SHARED
+      sdk/src/instrument_sdk_fx3.cc
+    )
+    add_library(Muon::InstrumentSdkFx3 ALIAS muon_instrument_sdk_fx3)
+    add_library(Muon::InstrumentSdk::Fx3 ALIAS muon_instrument_sdk_fx3)
+    set_target_properties(muon_instrument_sdk_fx3 PROPERTIES
+      OUTPUT_NAME muon_instrument_sdk_fx3
+      EXPORT_NAME InstrumentSdkFx3
+      VERSION "${PROJECT_VERSION}"
+      SOVERSION 1
+    )
+    target_include_directories(muon_instrument_sdk_fx3
+      PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/sdk/include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    )
+    target_link_libraries(muon_instrument_sdk_fx3
+      PUBLIC
+        muon_instrument_sdk
+      PRIVATE
+        Muon::DaqFx3
+    )
+    muon_apply_compile_options(muon_instrument_sdk_fx3 PEDANTIC)
+  endif()
+
+  # 6b-py. Optional nanobind Python 3.12+ abi3 bindings (`_muon_sdk` + `muon_sdk` package, ADR-023 §4).
+  set(_muon_has_nanobind FALSE)
+  if(MUON_INSTRUMENT_BUILD_PYTHON)
+    muon_provide_nanobind(_muon_has_nanobind)
+  endif()
+  if(_muon_has_nanobind)
+    nanobind_add_module(_muon_sdk STABLE_ABI NB_STATIC
+      sdk/python/nb_muon_sdk.cc
+    )
+    target_link_libraries(_muon_sdk PRIVATE muon_instrument_sdk)
+    set_target_properties(_muon_sdk PROPERTIES
+      LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/python/muon_sdk"
+    )
+    if(UNIX AND NOT APPLE)
+      set_target_properties(_muon_sdk PROPERTIES
+        INSTALL_RPATH "$ORIGIN;$ORIGIN/../..;$ORIGIN/../../${CMAKE_INSTALL_LIBDIR}"
+      )
+    endif()
+    configure_file(
+      "${CMAKE_CURRENT_SOURCE_DIR}/sdk/python/muon_sdk/__init__.py"
+      "${CMAKE_CURRENT_BINARY_DIR}/python/muon_sdk/__init__.py"
+      COPYONLY
+    )
+    install(TARGETS _muon_sdk
+      LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}/python/muon_sdk"
+    )
+    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/sdk/python/muon_sdk/__init__.py"
+      DESTINATION "${CMAKE_INSTALL_LIBDIR}/python/muon_sdk"
+    )
+  endif()
 
   # 6c. Muon::WorkbenchReplay + muon_workbench_replayd (Workstation/Server Archive/DB/Portal Replay)
   add_library(muon_workbench_replay_lib SHARED
@@ -573,7 +642,8 @@ if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND TARGET Muon::Core)
   muon_apply_compile_options(muon_workbench_replayd PEDANTIC)
 endif()
 
-# ADR-019 DAG purity guard: zero libhv or libusb anywhere inside instrument/ link graphs!
+# ADR-019 DAG purity guard: zero libhv or libusb anywhere inside core instrument/ link graphs
+# (only the optional opt-in addon muon_instrument_sdk_fx3 may link Muon::DaqFx3 / libusb-1.0).
 muon_assert_targets_forbid_links(
   TARGETS
     muon_hal
@@ -588,13 +658,22 @@ muon_assert_targets_forbid_links(
   FORBIDDEN
     PkgConfig::LIBUSB
     usb-1.0
+    Muon::DaqFx3
+    muon_daq_fx3
     Muon::Libhv
     Muon::LibHv
     muon_hv_static
     hv_static
     hv
-  MESSAGE "DAG purity violation: instrument must NEVER link libhv or libusb"
+  MESSAGE "DAG purity violation: base instrument targets (including muon_instrument_sdk) must NEVER link libhv or libusb"
 )
+if(TARGET muon_instrument_sdk_fx3)
+  muon_assert_targets_forbid_links(
+    TARGETS muon_instrument_sdk_fx3
+    FORBIDDEN Muon::Libhv Muon::LibHv muon_hv_static hv_static hv
+    MESSAGE "DAG purity violation: muon_instrument_sdk_fx3 must NEVER link libhv"
+  )
+endif()
 
 install(DIRECTORY
   hal/include/
@@ -643,6 +722,9 @@ set(_muon_instrument_export_targets
 )
 if(TARGET muon_instrument_sdk)
   list(APPEND _muon_instrument_export_targets muon_instrument_sdk)
+endif()
+if(TARGET muon_instrument_sdk_fx3)
+  list(APPEND _muon_instrument_export_targets muon_instrument_sdk_fx3)
 endif()
 if(TARGET muon_workbench_replay_lib)
   list(APPEND _muon_instrument_export_targets muon_workbench_replay_lib)
@@ -965,6 +1047,8 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     )
     target_link_libraries(instrument_sdk_cpp_test PRIVATE
       muon_instrument_sdk
+      muon_station_host
+      $<BUILD_INTERFACE:Muon::Asio>
       Muon::Conditions
       Muon::WireFx3
       nlohmann_json::nlohmann_json
@@ -973,6 +1057,30 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     muon_apply_compile_options(instrument_sdk_cpp_test PEDANTIC)
     add_test(NAME instrument.sdk_cpp_test COMMAND instrument_sdk_cpp_test)
     set_tests_properties(instrument.sdk_cpp_test PROPERTIES LABELS "instrument:FR-009;WS-004")
+
+    if(TARGET muon_instrument_sdk_fx3)
+      add_executable(instrument_sdk_fx3_test
+        sdk/tests/instrument_sdk_fx3_test.cc
+      )
+      target_link_libraries(instrument_sdk_fx3_test PRIVATE
+        Muon::InstrumentSdk::Fx3
+        Muon::DaqCore
+      )
+      muon_apply_compile_options(instrument_sdk_fx3_test PEDANTIC)
+      add_test(NAME instrument.sdk_fx3_test COMMAND instrument_sdk_fx3_test)
+      set_tests_properties(instrument.sdk_fx3_test PROPERTIES LABELS "instrument:FR-009;ADR-023")
+    endif()
+
+    if(TARGET _muon_sdk)
+      add_test(
+        NAME instrument.sdk_python_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/sdk/tests/test_python_sdk.py
+      )
+      set_tests_properties(instrument.sdk_python_test PROPERTIES
+        ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}/python"
+        LABELS "instrument:FR-009;ADR-023"
+      )
+    endif()
 
     add_executable(instrument_sdk_c_abi_test
       sdk/tests/instrument_sdk_c_abi_test.c
@@ -1033,6 +1141,10 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     get_filename_component(_muon_core_pfx "${MuonCore_DIR}/../../.." REALPATH)
     list(APPEND _inst_pkg_prefixes "${_muon_core_pfx}")
   endif()
+  if(DEFINED MuonDaq_DIR AND EXISTS "${MuonDaq_DIR}")
+    get_filename_component(_muon_daq_pfx "${MuonDaq_DIR}/../../.." REALPATH)
+    list(APPEND _inst_pkg_prefixes "${_muon_daq_pfx}")
+  endif()
   list(REMOVE_DUPLICATES _inst_pkg_prefixes)
   string(REPLACE ";" "\\;" _inst_pkg_prefixes_escaped "${_inst_pkg_prefixes}")
 
@@ -1053,6 +1165,12 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     get_target_property(_inst_core_bdir muon_core_umbrella BINARY_DIR)
     if(_inst_core_bdir)
       list(APPEND _inst_upstream_bdirs "${_inst_core_bdir}")
+    endif()
+  endif()
+  if(NOT MuonDaq_DIR AND TARGET muon_daq_core)
+    get_target_property(_inst_daq_bdir muon_daq_core BINARY_DIR)
+    if(_inst_daq_bdir)
+      list(APPEND _inst_upstream_bdirs "${_inst_daq_bdir}")
     endif()
   endif()
   string(JOIN "|" _inst_upstream_bdirs_joined ${_inst_upstream_bdirs})

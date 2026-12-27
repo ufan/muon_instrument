@@ -7,7 +7,7 @@
 #include "muon/instrument/campaign_config.hh"
 #include "muon/instrument/conditions_bridge.hh"
 #include "muon/instrument/domain_clients.hh"
-#include "muon/instrument/instrument_coordinator.hh"
+#include "muon/instrument/station_core_host.hh"
 #include "muon/instrument/station_host.hh"
 #include "muon/instrument/station_topology.hh"
 #include "muon/v1/instrument.pb.h"
@@ -502,20 +502,20 @@ void RunS3W9CoordinatorTests() {
     world->rate_hz = 250.0;  // fails abs_max_hz=200.0 in canary without tripping runaway=500.0
   }
   {
-    const auto cres = host.coordinator()->RequestRunCalibration({"full"});
+    const auto cres = host.core_host()->RequestRunCalibration({"full"});
     EXPECT_TRUE(cres.ok);
   }
   const bool step3_ok = WaitUntil(
       [&]() {
-        const auto ct = host.coordinator()->core().GetCalibrationTelemetry();
-        const auto st = host.coordinator()->SnapshotStatus();
+        const auto ct = host.core_host()->core().GetCalibrationTelemetry();
+        const auto st = host.core_host()->SnapshotStatus();
         return st.lifecycle == CampaignLifecycleState::kRunningPhysics &&
                ct.rollbacks_executed >= 1U;
       },
       18000);
   if (!step3_ok) {
-    const auto ct = host.coordinator()->core().GetCalibrationTelemetry();
-    const auto st = host.coordinator()->SnapshotStatus();
+    const auto ct = host.core_host()->core().GetCalibrationTelemetry();
+    const auto st = host.core_host()->SnapshotStatus();
     std::cerr << "Step3 timeout: lifecycle=" << ToString(st.lifecycle)
               << " safety=" << ToString(st.safety) << " rollbacks=" << ct.rollbacks_executed
               << " canaries_failed=" << ct.canaries_failed << " last_err=" << st.last_error
@@ -1218,7 +1218,7 @@ void RunS3W9CoordinatorTests() {
   std::uint64_t bl_before_u2 = 0U;
   std::uint64_t stops_before_u2 = 0U;
   {
-    bl_before_u2 = host.coordinator()->core().GetCalibrationTelemetry().baselines_completed;
+    bl_before_u2 = host.core_host()->core().GetCalibrationTelemetry().baselines_completed;
     std::lock_guard<std::mutex> lk(world->mu);
     stops_before_u2 = world->daq_stop_calls;
   }
@@ -1241,16 +1241,16 @@ void RunS3W9CoordinatorTests() {
   }
   const bool u2_ok = WaitUntil(
       [&]() {
-        const auto ct = host.coordinator()->core().GetCalibrationTelemetry();
-        const auto st = host.coordinator()->SnapshotStatus();
+        const auto ct = host.core_host()->core().GetCalibrationTelemetry();
+        const auto st = host.core_host()->SnapshotStatus();
         return ct.baselines_completed > bl_before_u2 &&
                (st.lifecycle == CampaignLifecycleState::kRunningPhysics ||
                 st.lifecycle == CampaignLifecycleState::kIdle);
       },
       20000);
   if (!u2_ok) {
-    const auto ct = host.coordinator()->core().GetCalibrationTelemetry();
-    const auto st = host.coordinator()->SnapshotStatus();
+    const auto ct = host.core_host()->core().GetCalibrationTelemetry();
+    const auto st = host.core_host()->SnapshotStatus();
     std::cerr << "U2 cascade timeout: bl_before=" << bl_before_u2
               << " bl_now=" << ct.baselines_completed
               << " lifecycle=" << ToString(st.lifecycle)
@@ -1259,7 +1259,7 @@ void RunS3W9CoordinatorTests() {
               << " safety_reason=" << st.safety_reason << "\n";
   }
   EXPECT_TRUE(u2_ok);
-  if (host.coordinator()->SnapshotStatus().lifecycle == CampaignLifecycleState::kIdle) {
+  if (host.core_host()->SnapshotStatus().lifecycle == CampaignLifecycleState::kIdle) {
     muon::v1::StartRecipeRequest rreq;
     rreq.set_recipe_id("continuous_campaign");
     rreq.set_reason("resume_after_u2_quiesce");
@@ -1268,7 +1268,7 @@ void RunS3W9CoordinatorTests() {
     EXPECT_TRUE(rrep.status.ok && rrep.reply.accepted());
     EXPECT_TRUE(WaitUntil(
         [&]() {
-          return host.coordinator()->SnapshotStatus().lifecycle ==
+          return host.core_host()->SnapshotStatus().lifecycle ==
                  CampaignLifecycleState::kRunningPhysics;
         },
         20000));
@@ -2499,7 +2499,7 @@ void RunCrossModuleRealDaqWireThresholdTests() {
     cfg.rate_bands.runaway_hz = 100000.0;
     cfg.health_budgets.plane_max_masked_frac = 1.0;
 
-    CoordinatorOptions opts{};
+    StationCoreHostOptions opts{};
     opts.campaign_id = "camp-p0-cross-module";
     opts.work_dir = work_dir.string();
     opts.daq_output_dir = daq_out.string();
@@ -2511,14 +2511,11 @@ void RunCrossModuleRealDaqWireThresholdTests() {
     opts.canary_poll_step_ms = 100U;
     opts.topology.safety.poll_interval_ms = 100U;
 
-    asio::io_context io_ctx;
-    auto guard = asio::make_work_guard(io_ctx);
-    InstrumentCoordinator coord(
-        io_ctx, opts, cfg,
+    StationCoreHost coord(
+        opts, cfg,
         MakeBackboneDaqServiceClient(bb_ctx, rpc_ep, 5000, state_ep),
         MakeBackboneDqmServiceClient(bb_ctx, pipe_rpc, 3000, pipe_state),
         MakeSubprocessCalibrationRunner(calib_bin), nullptr);
-    std::thread io_thr([&]() { io_ctx.run(); });
 
     EXPECT_TRUE(coord.RequestStartCampaign().ok);
     EXPECT_TRUE(WaitUntil(
@@ -2587,9 +2584,7 @@ void RunCrossModuleRealDaqWireThresholdTests() {
     }
     EXPECT_TRUE(compared > 0U);
 
-    guard.reset();
-    io_ctx.stop();
-    io_thr.join();
+    coord.Shutdown();
     bb_ctx.shutdown();
     KillProcessWait(pipe_guard.pid);
     pipe_guard.pid = -1;
@@ -2852,13 +2847,13 @@ void RunSecS3Round3HardwareLifecycleTests() {
   const bool init_ok = WaitUntil(
       [&]() {
         const auto dst = query_daq_proto();
-        return host.coordinator()->SnapshotStatus().lifecycle == CampaignLifecycleState::kRunningPhysics &&
+        return host.core_host()->SnapshotStatus().lifecycle == CampaignLifecycleState::kRunningPhysics &&
                dst.state() == muon::v1::DAQ_STATE_RUNNING &&
                !dst.active_threshold_sha256().empty();
       },
       20000);
   if (!init_ok) {
-    const auto st = host.coordinator()->SnapshotStatus();
+    const auto st = host.core_host()->SnapshotStatus();
     const auto dst = query_daq_proto();
     std::cerr << "[SEC-R3 INIT FAIL] lifecycle=" << ToString(st.lifecycle)
               << " safety=" << ToString(st.safety)
@@ -2873,10 +2868,10 @@ void RunSecS3Round3HardwareLifecycleTests() {
 
   // Stop continuous_campaign and start cosmic_run (which does NOT run baseline!) for SEC-S3-03 / SEC-S3-01 / SEC-S3-02!
   {
-    const auto sr = host.coordinator()->RequestStopCampaign();
+    const auto sr = host.core_host()->RequestStopCampaign();
     EXPECT_TRUE(sr.ok);
     EXPECT_TRUE(WaitUntil(
-        [&]() { return host.coordinator()->SnapshotStatus().lifecycle == CampaignLifecycleState::kIdle; },
+        [&]() { return host.core_host()->SnapshotStatus().lifecycle == CampaignLifecycleState::kIdle; },
         10000));
     muon::v1::StartRecipeRequest creq;
     creq.set_recipe_id("cosmic_run");
@@ -2890,7 +2885,7 @@ void RunSecS3Round3HardwareLifecycleTests() {
     EXPECT_TRUE(cr.status.ok && cr.reply.accepted());
     EXPECT_TRUE(WaitUntil(
         [&]() {
-          return host.coordinator()->SnapshotStatus().lifecycle == CampaignLifecycleState::kRunningPhysics &&
+          return host.core_host()->SnapshotStatus().lifecycle == CampaignLifecycleState::kRunningPhysics &&
                  query_daq_proto().state() == muon::v1::DAQ_STATE_RUNNING;
         },
         10000));
@@ -3043,7 +3038,7 @@ void RunSecS3Round3HardwareLifecycleTests() {
                     "controlled_quiesce_now");
   const std::uint64_t calls_before = extract_calls->load(std::memory_order_relaxed);
   const std::uint64_t bl_before =
-      host.coordinator()->core().GetCalibrationTelemetry().baselines_completed;
+      host.core_host()->core().GetCalibrationTelemetry().baselines_completed;
   {
     muon::v1::ApplyConditionsBundleRequest cbreq;
     cbreq.set_staged_bundle_path(u2_cmap_bundle.string());
@@ -3057,14 +3052,14 @@ void RunSecS3Round3HardwareLifecycleTests() {
   const bool sec02_ok = WaitUntil(
       [&]() {
         return extract_calls->load(std::memory_order_relaxed) > calls_before &&
-               host.coordinator()->core().GetCalibrationTelemetry().baselines_completed > bl_before;
+               host.core_host()->core().GetCalibrationTelemetry().baselines_completed > bl_before;
       },
       15000);
   if (!sec02_ok) {
     std::cerr << "[SEC-S3-02 FAIL] extract_calls before=" << calls_before
               << " now=" << extract_calls->load(std::memory_order_relaxed)
               << " baselines_before=" << bl_before
-              << " now=" << host.coordinator()->core().GetCalibrationTelemetry().baselines_completed
+              << " now=" << host.core_host()->core().GetCalibrationTelemetry().baselines_completed
               << "\n";
   }
   EXPECT_TRUE(sec02_ok);
@@ -3074,7 +3069,7 @@ void RunSecS3Round3HardwareLifecycleTests() {
   // BEFORE stopping live campaign / muon_daqd!
   EXPECT_TRUE(WaitUntil(
       [&]() {
-        return host.coordinator()->SnapshotStatus().lifecycle == CampaignLifecycleState::kIdle;
+        return host.core_host()->SnapshotStatus().lifecycle == CampaignLifecycleState::kIdle;
       },
       15000));
   {
@@ -3088,7 +3083,7 @@ void RunSecS3Round3HardwareLifecycleTests() {
   EXPECT_TRUE(WaitUntil(
       [&]() {
         return query_daq_proto().state() == muon::v1::DAQ_STATE_RUNNING &&
-               host.coordinator()->SnapshotStatus().lifecycle ==
+               host.core_host()->SnapshotStatus().lifecycle ==
                    CampaignLifecycleState::kRunningPhysics;
       },
       15000));
@@ -3147,7 +3142,7 @@ void RunSecS3Round3HardwareLifecycleTests() {
     EXPECT_TRUE(!u2rep.status.ok && u2rep.status.status == 409);
     EXPECT_TRUE(query_daq_proto().state() == muon::v1::DAQ_STATE_RUNNING);
     EXPECT_TRUE(query_daq_proto().run_id() == cur_run_before_u2);
-    EXPECT_TRUE(host.coordinator()->SnapshotStatus().lifecycle ==
+    EXPECT_TRUE(host.core_host()->SnapshotStatus().lifecycle ==
                 CampaignLifecycleState::kRunningPhysics);
   }
   {
@@ -3163,7 +3158,7 @@ void RunSecS3Round3HardwareLifecycleTests() {
     EXPECT_TRUE(!u2rep.status.ok && u2rep.status.status == 409);
     EXPECT_TRUE(query_daq_proto().state() == muon::v1::DAQ_STATE_RUNNING);
     EXPECT_TRUE(query_daq_proto().run_id() == cur_run_before_u2);
-    EXPECT_TRUE(host.coordinator()->SnapshotStatus().lifecycle ==
+    EXPECT_TRUE(host.core_host()->SnapshotStatus().lifecycle ==
                 CampaignLifecycleState::kRunningPhysics);
   }
   std::cout << "  [PASS] [P1-R5] U2 CONTROLLED_QUIESCE_NOW rejects wrong target_station_id & stale bundle_seq (409) without stopping live DAQ/physics\n";

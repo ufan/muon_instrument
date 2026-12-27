@@ -6,7 +6,7 @@ Current `instrument/` orchestration couples TBM/moving/EMI lifecycle states into
 
 ## What Changes
 
-`Depends on: contracts/2026-12-contracts-v2` (to be created in M2 alongside `muon.v1.InstrumentControlService` and Action Catalog proto definitions; see `../platform/iterations/2026-12-instrument-control-iteration-1/tasks.md`):
+Contracts v2 (`M2`: `muon.v1.InstrumentControlService`, Action Catalog options, `CapabilityDescriptor`, `DomainBackendCapabilities`) landed directly in `contracts/proto/muon/v1/*.proto` (`contracts` is OpenSpec-exempt per `ADR-015` / `INV-GOV-02`):
 
 - Extract **`Muon::InstrumentCore`** (`instrument/instrument_core/`) with 4-region `HFSM2` (`Authority × Lifecycle × Safety × Context`), Action Catalog guard evaluation (`allowed_actions[]`), generic `Paused{reasons}` + profile-selected policy plug-ins, `HFSM2 + C++17 IStep` data-driven recipes (`continuous_campaign` verified against `coordinator_v1_golden_trace.json`), SQLite WAL Instrument Journal & ISA-18.2 alarm lifecycle, non-blocking async executor, and run-ownership-guarded `Shutdown()`.
 - Consolidate `muon_instrumentd` into `muon_stationd --role=coordinator` and embed identical `InstrumentCore` inside `muon::sdk::InstrumentRuntime` (`daq_only` profile for minimal benches), paired with optional **`Muon::InstrumentSdk::Fx3`**, evolvable C ABI v1, `nanobind` Python bindings, and open HAL driver interfaces with `MuonPluginInfo` ABI.

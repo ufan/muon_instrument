@@ -5,20 +5,6 @@ Defines the three-region orthogonal `HFSM2` station coordinator, interleaved bas
 
 ## Requirements
 
-### Requirement: Three-region orthogonal HFSM2 supervision and safety preemption
-`muon_stationd` SHALL execute orthogonal `SafetySupervisor`, `CampaignLifecycle`, and `OperationalContext` regions, release or reclaim domain `ControlLease`s across `autonomous ↔ manual` transitions, and issue lease-exempt `SafetyCommand` preemption whenever an un-bypassed safety threshold trips. Refines `FR-001` and `FR-004` (`ADR-018`, `ADR-019`).
-
-#### Scenario: Safety interlock trips while operator holds ManualHold lease
-- **WHEN** a monitored HV, gas, or environmental interlock breaches its critical limit during `ManualHold` without an active TTL `maintenance_bypass`
-- **THEN** `SafetySupervisor` transitions to `Interlocked` and dispatches lease-exempt `SafetyCommand(SAFE_STANDBY)` to bring domains to a safe state
-
-### Requirement: Autonomous baseline calibration and bounded threshold policy
-In `Autonomous` mode, `muon_stationd` SHALL orchestrate `0x0F` baseline capture, `PedestalCalibration` extraction, canary verification, and configured `hardware_threshold_policy` (`frozen` or `adaptive_bounded` with automatic rollback to last-known-good). Refines `FR-002` (`ADR-018`).
-
-#### Scenario: Canary verification fails after adaptive threshold update
-- **WHEN** `adaptive_bounded` uploads a new threshold epoch whose canary rate violates configured bounds
-- **THEN** `CampaignLifecycle` enters `RollbackPending` and restores the last-known-good threshold configuration
-
 ### Requirement: Two-phase canary pedestal calibration without pre-canary `online` pollution
 `muon_stationd` SHALL run `pedestal_calib` by staging candidate pedestals/thresholds in `work_dir`, uploading `TriggerThresholdConfig` (`0x04`) to `DaqService`, and committing `(planar.pedestal, planar.trigger_threshold)` to `online` only after `canary_verify` passes (restoring LKG on failure). Refines `FR-002` (`ADR-026`, `ADR-029`).
 
@@ -39,3 +25,28 @@ Every live `Sync-2` bundle activation SHALL enter `PROBATION` (`probation_state.
 #### Scenario: Probation fault triggers automatic rollback to Last Known Good epoch
 - **WHEN** readout stalls (`0 Hz`), noise exceeds `10x`, or `online_pipe` crash-loops before `max(300 s, 200 tracks)` clears
 - **THEN** `muon_stationd` appends `[t_revert, +inf) -> prev_lkg_sha256` on `online`, restores LKG `0x04` thresholds, and records `watchdog_auto_revert`
+
+### Requirement: Four-region `Muon::InstrumentCore` statechart and ownership-safe shutdown
+`muon_stationd --role=coordinator` and `Muon::InstrumentCore` SHALL run orthogonal `Authority`, `Lifecycle`, `Safety`, and `Context` regions under `CLOCK_MONOTONIC`, separate `SafetyAck` and `FaultReset` latches, run async domain jobs without blocking the strand, and stop DAQ on `Shutdown()` only when owning the active run. Refines `FR-001`, `FR-004` (`ADR-023`).
+
+#### Scenario: Coordinator SIGTERM restart while idle without owned run
+- **WHEN** `muon_stationd` receives `SIGTERM` while `Lifecycle == Idle` and `InstrumentCore` does not hold active run ownership
+- **THEN** `InstrumentCore::Shutdown()` exits cleanly without issuing downward DAQ `Stop` against an externally started acquisition
+
+#### Scenario: Safety interlock trips while Operator or Maintenance holds authority
+- **WHEN** an un-bypassed HV, gas, or environmental interlock breaches its critical limit under `Operator` or `Maintenance` authority
+- **THEN** `Safety` enters `Interlocked`, dispatches lease-exempt downward safety preemption, transitions `Lifecycle` to `Fault(cause)`, and requires both `SafetyAck` and `FaultReset` before resuming recipes
+
+### Requirement: Action Catalog guard evaluation, principal propagation, and SQLite WAL journal
+`Muon::InstrumentCore` SHALL guard every `InstrumentControlService` RPC via Action Catalog predicates (`allowed_actions[]`, `Authority`, `Safety`, `Lifecycle`), record caller-attributed transitions, commands, and ISA-18.2 alarms (`QueryJournal`, `AckAlarm`) in SQLite WAL, and return typed `ErrorCode` rejections on guard failure. Refines `FR-001`, `FR-004` (`ADR-023`, `ADR-025`).
+
+#### Scenario: Guard blocks StartRecipe in Fault or without required Authority
+- **WHEN** a client invokes `StartRecipe` while `Lifecycle == Fault` or without matching `Authority`
+- **THEN** `InstrumentCore` rejects the RPC with an explicit guard/authority `ErrorCode` matching `allowed_actions[]` and appends a rejected-command entry to the Instrument Journal
+
+### Requirement: Generic `Paused{reasons}`, policy plug-ins, and data-driven recipes
+`Muon::InstrumentCore` SHALL replace hardcoded TBM/moving/EMI lifecycle states with `Paused{reasons}` driven by T2 policy plug-ins (`microphonics_backoff`, `motion_pause`, `emi_runaway`, `baseline_cadence`, `drift_recal`, `hot_strip_overlay`, `alignment_staging`) and SHALL execute data recipes (`continuous_campaign` with HIL trace parity via `RunCoordinatorV1GoldenTraceParityTest`). Refines `FR-002`, `FR-003` (`ADR-023`).
+
+#### Scenario: Policy plug-in pauses and resumes acquisition around coherent excavation noise
+- **WHEN** `field_tbm` enables `microphonics_backoff` and `Context` enters elevated excavation noise during `continuous_campaign`
+- **THEN** the policy emits `PauseRequested`, `Lifecycle` enters `Paused{microphonics}` preserving the active recipe step cursor, and `ResumePermitted` resumes the recipe when `Context` returns quiet

@@ -2,6 +2,7 @@
 #include "muon/conditions/v3/registry.hh"
 #include "muon/conditions/v3/store.hh"
 #include "muon/config_service/station_config_service.hh"
+#include "muon/hal/device_map.hh"
 #include "muon/instrument/conditions_bridge.hh"
 #include "muon/instrument/station_host.hh"
 
@@ -1157,6 +1158,171 @@ void TestInlineExportAndActiveProfileSafetyLock() {
   std::cout << "  [PASS] inline ExportConditionsBundle leaves no export files + active profile safety lock\n";
 }
 
+void TestV2DeviceMapLosslessRoundTripAndValidation() {
+  ScopedTempDir tmp("muon_cfg_svc_v2_dmap");
+  const fs::path cfg_dir = tmp.path / "station_cfg";
+  fs::create_directories(cfg_dir);
+
+  WriteText(cfg_dir / "station_topology.toml",
+            "schema_version = 1\n"
+            "machine_id = \"gen2-bench-02\"\n"
+            "[domains.hv]\npresence = \"required\"\n"
+            "[domains.lv]\npresence = \"required\"\n"
+            "[domains.\"env/internal\"]\npresence = \"optional\"\n");
+
+  const std::string initial_v2_dev = R"toml(schema_version = 2
+machine_id = "gen2-bench-02"
+
+[buses.bus_psb_rs485]
+uri = "rtu:///dev/ttyS5?baud=115200&parity=N&data=8&stop=1"
+shared = true
+mux_listen_uri = "tcp://127.0.0.1:15505"
+timeout_ms = 250
+
+[boards.hvb_1]
+bus_id = "bus_psb_rs485"
+model = "jw_hvb"
+address = { slave_id = 1 }
+[boards.hvb_1.params]
+firmware_profile = "rev_b"
+
+[boards.hvb_2]
+bus_id = "bus_psb_rs485"
+model = "jw_hvb"
+address = { slave_id = 2 }
+
+[boards.lvb_1]
+bus_id = "bus_psb_rs485"
+model = "jw_lvb"
+address = { slave_id = 3 }
+
+[[bindings]]
+domain_instance = "hv"
+backend = "psb_hv"
+poll_ms = 200
+[bindings.params]
+channels = [
+  { id = "mesh_top", role = "mesh", board = "hvb_1", ch = 0, polarity = "positive" },
+  { id = "drift_cathode", role = "drift", board = "hvb_2", ch = 1, polarity = "negative" },
+]
+
+[[bindings]]
+domain_instance = "lv"
+backend = "psb_lv"
+poll_ms = 500
+[bindings.params]
+board = "lvb_1"
+rails = [
+  { ch = 0, id = "ipc", label = "OK3568 Host", nominal_voltage_v = 12.0, policy_protected_on = true },
+]
+)toml";
+  WriteText(cfg_dir / "device_map.toml", initial_v2_dev);
+
+  muon::config_service::StationConfigServiceOptions opts{};
+  opts.config_dir = cfg_dir.string();
+  muon::config_service::StationConfigService svc(std::move(opts));
+
+  // 1) Duplicate slave_id or dangling board ref in device_map.v2_json MUST fail preflight!
+  {
+    nlohmann::json bad_v2 = {
+        {"schema_version", 2},
+        {"boards",
+         {{{"board_id", "hvb_1"},
+           {"bus_id", "bus_psb_rs485"},
+           {"bus_uri", "rtu:///dev/ttyS5?baud=115200&parity=N&data=8&stop=1"},
+           {"model", "jw_hvb"},
+           {"slave_id", 2}},
+          {{"board_id", "hvb_2"},
+           {"bus_id", "bus_psb_rs485"},
+           {"bus_uri", "rtu:///dev/ttyS5?baud=115200&parity=N&data=8&stop=1"},
+           {"model", "jw_hvb"},
+           {"slave_id", 2}}}},
+        {"bindings",
+         {{{"domain_instance", "hv"}, {"backend", "psb_hv"}, {"board", "missing_board"}}}},
+    };
+    muon::v1::ValidateStationConfigRequest vreq;
+    (*vreq.mutable_site_params())["device_map.v2_json"] = bad_v2.dump();
+    muon::v1::ValidateStationConfigResponse vresp;
+    svc.ValidateStationConfig(vreq, vresp);
+    EXPECT_TRUE(!vresp.valid());
+    EXPECT_TRUE(vresp.diagnostics_size() >= 2);
+  }
+
+  // 2) ApplyStationConfig with device_map.v2_json updates board slave_id & adds env/internal
+  // sharing hvb_1 WITHOUT clobbering schema_version=2 into v1 [[devices]] and WITHOUT losing
+  // bus shared/mux_listen_uri/timeout_ms, [boards.hvb_1.params], or hv/lv nested arrays!
+  {
+    nlohmann::json good_v2 = {
+        {"schema_version", 2},
+        {"boards",
+         {{{"board_id", "hvb_1"},
+           {"bus_id", "bus_psb_rs485"},
+           {"bus_uri", "rtu:///dev/ttyS5?baud=230400&parity=N&data=8&stop=1"},
+           {"model", "jw_hvb"},
+           {"slave_id", 11}},
+          {{"board_id", "hvb_2"},
+           {"bus_id", "bus_psb_rs485"},
+           {"bus_uri", "rtu:///dev/ttyS5?baud=230400&parity=N&data=8&stop=1"},
+           {"model", "jw_hvb"},
+           {"slave_id", 12}},
+          {{"board_id", "lvb_1"},
+           {"bus_id", "bus_psb_rs485"},
+           {"bus_uri", "rtu:///dev/ttyS5?baud=230400&parity=N&data=8&stop=1"},
+           {"model", "jw_lvb"},
+           {"slave_id", 13}}}},
+        {"bindings",
+         {{{"domain_instance", "hv"}, {"backend", "psb_hv"}, {"poll_ms", 200}},
+          {{"domain_instance", "lv"}, {"backend", "psb_lv"}, {"poll_ms", 500}, {"board", "lvb_1"}},
+          {{"domain_instance", "env/internal"},
+           {"backend", "psb_ext_env"},
+           {"poll_ms", 500},
+           {"params_toml", "board = \"hvb_1\"\nzone = \"internal\"\n"}}}},
+    };
+    muon::v1::ApplyStationConfigRequest areq;
+    areq.set_author("commissioner");
+    areq.set_comment("Update v2 PSB board addresses and add env/internal binding");
+    (*areq.mutable_staged()->mutable_site_params())["device_map.machine_id"] = "gen2-bench-02";
+    (*areq.mutable_staged()->mutable_site_params())["device_map.v2_json"] = good_v2.dump();
+    muon::v1::ApplyStationConfigResponse aresp;
+    svc.ApplyStationConfig(areq, aresp);
+    EXPECT_TRUE(aresp.ok());
+
+    const std::string saved_toml = aresp.snapshot().device_map_toml();
+    EXPECT_TRUE(saved_toml.find("[[devices]]") == std::string::npos);
+
+    muon::hal::DeviceMap parsed_map;
+    std::string merr;
+    EXPECT_TRUE(muon::hal::LoadDeviceMapFromTomlString(saved_toml, parsed_map, merr));
+    EXPECT_TRUE(parsed_map.schema_version == 2);
+    EXPECT_TRUE(parsed_map.devices.empty());
+    EXPECT_TRUE(parsed_map.boards.size() == 3U);
+    EXPECT_TRUE(parsed_map.bindings.size() == 3U);
+
+    const auto* bus = parsed_map.FindBus("bus_psb_rs485");
+    EXPECT_TRUE(bus != nullptr);
+    EXPECT_TRUE(bus->uri.find("baud=230400") != std::string::npos);
+    EXPECT_TRUE(bus->shared);
+    EXPECT_TRUE(bus->mux_listen_uri == "tcp://127.0.0.1:15505");
+    EXPECT_TRUE(bus->timeout_ms == 250);
+
+    const auto* hvb1 = parsed_map.FindBoard("hvb_1");
+    EXPECT_TRUE(hvb1 != nullptr && hvb1->slave_id.value_or(0) == 11U);
+    EXPECT_TRUE(hvb1->params_json.find("rev_b") != std::string::npos);
+
+    const auto* hv_bnd = parsed_map.FindBinding("hv");
+    EXPECT_TRUE(hv_bnd != nullptr && hv_bnd->backend == "psb_hv");
+    EXPECT_TRUE(hv_bnd->params_json.find("drift_cathode") != std::string::npos);
+
+    const auto* lv_bnd = parsed_map.FindBinding("lv");
+    EXPECT_TRUE(lv_bnd != nullptr && lv_bnd->params_json.find("policy_protected_on") != std::string::npos);
+
+    const auto* env_bnd = parsed_map.FindBinding("env/internal");
+    EXPECT_TRUE(env_bnd != nullptr && env_bnd->backend == "psb_ext_env");
+    EXPECT_TRUE(env_bnd->params_json.find("hvb_1") != std::string::npos);
+  }
+  std::cout << "  [PASS] device_map.toml schema_version=2 lossless round-trip and validation\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1166,6 +1332,7 @@ int main() {
   TestStructuredSiteParamsPatching();
   TestConditionsV3ConfigServiceRpcsAndLegacySiteRejection();
   TestInlineExportAndActiveProfileSafetyLock();
+  TestV2DeviceMapLosslessRoundTripAndValidation();
   std::cout << "instrument.config_service_test PASS\n";
   return 0;
 }

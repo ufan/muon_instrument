@@ -4,10 +4,10 @@
 #include "muon/conditions/v3/store.hh"
 #include "muon/instrument/campaign_config.hh"
 #include "muon/instrument/domain_clients.hh"
-#include "muon/instrument/instrument_coordinator.hh"
 #include "muon/instrument/instrument_server.hh"
 #include "muon/instrument/overview_helpers.hh"
 #include "muon/instrument/safety_supervisor_service.hh"
+#include "muon/instrument/station_core_host.hh"
 #include "muon/v1/common.pb.h"
 #include "muon/v1/daq.pb.h"
 #include "muon/v1/env.pb.h"
@@ -362,7 +362,7 @@ void RunDeterministicScenarios() {
   cfg.control_lease.manual_auto_revert_enabled = true;
   cfg.control_lease.manual_auto_revert_seconds = 1U;
 
-  CoordinatorOptions opts{};
+  StationCoreHostOptions opts{};
   opts.campaign_id = "camp-det-test";
   opts.work_dir = "/tmp/muon_inst_det_test";
   opts.poll_interval_ms = 50U;
@@ -370,19 +370,14 @@ void RunDeterministicScenarios() {
   opts.canary_poll_step_ms = 50U;
   opts.topology.safety.poll_interval_ms = 50U;
 
-  asio::io_context io_ctx;
-  auto guard = asio::make_work_guard(io_ctx);
   RecordingServer rec_server;
 
-  InstrumentCoordinator coord(io_ctx,
-                              opts,
-                              cfg,
-                              std::make_unique<FakeDaqClient>(env),
-                              std::make_unique<FakeDqmClient>(env),
-                              std::make_unique<FakeCalibRunner>(env),
-                              &rec_server);
-
-  std::thread io_thread([&io_ctx]() { io_ctx.run(); });
+  StationCoreHost coord(opts,
+                        cfg,
+                        std::make_unique<FakeDaqClient>(env),
+                        std::make_unique<FakeDqmClient>(env),
+                        std::make_unique<FakeCalibRunner>(env),
+                        &rec_server);
 
   // Scenario 1: Startup 0x0F -> extraction -> 0x0B canary PASS -> RunningPhysics (LKG promoted).
   EXPECT_TRUE(coord.RequestStartCampaign().ok);
@@ -465,9 +460,6 @@ void RunDeterministicScenarios() {
   EXPECT_TRUE(om.find("# EOF\n") != std::string::npos);
 
   coord.Shutdown();
-  guard.reset();
-  io_ctx.stop();
-  io_thread.join();
   std::cout << "  [PASS] deterministic coordinator scenarios (FR-002..FR-005)\n";
 }
 
@@ -698,7 +690,7 @@ void RunV2SafetyBridgeAndFrozenPolicyScenarios() {
   cfg.feedback_control.settling_blank_seconds = 2U;
 
   const std::string cond_dir = "/tmp/muon_inst_v2_cond_" + std::to_string(::getpid());
-  CoordinatorOptions opts{};
+  StationCoreHostOptions opts{};
   opts.campaign_id = "camp-v2-test";
   opts.work_dir = "/tmp/muon_inst_v2_work_" + std::to_string(::getpid());
   opts.conditions_db_dir = cond_dir;
@@ -711,16 +703,12 @@ void RunV2SafetyBridgeAndFrozenPolicyScenarios() {
   opts.topology.site.site_origin_id = "shentie-line-1";
   opts.topology.site.lever_arm_z_m = 1.25;
 
-  asio::io_context io_ctx;
-  auto guard = asio::make_work_guard(io_ctx);
   RecordingServer rec_server;
 
-  InstrumentCoordinator coord(io_ctx, opts, cfg, std::make_unique<FakeDaqClient>(env),
-                              std::make_unique<FakeDqmClient>(env),
-                              std::make_unique<FakeCalibRunner>(env), &rec_server,
-                              std::move(doms));
-
-  std::thread io_thread([&io_ctx]() { io_ctx.run(); });
+  StationCoreHost coord(opts, cfg, std::make_unique<FakeDaqClient>(env),
+                        std::make_unique<FakeDqmClient>(env),
+                        std::make_unique<FakeCalibRunner>(env), &rec_server,
+                        std::move(doms));
 
   // 1. Start campaign -> reaches RunningPhysics with threshold_epoch_id == 1; then a 2nd 0x0F
   //    baseline runs with huge drift, yet `frozen` policy keeps threshold_epoch_id == 1 & th-sha-1!
@@ -868,9 +856,6 @@ void RunV2SafetyBridgeAndFrozenPolicyScenarios() {
   EXPECT_TRUE(coord.SnapshotStatus().safety == SafetySupervisorState::kNormal);
 
   coord.Shutdown();
-  guard.reset();
-  io_ctx.stop();
-  io_thread.join();
   std::cout << "  [PASS] v2 frozen-threshold, 24/7 safety preemption, TTL bypass & ConditionsBridge\n";
 }
 
@@ -944,7 +929,7 @@ void RunPollerRobustnessAndStalenessScenarios() {
   doms.pose.reset(new UnreachablePoseClient());
 
   CampaignConfig cfg = MakeDefaultLab3SigmaConfig();
-  CoordinatorOptions opts{};
+  StationCoreHostOptions opts{};
   opts.campaign_id = "camp-robust-test";
   opts.work_dir = "/tmp/muon_inst_robust_work_" + std::to_string(::getpid());
   opts.poll_interval_ms = 50U;
@@ -954,14 +939,11 @@ void RunPollerRobustnessAndStalenessScenarios() {
   opts.topology.pose.presence = DomainPresence::kOptional;
   opts.topology.env_internal.presence = DomainPresence::kRequired;
 
-  asio::io_context io_ctx;
-  auto guard = asio::make_work_guard(io_ctx);
   RecordingServer rec_server;
-  InstrumentCoordinator coord(io_ctx, opts, cfg, std::make_unique<FakeDaqClient>(env),
-                              std::make_unique<FakeDqmClient>(env),
-                              std::make_unique<FakeCalibRunner>(env), &rec_server,
-                              std::move(doms));
-  std::thread io_thread([&io_ctx]() { io_ctx.run(); });
+  StationCoreHost coord(opts, cfg, std::make_unique<FakeDaqClient>(env),
+                        std::make_unique<FakeDqmClient>(env),
+                        std::make_unique<FakeCalibRunner>(env), &rec_server,
+                        std::move(doms));
 
   // (c) hv (hung) and pose (unreachable) are optional -> Degraded, never Interlocked.
   EXPECT_TRUE(WaitUntil(
@@ -1018,9 +1000,6 @@ void RunPollerRobustnessAndStalenessScenarios() {
       [&]() { return coord.SnapshotStatus().safety == SafetySupervisorState::kDegraded; }, 3000));
 
   coord.Shutdown();
-  guard.reset();
-  io_ctx.stop();
-  io_thread.join();
   std::cout << "  [PASS] off-strand polling, hung-domain isolation, staleness interlock/degrade\n";
 }
 
@@ -1195,7 +1174,7 @@ void RunLiveWorkspaceProcessE2E() {
     EXPECT_TRUE(ValidateCampaignConfig(cfg, cfg_err));
   }
 
-  CoordinatorOptions opts{};
+  StationCoreHostOptions opts{};
   opts.campaign_id = "camp-live-mock-e2e";
   opts.work_dir = work_dir;
   opts.daq_output_dir = daq_out;
@@ -1207,10 +1186,7 @@ void RunLiveWorkspaceProcessE2E() {
   opts.canary_poll_step_ms = 100U;
   opts.topology.safety.poll_interval_ms = 100U;
 
-  asio::io_context io_ctx;
-  auto guard = asio::make_work_guard(io_ctx);
-  InstrumentCoordinator coord(
-      io_ctx,
+  StationCoreHost coord(
       opts,
       cfg,
       MakeBackboneDaqServiceClient(bb_ctx, daq_rpc_ep, 5000, daq_state_ep),
@@ -1239,8 +1215,6 @@ void RunLiveWorkspaceProcessE2E() {
   std::string srv_err;
   EXPECT_TRUE(server->Start(srv_err));
 
-  std::thread io_thread([&io_ctx]() { io_ctx.run(); });
-
   EXPECT_TRUE(coord.RequestStartCampaign().ok);
   const bool reached_physics = WaitUntil(
       [&]() {
@@ -1257,9 +1231,6 @@ void RunLiveWorkspaceProcessE2E() {
               << ", last_error=" << st.last_error << ")\n";
     coord.Shutdown();
     server->Stop();
-    guard.reset();
-    io_ctx.stop();
-    io_thread.join();
     daq_client_probe.reset();
     dqm_client_probe.reset();
     bb_ctx.shutdown();
@@ -1309,9 +1280,6 @@ void RunLiveWorkspaceProcessE2E() {
 
   coord.Shutdown();
   server->Stop();
-  guard.reset();
-  io_ctx.stop();
-  io_thread.join();
   daq_client_probe.reset();
   dqm_client_probe.reset();
   bb_ctx.shutdown();
@@ -1374,7 +1342,7 @@ void RunThresholdEpochPersistenceAcrossRestartTest() {
   cfg.baseline_schedule.interval_seconds = 3600U;
   cfg.rate_bands.canary_duration_seconds = 1U;
 
-  CoordinatorOptions opts{};
+  StationCoreHostOptions opts{};
   opts.campaign_id = "camp-epoch-restart";
   opts.work_dir = work_dir;
   opts.conditions_db_dir = cond_dir;
@@ -1385,12 +1353,9 @@ void RunThresholdEpochPersistenceAcrossRestartTest() {
 
   // Instance #1: runs startup baseline -> canary -> promotes threshold_epoch_id == 1.
   {
-    asio::io_context io_ctx;
-    auto guard = asio::make_work_guard(io_ctx);
-    InstrumentCoordinator coord1(io_ctx, opts, cfg, std::make_unique<FakeDaqClient>(env),
-                                 std::make_unique<FakeDqmClient>(env),
-                                 std::make_unique<FakeCalibRunner>(env));
-    std::thread io_thread([&io_ctx]() { io_ctx.run(); });
+    StationCoreHost coord1(opts, cfg, std::make_unique<FakeDaqClient>(env),
+                           std::make_unique<FakeDqmClient>(env),
+                           std::make_unique<FakeCalibRunner>(env));
 
     EXPECT_TRUE(coord1.RequestStartCampaign().ok);
     EXPECT_TRUE(WaitUntil(
@@ -1407,9 +1372,6 @@ void RunThresholdEpochPersistenceAcrossRestartTest() {
     }
 
     coord1.Shutdown();
-    guard.reset();
-    io_ctx.stop();
-    io_thread.join();
   }
 
   // Instance #2 (simulated restart with startup_baseline=false): MUST immediately restore
@@ -1421,17 +1383,13 @@ void RunThresholdEpochPersistenceAcrossRestartTest() {
       std::lock_guard<std::mutex> lk(env->mu);
       env->last_threshold_epoch_id = 0U;
     }
-    asio::io_context io_ctx;
-    auto guard = asio::make_work_guard(io_ctx);
-    InstrumentCoordinator coord2(io_ctx, opts, cfg2, std::make_unique<FakeDaqClient>(env),
-                                 std::make_unique<FakeDqmClient>(env),
-                                 std::make_unique<FakeCalibRunner>(env));
+    StationCoreHost coord2(opts, cfg2, std::make_unique<FakeDaqClient>(env),
+                           std::make_unique<FakeDqmClient>(env),
+                           std::make_unique<FakeCalibRunner>(env));
     // Restored immediately on construction before campaign even starts!
     const auto pre = coord2.SnapshotStatus();
     EXPECT_TRUE(pre.threshold_epoch_id == 1U);
     EXPECT_TRUE(pre.lkg_threshold_sha256 == "th-sha-1");
-
-    std::thread io_thread([&io_ctx]() { io_ctx.run(); });
     EXPECT_TRUE(coord2.RequestStartCampaign().ok);
     EXPECT_TRUE(WaitUntil(
         [&]() {
@@ -1448,9 +1406,6 @@ void RunThresholdEpochPersistenceAcrossRestartTest() {
     }
 
     coord2.Shutdown();
-    guard.reset();
-    io_ctx.stop();
-    io_thread.join();
   }
   std::cout << "  [PASS] Threshold epoch & LKG persistence across restart + DAQ Configure forwarding\n";
 }
@@ -1629,19 +1584,16 @@ void RunMuon150TestConfigAndQcRecalibAuditTest() {
     env->dqm_usability_status = "RECALIBRATION_NEEDED";
     CampaignConfig cfg = MakeDefaultLab3SigmaConfig();
     cfg.alignment_policy = AlignmentPolicy::kStageForApproval;
-    CoordinatorOptions opts{};
+    StationCoreHostOptions opts{};
     opts.campaign_id = "camp-qc-recalib";
     opts.work_dir = "/tmp/muon_inst_qc_recalib_" + std::to_string(::getpid());
     opts.poll_interval_ms = 50U;
     opts.topology = topo;
     opts.topology.safety.poll_interval_ms = 50U;
 
-    asio::io_context io_ctx;
-    auto guard = asio::make_work_guard(io_ctx);
-    InstrumentCoordinator coord(io_ctx, opts, cfg, std::make_unique<FakeDaqClient>(env),
-                                std::make_unique<FakeDqmClient>(env),
-                                std::make_unique<FakeCalibRunner>(env));
-    std::thread io_thread([&io_ctx]() { io_ctx.run(); });
+    StationCoreHost coord(opts, cfg, std::make_unique<FakeDaqClient>(env),
+                          std::make_unique<FakeDqmClient>(env),
+                          std::make_unique<FakeCalibRunner>(env));
 
     EXPECT_TRUE(WaitUntil(
         [&]() {
@@ -1652,9 +1604,6 @@ void RunMuon150TestConfigAndQcRecalibAuditTest() {
         3000));
 
     coord.Shutdown();
-    guard.reset();
-    io_ctx.stop();
-    io_thread.join();
     std::filesystem::remove_all(opts.work_dir);
   }
 
@@ -1751,7 +1700,7 @@ void RunM0SafetyPreemptAndLeaseRedactionTest() {
   cfg.baseline_schedule.interval_seconds = 3600U;
   cfg.rate_bands.canary_duration_seconds = 1U;
 
-  CoordinatorOptions opts{};
+  StationCoreHostOptions opts{};
   opts.instance_id = "inst-m0-01";
   opts.campaign_id = "camp-m0-test";
   opts.work_dir = base + "/work";
@@ -1765,10 +1714,8 @@ void RunM0SafetyPreemptAndLeaseRedactionTest() {
   opts.topology.lv.presence = DomainPresence::kRequired;
   opts.topology.env_internal.presence = DomainPresence::kRequired;
 
-  asio::io_context io_ctx;
-  auto guard = asio::make_work_guard(io_ctx);
-  InstrumentCoordinator coord(
-      io_ctx, opts, cfg, std::make_unique<FakeDaqClient>(env),
+  StationCoreHost coord(
+      opts, cfg, std::make_unique<FakeDaqClient>(env),
       std::make_unique<FakeDqmClient>(env), std::make_unique<FakeCalibRunner>(env),
       nullptr, std::move(doms));
 
@@ -1794,7 +1741,6 @@ void RunM0SafetyPreemptAndLeaseRedactionTest() {
   coord.AttachServer(srv.get());
   std::string err;
   EXPECT_TRUE(srv->Start(err));
-  std::thread io_thread([&io_ctx]() { io_ctx.run(); });
 
   muon::bb::BackboneContext bb(1);
   muon::bb::RpcClient rpc(bb, srv_cfg.rpc_endpoint);
@@ -1927,9 +1873,6 @@ void RunM0SafetyPreemptAndLeaseRedactionTest() {
   bb.shutdown();
   coord.Shutdown();
   srv->Stop();
-  guard.reset();
-  io_ctx.stop();
-  io_thread.join();
   std::filesystem::remove_all(base);
   std::cout << "  [PASS] M0 SafetyPreempt dispatch, NO_CALLBACK check & lease token redaction\n";
 }
@@ -1971,7 +1914,7 @@ void RunCoordinatorV1GoldenTraceParityTest() {
   cfg.rate_bands.abs_max_hz = 200.0;
   cfg.thresholds.drift_deadband_mean_adc = 20.0;
 
-  CoordinatorOptions opts{};
+  StationCoreHostOptions opts{};
   opts.instance_id = "inst-golden-01";
   opts.campaign_id = "camp-golden-v1";
   opts.work_dir = base + "/work";
@@ -1980,18 +1923,14 @@ void RunCoordinatorV1GoldenTraceParityTest() {
   opts.canary_poll_step_ms = 40U;
   opts.topology.safety.poll_interval_ms = 40U;
 
-  asio::io_context io_ctx;
-  auto guard = asio::make_work_guard(io_ctx);
   RecordingServer rec_server;
-  InstrumentCoordinator coord(io_ctx,
-                              opts,
-                              cfg,
-                              std::make_unique<FakeDaqClient>(env),
-                              std::make_unique<FakeDqmClient>(env),
-                              std::make_unique<FakeCalibRunner>(env),
-                              &rec_server,
-                              std::move(doms));
-  std::thread io_thread([&io_ctx]() { io_ctx.run(); });
+  StationCoreHost coord(opts,
+                        cfg,
+                        std::make_unique<FakeDaqClient>(env),
+                        std::make_unique<FakeDqmClient>(env),
+                        std::make_unique<FakeCalibRunner>(env),
+                        &rec_server,
+                        std::move(doms));
 
   // 1. Idle -> Bootstrap -> Calibrating -> CanaryVerify -> RunningPhysics
   EXPECT_TRUE(coord.RequestStartCampaign().ok);
@@ -2091,9 +2030,6 @@ void RunCoordinatorV1GoldenTraceParityTest() {
               ef.at("safety_preemptions_executed").get<std::uint64_t>());
 
   coord.Shutdown();
-  guard.reset();
-  io_ctx.stop();
-  io_thread.join();
   std::filesystem::remove_all(base);
   std::cout << "  [PASS] Pre-M3 coordinator v1 golden trace parity (" << captured.size()
             << " CloudEvents)\n";

@@ -19,12 +19,14 @@ struct InstrumentRuntimeConfig {
   std::string station_id{"lab-desktop-bench"};
   std::string config_dir{};
   std::string conditions_dir{};
+  std::string daq_output_dir{};
+  std::string deployment_profile{};
   std::string pipeline_config_path{};
   std::string topology_toml{};
   std::string site_config_dir{};
   std::string detector_model{"shentie"};
 
-  /// Raw frame source mode: `"synthetic_cosmic"` | `"file_replay"` | `"external_push"`.
+  /// Raw frame source mode: `"synthetic_cosmic"` | `"file_replay"` | `"external_push"` | `"fx3_usb"`.
   /// When `replay_file_path` is non-empty and `frame_source_mode` is default, `"file_replay"` is used.
   std::string frame_source_mode{"synthetic_cosmic"};
   std::string replay_file_path{};

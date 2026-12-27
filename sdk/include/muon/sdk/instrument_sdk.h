@@ -32,25 +32,35 @@ typedef void (*muon_sdk_push_callback_fn)(const char* topic,
                                           uint64_t received_utc_ms,
                                           void* user_data);
 
+#define MUON_SDK_ABI_VERSION 1U
+
 /**
- * C99/C11 configuration structure for `muon_sdk_create`.
- * Zero-initialize or call `muon_sdk_config_init(&cfg)` before overriding fields.
+ * C99/C11 evolvable v1 configuration structure for `muon_sdk_create` (`SOVERSION 1`, `ADR-023` §3).
+ * Always call `muon_sdk_config_init(&cfg)` before overriding fields so `struct_size` and
+ * `abi_version` are stamped for forward/backward ABI compatibility.
  * Passing `NULL` to `muon_sdk_create(NULL)` starts a ready-to-run 6-plane cosmic bench runtime.
  */
 typedef struct muon_sdk_config {
+  uint32_t struct_size;             /**< Size of this struct (`sizeof(muon_sdk_config_t)`) */
+  uint32_t abi_version;             /**< C ABI version (`MUON_SDK_ABI_VERSION`) */
   const char* station_id;           /**< Optional station ID (default: "lab-desktop-bench") */
   const char* config_dir;           /**< Optional writable config dir for ConfigService */
   const char* pipeline_config_path; /**< Optional pipeline topology .toml file path */
   const char* topology_toml;        /**< Optional inline pipeline topology TOML string */
   const char* site_config_dir;      /**< Optional detector/site config directory */
-  const char* frame_source_mode;    /**< "synthetic_cosmic" | "file_replay" | "external_push" */
+  const char* frame_source_mode;    /**< "synthetic_cosmic" | "file_replay" | "external_push" | "fx3_usb" */
   const char* replay_file_path;     /**< Optional .dat or .mcap path when replaying a file */
   const char* hv_bus_uri;           /**< Optional Modbus URI; NULL/empty uses in-memory SimModbus */
-  double synthetic_rate_hz;         /**< Cosmic event generator rate in Hz (default: 25.0) */
+  double synthetic_rate_hz;         /**< Cosmic event generator rate in Hz (default: 30.0) */
   double bench_hv_limit_v;          /**< Bench HV ceiling magnitude in Volts (default: 1000.0) */
-  int enable_hv_controller;         /**< 1 to host in-process HvService (default: 1), 0 to disable */
+  int enable_hv_controller;         /**< 1 to host in-process HvService (default: 1), 0 for daq_only */
   uint32_t pipeline_workers;        /**< TBB worker threads for MuonCore (default: 1) */
+  const char* deployment_profile;   /**< Optional T2 profile ("lab" | "daq_only" | "qc_bench") */
+  const char* daq_output_dir;       /**< Optional MCAP output directory (NULL/empty disables disk write) */
 } muon_sdk_config_t;
+
+/** Returns the compiled C ABI version (`MUON_SDK_ABI_VERSION`). */
+uint32_t muon_sdk_abi_version(void);
 
 /** Populates `cfg` with safe default bench parameters. */
 void muon_sdk_config_init(muon_sdk_config_t* cfg);

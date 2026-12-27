@@ -156,6 +156,32 @@ bool HasValidModbusBusScheme(std::string_view uri) {
   return false;
 }
 
+void InsertJsonValueIntoTomlTable(toml::table& tbl, const std::string& key, const Json& val);
+
+void PushJsonValueIntoTomlArray(toml::array& arr, const Json& elem) {
+  if (elem.is_boolean()) {
+    arr.push_back(elem.get<bool>());
+  } else if (elem.is_number_integer()) {
+    arr.push_back(static_cast<std::int64_t>(elem.get<std::int64_t>()));
+  } else if (elem.is_number_float()) {
+    arr.push_back(elem.get<double>());
+  } else if (elem.is_string()) {
+    arr.push_back(elem.get<std::string>());
+  } else if (elem.is_array()) {
+    toml::array sub_arr;
+    for (const auto& sub_elem : elem) {
+      PushJsonValueIntoTomlArray(sub_arr, sub_elem);
+    }
+    arr.push_back(std::move(sub_arr));
+  } else if (elem.is_object()) {
+    toml::table sub_tbl;
+    for (auto it = elem.begin(); it != elem.end(); ++it) {
+      InsertJsonValueIntoTomlTable(sub_tbl, it.key(), it.value());
+    }
+    arr.push_back(std::move(sub_tbl));
+  }
+}
+
 void InsertJsonValueIntoTomlTable(toml::table& tbl, const std::string& key, const Json& val) {
   if (val.is_boolean()) {
     tbl.insert_or_assign(key, val.get<bool>());
@@ -168,10 +194,7 @@ void InsertJsonValueIntoTomlTable(toml::table& tbl, const std::string& key, cons
   } else if (val.is_array()) {
     toml::array arr;
     for (const auto& elem : val) {
-      if (elem.is_boolean()) arr.push_back(elem.get<bool>());
-      else if (elem.is_number_integer()) arr.push_back(static_cast<std::int64_t>(elem.get<std::int64_t>()));
-      else if (elem.is_number_float()) arr.push_back(elem.get<double>());
-      else if (elem.is_string()) arr.push_back(elem.get<std::string>());
+      PushJsonValueIntoTomlArray(arr, elem);
     }
     tbl.insert_or_assign(key, std::move(arr));
   } else if (val.is_object()) {
@@ -796,6 +819,212 @@ bool ApplySiteParamsToAllTomls(const std::string& base_topo,
           }
           dev_root.insert_or_assign("buses", std::move(buses_tbl));
           dev_root.insert_or_assign("devices", std::move(devs_arr));
+          out.touched_device_map = true;
+        } else if (sub == "v2_json") {
+          const Json parsed = Json::parse(v, nullptr, false);
+          if (!parsed.is_object()) {
+            err_out = "site_params['device_map.v2_json'] must be a JSON object";
+            return false;
+          }
+          toml::table existing_buses;
+          if (const auto* eb = dev_root["buses"].as_table()) existing_buses = *eb;
+          toml::table existing_boards;
+          if (const auto* ebr = dev_root["boards"].as_table()) existing_boards = *ebr;
+          std::map<std::string, toml::table> existing_bindings_by_dom;
+          if (const auto* ebnd = dev_root["bindings"].as_array()) {
+            for (const auto& enode : *ebnd) {
+              if (const auto* et = enode.as_table()) {
+                if (const auto* edom = (*et)["domain_instance"].as_string();
+                    edom != nullptr && !edom->get().empty()) {
+                  existing_bindings_by_dom.emplace(edom->get(), *et);
+                }
+              }
+            }
+          }
+
+          toml::table next_buses = existing_buses;
+          if (parsed.contains("buses")) {
+            if (parsed["buses"].is_object()) {
+              for (auto bit = parsed["buses"].begin(); bit != parsed["buses"].end(); ++bit) {
+                if (!bit.value().is_object()) continue;
+                toml::table bt;
+                if (const auto* ebt = existing_buses[bit.key()].as_table()) bt = *ebt;
+                for (auto fit = bit.value().begin(); fit != bit.value().end(); ++fit) {
+                  InsertJsonValueIntoTomlTable(bt, fit.key(), fit.value());
+                }
+                next_buses.insert_or_assign(bit.key(), std::move(bt));
+              }
+            } else if (parsed["buses"].is_array()) {
+              for (const auto& bitem : parsed["buses"]) {
+                if (!bitem.is_object()) continue;
+                const std::string bid = bitem.value("bus_id", std::string{});
+                if (bid.empty()) continue;
+                toml::table bt;
+                if (const auto* ebt = existing_buses[bid].as_table()) bt = *ebt;
+                for (auto fit = bitem.begin(); fit != bitem.end(); ++fit) {
+                  if (fit.key() == "bus_id") continue;
+                  InsertJsonValueIntoTomlTable(bt, fit.key(), fit.value());
+                }
+                next_buses.insert_or_assign(bid, std::move(bt));
+              }
+            }
+          }
+
+          toml::table next_boards;
+          if (!parsed.contains("boards")) {
+            next_boards = existing_boards;
+          } else if (parsed["boards"].is_array()) {
+            for (const auto& item : parsed["boards"]) {
+              if (!item.is_object()) continue;
+              const std::string board_id = item.value("board_id", std::string{});
+              const std::string bid = item.value("bus_id", std::string{});
+              const std::string buri = item.value("bus_uri", std::string{});
+              if (!bid.empty() && !buri.empty()) {
+                toml::table bt;
+                if (const auto* ebt = next_buses[bid].as_table()) bt = *ebt;
+                bt.insert_or_assign("uri", buri);
+                next_buses.insert_or_assign(bid, std::move(bt));
+              }
+              if (board_id.empty()) continue;
+
+              toml::table brt;
+              if (const auto* ebrt = existing_boards[board_id].as_table()) {
+                brt = *ebrt;
+              }
+              if (item.contains("extra_toml") && item["extra_toml"].is_string()) {
+                const std::string extra_toml = item["extra_toml"].get<std::string>();
+                if (!extra_toml.empty()) {
+                  try {
+                    const toml::table parsed_extra = toml::parse(extra_toml);
+                    for (const auto& [ek, ev] : parsed_extra) {
+                      brt.insert_or_assign(ek.str(), ev);
+                    }
+                  } catch (const std::exception& ex) {
+                    err_out = "invalid board extra_toml for '" + board_id + "': " + ex.what();
+                    return false;
+                  }
+                }
+              }
+              if (!bid.empty()) brt.insert_or_assign("bus_id", bid);
+              if (item.contains("model") && item["model"].is_string()) {
+                brt.insert_or_assign("model", item["model"].get<std::string>());
+              }
+
+              toml::table addr_tbl;
+              if (const auto* eaddr = brt["address"].as_table()) addr_tbl = *eaddr;
+              if (item.contains("address") && item["address"].is_object()) {
+                addr_tbl.clear();
+                for (auto ait = item["address"].begin(); ait != item["address"].end(); ++ait) {
+                  InsertJsonValueIntoTomlTable(addr_tbl, ait.key(), ait.value());
+                }
+              } else {
+                if (item.contains("slave_id")) {
+                  if (item["slave_id"].is_null()) addr_tbl.erase("slave_id");
+                  else if (item["slave_id"].is_number_integer()) {
+                    addr_tbl.erase("node_id");
+                    addr_tbl.erase("endpoint");
+                    addr_tbl.insert_or_assign(
+                        "slave_id", static_cast<std::int64_t>(item["slave_id"].get<std::int64_t>()));
+                  }
+                }
+                if (item.contains("node_id")) {
+                  if (item["node_id"].is_null()) addr_tbl.erase("node_id");
+                  else if (item["node_id"].is_number_integer()) {
+                    addr_tbl.erase("slave_id");
+                    addr_tbl.erase("endpoint");
+                    addr_tbl.insert_or_assign(
+                        "node_id", static_cast<std::int64_t>(item["node_id"].get<std::int64_t>()));
+                  }
+                }
+                if (item.contains("endpoint")) {
+                  if (item["endpoint"].is_null()) addr_tbl.erase("endpoint");
+                  else if (item["endpoint"].is_string() &&
+                           !item["endpoint"].get<std::string>().empty()) {
+                    addr_tbl.erase("slave_id");
+                    addr_tbl.erase("node_id");
+                    addr_tbl.insert_or_assign("endpoint", item["endpoint"].get<std::string>());
+                  }
+                }
+              }
+              if (!addr_tbl.empty()) {
+                brt.insert_or_assign("address", std::move(addr_tbl));
+              }
+              if (item.contains("params") && item["params"].is_object()) {
+                toml::table pt;
+                if (const auto* ept = brt["params"].as_table()) pt = *ept;
+                for (auto pit = item["params"].begin(); pit != item["params"].end(); ++pit) {
+                  InsertJsonValueIntoTomlTable(pt, pit.key(), pit.value());
+                }
+                brt.insert_or_assign("params", std::move(pt));
+              }
+              next_boards.insert_or_assign(board_id, std::move(brt));
+            }
+          } else {
+            err_out = "site_params['device_map.v2_json'].boards must be a JSON array";
+            return false;
+          }
+
+          if (!parsed.contains("bindings") || !parsed["bindings"].is_array()) {
+            err_out = "site_params['device_map.v2_json'].bindings must be a JSON array";
+            return false;
+          }
+          toml::array next_bindings;
+          for (const auto& bitem : parsed["bindings"]) {
+            if (!bitem.is_object()) continue;
+            const std::string dom = bitem.value("domain_instance", std::string{});
+            toml::table bndt;
+            const auto ebit = existing_bindings_by_dom.find(dom);
+            if (ebit != existing_bindings_by_dom.end()) {
+              bndt = ebit->second;
+            }
+            bndt.insert_or_assign("domain_instance", dom);
+            bndt.insert_or_assign("backend", bitem.value("backend", std::string{}));
+            if (bitem.contains("poll_ms") && bitem["poll_ms"].is_number_integer()) {
+              bndt.insert_or_assign(
+                  "poll_ms", static_cast<std::int64_t>(bitem["poll_ms"].get<std::int64_t>()));
+            }
+            if (bitem.contains("params_toml") && bitem["params_toml"].is_string()) {
+              const std::string ptoml = bitem["params_toml"].get<std::string>();
+              if (ptoml.empty()) {
+                bndt.erase("params");
+              } else {
+                try {
+                  toml::table parsed_params = toml::parse(ptoml);
+                  bndt.insert_or_assign("params", std::move(parsed_params));
+                } catch (const std::exception& ex) {
+                  err_out = "invalid binding params_toml for '" + dom + "': " + ex.what();
+                  return false;
+                }
+              }
+            } else if (bitem.contains("params") && bitem["params"].is_object()) {
+              toml::table pt;
+              if (const auto* ept = bndt["params"].as_table()) pt = *ept;
+              for (auto pit = bitem["params"].begin(); pit != bitem["params"].end(); ++pit) {
+                InsertJsonValueIntoTomlTable(pt, pit.key(), pit.value());
+              }
+              bndt.insert_or_assign("params", std::move(pt));
+            }
+            if (bitem.contains("board") && bitem["board"].is_string()) {
+              const std::string bref = bitem["board"].get<std::string>();
+              toml::table pt;
+              if (const auto* ept = bndt["params"].as_table()) pt = *ept;
+              if (!bref.empty()) {
+                pt.insert_or_assign("board", bref);
+                bndt.insert_or_assign("params", std::move(pt));
+              } else if (!bitem.contains("params_toml")) {
+                pt.erase("board");
+                if (pt.empty()) bndt.erase("params");
+                else bndt.insert_or_assign("params", std::move(pt));
+              }
+            }
+            next_bindings.push_back(std::move(bndt));
+          }
+
+          dev_root.insert_or_assign("schema_version", static_cast<std::int64_t>(2));
+          dev_root.erase("devices");
+          dev_root.insert_or_assign("buses", std::move(next_buses));
+          dev_root.insert_or_assign("boards", std::move(next_boards));
+          dev_root.insert_or_assign("bindings", std::move(next_bindings));
           out.touched_device_map = true;
         }
         continue;
@@ -1878,6 +2107,21 @@ struct StationConfigService::Impl {
                     if (!bref->get().empty() && defined_boards.count(bref->get()) == 0U) {
                       AddDiag(resp, "ERROR", "device_map", pfx + ".params.board",
                               "references undefined board '" + bref->get() + "'");
+                    }
+                  }
+                  if (const auto* chs = (*pt)["channels"].as_array()) {
+                    int cidx = 0;
+                    for (const auto& cnode : *chs) {
+                      if (const auto* ct = cnode.as_table()) {
+                        if (const auto* cbref = (*ct)["board"].as_string()) {
+                          if (!cbref->get().empty() && defined_boards.count(cbref->get()) == 0U) {
+                            AddDiag(resp, "ERROR", "device_map",
+                                    pfx + ".params.channels[" + std::to_string(cidx) + "].board",
+                                    "channel references undefined board '" + cbref->get() + "'");
+                          }
+                        }
+                      }
+                      ++cidx;
                     }
                   }
                 }

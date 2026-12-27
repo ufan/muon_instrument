@@ -44,9 +44,20 @@ static void on_c_push(const char* topic,
 }
 
 int main(void) {
+  CHECK_C(muon_sdk_abi_version() == MUON_SDK_ABI_VERSION);
+
+  /* Reject incompatible future major ABI version cleanly */
+  muon_sdk_config_t bad_cfg;
+  muon_sdk_config_init(&bad_cfg);
+  bad_cfg.abi_version = 999U;
+  CHECK_C(muon_sdk_create(&bad_cfg) == NULL);
+
   muon_sdk_config_t cfg;
   muon_sdk_config_init(&cfg);
+  CHECK_C(cfg.struct_size == (uint32_t)sizeof(muon_sdk_config_t));
+  CHECK_C(cfg.abi_version == MUON_SDK_ABI_VERSION);
   cfg.station_id = "oem-c11-partner-bench";
+  cfg.deployment_profile = "lab";
   cfg.frame_source_mode = "external_push";
   cfg.bench_hv_limit_v = 900.0;
 
@@ -95,6 +106,14 @@ int main(void) {
                                  "{\"include_raw_toml\":true}", &rpc_json) == 0);
   CHECK_C(rpc_json != NULL);
   CHECK_C(strstr(rpc_json, "oem-c11-partner-bench") != NULL);
+  muon_sdk_free_string(rpc_json);
+
+  /* Verify real InstrumentControlService/QueryJournal over C11 ABI (zero stubbed RPCs) */
+  rpc_json = NULL;
+  CHECK_C(muon_sdk_call_rpc_json(rt, "instrument", "QueryJournal", "{\"limit\":10}", &rpc_json) ==
+          0);
+  CHECK_C(rpc_json != NULL);
+  CHECK_C(strstr(rpc_json, "entries") != NULL);
   muon_sdk_free_string(rpc_json);
 
   CHECK_C(muon_sdk_stop(rt) == 0);

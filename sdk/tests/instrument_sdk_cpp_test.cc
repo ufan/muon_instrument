@@ -1,3 +1,4 @@
+#include "muon/sdk/instrument_client.hh"
 #include "muon/sdk/instrument_runtime.hh"
 
 #if defined(ZMQ_VERSION) || defined(ASIO_VERSION) || defined(LIBUSB_API_VERSION) || \
@@ -10,6 +11,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -20,6 +22,7 @@
 #include "muon/conditions/v3/builtin_types.hh"
 #include "muon/conditions/v3/document.hh"
 #include "muon/conditions/v3/store.hh"
+#include "muon/instrument/station_host.hh"
 #include "muon/wire/fx3/codec.hh"
 #include "muon/wire/fx3/protocol.hh"
 
@@ -99,9 +102,85 @@ std::vector<std::byte> BuildExternalPartnerUsbFrame(std::uint8_t adm_idx,
   return frame;
 }
 
+void VerifyZeroLibusbMappedInProcess() {
+  std::ifstream maps("/proc/self/maps");
+  std::string line;
+  while (std::getline(maps, line)) {
+    EXPECT_TRUE(line.find("libusb") == std::string::npos);
+    EXPECT_TRUE(line.find("libhv") == std::string::npos);
+  }
+}
+
+/// Runs the exact same InstrumentClient + DomainClient control script against both:
+///   1) embedded in-process `InstrumentRuntime` (`inproc://`), and
+///   2) remote `StationHost` (`ipc://` via `CreateBackboneClientSession`),
+/// proving zero stubbed `NOT_IMPLEMENTED` RPCs and full `M6` transport parity (`ADR-023` §3–4).
+void VerifyUnifiedControlParity(const std::shared_ptr<muon::sdk::IClientSession>& sess,
+                                const std::string& expected_station_id,
+                                bool test_hv_domain) {
+  muon::sdk::InstrumentClient ic(sess);
+  std::string err;
+  EXPECT_TRUE(ic.Start(err));
+
+  std::string json_out;
+  EXPECT_TRUE(ic.GetStatusJson(json_out, &err));
+  const auto st0 = Json::parse(json_out);
+  EXPECT_TRUE(st0["identity"]["instance_id"] == expected_station_id);
+
+  EXPECT_TRUE(ic.GetCapabilitiesJson(json_out, &err));
+  EXPECT_TRUE(Json::parse(json_out)["registered_components"].size() >= 15U);
+
+  EXPECT_TRUE(ic.ListRecipesJson(json_out, &err));
+  const auto recipes_json = Json::parse(json_out);
+  EXPECT_TRUE(recipes_json["recipes"].size() >= 4U);
+  const std::string first_recipe_toml =
+      recipes_json["recipes"][0].value("definition_toml", std::string{});
+
+  EXPECT_TRUE(ic.RequestAuthority("AUTHORITY_KIND_OPERATOR", "sdk-parity-client", 120U,
+                                  "m6_parity_test", true, {}, &json_out, &err));
+  EXPECT_TRUE(Json::parse(json_out)["granted"].get<bool>());
+  EXPECT_TRUE(!ic.authority_token().empty());
+
+  if (test_hv_domain) {
+    muon::sdk::DomainClient hv_cli(sess, "hv");
+    hv_cli.SetAuthorityToken(ic.authority_token());
+    std::string hv_caps;
+    EXPECT_TRUE(hv_cli.GetCapabilitiesJson(hv_caps, &err));
+    EXPECT_TRUE(Json::parse(hv_caps).contains("domain_kind"));
+
+    EXPECT_TRUE(hv_cli.SetHvChannel("mesh_top", 250.0, true, "parity_hv_on", &json_out, &err));
+    EXPECT_TRUE(Json::parse(json_out)["accepted"].get<bool>());
+    EXPECT_TRUE(hv_cli.RampAllHvOff("parity_hv_off", &json_out, &err));
+    EXPECT_TRUE(Json::parse(json_out)["accepted"].get<bool>());
+  }
+
+  // ValidateRecipe (previously stubbed NOT_IMPLEMENTED in SDK!)
+  if (!first_recipe_toml.empty()) {
+    std::string val_out;
+    const Json val_req = {{"definition_toml", first_recipe_toml}};
+    EXPECT_TRUE(sess->CallRpcJson("instrument", "ValidateRecipe", val_req.dump(), val_out, &err));
+    EXPECT_TRUE(Json::parse(val_out)["valid"].get<bool>());
+  }
+
+  // SafetyPreempt + SafetyAck + QueryJournal (previously stubbed NOT_IMPLEMENTED!)
+  EXPECT_TRUE(ic.SafetyPreempt("SAFETY_PREEMPTION_SAFE_STANDBY", "parity_preempt", &json_out, &err));
+  EXPECT_TRUE(Json::parse(json_out)["accepted"].get<bool>());
+  EXPECT_TRUE(ic.SafetyAck("parity_safety_ack", &json_out, &err));
+  EXPECT_TRUE(Json::parse(json_out)["accepted"].get<bool>());
+
+  EXPECT_TRUE(ic.QueryJournalJson(25U, &json_out, &err));
+  EXPECT_TRUE(Json::parse(json_out)["entries"].size() >= 2U);
+
+  EXPECT_TRUE(ic.ReleaseAuthority("parity_done", &json_out, &err));
+  EXPECT_TRUE(Json::parse(json_out)["released"].get<bool>());
+  ic.Stop();
+}
+
 }  // namespace
 
 int main() {
+  VerifyZeroLibusbMappedInProcess();
+
   namespace fs = std::filesystem;
   const fs::path tmp_base =
       fs::path("/tmp") / ("muon_sdk_persist_" + std::to_string(static_cast<long>(::getpid())));
@@ -201,8 +280,57 @@ int main() {
       rpc_out, &err));
   EXPECT_TRUE(Json::parse(rpc_out)["station_id"] == "desktop-case2-bench");
 
+    // Exercise unified InstrumentClient + DomainClient over embedded inproc:// runtime!
+    VerifyUnifiedControlParity(std::shared_ptr<muon::sdk::IClientSession>(rt.CreateClientSession()),
+                               "desktop-case2-bench", true);
+
     rt.Stop();
     EXPECT_TRUE(!rt.is_running());
+  }
+
+  // Verify daq_only deployment profile on InstrumentRuntime (`enable_hv_controller = false`)
+  {
+    muon::sdk::InstrumentRuntimeConfig daq_only_cfg{};
+    daq_only_cfg.station_id = "desktop-daq-only";
+    daq_only_cfg.deployment_profile = "daq_only";
+    daq_only_cfg.conditions_dir = (tmp_base / "cond_daq_only").string();
+    daq_only_cfg.daq_output_dir = (tmp_base / "daq_only_out").string();
+    daq_only_cfg.enable_hv_controller = false;
+    daq_only_cfg.synthetic_rate_hz = 80.0;
+    muon::sdk::InstrumentRuntime rt_do(daq_only_cfg);
+    std::string err_do;
+    EXPECT_TRUE(rt_do.Start(err_do));
+    VerifyUnifiedControlParity(
+        std::shared_ptr<muon::sdk::IClientSession>(rt_do.CreateClientSession()),
+        "desktop-daq-only", false);
+    rt_do.Stop();
+  }
+
+  // Verify identical InstrumentClient + DomainClient script against remote ipc:// StationHost!
+  {
+    const fs::path ipc_dir = tmp_base / "ipc_station";
+    fs::create_directories(ipc_dir, ec);
+    muon::instrument::StationHostConfig sh_cfg{};
+    sh_cfg.mode = muon::instrument::StationMode::kSim;
+    sh_cfg.role = muon::instrument::StationRole::kFull;
+    sh_cfg.instance_id = "remote-ipc-station";
+    sh_cfg.ipc_dir = ipc_dir.string();
+    sh_cfg.db_dir = (tmp_base / "station_db").string();
+    sh_cfg.work_dir = (tmp_base / "station_work").string();
+
+    muon::instrument::StationHost host(sh_cfg);
+    std::string sh_err;
+    EXPECT_TRUE(host.Start(sh_err));
+
+    muon::sdk::RemoteSessionEndpoints remote_cfg{};
+    remote_cfg.station_id = "remote-ipc-station";
+    remote_cfg.rpc_endpoint = host.rpc_endpoint();
+    remote_cfg.state_endpoint = host.state_endpoint();
+    auto remote_sess =
+        std::shared_ptr<muon::sdk::IClientSession>(muon::sdk::CreateBackboneClientSession(remote_cfg));
+    VerifyUnifiedControlParity(remote_sess, "remote-ipc-station", true);
+    remote_sess->Stop();
+    host.Stop();
   }
 
   // Verify persistent conditions.db in conditions_dir survives Stop() and preserves custom rows across Start()!

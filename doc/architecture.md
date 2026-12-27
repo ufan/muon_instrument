@@ -4,9 +4,9 @@ Implements `ADR-015`, `ADR-016`, `ADR-017`, `ADR-018`, `ADR-019`, `ADR-020`, `AD
 
 1. **Consolidated Station Host (`muon_stationd`), Coordinator (`muon_instrumentd`) & `ConfigService`**:
    - Runs `asio::io_context` + serialized `asio::strand` driving campaign ticks, 24/7 safety polling, lease renewals, manual auto-revert, and TTL `maintenance_bypass` strictly via `asio::steady_timer` (`CLOCK_MONOTONIC` only), with `systemd` `Type=notify` + `WatchdogSec=15s` keepalive.
-   - `muon_stationd` shares one `muon::bb::BackboneContext` (`io_threads=0` in pure `inproc://` mode or `io_threads=1` with `--ipc-dir`) across all domain controllers, `RegimeEngine`, `InstrumentCoordinator`, embedded `TelemTap`, and `StationConfigService` (`muon.v1.ConfigService`), with zero `libhv` or `libusb` anywhere (`ADR-019`).
+   - `muon_stationd` shares one `muon::bb::BackboneContext` (`io_threads=0` in pure `inproc://` mode or `io_threads=1` with `--ipc-dir`, with shared `RpcClient` reactor multiplexing) across all domain controllers, `RegimeEngine`, `StationCoreHost` (`Muon::InstrumentCore`), embedded `TelemTap`, and `StationConfigService` (`muon.v1.ConfigService`), with zero `libhv` or `libusb` anywhere (`ADR-019`).
    - `config_service/` (`StationConfigService`) enforces preflight `tomlplusplus` + cross-file bus/domain/profile validation, live `daq_active || max_hv_abs_v > 50.0` safety interlocks (`force_safe_only` permitting strictly safe `[ui]` metadata edits), `PipelineCompiler::Compile` profile publishing, and atomic `.revisions/` snapshots & rollback (`ADR-022` §4).
-   - Consumes `Muon::Qc` `RECALIBRATION_NEEDED` status from `pipeline/metrics` into `InstrumentCoordinator` (`alignment_policy = "stage_for_approval"`).
+   - Consumes `Muon::Qc` `RECALIBRATION_NEEDED` status from `pipeline/metrics` into `StationCoreHost` / `Muon::InstrumentCore` (`alignment_policy = "stage_for_approval"`).
 2. **Three-Region Statechart (`HFSM2`)**:
    - `M::OrthogonalPeerRoot<SafetyRegion, LifecycleRegion, OperationalContextRegion>` enforcing `ContextT<CampaignContext&>`, `static_assert`-checked `ChangeTo<S>()`, `HFSM2_ENABLE_TRANSITION_HISTORY` ON, and `HFSM2_ENABLE_STRUCTURE_REPORT` OFF.
 3. **Two-Horizon Epoch-Blanked Feedback & Single-Writer `ConditionsBridge`**:

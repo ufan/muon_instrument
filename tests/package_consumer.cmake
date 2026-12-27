@@ -30,6 +30,7 @@ file(WRITE "${area}/consumer/main.cc" [=[
 #define slots
 #define emit
 #include "muon/sdk/client_session.hh"
+#include "muon/sdk/instrument_client.hh"
 #include "muon/sdk/instrument_runtime.hh"
 #include "muon/sdk/instrument_sdk.h"
 #undef signals
@@ -68,6 +69,7 @@ file(WRITE "${area}/consumer/main.cc" [=[
 #error "Public MuonInstrument headers leaked internal ZMQ/Asio/libusb/libhv/nlohmann_json/HFSM2/SQLiteCpp/jsoncons/toml++ headers!"
 #endif
 
+#include <atomic>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -184,8 +186,8 @@ int main() {
     return 10;
   }
   auto sdk_sess = sdk_rt.CreateClientSession();
-  bool woke = false;
-  sdk_sess->SetWakeupNotifier([&woke]() { woke = true; });
+  std::atomic<bool> woke{false};
+  sdk_sess->SetWakeupNotifier([&woke]() { woke.store(true, std::memory_order_relaxed); });
   const auto sub_id = sdk_sess->Subscribe("daq/", [](const muon::sdk::RawTopicSample&) {});
   if (!sdk_sess->Start(err) || sub_id == 0ULL || !sdk_sess->CanCloseSafely(nullptr)) {
     std::cerr << "Muon::InstrumentSdk IClientSession Start failed: " << err << "\n";
@@ -199,6 +201,21 @@ int main() {
   (void)sdk_sess->DrainPendingCallbacks(16U);
   (void)woke;
   sdk_sess->Unsubscribe(sub_id);
+
+  // Verify InstrumentClient + DomainClient facades in relocated package consumer!
+  std::shared_ptr<muon::sdk::IClientSession> shared_sess(sdk_rt.CreateClientSession());
+  muon::sdk::InstrumentClient ic_cli(shared_sess);
+  if (!ic_cli.Start(err)) {
+    std::cerr << "InstrumentClient::Start failed: " << err << "\n";
+    return 12;
+  }
+  std::string ic_json;
+  if (!ic_cli.GetStatusJson(ic_json, &err) || ic_json.find("relocated-cpp-sdk") == std::string::npos) {
+    std::cerr << "InstrumentClient::GetStatusJson failed: " << err << "\n";
+    return 12;
+  }
+  ic_cli.Stop();
+
   sdk_sess->Stop();
   sdk_rt.Stop();
 
@@ -240,10 +257,13 @@ int main() {
 
 file(WRITE "${area}/consumer/c_abi_consumer.c" [=[
 #include "muon/sdk/instrument_sdk.h"
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
-static void dummy_wakeup(void* ud) { *(int*)ud += 1; }
+static void dummy_wakeup(void* ud) {
+  atomic_fetch_add_explicit((atomic_int*)ud, 1, memory_order_relaxed);
+}
 static void dummy_push(const char* t, const char* pt, const uint8_t* b, size_t sz, uint64_t ms, void* ud) {
   (void)t; (void)pt; (void)b; (void)sz; (void)ms;
   *(int*)ud += 1;
@@ -255,12 +275,13 @@ int main(void) {
   cfg.station_id = "relocated-c11-oem";
   cfg.frame_source_mode = "external_push";
   muon_sdk_runtime_t* rt = muon_sdk_create(&cfg);
-  int cnt = 0;
-  if (rt == NULL || muon_sdk_set_wakeup_hook(rt, dummy_wakeup, &cnt) != 0) {
+  atomic_int wakeup_cnt = 0;
+  int push_cnt = 0;
+  if (rt == NULL || muon_sdk_set_wakeup_hook(rt, dummy_wakeup, &wakeup_cnt) != 0) {
     muon_sdk_destroy(rt);
     return 1;
   }
-  uint64_t sid = muon_sdk_subscribe_push(rt, "daq/", dummy_push, &cnt);
+  uint64_t sid = muon_sdk_subscribe_push(rt, "daq/", dummy_push, &push_cnt);
   if (sid == 0ULL || muon_sdk_start(rt) != 0 || muon_sdk_can_close_safely(rt) != 1) {
     fprintf(stderr, "C11 ABI consumer failed: %s\n", muon_sdk_last_error(rt));
     muon_sdk_destroy(rt);

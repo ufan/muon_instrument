@@ -10,10 +10,12 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -38,7 +40,6 @@
 #endif
 
 #include "muon/backbone/backbone.hh"
-#include "../../include/muon/instrument/overview_helpers.hh"
 #include "muon/conditions/v3/builtin_types.hh"
 #include "muon/conditions/v3/document.hh"
 #include "muon/conditions/v3/inspector_editor.hh"
@@ -47,16 +48,26 @@
 #include "muon/conditions/v3/store.hh"
 #include "muon/conditions/v3/types.hh"
 #include "muon/config_service/station_config_service.hh"
+#include "muon/daq/core/daq_daemon.hh"
+#include "muon/daq/hardware/board_variant_registry.hh"
+#include "muon/domains/domain_backend.hh"
 #include "muon/domains/domain_server.hh"
 #include "muon/domains/gen1_modbus_adapters.hh"
 #include "muon/hal/modbus_client.hh"
+#include "muon/instrument/domain_clients.hh"
+#include "muon/instrument/instrument_server.hh"
+#include "muon/instrument/overview_helpers.hh"
+#include "muon/instrument_core/instrument_core.hh"
+#include "muon/instrument_core/types.hh"
 #include "muon/io/mcap_io.hh"
 #include "muon/online_pipe/frame_proto.hh"
 #include "muon/online_pipe/online_pipe_app.hh"
+#include "muon/pipeline/stage_registry.hh"
 #include "muon/v1/common.pb.h"
 #include "muon/v1/daq.pb.h"
 #include "muon/v1/hv.pb.h"
 #include "muon/v1/instrument.pb.h"
+#include "muon/v1/instrument_control.pb.h"
 #include "muon/v1/telemetry.pb.h"
 #include "muon/wire/fx3/codec.hh"
 #include "muon/wire/fx3/protocol.hh"
@@ -106,12 +117,11 @@ void AppendBe32(std::vector<std::byte>& buf, std::uint32_t v) {
 }
 
 struct HitSpec {
-  std::uint8_t chip_id{0};     // 0..7 (legacy 3 chips per idx -> 0..5)
-  std::uint8_t channel_id{1};  // 1..128 (1-based ADAS1128 wire channel)
+  std::uint8_t chip_id{0};
+  std::uint8_t channel_id{1};
   std::uint32_t adc_raw{muon::wire::fx3::kPedestalCenter};
 };
 
-/// Encodes one CRC-32/MPEG-2 validated WireFx3 USB frame for a single ADM (`adm_idx` 0..2).
 std::vector<std::byte> EncodeSyntheticAdmUsbFrame(std::uint8_t adm_idx,
                                                   std::uint8_t trigger_mode,
                                                   std::uint16_t frame_index,
@@ -119,7 +129,6 @@ std::vector<std::byte> EncodeSyntheticAdmUsbFrame(std::uint8_t adm_idx,
                                                   std::uint32_t sync_id,
                                                   std::uint32_t ts_ticks,
                                                   const std::vector<HitSpec>& hits) {
-  // Group hits by chip_id (0..7).
   std::array<std::vector<HitSpec>, 8> by_chip{};
   for (const auto& h : hits) {
     if (h.chip_id < 8U && h.channel_id >= 1U && h.channel_id <= 128U) {
@@ -135,8 +144,8 @@ std::vector<std::byte> EncodeSyntheticAdmUsbFrame(std::uint8_t adm_idx,
     const auto& ch_hits = by_chip[c];
     const auto word_count = static_cast<std::uint8_t>(4U + ch_hits.size());
     adm_payload.push_back(std::byte{0xFA});
-    adm_payload.push_back(static_cast<std::byte>(c));  // chip_id 0..3
-    adm_payload.push_back(std::byte{0x00});            // acquisition_ram_id
+    adm_payload.push_back(static_cast<std::byte>(c));
+    adm_payload.push_back(std::byte{0x00});
     adm_payload.push_back(static_cast<std::byte>(word_count));
     AppendBe16(adm_payload, 0x000AU);
     AppendBe16(adm_payload, 0x5E10U);
@@ -153,7 +162,6 @@ std::vector<std::byte> EncodeSyntheticAdmUsbFrame(std::uint8_t adm_idx,
     AppendBe24(adm_payload, muon::wire::fx3::kDefaultReg1);
   }
 
-  // Ensure ADM frame never has 0 chips.
   if (adm_payload.empty()) {
     adm_payload.push_back(std::byte{0xFA});
     adm_payload.push_back(std::byte{0x00});
@@ -203,8 +211,6 @@ std::vector<std::byte> EncodeSyntheticAdmUsbFrame(std::uint8_t adm_idx,
   return frame;
 }
 
-/// Materializes a canonical v3 ConditionPackage and (if absent) initializes persistent
-/// `conditions.db` with `t=0` nominal records for sensorless Case 2 desktop benches.
 bool EnsureStandaloneSdkConditionsStore(const fs::path& pkg_dir,
                                         const fs::path& cond_dir,
                                         const std::string& station_id,
@@ -226,7 +232,7 @@ bool EnsureStandaloneSdkConditionsStore(const fs::path& pkg_dir,
 
   const fs::path db_path = cond_dir / "conditions.db";
   if (fs::is_regular_file(db_path, ec)) {
-    return true;  // Preserve persistent conditions.db across Stop/Start restarts!
+    return true;
   }
 
   const double z0 = !plane_z_mm.empty() ? plane_z_mm[0] : 150.0;
@@ -437,6 +443,284 @@ Json ProtoToJsonObj(const TProto& msg) {
   return Json::object();
 }
 
+muon::instrument_core::DomainLeaseInfo ToSdkCoreLease(std::string dom,
+                                                      const muon::instrument::DaqLeaseDto& d) {
+  muon::instrument_core::DomainLeaseInfo out{};
+  out.ok = d.ok;
+  out.domain = std::move(dom);
+  out.holder = d.owner;
+  out.token = d.lease_id;
+  out.active = d.active;
+  out.locked_by_other = d.locked_by_other;
+  out.ttl_seconds =
+      d.remaining_seconds > 0.0 ? static_cast<std::uint32_t>(d.remaining_seconds) : 30U;
+  out.message = d.error;
+  return out;
+}
+
+class SdkDaqPortAdapter final : public muon::instrument_core::IDaqPort {
+ public:
+  explicit SdkDaqPortAdapter(muon::instrument::IDaqServiceClient* client) : client_(client) {}
+
+  muon::instrument_core::DaqPortStatus GetStatus() override {
+    muon::instrument_core::DaqPortStatus out{};
+    if (!client_) return out;
+    const auto st = client_->GetStatus();
+    out.configured = true;
+    out.ok = st.ok;
+    out.fresh = st.ok;
+    out.error = st.error;
+    out.state = st.state;
+    out.health = st.health;
+    out.link_state = st.link_state;
+    out.storage_state = st.storage_state;
+    out.valid_frames = st.valid_frames;
+    out.dropped_frames = st.dropped_frames;
+    out.crc_errors = st.crc_errors;
+    out.current_run_id = st.run_id;
+    out.current_run_dir = st.run_dir;
+    out.current_run_type = st.run_type;
+    out.has_lease = st.has_lease;
+    out.lease_holder = st.lease_holder;
+    out.lease_expires_utc_ns = st.lease_expires_utc_ns;
+    out.lease_remaining_seconds = st.lease_remaining_seconds;
+    out.maintenance_bypass_active = st.maintenance_bypass_active;
+    out.maintenance_bypass_reason = st.maintenance_bypass_reason;
+    out.maintenance_bypass_issued_by = st.maintenance_bypass_issued_by;
+    out.maintenance_bypass_remaining_seconds = st.maintenance_bypass_remaining_seconds;
+    return out;
+  }
+
+  muon::instrument_core::DaqPortRunManifest GetCurrentRun() override {
+    muon::instrument_core::DaqPortRunManifest out{};
+    if (!client_) return out;
+    const auto rm = client_->GetCurrentRun();
+    out.ok = rm.ok;
+    out.error = rm.error;
+    out.run_id = rm.run_id;
+    out.run_dir = rm.run_dir;
+    out.campaign_id = rm.campaign_id;
+    out.run_type = rm.run_type;
+    out.threshold_epoch_id = rm.threshold_epoch_id;
+    return out;
+  }
+
+  muon::instrument_core::DomainLeaseInfo AcquireLease(const std::string& holder,
+                                                      std::uint32_t ttl_seconds,
+                                                      const std::string& existing_token) override {
+    if (!client_) return {};
+    return ToSdkCoreLease(
+        "daq", client_->AcquireLease(holder, static_cast<double>(ttl_seconds), existing_token));
+  }
+
+  muon::instrument_core::DomainLeaseInfo RenewLease(const std::string& token,
+                                                    std::uint32_t ttl_seconds) override {
+    if (!client_) return {};
+    return ToSdkCoreLease("daq", client_->RenewLease(token, static_cast<double>(ttl_seconds)));
+  }
+
+  muon::instrument_core::DomainLeaseInfo ReleaseLease(const std::string& token) override {
+    if (!client_) return {};
+    return ToSdkCoreLease("daq", client_->ReleaseLease(token));
+  }
+
+  muon::instrument_core::DomainLeaseInfo GetLeaseStatus() override {
+    if (!client_) return {};
+    return ToSdkCoreLease("daq", client_->GetLeaseStatus());
+  }
+
+  muon::instrument_core::DomainLeaseInfo ForceReclaimLease(const std::string& holder,
+                                                           std::uint32_t ttl_seconds) override {
+    if (!client_) return {};
+    return ToSdkCoreLease("daq",
+                          client_->ForceReclaimLease(holder, static_cast<double>(ttl_seconds)));
+  }
+
+  muon::instrument_core::DaqPortCommandResult Connect(const std::string& lease_token) override {
+    if (!client_) return {};
+    const auto r = client_->Connect(lease_token);
+    return {r.ok, r.lease_locked, r.status_code, r.error, r.error, r.previous_state, r.state};
+  }
+
+  muon::instrument_core::DaqPortCommandResult Configure(
+      const muon::instrument_core::DaqPortConfigureParams& params,
+      const std::string& lease_token) override {
+    if (!client_) return {};
+    muon::instrument::DaqConfigureParams p{};
+    p.work_mode = params.work_mode;
+    p.fired_strips = params.fired_strips;
+    p.trigger_layers = params.trigger_layers;
+    p.threshold_file = params.threshold_file;
+    p.campaign_id = params.campaign_id;
+    p.run_type = params.run_type;
+    p.trigger_threshold_config_sha256 = params.trigger_threshold_config_sha256;
+    p.threshold_epoch_id = params.threshold_epoch_id;
+    p.threshold_convention = params.threshold_convention;
+    p.chips_per_adm_list = params.chips_per_adm_list;
+    p.adm_enable_mask = params.adm_enable_mask;
+    p.detector_id = params.detector_id;
+    p.site_id = params.site_id;
+    p.device_id = params.device_id;
+    const auto r = client_->Configure(p, lease_token);
+    return {r.ok, r.lease_locked, r.status_code, r.error, r.error, r.previous_state, r.state};
+  }
+
+  muon::instrument_core::DaqPortCommandResult Start(const std::string& lease_token) override {
+    if (!client_) return {};
+    const auto r = client_->Start(lease_token);
+    return {r.ok, r.lease_locked, r.status_code, r.error, r.error, r.previous_state, r.state};
+  }
+
+  muon::instrument_core::DaqPortCommandResult Stop(const std::string& lease_token) override {
+    if (!client_) return {};
+    const auto r = client_->Stop(lease_token);
+    return {r.ok, r.lease_locked, r.status_code, r.error, r.error, r.previous_state, r.state};
+  }
+
+  muon::instrument_core::DaqPortCommandResult Abort(const std::string& lease_token) override {
+    if (!client_) return {};
+    const auto r = client_->Abort(lease_token);
+    return {r.ok, r.lease_locked, r.status_code, r.error, r.error, r.previous_state, r.state};
+  }
+
+  muon::instrument_core::DaqPortCommandResult Reset(const std::string& lease_token) override {
+    if (!client_) return {};
+    const auto r = client_->Reset(lease_token);
+    return {r.ok, r.lease_locked, r.status_code, r.error, r.error, r.previous_state, r.state};
+  }
+
+  muon::instrument_core::DaqPortCommandResult ExecuteDaqDomainCommand(
+      const muon::v1::DomainCommandRequest& req,
+      const std::string& lease_token) override {
+    if (!client_) return {};
+    const auto r = client_->ExecuteDomainCommand(req, lease_token);
+    if (r.status_code == 501) {
+      return muon::instrument_core::IDaqPort::ExecuteDaqDomainCommand(req, lease_token);
+    }
+    return {r.ok, r.lease_locked, r.status_code, r.error, r.error, r.previous_state, r.state};
+  }
+
+ private:
+  muon::instrument::IDaqServiceClient* client_;
+};
+
+class SdkDqmPortAdapter final : public muon::instrument_core::IDqmPort {
+ public:
+  explicit SdkDqmPortAdapter(muon::instrument::IDqmServiceClient* client) : client_(client) {}
+
+  muon::instrument_core::DqmPortStatus GetStatus() override {
+    muon::instrument_core::DqmPortStatus out{};
+    if (!client_) return out;
+    const auto d = client_->GetStatus();
+    out.ok = d.ok;
+    out.error = d.error;
+    out.health = d.health;
+    out.regime_label = "quiet";
+    out.muon_intrinsic_noise_level = d.muon_intrinsic_noise_level;
+    out.regime_source = d.regime_source;
+    out.frames = d.frames;
+    out.valid_frames = d.valid_frames;
+    out.triggers = d.triggers;
+    out.crc_errors = d.crc_errors;
+    out.dropped_chunks = d.dropped_chunks;
+    out.trigger_rate_1s_hz = d.trigger_rate_1s_hz;
+    out.trigger_rate_10s_hz = d.trigger_rate_10s_hz;
+    out.coherent_burst_count = d.coherent_burst_count;
+    out.live_qc_usability_status = d.live_qc_usability_status;
+    return out;
+  }
+
+  bool ReloadConditions(std::string_view reason) override {
+    if (!client_) return true;
+    return client_->ReloadConditions(reason);
+  }
+
+ private:
+  muon::instrument::IDqmServiceClient* client_;
+};
+
+class SdkHvPortAdapter final : public muon::instrument_core::IDomainPort {
+ public:
+  explicit SdkHvPortAdapter(muon::instrument::IHvDomainClient* hv) : hv_(hv) {}
+
+  std::string domain_id() const override { return "hv"; }
+
+  muon::instrument_core::DomainLeaseInfo ManageLease(muon::v1::LeaseAction action,
+                                                     const std::string& holder,
+                                                     std::uint32_t ttl_seconds,
+                                                     const std::string& token,
+                                                     const std::string&) override {
+    if (!hv_) return {};
+    return ToSdkCoreLease("hv", hv_->ManageLease(static_cast<int>(action), holder,
+                                                 static_cast<double>(ttl_seconds), token));
+  }
+
+  muon::instrument_core::DomainPortCommandResult ExecuteDomainCommand(
+      const muon::v1::DomainCommandRequest& req,
+      const std::string& lease_token) override {
+    if (!hv_) return {};
+    const std::string actor = "muon_instrument_core";
+    auto map_res = [](const muon::instrument::DomainCommandOutcomeDto& d) {
+      muon::instrument_core::DomainPortCommandResult r{};
+      r.ok = d.ok;
+      r.locked_by_other = d.lease_locked;
+      r.status_code = d.status_code;
+      r.error_code = d.error_code;
+      r.message = d.message;
+      r.previous_state = d.previous_state;
+      r.state = d.state;
+      r.action_summary = d.action_summary;
+      r.result_json = d.result_json;
+      return r;
+    };
+    if (req.has_hv_set_channel()) {
+      const auto& c = req.hv_set_channel();
+      return map_res(hv_->SetChannel(c.channel_id(), c.has_enable(), c.enable(),
+                                     c.has_setpoint_v(), c.setpoint_v(), lease_token,
+                                     c.issued_by().empty() ? actor : c.issued_by()));
+    }
+    if (req.has_hv_ramp_all_off()) {
+      const auto& c = req.hv_ramp_all_off();
+      return map_res(hv_->RampAllOff(c.reason(), lease_token,
+                                     c.issued_by().empty() ? actor : c.issued_by()));
+    }
+    if (req.has_hv_clear_trip()) {
+      const auto& c = req.hv_clear_trip();
+      return map_res(hv_->ClearTrip(c.channel_id(), c.reason(), lease_token,
+                                    c.issued_by().empty() ? actor : c.issued_by()));
+    }
+    if (req.has_generic()) {
+      return map_res(hv_->GenericCommand(req.generic().command(), req.generic().json_params(),
+                                         lease_token, actor));
+    }
+    return {false, false, 400, "UNSUPPORTED_DOMAIN_COMMAND", "Unsupported HV DomainCommand", "",
+            "", ""};
+  }
+
+  muon::instrument_core::DomainPortCommandResult SafetyPreempt(
+      muon::v1::SafetyPreemptionVerb verb,
+      const std::string&,
+      const std::string& reason) override {
+    if (!hv_) return {true, false, 200, "", "", "", "", ""};
+    const bool abort = (verb == muon::v1::SAFETY_PREEMPTION_ABORT);
+    const auto s = abort ? hv_->Abort(reason) : hv_->SafeStandby(reason);
+    return {s.ok, s.status_code == 423, s.status_code != 0 ? s.status_code : (s.ok ? 200 : 409),
+            "", s.error, "", "", ""};
+  }
+
+  muon::instrument_core::DomainPortCommandResult SetBypass(const muon::v1::SetBypassRequest& req,
+                                                           const std::string&) override {
+    if (!hv_) return {true, false, 200, "", "", "", "", ""};
+    const std::uint32_t ttl = req.enable() ? req.ttl_seconds() : 0U;
+    const auto s = hv_->SetMaintenanceBypass(ttl, req.reason());
+    return {s.ok, s.status_code == 423, s.status_code != 0 ? s.status_code : (s.ok ? 200 : 409),
+            "", s.error, "", "", ""};
+  }
+
+ private:
+  muon::instrument::IHvDomainClient* hv_{nullptr};
+};
+
 }  // namespace
 
 struct InstrumentRuntime::Impl {
@@ -446,6 +730,8 @@ struct InstrumentRuntime::Impl {
       std::make_shared<detail::RuntimeSessionBridge>()};
 
   std::string rpc_ep;
+  std::string internal_domains_rpc_ep;
+  std::string internal_daq_rpc_ep;
   std::string state_ep;
   std::string pipe_rpc_ep;
   std::string pipe_state_ep;
@@ -462,27 +748,41 @@ struct InstrumentRuntime::Impl {
   std::unique_ptr<muon::bb::BackboneContext> bb_ctx;
   std::unique_ptr<muon::bb::NodeHost> node_host;
   muon::bb::ServiceEndpoint* shared_rpc_ep{nullptr};
+  muon::bb::ServiceEndpoint* domains_rpc_ep_ptr{nullptr};
+  muon::bb::ServiceEndpoint* daq_rpc_ep_ptr{nullptr};
   std::unique_ptr<muon::bb::StatePublisher> state_pub;
-  std::unique_ptr<muon::bb::SlabStore> slab_store;
-  std::unique_ptr<muon::bb::SlabPublisher> slab_pub;
+  std::shared_ptr<muon::bb::SlabStore> slab_store;
+  std::shared_ptr<muon::bb::SlabPublisher> slab_pub;
+
+  std::mutex proxy_mu;
+  std::unique_ptr<muon::bb::RpcClient> domains_proxy_client;
+  std::unique_ptr<muon::bb::RpcClient> daq_proxy_client;
 
   std::unique_ptr<muon::domains::IDomainServer> hv_server;
+  std::unique_ptr<muon::daq::DaqDaemon> daq_daemon;
   std::unique_ptr<muon::config_service::StationConfigService> config_service;
+  std::unique_ptr<muon::instrument::IInstrumentServer> inst_server;
   std::unique_ptr<muon::online::OnlinePipeApp> pipe_app;
 
-  // v3 PlanarChannelMap lookup table for synthetic 6-plane cosmic ray generation.
+  std::unique_ptr<muon::instrument::IDaqServiceClient> daq_client;
+  std::unique_ptr<muon::instrument::IDqmServiceClient> dqm_client;
+  std::unique_ptr<muon::instrument::IHvDomainClient> hv_client;
+  std::shared_ptr<muon::instrument_core::IDaqPort> daq_port;
+  std::unique_ptr<muon::instrument_core::InstrumentCore> core;
+
+  std::unique_ptr<muon::bb::StateSubscriber> overview_sub;
+  mutable std::mutex cache_mu;
+  std::map<std::string, std::string> cached_topic_bytes;
+
   muon::conditions::v3::PlanarChannelMap synth_cmap;
   bool has_synth_cmap{false};
 
   mutable std::mutex run_mu;
+  std::string cached_daq_lease_token;
   std::atomic<bool> running{false};
   std::atomic<bool> stopping{false};
-  std::atomic<bool> run_active{false};
-  std::string current_run_id{};
-  std::string current_run_mode{"cosmic"};
   std::atomic<std::uint64_t> frames_published{0ULL};
   std::atomic<std::uint64_t> bytes_published{0ULL};
-  std::atomic<std::uint64_t> slab_seq{1ULL};
   std::atomic<std::uint64_t> pedestal_runs{0ULL};
   std::array<std::uint16_t, 3> adm_frame_idx{{0U, 0U, 0U}};
   std::uint32_t next_trigger_id{1U};
@@ -499,6 +799,8 @@ struct InstrumentRuntime::Impl {
     const std::string base =
         "inproc://muon/sdk/" + std::to_string(instance_seq) + "/" + cfg.station_id;
     rpc_ep = base + "/rpc";
+    internal_domains_rpc_ep = base + "/domains_rpc";
+    internal_daq_rpc_ep = base + "/daq_rpc";
     state_ep = base + "/state";
     pipe_rpc_ep = base + "/pipe_rpc";
     pipe_state_ep = base + "/pipe_state";
@@ -513,18 +815,34 @@ struct InstrumentRuntime::Impl {
     last_err = std::move(msg);
   }
 
+  bool IsDaqRunningNow() const noexcept {
+    if (!daq_daemon || !running.load(std::memory_order_acquire)) {
+      return false;
+    }
+    const auto st = daq_daemon->proto_status().state();
+    return st == muon::v1::DAQ_STATE_RUNNING || st == muon::v1::DAQ_STATE_STARTING;
+  }
+
   muon::v1::HvStatus QueryHvStatusBestEffort() const {
     muon::v1::HvStatus out;
-    if (!cfg.enable_hv_controller || !bb_ctx || !running.load(std::memory_order_acquire)) {
+    if (!cfg.enable_hv_controller || !running.load(std::memory_order_acquire)) {
       return out;
     }
-    muon::bb::RpcClient cli(*bb_ctx, rpc_ep);
+    {
+      std::lock_guard<std::mutex> lk(cache_mu);
+      const auto it = cached_topic_bytes.find("domains/hv/status");
+      if (it != cached_topic_bytes.end() && out.ParseFromString(it->second)) {
+        return out;
+      }
+    }
+    if (!bb_ctx) return out;
+    muon::bb::RpcClient cli(*bb_ctx, internal_domains_rpc_ep);
     muon::bb::RpcCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(300);
     muon::v1::GetStatusRequest req;
     req.set_request_id("sdk-hv-status");
-    const auto res = cli.call<muon::v1::GetStatusRequest, muon::v1::HvStatus>(
-        "hv", "GetStatus", req, ropts);
+    const auto res =
+        cli.call<muon::v1::GetStatusRequest, muon::v1::HvStatus>("hv", "GetStatus", req, ropts);
     cli.stop();
     if (res.status.ok) {
       out = res.reply;
@@ -544,90 +862,116 @@ struct InstrumentRuntime::Impl {
   }
 
   muon::v1::DaqStatus BuildDaqStatusProto() const {
+    if (daq_daemon) {
+      return daq_daemon->proto_status();
+    }
     muon::v1::DaqStatus ds;
     ds.mutable_identity()->set_domain("daq");
     ds.mutable_identity()->set_instance_id(cfg.station_id + "-daq");
     ds.mutable_identity()->set_target_id(cfg.station_id);
     ds.set_health(muon::v1::HEALTH_OK);
-    ds.mutable_observed_at()->set_utc_ns(NowUtcNs());
-    ds.mutable_observed_at()->set_mono_ns(NowMonoNs());
-    const bool act = run_active.load(std::memory_order_acquire);
-    ds.set_state(act ? muon::v1::DAQ_STATE_RUNNING : muon::v1::DAQ_STATE_CONFIGURED);
-    std::string rid;
-    std::string rmode;
-    {
-      std::lock_guard<std::mutex> lk(run_mu);
-      rid = current_run_id;
-      rmode = current_run_mode;
-    }
-    ds.set_run_id(rid);
-    ds.set_mode(rmode == "baseline" ? muon::v1::DAQ_MODE_BASELINE : muon::v1::DAQ_MODE_COSMIC);
-    ds.set_valid_frames(frames_published.load(std::memory_order_relaxed));
-    ds.set_total_bytes(bytes_published.load(std::memory_order_relaxed));
-    ds.set_slab_total(64U);
-    ds.set_slab_free(slab_store ? static_cast<std::uint32_t>(slab_store->free_slabs()) : 64U);
+    ds.set_state(muon::v1::DAQ_STATE_OFFLINE);
     return ds;
   }
 
-  bool PublishRawSlabBytes(const void* data,
-                           std::size_t size_bytes,
-                           std::uint64_t ts_ns,
-                           std::uint32_t flags,
-                           std::uint32_t frame_count_delta,
-                           std::string* err_out = nullptr) {
-    if (!slab_store || !slab_pub || !running.load(std::memory_order_acquire)) {
+  std::string BuildOverviewProtoBytes() const {
+    muon::v1::StationOverview ov;
+    if (core) {
+      *ov.mutable_instrument() = core->GetStatus();
+    }
+    muon::instrument::UpsertSnapshotDaq(ov, BuildDaqStatusProto());
+    if (cfg.enable_hv_controller) {
+      muon::instrument::UpsertSnapshotHv(ov, QueryHvStatusBestEffort());
+    }
+    if (hv_server) {
+      for (auto& ds : *ov.mutable_snapshots()) {
+        if (ds.instance_id() == "hv") {
+          const std::string ct = hv_server->ReadCustomTelemetryJson();
+          if (!ct.empty()) ds.set_custom_telemetry_json(ct);
+        }
+      }
+    }
+    std::string out;
+    (void)ov.SerializeToString(&out);
+    return out;
+  }
+
+  void FeedCoreObservation(std::uint64_t cycle) {
+    if (!core || !running.load(std::memory_order_acquire)) return;
+    muon::instrument_core::StationHealthObservation obs{};
+    obs.observed_utc_ns = static_cast<std::int64_t>(NowUtcNs());
+    obs.cycle = cycle;
+    obs.dispatch_domain_safety = true;
+    if (daq_daemon) {
+      muon::v1::DomainSnapshot ds;
+      ds.set_kind("daq");
+      ds.set_instance_id("daq");
+      ds.set_state_topic("daq/status");
+      *ds.mutable_daq() = daq_daemon->proto_status();
+      ds.set_health(ds.daq().health());
+      obs.domain_snapshots.push_back(std::move(ds));
+    }
+    if (cfg.enable_hv_controller) {
+      const auto hs = QueryHvStatusBestEffort();
+      bool ramping = false;
+      bool tripped = false;
+      for (const auto& ch : hs.channels()) {
+        ramping = ramping || ch.state() == muon::v1::HV_STATE_RAMPING_UP ||
+                  ch.state() == muon::v1::HV_STATE_RAMPING_DOWN;
+        tripped = tripped || ch.tripped() || ch.state() == muon::v1::HV_STATE_TRIPPED;
+      }
+      obs.hv_ramping = ramping;
+      obs.hv_tripped = tripped;
+    }
+    if (pipe_app) {
+      muon::v1::PipelineMetricsSnapshot pm;
+      if (pipe_app->GetStatusSnapshot(pm)) {
+        obs.trigger_rate_1s_hz = pm.event_rate_hz();
+        obs.trigger_rate_10s_hz = pm.window_event_rate_hz();
+      }
+    }
+    core->OnStationObservation(obs);
+  }
+
+  std::string AcquireOrReadCoreDaqLeaseToken() {
+    if (core) {
+      const std::string ctok = core->CurrentDomainLeaseToken("daq");
+      if (!ctok.empty()) {
+        std::lock_guard<std::mutex> lk(run_mu);
+        cached_daq_lease_token = ctok;
+        return ctok;
+      }
+    }
+    std::lock_guard<std::mutex> lk(run_mu);
+    if (daq_port) {
+      const auto l = daq_port->AcquireLease("muon_instrument_core", 60U, cached_daq_lease_token);
+      if (l.ok && !l.token.empty()) {
+        cached_daq_lease_token = l.token;
+      }
+    }
+    return cached_daq_lease_token;
+  }
+
+  bool InjectWireBytes(const void* data,
+                       std::size_t size_bytes,
+                       std::uint64_t ts_ns,
+                       std::uint32_t frame_count_delta,
+                       std::string* err_out = nullptr) {
+    if (!daq_daemon || !running.load(std::memory_order_acquire)) {
       RecordError("InstrumentRuntime is not started", err_out);
       return false;
     }
-    const auto* src = static_cast<const std::byte*>(data);
-    std::size_t off = 0U;
-    const std::size_t max_chunk = slab_store->slab_capacity_bytes();
-    if (size_bytes == 0U) {
-      auto slab = slab_store->acquire();
-      if (!slab) {
-        RecordError("SlabStore exhausted", err_out);
-        return false;
-      }
-      slab.set_size(0U);
-      const std::uint64_t seq = slab_seq.fetch_add(1ULL, std::memory_order_relaxed);
-      const std::uint64_t eff_ts = ts_ns > 0ULL ? ts_ns : NowMonoNs();
-      if (!slab_pub->publish(std::move(slab), 1U, seq, eff_ts, flags, 0x46583331U)) {
-        RecordError("SlabPublisher::publish failed", err_out);
-        return false;
-      }
-      return true;
+    if (!daq_daemon->InjectExternalRawBytes(data, size_bytes, ts_ns)) {
+      RecordError("DaqDaemon::InjectExternalRawBytes failed (SlabStore backpressure)", err_out);
+      return false;
     }
-
-    while (off < size_bytes) {
-      const std::size_t chunk = std::min(max_chunk, size_bytes - off);
-      auto slab = slab_store->acquire();
-      for (int retry = 0; !slab && retry < 50; ++retry) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        slab = slab_store->acquire();
-      }
-      if (!slab) {
-        RecordError("SlabStore backpressure timeout: no free slabs", err_out);
-        return false;
-      }
-      std::memcpy(slab.data(), src + off, chunk);
-      slab.set_size(chunk);
-      const std::uint64_t seq = slab_seq.fetch_add(1ULL, std::memory_order_relaxed);
-      const std::uint64_t eff_ts = ts_ns > 0ULL ? ts_ns : NowMonoNs();
-      if (!slab_pub->publish(std::move(slab), 1U, seq, eff_ts, flags, 0x46583331U)) {
-        RecordError("SlabPublisher::publish failed", err_out);
-        return false;
-      }
-      bytes_published.fetch_add(chunk, std::memory_order_relaxed);
-      off += chunk;
-    }
+    bytes_published.fetch_add(size_bytes, std::memory_order_relaxed);
     if (frame_count_delta > 0U) {
       frames_published.fetch_add(frame_count_delta, std::memory_order_relaxed);
     }
     return true;
   }
 
-  /// Generates one 3-layer (6-plane) cosmic muon event (or 0x0F pedestal event) as 3 authentic
-  /// CRC-32-checked WireFx3 USB frames (`adm = 0, 1, 2`).
   std::vector<std::byte> GenerateOneSyntheticSixPlaneEvent(std::mt19937& rng, bool baseline_mode) {
     std::uint32_t trig_id = 0U;
     std::array<std::uint16_t, 3> fidx{};
@@ -729,6 +1073,7 @@ struct InstrumentRuntime::Impl {
     std::vector<std::byte> file_cache;
     std::size_t file_offset = 0U;
     bool file_loaded = false;
+    std::uint64_t obs_cycle = 1ULL;
 
     auto last_domain_tick = std::chrono::steady_clock::now();
     while (!stopping.load(std::memory_order_acquire)) {
@@ -738,27 +1083,21 @@ struct InstrumentRuntime::Impl {
         if (hv_server) {
           (void)hv_server->TickOnce(0.08);
         }
-        if (state_pub && state_pub->is_running()) {
-          (void)state_pub->publish_proto("daq/status", BuildDaqStatusProto());
+        FeedCoreObservation(obs_cycle++);
+        if (inst_server) {
+          inst_server->PublishCurrentState();
         }
         last_domain_tick = now;
       }
 
-      if (!run_active.load(std::memory_order_acquire)) {
+      if (!IsDaqRunningNow() || cfg.frame_source_mode == "external_push" ||
+          cfg.frame_source_mode == "fx3_usb") {
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
         continue;
       }
 
-      std::string mode_copy;
-      {
-        std::lock_guard<std::mutex> lk(run_mu);
-        mode_copy = current_run_mode;
-      }
-
-      if (cfg.frame_source_mode == "external_push") {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        continue;
-      }
+      const bool is_baseline =
+          daq_daemon && daq_daemon->proto_status().mode() == muon::v1::DAQ_MODE_BASELINE;
 
       if (cfg.frame_source_mode == "file_replay" && !cfg.replay_file_path.empty()) {
         if (!file_loaded) {
@@ -790,15 +1129,12 @@ struct InstrumentRuntime::Impl {
         if (!file_cache.empty()) {
           const std::size_t step = std::min<std::size_t>(16384U, file_cache.size() - file_offset);
           if (step > 0U) {
-            (void)PublishRawSlabBytes(file_cache.data() + file_offset, step, NowMonoNs(),
-                                      muon::online::kSlabFlagNone, 8U);
+            (void)InjectWireBytes(file_cache.data() + file_offset, step, NowMonoNs(), 8U);
             file_offset += step;
           }
           if (file_offset >= file_cache.size()) {
             if (cfg.replay_loop) {
               file_offset = 0U;
-            } else {
-              run_active.store(false, std::memory_order_release);
             }
           }
           const int sleep_ms = std::clamp(
@@ -808,17 +1144,15 @@ struct InstrumentRuntime::Impl {
         }
       }
 
-      // Default: realistic 6-plane cosmic / pedestal generator
       const double rate_hz = std::clamp(cfg.synthetic_rate_hz, 1.0, 2000.0);
       const int events_per_tick = (rate_hz >= 50.0) ? 4 : 2;
       std::vector<std::byte> burst;
       for (int i = 0; i < events_per_tick; ++i) {
-        auto ev = GenerateOneSyntheticSixPlaneEvent(rng, mode_copy == "baseline");
+        auto ev = GenerateOneSyntheticSixPlaneEvent(rng, is_baseline);
         burst.insert(burst.end(), ev.begin(), ev.end());
       }
-      (void)PublishRawSlabBytes(burst.data(), burst.size(), NowMonoNs(),
-                                muon::online::kSlabFlagNone,
-                                static_cast<std::uint32_t>(events_per_tick * 3));
+      (void)InjectWireBytes(burst.data(), burst.size(), NowMonoNs(),
+                            static_cast<std::uint32_t>(events_per_tick * 3));
       const int delay_ms = std::clamp(
           static_cast<int>(std::round((1000.0 * events_per_tick) / rate_hz)), 4, 200);
       std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
@@ -843,7 +1177,7 @@ bool InstrumentRuntime::Start(std::string& error_out) {
   impl_->stopping.store(false, std::memory_order_release);
 
   try {
-    // 1. Prepare workspace / config / standalone site geometry directory.
+    // 1. Prepare workspace / config / v3 conditions SQLite store.
     if (impl_->cfg.config_dir.empty()) {
       impl_->temp_work_dir =
           fs::path("/tmp") /
@@ -896,7 +1230,6 @@ bool InstrumentRuntime::Start(std::string& error_out) {
       }
     }
 
-    // Seed initial station_topology.toml (OD-05: no [site]) & station.extrinsics.cond.toml.
     const fs::path topo_file = impl_->resolved_config_dir / "station_topology.toml";
     if (!fs::exists(topo_file)) {
       std::ofstream ofs(topo_file, std::ios::trunc);
@@ -928,29 +1261,32 @@ bool InstrumentRuntime::Start(std::string& error_out) {
           << "[params.site_origin_wgs84]\nlat_deg = 22.543096\nlon_deg = 114.057865\nheight_m = 20.0\n";
     }
 
-    // 2. Single zero-port `inproc://` BackboneContext (io_threads = 0!).
+    // 2. Single zero-port `inproc://` BackboneContext (`io_threads = 0`).
     impl_->bb_ctx = std::make_unique<muon::bb::BackboneContext>(0);
     impl_->node_host = std::make_unique<muon::bb::NodeHost>(*impl_->bb_ctx);
     impl_->shared_rpc_ep = &impl_->node_host->add_endpoint("sdk_station", impl_->rpc_ep);
+    impl_->domains_rpc_ep_ptr =
+        &impl_->node_host->add_endpoint("sdk_domains", impl_->internal_domains_rpc_ep);
+    impl_->daq_rpc_ep_ptr =
+        &impl_->node_host->add_endpoint("sdk_daq", impl_->internal_daq_rpc_ep);
     impl_->state_pub =
         std::make_unique<muon::bb::StatePublisher>(*impl_->bb_ctx, impl_->state_ep);
-    impl_->slab_store = std::make_unique<muon::bb::SlabStore>(64U, 65536U);
-    impl_->slab_pub = std::make_unique<muon::bb::SlabPublisher>(
+    impl_->slab_store = std::make_shared<muon::bb::SlabStore>(128U, 65536U);
+    impl_->slab_pub = std::make_shared<muon::bb::SlabPublisher>(
         *impl_->bb_ctx, *impl_->slab_store, impl_->slab_ep);
 
-    // 3. Optional HvController on shared `inproc://` endpoint.
+    // 3. Optional HvController on internal `inproc://` endpoint with core-held lease enforcement.
     if (impl_->cfg.enable_hv_controller) {
       muon::domains::DomainServerConfig dcfg{};
       dcfg.domain_instance = "hv";
       dcfg.target_id = impl_->cfg.station_id;
       dcfg.shared_context = impl_->bb_ctx.get();
-      dcfg.shared_rpc_endpoint = impl_->shared_rpc_ep;
+      dcfg.shared_rpc_endpoint = impl_->domains_rpc_ep_ptr;
       dcfg.shared_state_pub = impl_->state_pub.get();
-      dcfg.rpc_endpoint = impl_->rpc_ep;
+      dcfg.rpc_endpoint = impl_->internal_domains_rpc_ep;
       dcfg.state_endpoint = impl_->state_ep;
       dcfg.enable_background_loop = false;
-      // M4 migrates InstrumentRuntime onto InstrumentCore-held leases.
-      dcfg.require_lease_for_commands = false;
+      dcfg.require_lease_for_commands = true;
 
       muon::domains::DomainAdaptersBinding adapters{};
       if (!impl_->cfg.hv_bus_uri.empty()) {
@@ -967,14 +1303,50 @@ bool InstrumentRuntime::Start(std::string& error_out) {
       }
     }
 
-    // 4. StationConfigService on shared `inproc://` endpoint with live run/HV safety lock!
+    // 4. Real embedded `muon::daq::DaqDaemon` (`Muon::DaqCore`, 0 libusb unless `fx3_usb` requested).
+    {
+      const bool want_fx3_usb = (impl_->cfg.frame_source_mode == "fx3_usb");
+      if (want_fx3_usb &&
+          !muon::daq::BoardVariantRegistry::Instance().HasVariant("fx3_adas1128")) {
+        error_out =
+            "frame_source_mode='fx3_usb' requires Muon::InstrumentSdk::Fx3 (libmuon_daq_fx3.so)";
+        impl_->RecordError(error_out);
+        Stop();
+        return false;
+      }
+      muon::daq::DaqDaemonConfig daq_cfg{};
+      daq_cfg.mode = want_fx3_usb ? muon::daq::DaqBoardMode::kFx3 : muon::daq::DaqBoardMode::kMock;
+      daq_cfg.board_variant = want_fx3_usb ? "fx3_adas1128" : "mock_fx3";
+      daq_cfg.backbone.shared_context = impl_->bb_ctx.get();
+      daq_cfg.backbone.shared_rpc_endpoint = impl_->daq_rpc_ep_ptr;
+      daq_cfg.backbone.shared_state_pub = impl_->state_pub.get();
+      daq_cfg.backbone.shared_slab_store = impl_->slab_store;
+      daq_cfg.backbone.shared_slab_pub = impl_->slab_pub;
+      daq_cfg.backbone.rpc_endpoint = impl_->internal_daq_rpc_ep;
+      daq_cfg.backbone.state_endpoint = impl_->state_ep;
+      daq_cfg.backbone.slab_endpoint = impl_->slab_ep;
+      daq_cfg.backbone.instance_id = "daq";
+      daq_cfg.backbone.target_id = impl_->cfg.station_id;
+      daq_cfg.backbone.rpc_worker_threads = 1U;
+      daq_cfg.backbone.telemetry_publish_ms =
+          std::max<std::uint32_t>(50U, impl_->cfg.telemetry_period_ms);
+      daq_cfg.output_dir = impl_->cfg.daq_output_dir;
+      daq_cfg.storage_profile = impl_->cfg.daq_output_dir.empty() ? "disabled" : "emmc_only";
+      daq_cfg.device_id = impl_->cfg.station_id;
+      daq_cfg.require_lease_for_commands = true;
+      impl_->daq_daemon = std::make_unique<muon::daq::DaqDaemon>(std::move(daq_cfg));
+    }
+
+    // 5. StationConfigService on shared `inproc://` endpoint with live run/HV safety lock.
     muon::config_service::StationConfigServiceOptions cs_opts{};
     cs_opts.config_dir = impl_->resolved_config_dir.string();
     cs_opts.conditions_dir = impl_->resolved_conditions_dir.string();
     cs_opts.default_station_id = impl_->cfg.station_id;
     cs_opts.safety_lock_callback = [this]() {
       muon::v1::ConfigSafetyLock lk;
-      const bool daq_on = impl_->run_active.load(std::memory_order_acquire);
+      const bool daq_on =
+          impl_->IsDaqRunningNow() ||
+          (impl_->core && impl_->core->GetStatus().lifecycle() != muon::v1::LIFECYCLE_STATE_IDLE);
       const auto hs = impl_->QueryHvStatusBestEffort();
       const double vmax = impl_->MaxHvAbsVolts(hs);
       lk.set_daq_active(daq_on);
@@ -989,202 +1361,104 @@ bool InstrumentRuntime::Start(std::string& error_out) {
       }
       return lk;
     };
+    cs_opts.profile_published_callback = [this](const muon::v1::ApprovedProfileEntry& entry) {
+      if (!impl_->core) return;
+      std::string sync_err;
+      if (entry.kind() == "recipe") {
+        muon::instrument_core::RecipeDefinition parsed{};
+        muon::v1::ValidateRecipeResponse vrep;
+        if (muon::instrument_core::ValidateRecipeToml(
+                entry.content_toml(), muon::v1::PRODUCT_PROFILE_UNSPECIFIED, &parsed, vrep)) {
+          if (parsed.recipe_id.empty()) parsed.recipe_id = entry.profile_id();
+          (void)impl_->core->RegisterOrUpdateRecipe(parsed, sync_err);
+        }
+      } else if (entry.kind() == "deployment_profile") {
+        muon::instrument_core::DeploymentProfileDefinition dp{};
+        std::vector<muon::component::Diagnostic> diags;
+        if (muon::instrument_core::ValidateDeploymentProfileToml(entry.content_toml(), dp, diags)) {
+          if (dp.profile_id.empty()) dp.profile_id = entry.profile_id();
+          (void)impl_->core->RegisterOrUpdateDeploymentProfile(dp, sync_err);
+        }
+      }
+    };
+    cs_opts.profile_applied_callback =
+        [this](const std::string& dep_prof, const std::string& rec_id, const std::string& author) {
+          if (!impl_->core) return;
+          std::string perr;
+          (void)impl_->core->SetDeploymentProfile(dep_prof, rec_id, author, perr);
+        };
     impl_->config_service =
         std::make_unique<muon::config_service::StationConfigService>(std::move(cs_opts));
     muon::config_service::RegisterConfigServiceRpcHandlers(*impl_->shared_rpc_ep,
                                                            *impl_->config_service);
 
-    // 5. Register in-process DaqService & InstrumentControlService handlers on shared_rpc_ep.
-    for (const char* daq_svc : {"daq", "muon.v1.DaqService"}) {
-      impl_->shared_rpc_ep->register_handler<muon::v1::GetStatusRequest, muon::v1::DaqStatus>(
-          daq_svc, "GetStatus",
-          [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
-                 muon::v1::DaqStatus& rep) {
-            rep = impl_->BuildDaqStatusProto();
-            return muon::bb::RpcStatus::Ok();
-          });
-      impl_->shared_rpc_ep->register_handler<muon::v1::DaqStartRunRequest, muon::v1::CommandResponse>(
-          daq_svc, "StartRun",
-          [this](const muon::bb::RpcContext&, const muon::v1::DaqStartRunRequest& req,
-                 muon::v1::CommandResponse& rep) {
-            std::string err;
-            const std::string mode =
-                (req.mode() == muon::v1::DAQ_MODE_BASELINE) ? "baseline" : "cosmic";
-            const bool ok = StartRun(req.run_id(), mode, &err);
-            rep.set_accepted(ok);
-            rep.set_state(ok ? "DAQ_STATE_RUNNING" : "DAQ_STATE_FAULT");
-            rep.set_message(ok ? "Run started" : err);
-            return muon::bb::RpcStatus::Ok();
-          });
-      impl_->shared_rpc_ep->register_handler<muon::v1::DaqStopRunRequest, muon::v1::CommandResponse>(
-          daq_svc, "StopRun",
-          [this](const muon::bb::RpcContext&, const muon::v1::DaqStopRunRequest&,
-                 muon::v1::CommandResponse& rep) {
-            std::string err;
-            const bool ok = StopRun(&err);
-            rep.set_accepted(ok);
-            rep.set_state("DAQ_STATE_CONFIGURED");
-            rep.set_message(ok ? "Run stopped" : err);
-            return muon::bb::RpcStatus::Ok();
-          });
-      impl_->shared_rpc_ep
-          ->register_handler<muon::v1::DaqStartBaselineRequest, muon::v1::CommandResponse>(
-              daq_svc, "StartBaseline",
-              [this](const muon::bb::RpcContext&, const muon::v1::DaqStartBaselineRequest& req,
-                     muon::v1::CommandResponse& rep) {
-                std::string err;
-                const std::uint32_t dur_ms =
-                    req.has_duration_s() && req.duration_s() > 0U ? req.duration_s() * 1000U : 300U;
-                const bool ok = RunPedestal(std::min<std::uint32_t>(dur_ms, 2000U), &err);
-                rep.set_accepted(ok);
-                rep.set_state("DAQ_STATE_CONFIGURED");
-                rep.set_message(ok ? "Baseline pedestal capture completed" : err);
-                return muon::bb::RpcStatus::Ok();
-              });
-      impl_->shared_rpc_ep
-          ->register_handler<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
-              daq_svc, "SafetyCommand",
-              [this](const muon::bb::RpcContext&, const muon::v1::SafetyCommandRequest&,
-                     muon::v1::CommandResponse& rep) {
-                (void)StopRun();
-                rep.set_accepted(true);
-                rep.set_state("DAQ_STATE_CONFIGURED");
-                rep.set_message("DAQ stopped via safety command");
-                return muon::bb::RpcStatus::Ok();
-              });
+    // 6. Real `BackboneInstrumentServer` exposing all 20 `InstrumentControlService` RPCs!
+    muon::instrument::InstrumentServerConfig isrv_cfg{};
+    isrv_cfg.rpc_endpoint = impl_->rpc_ep;
+    isrv_cfg.state_endpoint = impl_->state_ep;
+    isrv_cfg.instance_id = impl_->cfg.station_id;
+    isrv_cfg.shared_context = impl_->bb_ctx.get();
+    isrv_cfg.shared_rpc_endpoint = impl_->shared_rpc_ep;
+    isrv_cfg.shared_state_pub = impl_->state_pub.get();
+
+    muon::instrument::InstrumentServerCallbacks icb{};
+    icb.fill_overview_proto_bytes = [this]() { return impl_->BuildOverviewProtoBytes(); };
+    impl_->inst_server =
+        muon::instrument::MakeBackboneInstrumentServer(isrv_cfg, std::move(icb));
+    if (!impl_->inst_server->Start(error_out)) {
+      impl_->RecordError(error_out);
+      Stop();
+      return false;
     }
 
-    auto fill_inst_status = [this](muon::v1::InstrumentStatus& is) {
-      is.mutable_identity()->set_domain("instrument");
-      is.mutable_identity()->set_instance_id(impl_->cfg.station_id);
-      is.mutable_identity()->set_target_id(impl_->cfg.station_id);
-      is.mutable_identity()->set_contract_version(2U);
-      is.set_health(muon::v1::HEALTH_OK);
-      is.set_safety(muon::v1::SAFETY_STATE_NORMAL);
-      const bool active = impl_->run_active.load(std::memory_order_acquire);
-      is.set_lifecycle(active ? muon::v1::LIFECYCLE_STATE_ACQUIRING
-                              : muon::v1::LIFECYCLE_STATE_IDLE);
-      is.mutable_authority()->set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
-      is.mutable_authority()->set_principal("sdk");
-      {
-        std::lock_guard<std::mutex> lk(impl_->run_mu);
-        is.set_current_run_id(impl_->current_run_id);
-      }
-      is.set_threshold_epoch_id(1ULL + impl_->pedestal_runs.load());
-      is.set_geometry_epoch_id(1ULL);
-      is.mutable_profile()->set_profile_id("lab");
-      is.mutable_profile()->set_product(muon::v1::PRODUCT_PROFILE_LAB);
-      const auto cat = muon::instrument::BuildActionCatalogFromDescriptor(&is);
-      for (const auto& a : cat.current_allowed()) {
-        *is.add_allowed_actions() = a;
-      }
-    };
+    // Fallback proxy on `shared_rpc_ep` forwarding domain/DAQ status & leased calls safely.
+    impl_->shared_rpc_ep->set_fallback_handler(
+        [this](const muon::bb::RpcContext& rctx,
+               const std::string& req_bytes) -> muon::bb::RawRpcResponse {
+          const bool is_daq =
+              (rctx.service == "daq" || rctx.service == "muon.v1.DaqService" ||
+               rctx.service.rfind("daq/", 0U) == 0U);
+          muon::bb::RpcClient* proxy = nullptr;
+          {
+            std::lock_guard<std::mutex> plk(impl_->proxy_mu);
+            proxy = is_daq ? impl_->daq_proxy_client.get() : impl_->domains_proxy_client.get();
+          }
+          if (proxy == nullptr) {
+            return {muon::bb::RpcStatus::Error(503, "UNAVAILABLE", "SDK internal proxy not ready"),
+                    {}};
+          }
+          muon::bb::RpcCallOptions opts{};
+          opts.timeout = std::chrono::milliseconds(3000);
+          opts.request_id = rctx.request_id;
+          opts.lease_token = rctx.lease_token;
+          opts.caller = rctx.caller;
+          opts.principal = rctx.principal;
+          opts.role = rctx.role;
+          opts.auth_source = rctx.auth_source;
+          opts.peer_uid = rctx.peer_uid;
+          opts.peer_gid = rctx.peer_gid;
+          auto is_internal = [](std::string_view v) noexcept {
+            return v == "service" || v == "ROLE_KIND_SERVICE" || v == "muon_instrument_core" ||
+                   v == "instrument_core" || v == "coordinator";
+          };
+          if (is_internal(opts.role)) opts.role.clear();
+          if (is_internal(opts.caller)) opts.caller.clear();
+          if (is_internal(opts.principal)) opts.principal.clear();
+          return proxy->call_raw(rctx.service, rctx.method, req_bytes, opts);
+        });
 
-    for (const char* inst_svc :
-         {"instrument", "InstrumentControlService", "muon.v1.InstrumentControlService"}) {
-      impl_->shared_rpc_ep
-          ->register_handler<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
-              inst_svc, "GetStatus",
-              [fill_inst_status](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
-                                 muon::v1::InstrumentStatus& rep) {
-                fill_inst_status(rep);
-                return muon::bb::RpcStatus::Ok();
-              });
-      impl_->shared_rpc_ep->register_handler<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
-          inst_svc, "GetOverview",
-          [this, fill_inst_status](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
-                                   muon::v1::StationOverview& ov) {
-            fill_inst_status(*ov.mutable_instrument());
-            muon::instrument::UpsertSnapshotDaq(ov, impl_->BuildDaqStatusProto());
-            if (impl_->cfg.enable_hv_controller) {
-              muon::instrument::UpsertSnapshotHv(ov, impl_->QueryHvStatusBestEffort());
-            }
-            return muon::bb::RpcStatus::Ok();
-          });
-      impl_->shared_rpc_ep
-          ->register_handler<muon::v1::GetStatusRequest, muon::v1::CapabilityDescriptor>(
-              inst_svc, "GetCapabilities",
-              [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
-                     muon::v1::CapabilityDescriptor& rep) {
-                rep.set_station_id(impl_->cfg.station_id);
-                rep.set_station_label(impl_->cfg.station_id);
-                rep.set_product(muon::v1::PRODUCT_PROFILE_LAB);
-                rep.add_equipped_services("muon.v1.InstrumentControlService");
-                return muon::bb::RpcStatus::Ok();
-              });
-      impl_->shared_rpc_ep
-          ->register_handler<muon::v1::ListActionsRequest, muon::v1::ListActionsResponse>(
-              inst_svc, "ListActions",
-              [fill_inst_status](const muon::bb::RpcContext&, const muon::v1::ListActionsRequest&,
-                                 muon::v1::ListActionsResponse& rep) {
-                muon::v1::InstrumentStatus is;
-                fill_inst_status(is);
-                rep = muon::instrument::BuildActionCatalogFromDescriptor(&is);
-                return muon::bb::RpcStatus::Ok();
-              });
-      impl_->shared_rpc_ep->register_handler<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
-          inst_svc, "SafetyPreempt",
-          [this](const muon::bb::RpcContext&, const muon::v1::SafetyCommandRequest&,
-                 muon::v1::CommandResponse& rep) {
-            (void)StopRun();
-            (void)RampAllHvOff();
-            rep.set_accepted(true);
-            rep.set_state("SAFE_STANDBY");
-            rep.set_message("Stopped active run and ramped HV to 0 V");
-            return muon::bb::RpcStatus::Ok();
-          });
-      impl_->shared_rpc_ep->register_handler<muon::v1::StartRecipeRequest, muon::v1::CommandResponse>(
-          inst_svc, "StartRecipe",
-          [this](const muon::bb::RpcContext&, const muon::v1::StartRecipeRequest& req,
-                 muon::v1::CommandResponse& rep) {
-            std::string err;
-            if (req.recipe_id() == "pedestal_calibration" || req.recipe_id() == "pedestal") {
-              const bool ok = RunPedestal(350U, &err);
-              rep.set_accepted(ok);
-              rep.set_state(ok ? "CALIBRATION_COMPLETE" : "FAULT");
-              rep.set_message(ok ? "Pedestal calibration run complete" : err);
-              return muon::bb::RpcStatus::Ok();
-            }
-            const bool ok = StartRun("", "cosmic", &err);
-            rep.set_accepted(ok);
-            rep.set_state(ok ? "ACQUIRING" : "FAULT");
-            rep.set_message(ok ? "Started SDK run" : err);
-            return ok ? muon::bb::RpcStatus::Ok()
-                      : muon::bb::RpcStatus::FromErrorCode(muon::v1::ERROR_CODE_GUARD_REJECTED,
-                                                           err);
-          });
-      impl_->shared_rpc_ep->register_handler<muon::v1::StopRecipeRequest, muon::v1::CommandResponse>(
-          inst_svc, "StopRecipe",
-          [this](const muon::bb::RpcContext&, const muon::v1::StopRecipeRequest&,
-                 muon::v1::CommandResponse& rep) {
-            std::string err;
-            const bool ok = StopRun(&err);
-            rep.set_accepted(ok);
-            rep.set_state(ok ? "IDLE" : "FAULT");
-            rep.set_message(ok ? "Stopped SDK run" : err);
-            return muon::bb::RpcStatus::Ok();
-          });
-      for (const char* m3_meth : {"PauseRecipe", "ResumeRecipe", "ValidateRecipe", "FaultReset",
-                                  "DomainCommand", "AckAlarm", "SignOffQc"}) {
-        impl_->shared_rpc_ep->register_raw_handler(
-            inst_svc, m3_meth,
-            [m = std::string(m3_meth)](const muon::bb::RpcContext& rctx,
-                                         const std::string&) -> muon::bb::RawRpcResponse {
-              auto st = muon::bb::RpcStatus::FromErrorCode(
-                  muon::v1::ERROR_CODE_NOT_IMPLEMENTED,
-                  m + " lands in M6 InstrumentCore-backed InstrumentRuntime (task 3.1)");
-              st.request_id = rctx.request_id;
-              return {std::move(st), {}};
-            });
-      }
-    }
-
-    // 6. Bind all `inproc://` publishers & RPC servers BEFORE starting subscribers / OnlinePipeApp!
+    // 7. Bind ALL `inproc://` publishers & RPC servers BEFORE starting clients/subscribers!
     impl_->state_pub->start();
     impl_->slab_pub->start();
     impl_->node_host->start_all();
+    if (!impl_->daq_daemon->Start()) {
+      error_out = "Embedded DaqDaemon::Start failed";
+      impl_->RecordError(error_out);
+      Stop();
+      return false;
+    }
 
-    // 7. Start OnlinePipeApp (`MuonCore`) on the shared `inproc://` BackboneContext.
+    // 8. Start OnlinePipeApp (`MuonCore`) on the shared `inproc://` BackboneContext.
     muon::online::OnlinePipeConfig pcfg{};
     pcfg.shared_context = impl_->bb_ctx.get();
     pcfg.conditions_db_dir = impl_->resolved_conditions_dir.string();
@@ -1211,7 +1485,98 @@ bool InstrumentRuntime::Start(std::string& error_out) {
       return false;
     }
 
+    {
+      std::lock_guard<std::mutex> plk(impl_->proxy_mu);
+      impl_->daq_proxy_client =
+          std::make_unique<muon::bb::RpcClient>(*impl_->bb_ctx, impl_->internal_daq_rpc_ep);
+      impl_->domains_proxy_client =
+          std::make_unique<muon::bb::RpcClient>(*impl_->bb_ctx, impl_->internal_domains_rpc_ep);
+    }
+
+    impl_->overview_sub =
+        std::make_unique<muon::bb::StateSubscriber>(*impl_->bb_ctx, impl_->state_ep);
+    impl_->overview_sub->subscribe("domains/");
+    impl_->overview_sub->subscribe("daq/");
+    impl_->overview_sub->set_handler([this](std::string_view topic, std::string_view payload) {
+      std::lock_guard<std::mutex> lk(impl_->cache_mu);
+      impl_->cached_topic_bytes[std::string(topic)] = std::string(payload);
+    });
+    impl_->overview_sub->start();
+
+    if (impl_->hv_server) {
+      (void)impl_->hv_server->TickOnce(0.05);
+    }
+    impl_->daq_daemon->SyncTelemetryNow();
+
+    // 9. Start real `Muon::InstrumentCore` (`lab` or `daq_only` deployment profile).
+    impl_->daq_client = muon::instrument::MakeBackboneDaqServiceClient(
+        *impl_->bb_ctx, impl_->internal_daq_rpc_ep, 3000, impl_->state_ep);
+    impl_->dqm_client = muon::instrument::MakeBackboneDqmServiceClient(
+        *impl_->bb_ctx, impl_->pipe_rpc_ep, 1000, impl_->pipe_state_ep);
+    if (impl_->cfg.enable_hv_controller) {
+      impl_->hv_client = muon::instrument::MakeBackboneHvDomainClient(
+          *impl_->bb_ctx, impl_->internal_domains_rpc_ep, 1000, "hv");
+    }
+
+    muon::instrument_core::InstrumentCoreOptions copts{};
+    copts.identity.instance_id = impl_->cfg.station_id;
+    copts.identity.station_id = impl_->cfg.station_id;
+    copts.identity.campaign_id = impl_->cfg.station_id;
+    copts.work_dir = (impl_->temp_work_dir / "instrument_core").string();
+    copts.conditions_db_dir = impl_->resolved_conditions_dir.string();
+    copts.daq_output_dir = impl_->cfg.daq_output_dir;
+    copts.active_deployment_profile =
+        !impl_->cfg.deployment_profile.empty()
+            ? impl_->cfg.deployment_profile
+            : (impl_->cfg.enable_hv_controller ? std::string("lab") : std::string("daq_only"));
+    copts.default_recipe_id = "cosmic_run";
+    copts.startup_baseline_override = true;
+    copts.startup_baseline_value = false;
+    copts.require_lease_for_domains = true;
+    copts.poll_interval_ms = 100U;
+    copts.baseline_poll_step_ms = 50U;
+    copts.canary_poll_step_ms = 50U;
+    copts.device_id = impl_->cfg.station_id;
+
+    muon::instrument_core::InstrumentCorePorts cports{};
+    impl_->daq_port = std::make_shared<SdkDaqPortAdapter>(impl_->daq_client.get());
+    cports.daq = impl_->daq_port;
+    cports.dqm = std::make_shared<SdkDqmPortAdapter>(impl_->dqm_client.get());
+    if (impl_->hv_client) {
+      cports.hv = std::make_shared<SdkHvPortAdapter>(impl_->hv_client.get());
+    }
+    cports.external_components_provider = []() {
+      std::vector<muon::v1::ComponentDescriptor> out;
+      const auto& creg = muon::pipeline::StageRegistry::Instance().component_registry();
+      for (const auto& m : creg.ListMetadata()) {
+        out.push_back(muon::instrument_core::ToProtoComponentDescriptor(m, "pipeline_stage"));
+      }
+      for (const auto& m : muon::domains::DomainBackendRegistry::Global().ListMetadata()) {
+        out.push_back(muon::instrument_core::ToProtoComponentDescriptor(m, "domain_backend"));
+      }
+      return out;
+    };
+    cports.domain_capabilities_provider = [this]() {
+      std::map<std::string, muon::v1::DomainBackendCapabilities> out;
+      if (impl_->hv_server) {
+        out.emplace("hv", impl_->hv_server->DescribeBackendCapabilities());
+      }
+      return out;
+    };
+
+    impl_->core =
+        std::make_unique<muon::instrument_core::InstrumentCore>(std::move(copts), std::move(cports));
+    if (!impl_->core->Start(error_out)) {
+      impl_->RecordError(error_out);
+      Stop();
+      return false;
+    }
+
     impl_->running.store(true, std::memory_order_release);
+    impl_->FeedCoreObservation(0ULL);
+    impl_->inst_server->AttachCore(impl_->core.get());
+    impl_->inst_server->PublishCurrentState();
+
     if (impl_->session_bridge) {
       std::lock_guard<std::mutex> blk(impl_->session_bridge->mu);
       impl_->session_bridge->runtime = this;
@@ -1220,9 +1585,6 @@ bool InstrumentRuntime::Start(std::string& error_out) {
       impl_->session_bridge->pipe_rpc_ep = impl_->pipe_rpc_ep;
       impl_->session_bridge->state_ep = impl_->state_ep;
       impl_->session_bridge->pipe_state_ep = impl_->pipe_state_ep;
-    }
-    if (impl_->hv_server) {
-      (void)impl_->hv_server->TickOnce(0.05);
     }
     impl_->worker_thread = std::thread([this]() { impl_->BackgroundLoop(); });
     return true;
@@ -1235,12 +1597,9 @@ bool InstrumentRuntime::Start(std::string& error_out) {
 }
 
 void InstrumentRuntime::Stop() noexcept {
-  impl_->run_active.store(false, std::memory_order_release);
   impl_->stopping.store(true, std::memory_order_release);
   impl_->running.store(false, std::memory_order_release);
 
-  // Detach and stop any attached InprocClientSessions BEFORE shutting down BackboneContext
-  // so zmq_ctx_term() never blocks on an open subscriber/client socket.
   if (impl_->session_bridge) {
     std::vector<std::shared_ptr<detail::IAttachedInprocSession>> active_sessions;
     {
@@ -1266,15 +1625,55 @@ void InstrumentRuntime::Stop() noexcept {
   if (impl_->worker_thread.joinable()) {
     impl_->worker_thread.join();
   }
+  if (impl_->overview_sub) {
+    impl_->overview_sub->stop();
+    impl_->overview_sub.reset();
+  }
+  if (impl_->shared_rpc_ep) {
+    impl_->shared_rpc_ep->set_fallback_handler(nullptr);
+    impl_->shared_rpc_ep->stop();
+  }
+  if (impl_->inst_server) {
+    impl_->inst_server->AttachCore(nullptr);
+  }
+  if (impl_->core) {
+    impl_->core->Shutdown();
+    impl_->core.reset();
+  }
+  impl_->daq_port.reset();
+  impl_->hv_client.reset();
+  impl_->dqm_client.reset();
+  impl_->daq_client.reset();
+  {
+    std::lock_guard<std::mutex> plk(impl_->proxy_mu);
+    if (impl_->daq_proxy_client) {
+      impl_->daq_proxy_client->stop();
+      impl_->daq_proxy_client.reset();
+    }
+    if (impl_->domains_proxy_client) {
+      impl_->domains_proxy_client->stop();
+      impl_->domains_proxy_client.reset();
+    }
+  }
   if (impl_->pipe_app) {
     impl_->pipe_app->Stop();
     impl_->pipe_app.reset();
+  }
+  if (impl_->daq_daemon) {
+    impl_->daq_daemon->Stop();
+    impl_->daq_daemon.reset();
   }
   if (impl_->node_host) {
     impl_->node_host->stop_all();
     impl_->node_host.reset();
   }
   impl_->shared_rpc_ep = nullptr;
+  impl_->domains_rpc_ep_ptr = nullptr;
+  impl_->daq_rpc_ep_ptr = nullptr;
+  if (impl_->inst_server) {
+    impl_->inst_server->Stop();
+    impl_->inst_server.reset();
+  }
   if (impl_->hv_server) {
     impl_->hv_server->Stop();
     impl_->hv_server.reset();
@@ -1293,6 +1692,10 @@ void InstrumentRuntime::Stop() noexcept {
     impl_->bb_ctx->shutdown();
     impl_->bb_ctx.reset();
   }
+  {
+    std::lock_guard<std::mutex> lk(impl_->run_mu);
+    impl_->cached_daq_lease_token.clear();
+  }
   if (impl_->owns_temp_work_dir && !impl_->temp_work_dir.empty()) {
     std::error_code ec;
     fs::remove_all(impl_->temp_work_dir, ec);
@@ -1305,7 +1708,9 @@ bool InstrumentRuntime::is_running() const noexcept {
 }
 
 bool InstrumentRuntime::is_run_active() const noexcept {
-  return impl_->run_active.load(std::memory_order_acquire);
+  if (!is_running()) return false;
+  if (impl_->IsDaqRunningNow()) return true;
+  return impl_->core && impl_->core->has_active_core_recipe();
 }
 
 const InstrumentRuntimeConfig& InstrumentRuntime::config() const noexcept { return impl_->cfg; }
@@ -1318,32 +1723,134 @@ std::string InstrumentRuntime::last_error() const {
 bool InstrumentRuntime::StartRun(std::string_view run_id,
                                  std::string_view mode,
                                  std::string* error_out) {
-  if (!is_running()) {
+  if (!is_running() || !impl_->daq_daemon || !impl_->bb_ctx) {
     impl_->RecordError("Cannot StartRun: InstrumentRuntime is not started", error_out);
     return false;
   }
   const std::string eff_mode =
       (mode == "baseline" || mode == "pedestal") ? "baseline" : "cosmic";
-  {
-    std::lock_guard<std::mutex> lk(impl_->run_mu);
-    if (!run_id.empty()) {
-      impl_->current_run_id = std::string(run_id);
-    } else {
-      impl_->current_run_id = "sdk-" + eff_mode + "-" + std::to_string(NowUtcNs() / 1000000ULL);
+  const std::string eff_run_id =
+      !run_id.empty() ? std::string(run_id)
+                      : ("sdk-" + eff_mode + "-" + std::to_string(NowUtcNs() / 1000000ULL));
+
+  const std::string tok = impl_->AcquireOrReadCoreDaqLeaseToken();
+  auto wait_state = [&](std::initializer_list<muon::v1::DaqFsmState> targets, int timeout_ms) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto st = impl_->daq_daemon->proto_status().state();
+      for (const auto t : targets) {
+        if (st == t) return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    impl_->current_run_mode = eff_mode;
+    const auto st = impl_->daq_daemon->proto_status().state();
+    for (const auto t : targets) {
+      if (st == t) return true;
+    }
+    return false;
+  };
+
+  if (impl_->daq_daemon->proto_status().state() == muon::v1::DAQ_STATE_OFFLINE) {
+    if (!impl_->daq_port) {
+      impl_->RecordError("DAQ port unavailable", error_out);
+      return false;
+    }
+    const auto cres = impl_->daq_port->Connect(tok);
+    if (!cres.ok) {
+      impl_->RecordError("DAQ Prepare failed: " + cres.message, error_out);
+      return false;
+    }
+    (void)wait_state({muon::v1::DAQ_STATE_IDLE, muon::v1::DAQ_STATE_CONFIGURED}, 2000);
   }
-  (void)impl_->PublishRawSlabBytes(nullptr, 0U, NowMonoNs(), muon::online::kSlabFlagRunStart, 0U);
-  impl_->run_active.store(true, std::memory_order_release);
+
+  if (impl_->daq_daemon->proto_status().state() != muon::v1::DAQ_STATE_RUNNING) {
+    muon::instrument_core::DaqPortConfigureParams cp{};
+    cp.work_mode = eff_mode;
+    cp.run_type = (eff_mode == "baseline") ? "baseline_calib" : "cosmic";
+    cp.campaign_id = impl_->cfg.station_id;
+    cp.device_id = impl_->cfg.station_id;
+    const auto cfg_res = impl_->daq_port->Configure(cp, tok);
+    if (!cfg_res.ok) {
+      impl_->RecordError("DAQ Configure failed: " + cfg_res.message, error_out);
+      return false;
+    }
+    if (!wait_state({muon::v1::DAQ_STATE_CONFIGURED}, 2000)) {
+      impl_->RecordError("DAQ did not reach CONFIGURED state", error_out);
+      return false;
+    }
+  }
+
+  muon::bb::RpcClient cli(*impl_->bb_ctx, impl_->internal_daq_rpc_ep);
+  muon::bb::RpcCallOptions ropts{};
+  ropts.timeout = std::chrono::milliseconds(2000);
+  ropts.lease_token = tok;
+  ropts.caller = "muon_instrument_core";
+  ropts.role = "service";
+  muon::v1::DaqStartRunRequest sreq;
+  sreq.set_run_id(eff_run_id);
+  sreq.set_mode(eff_mode == "baseline" ? muon::v1::DAQ_MODE_BASELINE : muon::v1::DAQ_MODE_COSMIC);
+  sreq.set_record_mcap(!impl_->cfg.daq_output_dir.empty());
+  sreq.set_lease_token(tok);
+  const auto sres = cli.call<muon::v1::DaqStartRunRequest, muon::v1::CommandResponse>(
+      "daq", "StartRun", sreq, ropts);
+  cli.stop();
+  if (!sres.status.ok || !sres.reply.accepted()) {
+    impl_->RecordError(!sres.status.ok ? sres.status.detail : sres.reply.message(), error_out);
+    return false;
+  }
+  if (!wait_state({muon::v1::DAQ_STATE_RUNNING}, 2500)) {
+    impl_->RecordError("DAQ did not reach RUNNING state", error_out);
+    return false;
+  }
+  impl_->daq_daemon->SyncTelemetryNow();
+  impl_->FeedCoreObservation(0ULL);
+  if (impl_->inst_server) impl_->inst_server->PublishCurrentState();
   return true;
 }
 
 bool InstrumentRuntime::StopRun(std::string* error_out) {
-  if (!is_running()) {
+  if (!is_running() || !impl_->daq_daemon) {
     impl_->RecordError("Cannot StopRun: InstrumentRuntime is not started", error_out);
     return false;
   }
-  impl_->run_active.store(false, std::memory_order_release);
+  if (impl_->core && impl_->core->has_active_core_recipe()) {
+    std::string temp_tok;
+    if (impl_->core->GetStatus().authority().kind() == muon::v1::AUTHORITY_KIND_AUTONOMOUS) {
+      muon::v1::RequestAuthorityRequest areq;
+      areq.set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
+      areq.set_principal("muon_sdk");
+      areq.set_reason("sdk_stop_run");
+      temp_tok = impl_->core->RequestAuthority(areq, "operator", true).authority_token;
+    }
+    muon::v1::StopRecipeRequest sreq;
+    sreq.set_authority_token(temp_tok);
+    sreq.set_reason("sdk_stop_run");
+    (void)impl_->core->StopRecipe(sreq, "muon_sdk", "operator");
+    if (!temp_tok.empty()) {
+      muon::v1::ReleaseAuthorityRequest rel;
+      rel.set_authority_token(temp_tok);
+      rel.set_reason("sdk_stop_run_complete");
+      (void)impl_->core->ReleaseAuthority(rel, "muon_sdk", "operator");
+    }
+  }
+  if (impl_->IsDaqRunningNow()) {
+    const std::string tok = impl_->AcquireOrReadCoreDaqLeaseToken();
+    if (impl_->daq_port) {
+      const auto r = impl_->daq_port->Stop(tok);
+      if (!r.ok && r.status_code != 409) {
+        impl_->RecordError("DAQ Stop failed: " + r.message, error_out);
+        return false;
+      }
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+    while (std::chrono::steady_clock::now() < deadline && impl_->IsDaqRunningNow()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+  impl_->daq_daemon->SyncTelemetryNow();
+  impl_->FeedCoreObservation(0ULL);
+  if (impl_->inst_server) impl_->inst_server->PublishCurrentState();
   return true;
 }
 
@@ -1359,19 +1866,29 @@ bool InstrumentRuntime::RunPedestal(std::uint32_t duration_ms, std::string* erro
 
   const std::uint32_t eff_ms = std::clamp<std::uint32_t>(duration_ms == 0U ? 250U : duration_ms,
                                                          40U, 10000U);
+  if (!StartRun("", "baseline", error_out)) {
+    return false;
+  }
   std::mt19937 rng(0x50454430U ^ static_cast<std::uint32_t>(impl_->pedestal_runs.load() + 1U));
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(eff_ms);
   int emitted_events = 0;
   while (std::chrono::steady_clock::now() < deadline || emitted_events < 4) {
     auto ev = impl_->GenerateOneSyntheticSixPlaneEvent(rng, /*baseline_mode=*/true);
-    if (!impl_->PublishRawSlabBytes(ev.data(), ev.size(), NowMonoNs(),
-                                    muon::online::kSlabFlagNone, 3U, error_out)) {
+    if (!impl_->InjectWireBytes(ev.data(), ev.size(), NowMonoNs(), 3U, error_out)) {
+      (void)StopRun();
       return false;
     }
     ++emitted_events;
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
+  if (!StopRun(error_out)) {
+    return false;
+  }
   impl_->pedestal_runs.fetch_add(1ULL, std::memory_order_relaxed);
+  if (impl_->core) {
+    impl_->core->UpdateActiveThresholdSnapshot(
+        "", "", 1ULL + impl_->pedestal_runs.load(std::memory_order_relaxed));
+  }
   return true;
 }
 
@@ -1379,7 +1896,7 @@ bool InstrumentRuntime::SetHv(std::string_view channel_id,
                               double setpoint_v,
                               bool enable,
                               std::string* error_out) {
-  if (!is_running()) {
+  if (!is_running() || !impl_->core) {
     impl_->RecordError("Cannot SetHv: InstrumentRuntime is not started", error_out);
     return false;
   }
@@ -1387,59 +1904,123 @@ bool InstrumentRuntime::SetHv(std::string_view channel_id,
     impl_->RecordError("HV controller is not enabled on this InstrumentRuntime", error_out);
     return false;
   }
+  std::string eff_ch = channel_id.empty() ? "mesh_top" : std::string(channel_id);
+  if (eff_ch == "drift") eff_ch = "drift_cathode";
+  else if (eff_ch == "mesh_l0") eff_ch = "mesh_top";
+  else if (eff_ch == "mesh_l1") eff_ch = "mesh_mid";
+  else if (eff_ch == "mesh_l2") eff_ch = "mesh_bot";
+
   const double abs_v = std::abs(setpoint_v);
-  if (abs_v > impl_->cfg.bench_hv_limit_v) {
+  const double eff_limit_v =
+      (eff_ch == "drift_cathode") ? std::max(2500.0, impl_->cfg.bench_hv_limit_v * 2.65)
+                                  : impl_->cfg.bench_hv_limit_v;
+  if (abs_v > eff_limit_v) {
     impl_->RecordError("Requested |HV|=" + std::to_string(abs_v) +
                            " V exceeds bench_hv_limit_v=" +
-                           std::to_string(impl_->cfg.bench_hv_limit_v) + " V",
+                           std::to_string(eff_limit_v) + " V",
                        error_out);
     return false;
   }
 
-  muon::bb::RpcClient cli(*impl_->bb_ctx, impl_->rpc_ep);
-  muon::bb::RpcCallOptions ropts{};
-  ropts.timeout = std::chrono::milliseconds(1000);
-  muon::v1::HvSetChannelRequest req;
-  req.set_channel_id(channel_id.empty() ? "mesh_top" : std::string(channel_id));
-  req.set_setpoint_v(enable ? abs_v : 0.0);
-  req.set_enable(enable);
-  req.set_ramp_up_v_per_s(500.0);
-  req.set_ramp_down_v_per_s(500.0);
-  req.set_issued_by("muon_sdk");
-  const auto res = cli.call<muon::v1::HvSetChannelRequest, muon::v1::CommandResponse>(
-      "hv", "SetChannel", req, ropts);
-  cli.stop();
+  std::string temp_tok;
+  if (impl_->core->GetStatus().authority().kind() == muon::v1::AUTHORITY_KIND_AUTONOMOUS) {
+    muon::v1::RequestAuthorityRequest areq;
+    areq.set_kind(muon::v1::AUTHORITY_KIND_MAINTENANCE);
+    areq.set_principal("muon_sdk");
+    areq.set_reason("sdk_set_hv");
+    areq.add_scopes("hv");
+    const auto a = impl_->core->RequestAuthority(areq, "engineer", true);
+    if (!a.ok) {
+      impl_->RecordError(a.message, error_out);
+      return false;
+    }
+    temp_tok = a.authority_token;
+  }
 
-  if (!res.status.ok || !res.reply.accepted()) {
-    impl_->RecordError(!res.status.ok ? res.status.detail : res.reply.message(), error_out);
+  muon::v1::DomainCommandRequest dreq;
+  dreq.set_instance_id("hv");
+  dreq.set_authority_token(temp_tok);
+  dreq.set_reason("sdk_set_hv");
+  auto* hv_cmd = dreq.mutable_hv_set_channel();
+  hv_cmd->set_channel_id(eff_ch);
+  hv_cmd->set_setpoint_v(enable ? abs_v : 0.0);
+  hv_cmd->set_enable(enable);
+  hv_cmd->set_ramp_v_per_s(500.0);
+  hv_cmd->set_ramp_up_v_per_s(500.0);
+  hv_cmd->set_ramp_down_v_per_s(500.0);
+  hv_cmd->set_issued_by("muon_sdk");
+  const auto res = impl_->core->DomainCommand(dreq, "muon_sdk", "engineer");
+
+  if (!temp_tok.empty()) {
+    muon::v1::ReleaseAuthorityRequest rel;
+    rel.set_authority_token(temp_tok);
+    rel.set_reason("sdk_set_hv_done");
+    (void)impl_->core->ReleaseAuthority(rel, "muon_sdk", "engineer");
+  }
+
+  if (!res.ok) {
+    impl_->RecordError(res.message, error_out);
     return false;
   }
-  // Step simulation so simulated readback reflects commanded ramp immediately.
-  for (int i = 0; i < 6; ++i) {
-    (void)impl_->hv_server->TickOnce(0.5);
+  const double target_abs_v = enable ? abs_v : 0.0;
+  for (int i = 0; i < 160; ++i) {
+    (void)impl_->hv_server->TickOnce(1.0);
+    if (i >= 3 && (i % 4 == 3)) {
+      const auto hs = impl_->QueryHvStatusBestEffort();
+      bool settled = false;
+      for (const auto& ch : hs.channels()) {
+        if (ch.channel_id() == eff_ch &&
+            std::abs(std::abs(ch.voltage_v()) - target_abs_v) < 0.25 &&
+            ch.state() != muon::v1::HV_STATE_RAMPING_UP &&
+            ch.state() != muon::v1::HV_STATE_RAMPING_DOWN) {
+          settled = true;
+          break;
+        }
+      }
+      if (settled) break;
+    }
   }
   return true;
 }
 
 bool InstrumentRuntime::RampAllHvOff(std::string* error_out) {
-  if (!is_running() || !impl_->cfg.enable_hv_controller || !impl_->hv_server) {
+  if (!is_running() || !impl_->cfg.enable_hv_controller || !impl_->hv_server || !impl_->core) {
     return true;
   }
-  muon::bb::RpcClient cli(*impl_->bb_ctx, impl_->rpc_ep);
-  muon::bb::RpcCallOptions ropts{};
-  ropts.timeout = std::chrono::milliseconds(1000);
-  muon::v1::HvRampAllOffRequest req;
-  req.set_issued_by("muon_sdk");
-  req.set_reason("sdk_ramp_all_off");
-  const auto res = cli.call<muon::v1::HvRampAllOffRequest, muon::v1::CommandResponse>(
-      "hv", "RampAllOff", req, ropts);
-  cli.stop();
-  if (!res.status.ok || !res.reply.accepted()) {
-    impl_->RecordError(!res.status.ok ? res.status.detail : res.reply.message(), error_out);
+  std::string temp_tok;
+  if (impl_->core->GetStatus().authority().kind() == muon::v1::AUTHORITY_KIND_AUTONOMOUS) {
+    muon::v1::RequestAuthorityRequest areq;
+    areq.set_kind(muon::v1::AUTHORITY_KIND_MAINTENANCE);
+    areq.set_principal("muon_sdk");
+    areq.set_reason("sdk_ramp_all_off");
+    areq.add_scopes("hv");
+    const auto a = impl_->core->RequestAuthority(areq, "engineer", true);
+    if (a.ok) temp_tok = a.authority_token;
+  }
+  muon::v1::DomainCommandRequest dreq;
+  dreq.set_instance_id("hv");
+  dreq.set_authority_token(temp_tok);
+  dreq.set_reason("sdk_ramp_all_off");
+  auto* ramp_cmd = dreq.mutable_hv_ramp_all_off();
+  ramp_cmd->set_issued_by("muon_sdk");
+  ramp_cmd->set_reason("sdk_ramp_all_off");
+  const auto res = impl_->core->DomainCommand(dreq, "muon_sdk", "engineer");
+  if (!temp_tok.empty()) {
+    muon::v1::ReleaseAuthorityRequest rel;
+    rel.set_authority_token(temp_tok);
+    rel.set_reason("sdk_ramp_all_off_done");
+    (void)impl_->core->ReleaseAuthority(rel, "muon_sdk", "engineer");
+  }
+  if (!res.ok) {
+    impl_->RecordError(res.message, error_out);
     return false;
   }
-  for (int i = 0; i < 8; ++i) {
-    (void)impl_->hv_server->TickOnce(0.5);
+  for (int i = 0; i < 160; ++i) {
+    (void)impl_->hv_server->TickOnce(1.0);
+    if (i >= 3 && (i % 4 == 3)) {
+      const auto hs = impl_->QueryHvStatusBestEffort();
+      if (impl_->MaxHvAbsVolts(hs) < 0.25) break;
+    }
   }
   return true;
 }
@@ -1452,8 +2033,7 @@ bool InstrumentRuntime::PushWireFx3(const void* data,
     impl_->RecordError("PushWireFx3 requires non-null data and size_bytes > 0", error_out);
     return false;
   }
-  return impl_->PublishRawSlabBytes(data, size_bytes, timestamp_ns, muon::online::kSlabFlagNone,
-                                    1U, error_out);
+  return impl_->InjectWireBytes(data, size_bytes, timestamp_ns, 1U, error_out);
 }
 
 bool InstrumentRuntime::CanCloseSafely(SafetyCloseCheck* detail_out) const {
@@ -1464,7 +2044,7 @@ bool InstrumentRuntime::CanCloseSafely(SafetyCloseCheck* detail_out) const {
     if (detail_out != nullptr) *detail_out = std::move(chk);
     return true;
   }
-  chk.run_active = impl_->run_active.load(std::memory_order_acquire);
+  chk.run_active = is_run_active();
   if (impl_->cfg.enable_hv_controller) {
     const auto hs = impl_->QueryHvStatusBestEffort();
     chk.max_hv_abs_v = impl_->MaxHvAbsVolts(hs);
@@ -1473,7 +2053,8 @@ bool InstrumentRuntime::CanCloseSafely(SafetyCloseCheck* detail_out) const {
   chk.can_close_safely = (!chk.run_active && !chk.hv_energized);
   if (!chk.can_close_safely) {
     if (chk.run_active && chk.hv_energized) {
-      chk.reason = "Active acquisition run and energized HV (> 50 V); stop run and ramp HV off first";
+      chk.reason =
+          "Active acquisition run and energized HV (> 50 V); stop run and ramp HV off first";
     } else if (chk.run_active) {
       chk.reason = "Active acquisition run in progress; stop run before closing";
     } else {
@@ -1499,24 +2080,25 @@ std::string InstrumentRuntime::GetStatusJson() const {
   }
   const muon::v1::HvStatus hs = impl_->QueryHvStatusBestEffort();
   const muon::v1::DaqStatus ds = impl_->BuildDaqStatusProto();
+  const muon::v1::InstrumentStatus is =
+      (impl_->core && is_running()) ? impl_->core->GetStatus() : muon::v1::InstrumentStatus{};
 
-  std::string rid;
-  std::string rmode;
-  {
-    std::lock_guard<std::mutex> lk(impl_->run_mu);
-    rid = impl_->current_run_id;
-    rmode = impl_->current_run_mode;
-  }
+  const std::string rmode =
+      (ds.mode() == muon::v1::DAQ_MODE_BASELINE) ? "baseline" : "cosmic";
 
   Json out = {
       {"station_id", impl_->cfg.station_id},
       {"running", is_running()},
       {"run_active", close_chk.run_active},
-      {"run_id", rid},
+      {"run_id", ds.run_id()},
       {"run_mode", rmode},
       {"frame_source_mode", impl_->cfg.frame_source_mode},
-      {"frames_published", impl_->frames_published.load(std::memory_order_relaxed)},
-      {"bytes_published", impl_->bytes_published.load(std::memory_order_relaxed)},
+      {"frames_published",
+       std::max<std::uint64_t>(ds.valid_frames(),
+                               impl_->frames_published.load(std::memory_order_relaxed))},
+      {"bytes_published",
+       std::max<std::uint64_t>(ds.total_bytes(),
+                               impl_->bytes_published.load(std::memory_order_relaxed))},
       {"pipeline_total_frames", pm.total_frames()},
       {"pipeline_total_events", pm.total_events()},
       {"pipeline_total_tracks", pm.total_tracks()},
@@ -1538,6 +2120,7 @@ std::string InstrumentRuntime::GetStatusJson() const {
            {"pipe_state", impl_->pipe_state_ep},
            {"slab", impl_->slab_ep},
        }},
+      {"instrument", ProtoToJsonObj(is)},
       {"daq", ProtoToJsonObj(ds)},
       {"hv", ProtoToJsonObj(hs)},
       {"pipeline", ProtoToJsonObj(pm)},
@@ -1597,6 +2180,7 @@ bool InstrumentRuntime::CallRpcJson(std::string_view service,
   muon::bb::RpcCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(3000);
   ropts.caller = "muon_sdk";
+  ropts.role = "engineer";
   auto raw = cli.call_raw(binding.wire_service, binding.method->name(), req_bytes, ropts);
   if (!raw.status.ok && raw.status.status == 404) {
     raw = cli.call_raw(binding.svc->full_name(), binding.method->name(), req_bytes, ropts);
@@ -1666,7 +2250,7 @@ const std::string& InstrumentRuntime::slab_endpoint() const noexcept { return im
 }  // namespace muon::sdk
 
 // ============================================================================
-// Stable C99 / C11 ABI Wrapper (`muon/sdk/instrument_sdk.h`)
+// Evolvable C99 / C11 ABI v1 Wrapper (`muon/sdk/instrument_sdk.h`, `SOVERSION 1`)
 // ============================================================================
 
 struct muon_sdk_runtime {
@@ -1711,6 +2295,13 @@ char* AllocCStringCopy(const std::string& s) {
   return out;
 }
 
+template <typename TField>
+bool HasCAbiField(const muon_sdk_config_t* cfg, std::size_t field_offset) noexcept {
+  if (cfg == nullptr) return false;
+  if (cfg->struct_size == 0U) return true;  // Legacy zero-initialized caller compatibility
+  return cfg->struct_size >= (field_offset + sizeof(TField));
+}
+
 }  // namespace
 
 extern "C" {
@@ -1720,6 +2311,8 @@ void muon_sdk_config_init(muon_sdk_config_t* cfg) {
     return;
   }
   std::memset(cfg, 0, sizeof(*cfg));
+  cfg->struct_size = static_cast<uint32_t>(sizeof(*cfg));
+  cfg->abi_version = MUON_SDK_ABI_VERSION;
   cfg->station_id = "lab-desktop-bench";
   cfg->frame_source_mode = "synthetic_cosmic";
   cfg->synthetic_rate_hz = 30.0;
@@ -1732,24 +2325,64 @@ muon_sdk_runtime_t* muon_sdk_create(const muon_sdk_config_t* cfg) {
   try {
     muon::sdk::InstrumentRuntimeConfig cpp_cfg{};
     if (cfg != nullptr) {
-      if (cfg->station_id != nullptr && cfg->station_id[0] != '\0') {
+      if (cfg->abi_version != 0U && cfg->abi_version > MUON_SDK_ABI_VERSION) {
+        return nullptr;
+      }
+      if (HasCAbiField<const char*>(cfg, offsetof(muon_sdk_config_t, station_id)) &&
+          cfg->station_id != nullptr && cfg->station_id[0] != '\0') {
         cpp_cfg.station_id = cfg->station_id;
       }
-      if (cfg->config_dir != nullptr) cpp_cfg.config_dir = cfg->config_dir;
-      if (cfg->pipeline_config_path != nullptr) {
+      if (HasCAbiField<const char*>(cfg, offsetof(muon_sdk_config_t, config_dir)) &&
+          cfg->config_dir != nullptr) {
+        cpp_cfg.config_dir = cfg->config_dir;
+      }
+      if (HasCAbiField<const char*>(cfg, offsetof(muon_sdk_config_t, pipeline_config_path)) &&
+          cfg->pipeline_config_path != nullptr) {
         cpp_cfg.pipeline_config_path = cfg->pipeline_config_path;
       }
-      if (cfg->topology_toml != nullptr) cpp_cfg.topology_toml = cfg->topology_toml;
-      if (cfg->site_config_dir != nullptr) cpp_cfg.site_config_dir = cfg->site_config_dir;
-      if (cfg->frame_source_mode != nullptr && cfg->frame_source_mode[0] != '\0') {
+      if (HasCAbiField<const char*>(cfg, offsetof(muon_sdk_config_t, topology_toml)) &&
+          cfg->topology_toml != nullptr) {
+        cpp_cfg.topology_toml = cfg->topology_toml;
+      }
+      if (HasCAbiField<const char*>(cfg, offsetof(muon_sdk_config_t, site_config_dir)) &&
+          cfg->site_config_dir != nullptr) {
+        cpp_cfg.site_config_dir = cfg->site_config_dir;
+      }
+      if (HasCAbiField<const char*>(cfg, offsetof(muon_sdk_config_t, frame_source_mode)) &&
+          cfg->frame_source_mode != nullptr && cfg->frame_source_mode[0] != '\0') {
         cpp_cfg.frame_source_mode = cfg->frame_source_mode;
       }
-      if (cfg->replay_file_path != nullptr) cpp_cfg.replay_file_path = cfg->replay_file_path;
-      if (cfg->hv_bus_uri != nullptr) cpp_cfg.hv_bus_uri = cfg->hv_bus_uri;
-      if (cfg->synthetic_rate_hz > 0.0) cpp_cfg.synthetic_rate_hz = cfg->synthetic_rate_hz;
-      if (cfg->bench_hv_limit_v > 0.0) cpp_cfg.bench_hv_limit_v = cfg->bench_hv_limit_v;
-      cpp_cfg.enable_hv_controller = (cfg->enable_hv_controller != 0);
-      if (cfg->pipeline_workers > 0U) cpp_cfg.pipeline_workers = cfg->pipeline_workers;
+      if (HasCAbiField<const char*>(cfg, offsetof(muon_sdk_config_t, replay_file_path)) &&
+          cfg->replay_file_path != nullptr) {
+        cpp_cfg.replay_file_path = cfg->replay_file_path;
+      }
+      if (HasCAbiField<const char*>(cfg, offsetof(muon_sdk_config_t, hv_bus_uri)) &&
+          cfg->hv_bus_uri != nullptr) {
+        cpp_cfg.hv_bus_uri = cfg->hv_bus_uri;
+      }
+      if (HasCAbiField<double>(cfg, offsetof(muon_sdk_config_t, synthetic_rate_hz)) &&
+          cfg->synthetic_rate_hz > 0.0) {
+        cpp_cfg.synthetic_rate_hz = cfg->synthetic_rate_hz;
+      }
+      if (HasCAbiField<double>(cfg, offsetof(muon_sdk_config_t, bench_hv_limit_v)) &&
+          cfg->bench_hv_limit_v > 0.0) {
+        cpp_cfg.bench_hv_limit_v = cfg->bench_hv_limit_v;
+      }
+      if (HasCAbiField<int>(cfg, offsetof(muon_sdk_config_t, enable_hv_controller))) {
+        cpp_cfg.enable_hv_controller = (cfg->enable_hv_controller != 0);
+      }
+      if (HasCAbiField<uint32_t>(cfg, offsetof(muon_sdk_config_t, pipeline_workers)) &&
+          cfg->pipeline_workers > 0U) {
+        cpp_cfg.pipeline_workers = cfg->pipeline_workers;
+      }
+      if (HasCAbiField<const char*>(cfg, offsetof(muon_sdk_config_t, deployment_profile)) &&
+          cfg->deployment_profile != nullptr && cfg->deployment_profile[0] != '\0') {
+        cpp_cfg.deployment_profile = cfg->deployment_profile;
+      }
+      if (HasCAbiField<const char*>(cfg, offsetof(muon_sdk_config_t, daq_output_dir)) &&
+          cfg->daq_output_dir != nullptr) {
+        cpp_cfg.daq_output_dir = cfg->daq_output_dir;
+      }
     }
     return new muon_sdk_runtime(std::move(cpp_cfg));
   } catch (...) {
@@ -1793,7 +2426,8 @@ int muon_sdk_start_run(muon_sdk_runtime_t* rt, const char* run_id, const char* m
   if (rt == nullptr) return -1;
   std::string err;
   const std::string_view rid = (run_id != nullptr) ? std::string_view(run_id) : std::string_view{};
-  const std::string_view md = (mode != nullptr) ? std::string_view(mode) : std::string_view{"cosmic"};
+  const std::string_view md =
+      (mode != nullptr) ? std::string_view(mode) : std::string_view{"cosmic"};
   if (!rt->cpp.StartRun(rid, md, &err)) {
     rt->SetErr(std::move(err));
     return -1;
@@ -2010,5 +2644,7 @@ const char* muon_sdk_last_error(const muon_sdk_runtime_t* rt) {
 }
 
 void muon_sdk_destroy(muon_sdk_runtime_t* rt) { delete rt; }
+
+uint32_t muon_sdk_abi_version(void) { return MUON_SDK_ABI_VERSION; }
 
 }  // extern "C"

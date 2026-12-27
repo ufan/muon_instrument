@@ -886,7 +886,7 @@ pose = "disabled"
   MUON_TEST_ASSERT(dut_before.channels(0).voltage_v() > 600.0);
 
   const auto pre_res =
-      host.coordinator()->RequestSafetyPreempt("abort", "test_operator", "verify-extra-preempt");
+      host.core_host()->RequestSafetyPreempt("abort", "test_operator", "verify-extra-preempt");
   MUON_TEST_ASSERT(pre_res.ok);
 
   // Give async domain dispatch strand a brief moment to complete inproc RPCs.
@@ -904,7 +904,7 @@ pose = "disabled"
   MUON_TEST_ASSERT(dut_cut);
 
   // Verify GetCapabilities exposes COMPONENT_KIND_DOMAIN_BACKEND descriptors!
-  const auto caps = host.coordinator()->core().GetCapabilities();
+  const auto caps = host.instrument_core()->GetCapabilities();
   bool saw_psb_hv = false;
   bool saw_gen1 = false;
   for (const auto& c : caps.registered_components()) {

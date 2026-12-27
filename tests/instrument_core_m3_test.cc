@@ -1,10 +1,9 @@
 #include "muon/backbone/backbone.hh"
 #include "muon/config_service/station_config_service.hh"
 #include "muon/domains/domain_server.hh"
-#include "muon/instrument/instrument_coordinator.hh"
 #include "muon/instrument/safety_supervisor_service.hh"
+#include "muon/instrument/station_core_host.hh"
 #include "muon/instrument/station_host.hh"
-#include "muon/instrument/station_poller.hh"
 
 #include <asio/executor_work_guard.hpp>
 #include <asio/io_context.hpp>
@@ -1551,7 +1550,7 @@ void TestM35OptionCAndSplitBrainRegressions() {
         "instrument", "GetStatus", qreq, ropts);
     EXPECT_TRUE(st.status.ok);
     EXPECT_TRUE(st.reply.lifecycle() == muon::v1::LIFECYCLE_STATE_IDLE);
-    EXPECT_TRUE(host.coordinator()->SnapshotStatus().lifecycle == CampaignLifecycleState::kIdle);
+    EXPECT_TRUE(host.core_host()->SnapshotStatus().lifecycle == CampaignLifecycleState::kIdle);
 
     rpc.stop();
     host.Stop();
@@ -2106,7 +2105,7 @@ void TestS3DaqPollerBreakGlassPropagation() {
   auto daq_holder = std::make_unique<FakeS3DaqClient>();
   auto* daq = daq_holder.get();
 
-  muon::instrument::CoordinatorOptions copts{};
+  muon::instrument::StationCoreHostOptions copts{};
   copts.instance_id = "inst-s3-test";
   copts.campaign_id = "camp-s3";
   copts.work_dir = (tmp.path / "work").string();
@@ -2129,12 +2128,8 @@ void TestS3DaqPollerBreakGlassPropagation() {
     EXPECT_TRUE(haz.degraded.empty());
   }
 
-  asio::io_context io_ctx;
-  auto work = asio::make_work_guard(io_ctx);
-  std::thread io_thr([&]() { io_ctx.run(); });
-
-  muon::instrument::InstrumentCoordinator coord(
-      io_ctx, copts, muon::instrument::MakeDefaultLab3SigmaConfig(), std::move(daq_holder),
+  muon::instrument::StationCoreHost coord(
+      copts, muon::instrument::MakeDefaultLab3SigmaConfig(), std::move(daq_holder),
       nullptr, nullptr, nullptr, muon::instrument::StationDomainClients{});
 
   EXPECT_TRUE(WaitUntil([&]() {
@@ -2219,10 +2214,7 @@ void TestS3DaqPollerBreakGlassPropagation() {
   EXPECT_TRUE(reset_res.status.lifecycle() == muon::v1::LIFECYCLE_STATE_IDLE);
 
   coord.Shutdown();
-  work.reset();
-  io_ctx.stop();
-  io_thr.join();
-  std::cout << "  [PASS] Test 16: S-3 DAQ StationPoller -> InstrumentCoordinator -> InstrumentCore break_glass latch & recovery\n";
+  std::cout << "  [PASS] Test 16: S-3 DAQ StationCoreHost -> InstrumentCore break_glass latch & recovery\n";
 }
 
 }  // namespace

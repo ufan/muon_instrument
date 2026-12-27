@@ -52,6 +52,17 @@ bool WaitUntil(Pred&& pred, int timeout_ms) {
   return pred();
 }
 
+int ReadCurrentProcessThreadCount() {
+  std::ifstream ifs("/proc/self/status");
+  std::string line;
+  while (std::getline(ifs, line)) {
+    if (line.rfind("Threads:", 0U) == 0U) {
+      return std::atoi(line.c_str() + 8);
+    }
+  }
+  return -1;
+}
+
 void SeedFloat100Env(muon::hal::SimModbusBus& bus,
                      std::uint8_t unit_id,
                      double temperature_c,
@@ -281,6 +292,7 @@ void TestZeroIoThreadInprocStationd() {
   hcfg.dqm_client_factory = []() { return std::make_unique<InprocFakeDqmClient>(); };
   hcfg.calib_runner_factory = []() { return std::make_unique<InprocFakeCalibRunner>(); };
 
+  const int threads_before_start = ReadCurrentProcessThreadCount();
   StationHost host(hcfg);
   std::string err;
   const bool started = host.Start(err);
@@ -288,6 +300,15 @@ void TestZeroIoThreadInprocStationd() {
     std::cerr << "host.Start failed: " << err << "\n";
   }
   EXPECT_TRUE(started);
+  const int threads_after_start = ReadCurrentProcessThreadCount();
+  if (threads_before_start > 0 && threads_after_start > 0) {
+    const int delta_threads = threads_after_start - threads_before_start;
+    std::cout << "  [INFO] StationHost kFull inproc steady-state thread delta: "
+              << delta_threads << " (total=" << threads_after_start << ")\n";
+    // TD-ARCH-3A / SS-3 ratchet: consolidated kFull StationHost must stay <= 16 threads
+    // (down from 45-55+ pre-unification) for 4-core OK3568-C SBC headroom.
+    EXPECT_TRUE(delta_threads <= 16);
+  }
 
   // CRITICAL INVARIANT: consolidated pure inproc:// mode uses ZERO ZMQ I/O threads!
   EXPECT_TRUE(host.backbone_io_threads() == 0);
@@ -328,7 +349,7 @@ void TestZeroIoThreadInprocStationd() {
   // Wait until poller marks required domains online (Safety == Normal).
   EXPECT_TRUE(WaitUntil(
       [&]() {
-        const auto s = host.coordinator()->SnapshotStatus();
+        const auto s = host.core_host()->SnapshotStatus();
         return s.domains.hv_online && s.domains.gas_online && s.domains.env_internal_online &&
                s.safety == SafetySupervisorState::kNormal;
       },
@@ -345,17 +366,17 @@ void TestZeroIoThreadInprocStationd() {
   }
   if (!WaitUntil(
           [&]() {
-            const auto st = host.coordinator()->SnapshotStatus();
+            const auto st = host.core_host()->SnapshotStatus();
             return st.lifecycle == CampaignLifecycleState::kRunningPhysics ||
                    st.lifecycle == CampaignLifecycleState::kSafeFault;
           },
           20000)) {
-    const auto st = host.coordinator()->SnapshotStatus();
+    const auto st = host.core_host()->SnapshotStatus();
     std::cerr << "Timed out waiting for kRunningPhysics (lifecycle="
               << ToString(st.lifecycle) << ", last_error=" << st.last_error
               << ")\n";
   }
-  EXPECT_TRUE(host.coordinator()->SnapshotStatus().lifecycle ==
+  EXPECT_TRUE(host.core_host()->SnapshotStatus().lifecycle ==
               CampaignLifecycleState::kRunningPhysics);
 
   // Verify GetOverview & InstrumentControlService over inproc://!
@@ -444,7 +465,7 @@ void TestZeroIoThreadInprocStationd() {
   SeedFloat100Env(*sim_box, 5U, 26.0, 95.0);
   EXPECT_TRUE(WaitUntil(
       [&]() {
-        const auto s = host.coordinator()->SnapshotStatus();
+        const auto s = host.core_host()->SnapshotStatus();
         return s.safety == SafetySupervisorState::kInterlocked &&
                sim_pwr->GetHoldingRegister(8U, 42U) == 0U;
       },
@@ -516,7 +537,7 @@ void TestZeroIoThreadInprocStationd() {
     std::cerr << "SafetyAck failed: " << last_ack_err << "\n";
   }
   EXPECT_TRUE(ack_ok);
-  EXPECT_TRUE(host.coordinator()->SnapshotStatus().safety == SafetySupervisorState::kNormal);
+  EXPECT_TRUE(host.core_host()->SnapshotStatus().safety == SafetySupervisorState::kNormal);
 
   sub.stop();
   rpc.stop();
@@ -550,6 +571,7 @@ void TestIpcStationHostAndMuonctlCli() {
   hcfg.dqm_client_factory = []() { return std::make_unique<InprocFakeDqmClient>(); };
   hcfg.calib_runner_factory = []() { return std::make_unique<InprocFakeCalibRunner>(); };
 
+  const int threads_before_start = ReadCurrentProcessThreadCount();
   StationHost host(hcfg);
   std::string err;
   const bool started = host.Start(err);
@@ -557,6 +579,15 @@ void TestIpcStationHostAndMuonctlCli() {
     std::cerr << "host.Start failed: " << err << "\n";
   }
   EXPECT_TRUE(started);
+  const int threads_after_start = ReadCurrentProcessThreadCount();
+  if (threads_before_start > 0 && threads_after_start > 0) {
+    const int delta_threads = threads_after_start - threads_before_start;
+    std::cout << "  [INFO] StationHost kFull inproc steady-state thread delta: "
+              << delta_threads << " (total=" << threads_after_start << ")\n";
+    // TD-ARCH-3A / SS-3 ratchet: consolidated kFull StationHost must stay <= 16 threads
+    // (down from 45-55+ pre-unification) for 4-core OK3568-C SBC headroom.
+    EXPECT_TRUE(delta_threads <= 16);
+  }
   EXPECT_TRUE(host.backbone_io_threads() == 1);
 
   auto run_ctl = [&](const std::vector<std::string>& extra_args) -> int {
@@ -589,8 +620,8 @@ void TestIpcStationHostAndMuonctlCli() {
   EXPECT_TRUE(run_ctl({"--break-glass", "--break-glass-reason=ipc_test",
                        "--break-glass-journal=" + bg_j, "hv", "ramp-all-off",
                        "--rpc=" + host.rpc_endpoint()}) == 0);
-  EXPECT_TRUE(host.coordinator()->core().GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_FAULT);
-  EXPECT_TRUE(host.coordinator()->core().GetStatus().fault().cause() ==
+  EXPECT_TRUE(host.instrument_core()->GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_FAULT);
+  EXPECT_TRUE(host.instrument_core()->GetStatus().fault().cause() ==
               muon::v1::FAULT_CAUSE_BREAK_GLASS);
 
   host.Stop();

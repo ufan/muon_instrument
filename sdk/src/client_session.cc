@@ -323,22 +323,37 @@ class ClientSessionEngine {
   }
 
   void StopTransport() noexcept {
-    std::lock_guard<std::mutex> tlk(transport_mu_);
-    StopTransportLocked();
+    std::vector<SubscriptionEntry> dead_subs;
+    std::deque<PendingItem> dead_pending;
+    WakeupNotifier dead_wakeup;
+    {
+      std::lock_guard<std::mutex> tlk(transport_mu_);
+      StopTransportLocked();
+      std::lock_guard<std::mutex> slk(state_mu_);
+      dead_subs.swap(subs_);
+      dead_pending.swap(pending_queue_);
+      active_sub_ids_.clear();
+      prefix_refcounts_.clear();
+      wakeup_pending_ = false;
+      dead_wakeup = std::move(wakeup_notifier_);
+    }
   }
 
   bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
 
   void SetWakeupNotifier(WakeupNotifier on_wakeup) {
+    WakeupNotifier old_wakeup;
     WakeupNotifier fire_now;
     {
       std::lock_guard<std::mutex> slk(state_mu_);
+      old_wakeup = std::move(wakeup_notifier_);
       wakeup_notifier_ = std::move(on_wakeup);
       if (wakeup_notifier_ && !pending_queue_.empty() && !wakeup_pending_) {
         wakeup_pending_ = true;
         fire_now = wakeup_notifier_;
       }
     }
+    old_wakeup = nullptr;
     if (fire_now) {
       fire_now();
     }
@@ -374,8 +389,9 @@ class ClientSessionEngine {
           }
         }
         if (deliver_on_drain && !cached_matches.empty()) {
+          std::vector<PendingItem> evicted;
           for (const auto& s : cached_matches) {
-            EnqueueLocked(PendingItem{sub_id, cb, s, cancelled});
+            EnqueueLocked(PendingItem{sub_id, cb, s, cancelled}, evicted);
           }
           if (!wakeup_pending_ && wakeup_notifier_) {
             wakeup_pending_ = true;
@@ -410,6 +426,8 @@ class ClientSessionEngine {
     }
     std::string prefix_to_unsub;
     bool need_zmq_unsubscribe = false;
+    std::vector<SubscriptionEntry> dead_subs;
+    std::vector<PendingItem> dead_items;
 
     {
       std::lock_guard<std::mutex> slk(state_mu_);
@@ -427,21 +445,32 @@ class ClientSessionEngine {
               --ref_it->second;
             }
           }
+          dead_subs.push_back(std::move(*it));
           subs_.erase(it);
           break;
         }
       }
 
       if (!pending_queue_.empty()) {
-        pending_queue_.erase(
-            std::remove_if(pending_queue_.begin(), pending_queue_.end(),
-                           [sub_id](const PendingItem& item) { return item.sub_id == sub_id; }),
-            pending_queue_.end());
+        std::deque<PendingItem> kept;
+        while (!pending_queue_.empty()) {
+          PendingItem item = std::move(pending_queue_.front());
+          pending_queue_.pop_front();
+          if (item.sub_id == sub_id) {
+            dead_items.push_back(std::move(item));
+          } else {
+            kept.push_back(std::move(item));
+          }
+        }
+        pending_queue_.swap(kept);
         if (pending_queue_.empty()) {
           wakeup_pending_ = false;
         }
       }
     }
+
+    dead_subs.clear();
+    dead_items.clear();
 
     if (need_zmq_unsubscribe) {
       std::lock_guard<std::mutex> tlk(transport_mu_);
@@ -456,6 +485,7 @@ class ClientSessionEngine {
   std::size_t DrainPendingCallbacks(std::size_t max_items) {
     const std::size_t limit = (max_items == 0U) ? 256U : max_items;
     std::vector<PendingItem> batch;
+    std::vector<PendingItem> discarded;
     {
       std::lock_guard<std::mutex> slk(state_mu_);
       if (pending_queue_.empty()) {
@@ -469,6 +499,8 @@ class ClientSessionEngine {
         if (!item.cancelled->load(std::memory_order_acquire) &&
             active_sub_ids_.count(item.sub_id) != 0U) {
           batch.push_back(std::move(item));
+        } else {
+          discarded.push_back(std::move(item));
         }
       }
       if (pending_queue_.empty()) {
@@ -477,6 +509,7 @@ class ClientSessionEngine {
         wakeup_pending_ = false;
       }
     }
+    discarded.clear();
 
     std::size_t invoked = 0U;
     for (const auto& item : batch) {
@@ -699,8 +732,9 @@ class ClientSessionEngine {
     ctx_ = nullptr;
   }
 
-  void EnqueueLocked(PendingItem item) {
+  void EnqueueLocked(PendingItem item, std::vector<PendingItem>& evicted_out) {
     if (pending_queue_.size() >= max_pending_queue_) {
+      evicted_out.push_back(std::move(pending_queue_.front()));
       pending_queue_.pop_front();
     }
     pending_queue_.push_back(std::move(item));
@@ -761,6 +795,7 @@ class ClientSessionEngine {
     sample->received_utc_ms = NowUtcMs();
 
     std::vector<SubscriptionEntry> immediate_targets;
+    std::vector<PendingItem> evicted_items;
     WakeupNotifier fire_now;
 
     {
@@ -780,7 +815,7 @@ class ClientSessionEngine {
           continue;
         }
         if (entry.deliver_on_drain) {
-          EnqueueLocked(PendingItem{entry.id, entry.cb, sample, entry.cancelled});
+          EnqueueLocked(PendingItem{entry.id, entry.cb, sample, entry.cancelled}, evicted_items);
           queued_any = true;
         } else {
           immediate_targets.push_back(entry);
@@ -792,6 +827,8 @@ class ClientSessionEngine {
         fire_now = wakeup_notifier_;
       }
     }
+
+    evicted_items.clear();
 
     for (const auto& entry : immediate_targets) {
       if (!entry.cancelled->load(std::memory_order_acquire)) {

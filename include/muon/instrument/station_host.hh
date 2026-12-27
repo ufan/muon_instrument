@@ -14,7 +14,7 @@
 #include "muon/hal/trace_replay.hh"
 #include "muon/instrument/campaign_config.hh"
 #include "muon/instrument/domain_clients.hh"
-#include "muon/instrument/instrument_coordinator.hh"
+#include "muon/instrument/station_core_host.hh"
 #include "muon/regime/regime_engine.hh"
 #include "muon/regime/regime_server.hh"
 #include "muon/regime/regime_store.hh"
@@ -105,8 +105,8 @@ struct StationHostConfig {
 };
 
 /// Consolidated v3 Station Host running in-process domains (`lv`, `hv`, `gas`, `env/*`,
-/// `vibration/*`, `pose`) + `RegimeEngine` + `InstrumentCoordinator` over ONE shared
-/// `muon::bb::BackboneContext` (`io_threads=0` in pure `inproc://` mode).
+/// `vibration/*`, `pose`) + `RegimeEngine` + `StationCoreHost` (`Muon::InstrumentCore`) over ONE
+/// shared `muon::bb::BackboneContext` (`io_threads=0` in pure `inproc://` mode).
 class StationHost {
  public:
   explicit StationHost(StationHostConfig config);
@@ -127,7 +127,8 @@ class StationHost {
   [[nodiscard]] const std::string& sync2_rpc_endpoint() const noexcept;
   [[nodiscard]] const std::string& state_endpoint() const noexcept;
 
-  [[nodiscard]] InstrumentCoordinator* coordinator() noexcept;
+  [[nodiscard]] StationCoreHost* core_host() noexcept;
+  [[nodiscard]] muon::instrument_core::InstrumentCore* instrument_core() noexcept;
   [[nodiscard]] domains::IDomainServer* domain_server(std::string_view domain) const;
   [[nodiscard]] regime::RegimeEngine* regime_engine() noexcept;
   [[nodiscard]] telem_tap::TelemTap* telem_tap() noexcept;
