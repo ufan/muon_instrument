@@ -1619,6 +1619,7 @@ struct OnlinePipeApp::Impl {
             if (active_gen_->telemetry_sink) active_gen_->telemetry_sink->SetRunId(ds.run_id());
           }
           if (active_gen_->track_sink && !is_baseline) active_gen_->track_sink->SetRunId(ds.run_id());
+          if (tap_bridge_ && !is_baseline) tap_bridge_->SetRunId(ds.run_id());
         }
       } else if (active_gen_ != nullptr && active_gen_->slab_source) {
         active_gen_->slab_source->SetActiveRunContext(ds.run_id(), is_baseline);
@@ -1629,6 +1630,31 @@ struct OnlinePipeApp::Impl {
       std::lock_guard<std::mutex> lk(pipe_mu_);
       lvc_state_seen_ = true;
       lvc_replay_running_ = (rs.state() == muon::v1::DAQ_STATE_RUNNING);
+    }
+  }
+
+  void NotifyActiveRunContext(std::string_view run_id, bool is_baseline) {
+    std::lock_guard<std::mutex> lk(pipe_mu_);
+    const std::string rid(run_id);
+    if (!rid.empty() && cfg_.run_id.empty()) {
+      const bool run_changed = !observed_daq_run_id_.empty() && observed_daq_run_id_ != rid;
+      observed_daq_run_id_ = rid;
+      if (active_gen_ != nullptr) {
+        if (active_gen_->slab_source) {
+          active_gen_->slab_source->SetActiveRunContext(rid, is_baseline);
+        }
+        if (run_changed && !is_baseline) {
+          if (active_gen_->telemetry_sink) {
+            active_gen_->telemetry_sink->ResetQcAndWindows(rid);
+          }
+        } else if (!is_baseline) {
+          if (active_gen_->telemetry_sink) active_gen_->telemetry_sink->SetRunId(rid);
+        }
+        if (active_gen_->track_sink && !is_baseline) active_gen_->track_sink->SetRunId(rid);
+        if (tap_bridge_ && !is_baseline) tap_bridge_->SetRunId(rid);
+      }
+    } else if (active_gen_ != nullptr && active_gen_->slab_source) {
+      active_gen_->slab_source->SetActiveRunContext(rid, is_baseline);
     }
   }
 
@@ -2234,6 +2260,7 @@ struct OnlinePipeApp::Impl {
           if (!observed_daq_run_id_.empty() && cfg_.run_id.empty()) {
             if (next_gen->telemetry_sink) next_gen->telemetry_sink->SetRunId(observed_daq_run_id_);
             if (next_gen->track_sink) next_gen->track_sink->SetRunId(observed_daq_run_id_);
+            if (tap_bridge_) tap_bridge_->SetRunId(observed_daq_run_id_);
           }
           if (tap_bridge_) {
             tap_bridge_->AttachPipeline(*next_gen->pipe);
@@ -2266,6 +2293,9 @@ struct OnlinePipeApp::Impl {
     stop_bg_.store(true, std::memory_order_release);
 
     std::unique_ptr<GenerationRuntime> final_gen;
+    if (tap_bridge_) {
+      tap_bridge_->DetachPipeline();
+    }
     {
       std::lock_guard<std::mutex> lk(pipe_mu_);
       if (gen_) {
@@ -2312,6 +2342,10 @@ struct OnlinePipeApp::Impl {
       rpc_host_->stop_all();
       rpc_host_.reset();
     }
+    if (tap_bridge_) {
+      tap_bridge_->DetachPipeline();
+      tap_bridge_.reset();
+    }
     {
       std::lock_guard<std::mutex> lk(pipe_mu_);
       if (gen_) {
@@ -2327,10 +2361,6 @@ struct OnlinePipeApp::Impl {
       pending_reload_pipe_.reset();
       pending_reload_toml_.clear();
       reload_in_progress_ = false;
-    }
-    if (tap_bridge_) {
-      tap_bridge_->DetachPipeline();
-      tap_bridge_.reset();
     }
     if (replay_state_sub_) {
       replay_state_sub_->stop();
@@ -2660,6 +2690,10 @@ const std::string& OnlinePipeApp::slab_endpoint() const noexcept {
 std::string OnlinePipeApp::last_error() const {
   std::lock_guard<std::mutex> lk(impl_->pipe_mu_);
   return impl_->run_error_;
+}
+
+void OnlinePipeApp::NotifyActiveRunContext(std::string_view run_id, bool is_baseline_mode) {
+  impl_->NotifyActiveRunContext(run_id, is_baseline_mode);
 }
 
 bool OnlinePipeApp::GetStatusSnapshot(muon::v1::PipelineMetricsSnapshot& out) const {

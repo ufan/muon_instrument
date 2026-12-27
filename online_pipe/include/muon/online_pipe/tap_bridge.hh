@@ -43,6 +43,9 @@ class BackboneTapBridge {
   /// Detaches and cleanly disables all active taps before CompiledPipeline teardown.
   void DetachPipeline();
 
+  /// Updates the active run identifier stamped into emitted PipelineTapSample messages.
+  void SetRunId(std::string run_id);
+
   /// Handles ConfigureTap RPC dynamically enabling/disabling/throttling a stage tap.
   bool ConfigureTap(const muon::v1::ConfigureTapRequest& req,
                     muon::v1::CommandResponse& rep);
