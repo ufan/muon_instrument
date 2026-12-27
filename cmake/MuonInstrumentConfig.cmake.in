@@ -50,8 +50,10 @@ else()
       set(_muon_inst_want_wb_replay TRUE)
     elseif(NOT _c STREQUAL "Hal")
       set(MuonInstrument_${_c}_FOUND FALSE)
+      set(MuonInstrument_FOUND FALSE)
       set(MuonInstrument_NOT_FOUND_MESSAGE
         "Unavailable MuonInstrument component: ${_c}. Supported: ${_muon_instrument_supported}")
+      return()
     endif()
   endforeach()
 endif()
@@ -63,16 +65,9 @@ endif()
 if(_muon_inst_want_instrument_core OR _muon_inst_want_domains OR _muon_inst_want_telem_tap OR
    _muon_inst_want_config_service OR _muon_inst_want_online_pipe OR _muon_inst_want_sdk OR
    _muon_inst_want_wb_replay)
-  if(NOT TARGET Muon::ContractsInstrument OR NOT TARGET Muon::ContractsTelemetry OR
-     NOT TARGET Muon::ContractsDaq OR NOT TARGET Muon::ContractsRegime OR
-     NOT TARGET Muon::ContractsLv OR NOT TARGET Muon::ContractsHv OR
-     NOT TARGET Muon::ContractsGas OR NOT TARGET Muon::ContractsEnv OR
-     NOT TARGET Muon::ContractsVibration OR NOT TARGET Muon::ContractsPose OR
-     NOT TARGET Muon::ContractsCommon OR NOT TARGET Muon::WireFx3)
+  if(NOT TARGET Muon::ContractsProto OR NOT TARGET Muon::ContractsEnvelope OR NOT TARGET Muon::WireFx3)
     find_dependency(MuonContracts CONFIG COMPONENTS
-      WireFx3 ContractsEnvelope ContractsCommon ContractsLv ContractsHv ContractsGas
-      ContractsEnv ContractsVibration ContractsPose ContractsRegime ContractsDaq
-      ContractsTelemetry ContractsInstrument)
+      WireFx3 ContractsEnvelope ContractsProto)
   endif()
 endif()
 

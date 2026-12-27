@@ -13,8 +13,8 @@ endif()
 
 option(MUON_ONLINE_PIPE_BUILD_TESTS "Build online pipeline unit and integration tests" ${BUILD_TESTING})
 
-if(NOT TARGET Muon::ContractsTelemetry OR NOT TARGET Muon::ContractsDaq OR NOT TARGET Muon::ContractsCommon OR NOT TARGET Muon::WireFx3)
-  find_package(MuonContracts CONFIG REQUIRED COMPONENTS WireFx3 ContractsTelemetry ContractsDaq ContractsCommon)
+if(NOT TARGET Muon::ContractsProto OR NOT TARGET Muon::WireFx3)
+  find_package(MuonContracts CONFIG REQUIRED COMPONENTS WireFx3 ContractsProto)
 endif()
 if(NOT TARGET Muon::Backbone)
   find_package(MuonBackbone CONFIG REQUIRED)
@@ -70,9 +70,7 @@ target_link_libraries(muon_online_pipe_lib
   PUBLIC
     Muon::Core
     Muon::Backbone
-    Muon::ContractsTelemetry
-    Muon::ContractsDaq
-    Muon::ContractsCommon
+    Muon::ContractsProto
     Muon::WireFx3
     Threads::Threads
   PRIVATE
@@ -120,7 +118,7 @@ if(BUILD_TESTING AND MUON_ONLINE_PIPE_BUILD_TESTS)
     )
     target_compile_definitions(${_t} PRIVATE
       MUON_WORKSPACE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/../.."
-      MUON_STAGE_ROOT="${MuonCore_DIR}/../../.."
+      MUON_STAGE_ROOT="$<IF:$<BOOL:${MuonCore_DIR}>,${MuonCore_DIR}/../../..,${CMAKE_CURRENT_BINARY_DIR}>"
     )
     muon_apply_compile_options(${_t} PEDANTIC)
   endforeach()
@@ -131,8 +129,7 @@ if(BUILD_TESTING AND MUON_ONLINE_PIPE_BUILD_TESTS)
   add_executable(online_tap_probe tests/online_tap_probe.cc)
   target_link_libraries(online_tap_probe PRIVATE
     Muon::Backbone
-    Muon::ContractsTelemetry
-    Muon::ContractsCommon
+    Muon::ContractsProto
     CLI11::CLI11
     Threads::Threads
   )

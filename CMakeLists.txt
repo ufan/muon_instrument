@@ -30,282 +30,24 @@ if(UNIX AND NOT APPLE)
   set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 endif()
 
-# ---------------- Locate / Auto-stage Platform v3 Packages ----------------
-if(NOT TARGET Muon::ContractsInstrument OR NOT TARGET Muon::WireFx3)
-  set(_contracts_stage_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/contracts_stage")
-  set(_contracts_build_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/contracts_build")
-  get_filename_component(_stage_contracts_real "${_contracts_stage_dir}" REALPATH)
-
-  set(_stage_contracts_from_sibling FALSE)
-  if(DEFINED MuonContracts_DIR AND MuonContracts_DIR)
-    get_filename_component(_cached_contracts_real "${MuonContracts_DIR}" REALPATH)
-    string(FIND "${_cached_contracts_real}" "${_stage_contracts_real}/" _contracts_stage_pos)
-    if(_contracts_stage_pos EQUAL 0)
-      set(_stage_contracts_from_sibling TRUE)
-    endif()
-  endif()
-
-  if(NOT _stage_contracts_from_sibling)
-    find_package(MuonContracts CONFIG QUIET COMPONENTS
-      WireFx3 ContractsEnvelope ContractsCommon ContractsLv ContractsHv ContractsGas
-      ContractsEnv ContractsVibration ContractsPose ContractsDaq ContractsRegime
-      ContractsTelemetry ContractsInstrument)
-    if(NOT MuonContracts_FOUND)
-      set(_stage_contracts_from_sibling TRUE)
-    endif()
-  endif()
-
-  if(_stage_contracts_from_sibling AND NOT CMAKE_CROSSCOMPILING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../contracts/CMakeLists.txt")
-    set(_contracts_stage_flags_val
-      "${_muon_stage_cfg}|${CMAKE_C_FLAGS}|${CMAKE_CXX_FLAGS}|${CMAKE_EXE_LINKER_FLAGS}|${CMAKE_SHARED_LINKER_FLAGS}")
-    set(_contracts_stage_stamp "${_contracts_build_dir}/.muon_stage_flags")
-    set(_contracts_stage_reconfigure FALSE)
-    if(NOT EXISTS "${_contracts_build_dir}/CMakeCache.txt" OR
-       NOT EXISTS "${_contracts_stage_dir}/lib/cmake/MuonContracts/MuonContractsConfig.cmake" OR
-       NOT EXISTS "${_contracts_stage_stamp}")
-      set(_contracts_stage_reconfigure TRUE)
-    else()
-      file(READ "${_contracts_stage_stamp}" _prev_contracts_stage_flags)
-      if(NOT "${_prev_contracts_stage_flags}" STREQUAL "${_contracts_stage_flags_val}")
-        set(_contracts_stage_reconfigure TRUE)
-      endif()
-    endif()
-    if(_contracts_stage_reconfigure)
-      message(STATUS "muon_instrument: configuring sibling ../contracts into ${_contracts_stage_dir}")
-      execute_process(
-        COMMAND "${CMAKE_COMMAND}"
-          -S "${CMAKE_CURRENT_SOURCE_DIR}/../contracts"
-          -B "${_contracts_build_dir}"
-          -G "${CMAKE_GENERATOR}"
-          "-DCMAKE_BUILD_TYPE=${_muon_stage_cfg}"
-          "-DCMAKE_C_FLAGS=${CMAKE_C_FLAGS}"
-          "-DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS}"
-          "-DCMAKE_EXE_LINKER_FLAGS=${CMAKE_EXE_LINKER_FLAGS}"
-          "-DCMAKE_SHARED_LINKER_FLAGS=${CMAKE_SHARED_LINKER_FLAGS}"
-          "-DCMAKE_INSTALL_RPATH=\$ORIGIN"
-          -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=TRUE
-          -DMUON_CONTRACTS_BUILD_WIRE=ON
-          -DMUON_CONTRACTS_BUILD_PROTO=ON
-          -DBUILD_TESTING=OFF
-          "-DCMAKE_INSTALL_PREFIX=${_contracts_stage_dir}"
-        RESULT_VARIABLE _contracts_cfg_rc
-      )
-      if(NOT _contracts_cfg_rc EQUAL 0)
-        message(FATAL_ERROR "muon_instrument: failed to configure sibling ../contracts (${_contracts_cfg_rc})")
-      endif()
-      file(WRITE "${_contracts_stage_stamp}" "${_contracts_stage_flags_val}")
-    endif()
-    message(STATUS "muon_instrument: incrementally building/installing sibling ../contracts into ${_contracts_stage_dir}")
-    execute_process(
-      COMMAND "${CMAKE_COMMAND}" --build "${_contracts_build_dir}" --parallel
-      RESULT_VARIABLE _contracts_bld_rc
-    )
-    if(NOT _contracts_bld_rc EQUAL 0)
-      message(FATAL_ERROR "muon_instrument: failed to build sibling ../contracts (${_contracts_bld_rc})")
-    endif()
-    execute_process(
-      COMMAND "${CMAKE_COMMAND}" --install "${_contracts_build_dir}"
-      RESULT_VARIABLE _contracts_inst_rc
-    )
-    if(NOT _contracts_inst_rc EQUAL 0)
-      message(FATAL_ERROR "muon_instrument: failed to install sibling ../contracts (${_contracts_inst_rc})")
-    endif()
-    unset(MuonContracts_DIR CACHE)
-    list(PREPEND CMAKE_PREFIX_PATH "${_contracts_stage_dir}")
-    if(UNIX AND NOT APPLE)
-      list(APPEND CMAKE_BUILD_RPATH "${_contracts_stage_dir}/lib")
-    endif()
-  endif()
-
-  if(NOT TARGET Muon::ContractsInstrument OR NOT TARGET Muon::WireFx3)
-    find_package(MuonContracts CONFIG REQUIRED COMPONENTS
-      WireFx3 ContractsEnvelope ContractsCommon ContractsLv ContractsHv ContractsGas
-      ContractsEnv ContractsVibration ContractsPose ContractsDaq ContractsRegime
-      ContractsTelemetry ContractsInstrument)
-  endif()
+# ---------------- Locate Platform v3 Packages (ADR-031) ----------------
+if(NOT TARGET Muon::ContractsProto OR NOT TARGET Muon::ContractsEnvelope OR NOT TARGET Muon::WireFx3)
+  find_package(MuonContracts CONFIG REQUIRED COMPONENTS
+    WireFx3 ContractsEnvelope ContractsProto)
 endif()
 
 if(NOT TARGET Muon::Backbone)
-  set(_backbone_stage_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/backbone_stage")
-  set(_backbone_build_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/backbone_build")
-  get_filename_component(_stage_backbone_real "${_backbone_stage_dir}" REALPATH)
-
-  set(_stage_backbone_from_sibling FALSE)
-  if(DEFINED MuonBackbone_DIR AND MuonBackbone_DIR)
-    get_filename_component(_cached_bb_real "${MuonBackbone_DIR}" REALPATH)
-    string(FIND "${_cached_bb_real}" "${_stage_backbone_real}/" _bb_stage_pos)
-    if(_bb_stage_pos EQUAL 0)
-      set(_stage_backbone_from_sibling TRUE)
-    endif()
-  endif()
-
-  if(NOT _stage_backbone_from_sibling)
-    find_package(MuonBackbone CONFIG QUIET)
-    if(NOT MuonBackbone_FOUND)
-      set(_stage_backbone_from_sibling TRUE)
-    endif()
-  endif()
-
-  if(_stage_backbone_from_sibling AND NOT CMAKE_CROSSCOMPILING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../backbone/CMakeLists.txt")
-    set(_backbone_stage_flags_val
-      "${_muon_stage_cfg}|${CMAKE_PREFIX_PATH}|${CMAKE_C_FLAGS}|${CMAKE_CXX_FLAGS}|${CMAKE_EXE_LINKER_FLAGS}|${CMAKE_SHARED_LINKER_FLAGS}")
-    set(_backbone_stage_stamp "${_backbone_build_dir}/.muon_stage_flags")
-    set(_backbone_stage_reconfigure FALSE)
-    if(NOT EXISTS "${_backbone_build_dir}/CMakeCache.txt" OR
-       NOT EXISTS "${_backbone_stage_dir}/lib/cmake/MuonBackbone/MuonBackboneConfig.cmake" OR
-       NOT EXISTS "${_backbone_stage_stamp}")
-      set(_backbone_stage_reconfigure TRUE)
-    else()
-      file(READ "${_backbone_stage_stamp}" _prev_backbone_stage_flags)
-      if(NOT "${_prev_backbone_stage_flags}" STREQUAL "${_backbone_stage_flags_val}")
-        set(_backbone_stage_reconfigure TRUE)
-      endif()
-    endif()
-    if(_backbone_stage_reconfigure)
-      message(STATUS "muon_instrument: configuring sibling ../backbone into ${_backbone_stage_dir}")
-      execute_process(
-        COMMAND "${CMAKE_COMMAND}"
-          -S "${CMAKE_CURRENT_SOURCE_DIR}/../backbone"
-          -B "${_backbone_build_dir}"
-          -G "${CMAKE_GENERATOR}"
-          "-DCMAKE_BUILD_TYPE=${_muon_stage_cfg}"
-          "-DCMAKE_C_FLAGS=${CMAKE_C_FLAGS}"
-          "-DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS}"
-          "-DCMAKE_EXE_LINKER_FLAGS=${CMAKE_EXE_LINKER_FLAGS}"
-          "-DCMAKE_SHARED_LINKER_FLAGS=${CMAKE_SHARED_LINKER_FLAGS}"
-          "-DCMAKE_INSTALL_RPATH=\$ORIGIN"
-          -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=TRUE
-          "-DCMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}"
-          -DBUILD_TESTING=OFF
-          "-DCMAKE_INSTALL_PREFIX=${_backbone_stage_dir}"
-        RESULT_VARIABLE _bb_cfg_rc
-      )
-      if(NOT _bb_cfg_rc EQUAL 0)
-        message(FATAL_ERROR "muon_instrument: failed to configure sibling ../backbone (${_bb_cfg_rc})")
-      endif()
-      file(WRITE "${_backbone_stage_stamp}" "${_backbone_stage_flags_val}")
-    endif()
-    message(STATUS "muon_instrument: incrementally building/installing sibling ../backbone into ${_backbone_stage_dir}")
-    execute_process(
-      COMMAND "${CMAKE_COMMAND}" --build "${_backbone_build_dir}" --parallel
-      RESULT_VARIABLE _bb_bld_rc
-    )
-    if(NOT _bb_bld_rc EQUAL 0)
-      message(FATAL_ERROR "muon_instrument: failed to build sibling ../backbone (${_bb_bld_rc})")
-    endif()
-    execute_process(
-      COMMAND "${CMAKE_COMMAND}" --install "${_backbone_build_dir}"
-      RESULT_VARIABLE _bb_inst_rc
-    )
-    if(NOT _bb_inst_rc EQUAL 0)
-      message(FATAL_ERROR "muon_instrument: failed to install sibling ../backbone (${_bb_inst_rc})")
-    endif()
-    unset(MuonBackbone_DIR CACHE)
-    list(PREPEND CMAKE_PREFIX_PATH "${_backbone_stage_dir}")
-    if(UNIX AND NOT APPLE)
-      list(APPEND CMAKE_BUILD_RPATH "${_backbone_stage_dir}/lib")
-    endif()
-  endif()
-
-  if(NOT TARGET Muon::Backbone)
-    find_package(MuonBackbone CONFIG REQUIRED)
-  endif()
+  find_package(MuonBackbone CONFIG REQUIRED)
 endif()
 
 if(NOT TARGET Muon::Component OR NOT TARGET Muon::Conditions OR
    (MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND NOT TARGET Muon::Core))
-  set(_core_stage_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/core_stage")
-  set(_core_build_dir "${CMAKE_CURRENT_BINARY_DIR}/_deps/core_build")
-  get_filename_component(_stage_core_real "${_core_stage_dir}" REALPATH)
   if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE)
     set(_core_req_comps Component Edm Conditions Pipeline Preprocess Recon Calibration Monitoring Qc Io Core)
   else()
     set(_core_req_comps Component Conditions)
   endif()
-
-  set(_stage_core_from_sibling FALSE)
-  if(DEFINED MuonCore_DIR AND MuonCore_DIR)
-    get_filename_component(_cached_core_real "${MuonCore_DIR}" REALPATH)
-    string(FIND "${_cached_core_real}" "${_stage_core_real}/" _core_stage_pos)
-    if(_core_stage_pos EQUAL 0)
-      set(_stage_core_from_sibling TRUE)
-    endif()
-  endif()
-
-  if(NOT _stage_core_from_sibling)
-    find_package(MuonCore CONFIG QUIET COMPONENTS ${_core_req_comps})
-    if(NOT MuonCore_FOUND)
-      set(_stage_core_from_sibling TRUE)
-    endif()
-  endif()
-
-  if(_stage_core_from_sibling AND NOT CMAKE_CROSSCOMPILING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../core/CMakeLists.txt")
-    set(_core_stage_flags_val
-      "${_muon_stage_cfg}|${CMAKE_PREFIX_PATH}|${CMAKE_C_FLAGS}|${CMAKE_CXX_FLAGS}|${CMAKE_EXE_LINKER_FLAGS}|${CMAKE_SHARED_LINKER_FLAGS}")
-    set(_core_stage_stamp "${_core_build_dir}/.muon_stage_flags")
-    set(_core_stage_reconfigure FALSE)
-    if(NOT EXISTS "${_core_build_dir}/CMakeCache.txt" OR
-       NOT EXISTS "${_core_stage_dir}/lib/cmake/MuonCore/MuonCoreConfig.cmake" OR
-       NOT EXISTS "${_core_stage_dir}/lib/libmuon_core_component.so" OR
-       NOT EXISTS "${_core_stage_dir}/lib/libmuon_core_qc.so" OR
-       NOT EXISTS "${_core_stage_stamp}")
-      set(_core_stage_reconfigure TRUE)
-    else()
-      file(READ "${_core_stage_stamp}" _prev_core_stage_flags)
-      if(NOT "${_prev_core_stage_flags}" STREQUAL "${_core_stage_flags_val}")
-        set(_core_stage_reconfigure TRUE)
-      endif()
-    endif()
-    if(_core_stage_reconfigure)
-      message(STATUS "muon_instrument: configuring sibling ../core into ${_core_stage_dir}")
-      execute_process(
-        COMMAND "${CMAKE_COMMAND}"
-          -S "${CMAKE_CURRENT_SOURCE_DIR}/../core"
-          -B "${_core_build_dir}"
-          -G "${CMAKE_GENERATOR}"
-          "-DCMAKE_BUILD_TYPE=${_muon_stage_cfg}"
-          "-DCMAKE_C_FLAGS=${CMAKE_C_FLAGS}"
-          "-DCMAKE_CXX_FLAGS=${CMAKE_CXX_FLAGS}"
-          "-DCMAKE_EXE_LINKER_FLAGS=${CMAKE_EXE_LINKER_FLAGS}"
-          "-DCMAKE_SHARED_LINKER_FLAGS=${CMAKE_SHARED_LINKER_FLAGS}"
-          "-DCMAKE_INSTALL_RPATH=\$ORIGIN"
-          -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=TRUE
-          "-DCMAKE_PREFIX_PATH=${CMAKE_PREFIX_PATH}"
-          -DBUILD_TESTING=OFF
-          "-DCMAKE_INSTALL_PREFIX=${_core_stage_dir}"
-        RESULT_VARIABLE _core_cfg_rc
-      )
-      if(NOT _core_cfg_rc EQUAL 0)
-        message(FATAL_ERROR "muon_instrument: failed to configure sibling ../core (${_core_cfg_rc})")
-      endif()
-      file(WRITE "${_core_stage_stamp}" "${_core_stage_flags_val}")
-    endif()
-    message(STATUS "muon_instrument: incrementally building/installing sibling ../core into ${_core_stage_dir}")
-    execute_process(
-      COMMAND "${CMAKE_COMMAND}" --build "${_core_build_dir}" --parallel
-      RESULT_VARIABLE _core_bld_rc
-    )
-    if(NOT _core_bld_rc EQUAL 0)
-      message(FATAL_ERROR "muon_instrument: failed to build sibling ../core (${_core_bld_rc})")
-    endif()
-    execute_process(
-      COMMAND "${CMAKE_COMMAND}" --install "${_core_build_dir}"
-      RESULT_VARIABLE _core_inst_rc
-    )
-    if(NOT _core_inst_rc EQUAL 0)
-      message(FATAL_ERROR "muon_instrument: failed to install sibling ../core (${_core_inst_rc})")
-    endif()
-    unset(MuonCore_DIR CACHE)
-    list(PREPEND CMAKE_PREFIX_PATH "${_core_stage_dir}")
-    if(UNIX AND NOT APPLE)
-      list(APPEND CMAKE_BUILD_RPATH "${_core_stage_dir}/lib")
-    endif()
-  endif()
-
-  if(NOT TARGET Muon::Component OR NOT TARGET Muon::Conditions OR
-     (MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND NOT TARGET Muon::Core))
-    find_package(MuonCore CONFIG REQUIRED COMPONENTS ${_core_req_comps})
-  endif()
+  find_package(MuonCore CONFIG REQUIRED COMPONENTS ${_core_req_comps})
 endif()
 
 # ---------------- Vendored Third-Party Deps via MuonCMake ----------------
@@ -405,13 +147,7 @@ target_link_libraries(muon_domains
     muon_hal
     Muon::Component
     Muon::Backbone
-    Muon::ContractsLv
-    Muon::ContractsHv
-    Muon::ContractsGas
-    Muon::ContractsEnv
-    Muon::ContractsVibration
-    Muon::ContractsPose
-    Muon::ContractsCommon
+    Muon::ContractsProto
     Threads::Threads
   PRIVATE
     $<BUILD_INTERFACE:Muon::PsbSdk>
@@ -462,9 +198,7 @@ target_link_libraries(muon_regime_server
   PUBLIC
     muon_regime_core
     Muon::Backbone
-    Muon::ContractsRegime
-    Muon::ContractsCommon
-    Muon::ContractsTelemetry
+    Muon::ContractsProto
     Threads::Threads
   PRIVATE
     nlohmann_json::nlohmann_json
@@ -480,7 +214,7 @@ add_executable(muon_regimed
 target_include_directories(muon_regimed PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(muon_regimed PRIVATE
   muon_regime_server
-  Muon::ContractsVibration
+  Muon::ContractsProto
   Muon::Asio
   CLI11::CLI11
   nlohmann_json::nlohmann_json
@@ -507,9 +241,7 @@ target_include_directories(muon_telem_tap_lib
 target_link_libraries(muon_telem_tap_lib
   PUBLIC
     Muon::Backbone
-    Muon::ContractsTelemetry
-    Muon::ContractsInstrument
-    Muon::ContractsCommon
+    Muon::ContractsProto
     Threads::Threads
   PRIVATE
     SQLite3::SQLite3
@@ -564,8 +296,7 @@ target_link_libraries(muon_instrument_core
   PUBLIC
     Muon::Component
     Muon::Conditions
-    Muon::ContractsInstrument
-    Muon::ContractsCommon
+    Muon::ContractsProto
     Threads::Threads
   PRIVATE
     $<BUILD_INTERFACE:Muon::SQLiteCpp>
@@ -575,15 +306,6 @@ target_link_libraries(muon_instrument_core
     $<BUILD_INTERFACE:Muon::TomlPlusPlus>
     $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>
     SQLite3::SQLite3
-    Muon::ContractsTelemetry
-    Muon::ContractsDaq
-    Muon::ContractsLv
-    Muon::ContractsHv
-    Muon::ContractsGas
-    Muon::ContractsEnv
-    Muon::ContractsVibration
-    Muon::ContractsPose
-    Muon::ContractsRegime
 )
 if(UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   target_link_options(muon_instrument_core PRIVATE
@@ -615,8 +337,7 @@ target_include_directories(muon_config_service_lib
 target_link_libraries(muon_config_service_lib
   PUBLIC
     Muon::Backbone
-    Muon::ContractsInstrument
-    Muon::ContractsCommon
+    Muon::ContractsProto
     Threads::Threads
   PRIVATE
     muon_instrument_core
@@ -642,17 +363,7 @@ target_link_libraries(muon_instrument_adapters
   PUBLIC
     muon_instrument_core
     Muon::Backbone
-    Muon::ContractsInstrument
-    Muon::ContractsTelemetry
-    Muon::ContractsDaq
-    Muon::ContractsLv
-    Muon::ContractsHv
-    Muon::ContractsGas
-    Muon::ContractsEnv
-    Muon::ContractsVibration
-    Muon::ContractsPose
-    Muon::ContractsRegime
-    Muon::ContractsCommon
+    Muon::ContractsProto
     Threads::Threads
   PRIVATE
     $<BUILD_INTERFACE:Muon::Asio>
@@ -710,10 +421,7 @@ target_link_libraries(muon_plant_replayd PRIVATE
   muon_hal
   muon_regime_core
   Muon::Backbone
-  Muon::ContractsInstrument
-  Muon::ContractsRegime
-  Muon::ContractsDaq
-  Muon::ContractsCommon
+  Muon::ContractsProto
   Muon::Quill
   CLI11::CLI11
   nlohmann_json::nlohmann_json
@@ -736,17 +444,7 @@ target_link_libraries(muonctl_lib
     muon_hal
     SQLite3::SQLite3
     Muon::Backbone
-    Muon::ContractsInstrument
-    Muon::ContractsTelemetry
-    Muon::ContractsDaq
-    Muon::ContractsLv
-    Muon::ContractsHv
-    Muon::ContractsGas
-    Muon::ContractsEnv
-    Muon::ContractsVibration
-    Muon::ContractsPose
-    Muon::ContractsRegime
-    Muon::ContractsCommon
+    Muon::ContractsProto
     Muon::Ftxui
     nlohmann_json::nlohmann_json
     Threads::Threads
@@ -758,11 +456,25 @@ if(DEFINED MUON_CONTRACTS_DESCRIPTOR_DIR)
   target_compile_definitions(muonctl_lib PUBLIC
     MUON_CONTRACTS_DESCRIPTOR_DIR="${MUON_CONTRACTS_DESCRIPTOR_DIR}"
   )
+elseif(TARGET muon_contracts_envelope AND NOT CMAKE_CROSSCOMPILING)
+  get_target_property(_inst_desc_dir muon_contracts_envelope MUON_DESCRIPTOR_DIR)
+  if(_inst_desc_dir)
+    target_compile_definitions(muonctl_lib PUBLIC
+      MUON_CONTRACTS_DESCRIPTOR_DIR="${_inst_desc_dir}"
+    )
+  endif()
 endif()
 if(DEFINED MUON_CONTRACTS_DESCRIPTOR_FILE)
   target_compile_definitions(muonctl_lib PUBLIC
     MUON_CONTRACTS_DESCRIPTOR_FILE="${MUON_CONTRACTS_DESCRIPTOR_FILE}"
   )
+elseif(TARGET muon_contracts_envelope AND NOT CMAKE_CROSSCOMPILING)
+  get_target_property(_inst_desc_file muon_contracts_envelope MUON_DESCRIPTOR_FILE)
+  if(_inst_desc_file)
+    target_compile_definitions(muonctl_lib PUBLIC
+      MUON_CONTRACTS_DESCRIPTOR_FILE="${_inst_desc_file}"
+    )
+  endif()
 endif()
 muon_apply_compile_options(muonctl_lib PEDANTIC)
 
@@ -813,12 +525,7 @@ if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND TARGET Muon::Core)
       muon_config_service_lib
       Muon::Backbone
       Muon::Core
-      Muon::ContractsInstrument
-      Muon::ContractsTelemetry
-      Muon::ContractsDaq
-      Muon::ContractsHv
-      Muon::ContractsRegime
-      Muon::ContractsCommon
+      Muon::ContractsProto
       Muon::WireFx3
       $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>
   )
@@ -843,8 +550,7 @@ if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND TARGET Muon::Core)
   target_link_libraries(muon_workbench_replay_lib
     PUBLIC
       Muon::Backbone
-      Muon::ContractsTelemetry
-      Muon::ContractsCommon
+      Muon::ContractsProto
       Threads::Threads
     PRIVATE
       muon_online_pipe_lib
@@ -1009,12 +715,36 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     "${CMAKE_CURRENT_SOURCE_DIR}/../core/build/dev/cli"
     "${CMAKE_CURRENT_SOURCE_DIR}/../core/build/release/cli"
   )
-  if(DEFINED MUON_CALIB_BIN_HINT AND NOT MUON_CALIB_BIN_HINT MATCHES "muon-pipe$")
-    unset(MUON_CALIB_BIN_HINT CACHE)
+  if(TARGET muon_daqd)
+    set(_muon_daqd_hint "$<TARGET_FILE:muon_daqd>")
+  else()
+    if(DEFINED MUON_DAQD_BIN_HINT AND MUON_DAQD_BIN_HINT AND NOT EXISTS "${MUON_DAQD_BIN_HINT}")
+      unset(MUON_DAQD_BIN_HINT CACHE)
+    endif()
+    find_program(MUON_DAQD_BIN_HINT NAMES muon_daqd PATHS ${_muon_bin_hints} NO_DEFAULT_PATH CMAKE_FIND_ROOT_PATH_BOTH)
+    set(_muon_daqd_hint "$<IF:$<BOOL:${MUON_DAQD_BIN_HINT}>,${MUON_DAQD_BIN_HINT},>")
   endif()
-  find_program(MUON_DAQD_BIN_HINT NAMES muon_daqd PATHS ${_muon_bin_hints} NO_DEFAULT_PATH CMAKE_FIND_ROOT_PATH_BOTH)
-  find_program(MUON_CALIB_BIN_HINT NAMES muon-pipe PATHS ${_muon_bin_hints} NO_DEFAULT_PATH CMAKE_FIND_ROOT_PATH_BOTH)
-  find_program(MUON_GATEWAYD_BIN_HINT NAMES muon_gatewayd PATHS ${_muon_bin_hints} NO_DEFAULT_PATH CMAKE_FIND_ROOT_PATH_BOTH)
+  if(TARGET muon-pipe)
+    set(_muon_calib_hint "$<TARGET_FILE:muon-pipe>")
+  else()
+    if(DEFINED MUON_CALIB_BIN_HINT AND NOT MUON_CALIB_BIN_HINT MATCHES "muon-pipe$")
+      unset(MUON_CALIB_BIN_HINT CACHE)
+    endif()
+    if(DEFINED MUON_CALIB_BIN_HINT AND MUON_CALIB_BIN_HINT AND NOT EXISTS "${MUON_CALIB_BIN_HINT}")
+      unset(MUON_CALIB_BIN_HINT CACHE)
+    endif()
+    find_program(MUON_CALIB_BIN_HINT NAMES muon-pipe PATHS ${_muon_bin_hints} NO_DEFAULT_PATH CMAKE_FIND_ROOT_PATH_BOTH)
+    set(_muon_calib_hint "$<IF:$<BOOL:${MUON_CALIB_BIN_HINT}>,${MUON_CALIB_BIN_HINT},>")
+  endif()
+  if(TARGET muon_gatewayd)
+    set(_muon_gatewayd_hint "$<TARGET_FILE:muon_gatewayd>")
+  else()
+    if(DEFINED MUON_GATEWAYD_BIN_HINT AND MUON_GATEWAYD_BIN_HINT AND NOT EXISTS "${MUON_GATEWAYD_BIN_HINT}")
+      unset(MUON_GATEWAYD_BIN_HINT CACHE)
+    endif()
+    find_program(MUON_GATEWAYD_BIN_HINT NAMES muon_gatewayd PATHS ${_muon_bin_hints} NO_DEFAULT_PATH CMAKE_FIND_ROOT_PATH_BOTH)
+    set(_muon_gatewayd_hint "$<IF:$<BOOL:${MUON_GATEWAYD_BIN_HINT}>,${MUON_GATEWAYD_BIN_HINT},>")
+  endif()
 
   add_executable(instrument_e2e_test
     tests/instrument_e2e_test.cc
@@ -1029,10 +759,15 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     MUON_INSTRUMENT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     MUON_WORKSPACE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/.."
     MUON_ACTIVE_BUILD_PRESET_DIR="${_active_preset_name}"
-    MUON_DAQD_BIN_HINT="$<IF:$<BOOL:${MUON_DAQD_BIN_HINT}>,${MUON_DAQD_BIN_HINT},>"
-    MUON_CALIB_BIN_HINT="$<IF:$<BOOL:${MUON_CALIB_BIN_HINT}>,${MUON_CALIB_BIN_HINT},>"
+    MUON_DAQD_BIN_HINT="${_muon_daqd_hint}"
+    MUON_CALIB_BIN_HINT="${_muon_calib_hint}"
     MUON_ONLINE_PIPE_BIN_HINT="$<IF:$<TARGET_EXISTS:muon_online_pipe>,$<TARGET_FILE:muon_online_pipe>,>"
   )
+  foreach(_e2e_dep IN ITEMS muon_daqd muon-pipe muon_online_pipe)
+    if(TARGET ${_e2e_dep})
+      add_dependencies(instrument_e2e_test ${_e2e_dep})
+    endif()
+  endforeach()
   add_test(NAME instrument.e2e_test COMMAND instrument_e2e_test)
 
   add_executable(instrument_stationd_inproc_test
@@ -1066,11 +801,16 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     MUON_WORKSPACE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/.."
     MUON_ACTIVE_BUILD_PRESET_DIR="${_active_preset_name}"
     MUON_CTL_BIN_HINT="$<TARGET_FILE:muonctl>"
-    MUON_DAQD_BIN_HINT="$<IF:$<BOOL:${MUON_DAQD_BIN_HINT}>,${MUON_DAQD_BIN_HINT},>"
-    MUON_CALIB_BIN_HINT="$<IF:$<BOOL:${MUON_CALIB_BIN_HINT}>,${MUON_CALIB_BIN_HINT},>"
-    MUON_GATEWAYD_BIN_HINT="$<IF:$<BOOL:${MUON_GATEWAYD_BIN_HINT}>,${MUON_GATEWAYD_BIN_HINT},>"
+    MUON_DAQD_BIN_HINT="${_muon_daqd_hint}"
+    MUON_CALIB_BIN_HINT="${_muon_calib_hint}"
+    MUON_GATEWAYD_BIN_HINT="${_muon_gatewayd_hint}"
     MUON_ONLINE_PIPE_BIN_HINT="$<IF:$<TARGET_EXISTS:muon_online_pipe>,$<TARGET_FILE:muon_online_pipe>,>"
   )
+  foreach(_w9_dep IN ITEMS muonctl muon_daqd muon-pipe muon_gatewayd muon_online_pipe)
+    if(TARGET ${_w9_dep})
+      add_dependencies(instrument_conditions_v3_s3_w9_test ${_w9_dep})
+    endif()
+  endforeach()
   add_test(NAME instrument.conditions_v3_s3_w9_test COMMAND instrument_conditions_v3_s3_w9_test)
 
   add_executable(scenario_replay_e2e_test
@@ -1170,10 +910,7 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     muon_domains
     muon_hal
     Muon::Backbone
-    Muon::ContractsInstrument
-    Muon::ContractsRegime
-    Muon::ContractsDaq
-    Muon::ContractsCommon
+    Muon::ContractsProto
     nlohmann_json::nlohmann_json
     Threads::Threads
   )
@@ -1258,9 +995,7 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     target_link_libraries(sdk_qt_compat_test PRIVATE
       muon_instrument_sdk
       Muon::Backbone
-      Muon::ContractsTelemetry
-      Muon::ContractsDaq
-      Muon::ContractsCommon
+      Muon::ContractsProto
       Threads::Threads
     )
     muon_apply_compile_options(sdk_qt_compat_test PEDANTIC)
@@ -1301,12 +1036,34 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
   list(REMOVE_DUPLICATES _inst_pkg_prefixes)
   string(REPLACE ";" "\\;" _inst_pkg_prefixes_escaped "${_inst_pkg_prefixes}")
 
+  set(_inst_upstream_bdirs "")
+  if(NOT MuonContracts_DIR AND TARGET muon_contracts_envelope)
+    get_target_property(_inst_c_bdir muon_contracts_envelope BINARY_DIR)
+    if(_inst_c_bdir)
+      list(APPEND _inst_upstream_bdirs "${_inst_c_bdir}")
+    endif()
+  endif()
+  if(NOT MuonBackbone_DIR AND TARGET muon_backbone)
+    get_target_property(_inst_b_bdir muon_backbone BINARY_DIR)
+    if(_inst_b_bdir)
+      list(APPEND _inst_upstream_bdirs "${_inst_b_bdir}")
+    endif()
+  endif()
+  if(NOT MuonCore_DIR AND TARGET muon_core_umbrella)
+    get_target_property(_inst_core_bdir muon_core_umbrella BINARY_DIR)
+    if(_inst_core_bdir)
+      list(APPEND _inst_upstream_bdirs "${_inst_core_bdir}")
+    endif()
+  endif()
+  string(JOIN "|" _inst_upstream_bdirs_joined ${_inst_upstream_bdirs})
+
   add_test(
     NAME instrument.package_consumer
     COMMAND "${CMAKE_COMMAND}"
       "-DINSTRUMENT_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
       "-DMUON_WORKSPACE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/.."
       "-DEXTRA_PREFIX_PATH=${_inst_pkg_prefixes_escaped}"
+      "-DUPSTREAM_BINARY_DIRS=${_inst_upstream_bdirs_joined}"
       "-DCONSUMER_C_FLAGS=${CMAKE_C_FLAGS}"
       "-DCONSUMER_CXX_FLAGS=${CMAKE_CXX_FLAGS}"
       "-DTEST_CONFIG=$<CONFIG>"
