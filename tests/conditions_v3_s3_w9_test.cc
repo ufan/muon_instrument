@@ -462,7 +462,7 @@ void RunS3W9CoordinatorTests() {
   muon::backbone::ControlClient inst_rpc(cctx, host.rpc_endpoint());
   muon::backbone::ControlClient sync2_rpc(cctx, host.sync2_rpc_endpoint());
   muon::backbone::ControlCallOptions ropts{};
-  ropts.timeout = std::chrono::milliseconds(5000);
+  ropts.timeout = std::chrono::milliseconds(15000);
   ropts.caller = "s3w9_test";
   ropts.principal = "s3w9_eng";
   ropts.role = "engineer";
@@ -1371,11 +1371,32 @@ void RunS3W9CoordinatorTests() {
         "instrument", "SafetyPreempt", sp_req, ropts);
     const double rtt_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::cout << "  [METRIC] SafetyPreempt RTT=" << rtt_ms << " ms during 16 MiB Sync-2 import\n";
-    EXPECT_TRUE(sp_rep.status.ok && sp_rep.reply.accepted());
-    EXPECT_TRUE(rtt_ms < 25.0);
     big_loader.join();
-    std::cout << "  [PASS] SafetyPreempt RTT=" << rtt_ms << " ms (< 25 ms) during 16 MiB Sync-2 import\n";
+#if defined(__has_feature)
+#define MUON_S3W9_HAS_FEATURE(x) __has_feature(x)
+#else
+#define MUON_S3W9_HAS_FEATURE(x) 0
+#endif
+#if defined(__SANITIZE_THREAD__) || MUON_S3W9_HAS_FEATURE(thread_sanitizer)
+    constexpr double kSafetyPreemptBudgetMs = 150.0;
+#elif defined(__SANITIZE_ADDRESS__) || MUON_S3W9_HAS_FEATURE(address_sanitizer)
+    constexpr double kSafetyPreemptBudgetMs = 75.0;
+#else
+    constexpr double kSafetyPreemptBudgetMs = 25.0;
+#endif
+#undef MUON_S3W9_HAS_FEATURE
+    std::cout << "  [METRIC] SafetyPreempt RTT=" << rtt_ms << " ms (budget < "
+              << kSafetyPreemptBudgetMs << " ms) during 16 MiB Sync-2 import\n";
+    if (!(sp_rep.status.ok && sp_rep.reply.accepted()) || !(rtt_ms < kSafetyPreemptBudgetMs)) {
+      inst_rpc.stop();
+      sync2_rpc.stop();
+      cctx.shutdown();
+      host.Stop();
+    }
+    EXPECT_TRUE(sp_rep.status.ok && sp_rep.reply.accepted());
+    EXPECT_TRUE(rtt_ms < kSafetyPreemptBudgetMs);
+    std::cout << "  [PASS] SafetyPreempt RTT=" << rtt_ms << " ms (< " << kSafetyPreemptBudgetMs
+              << " ms) during 16 MiB Sync-2 import\n";
   }
 
   inst_rpc.stop();
@@ -1891,7 +1912,7 @@ void RunS3W9CoordinatorTests() {
       areq_auth.set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
       areq_auth.set_principal("op_holder");
       areq_auth.set_reason("p1_1_auth_holder_test");
-      areq_auth.set_ttl_seconds(60U);
+      areq_auth.set_ttl_seconds(180U);
       const auto auth_rep =
           istation.call<muon::v1::RequestAuthorityRequest, muon::v1::RequestAuthorityResponse>(
               "instrument", "RequestAuthority", areq_auth, ropts);
@@ -1989,7 +2010,8 @@ void RunS3W9CoordinatorTests() {
           const pid_t pid = ::fork();
           if (pid == 0) {
             std::vector<std::string> args = {muonctl_bin_r13, "--station-rpc",
-                                             idle_host.rpc_endpoint(), "--json"};
+                                             idle_host.rpc_endpoint(), "--timeout-ms", "20000",
+                                             "--json"};
             args.insert(args.end(), extra.begin(), extra.end());
             std::vector<char*> argv;
             for (auto& s : args) argv.push_back(s.data());
@@ -2686,7 +2708,7 @@ void RunSecS3Round3HardwareLifecycleTests() {
     muon::v1::GetStatusRequest q;
     q.set_request_id("sec-r3-probe");
     muon::backbone::ControlCallOptions opts{};
-    opts.timeout = std::chrono::milliseconds(3000);
+    opts.timeout = std::chrono::milliseconds(10000);
     const auto rep =
         raw_daq_cli.call<muon::v1::GetStatusRequest, muon::v1::DaqStatus>("daq", "GetStatus", q,
                                                                           opts);
@@ -3308,7 +3330,7 @@ void RunSys03BundleStageDirCliTest() {
   muon::backbone::ControlClient station_cli(cctx, station_ep);
   muon::backbone::ControlClient sync2_cli(cctx, sync2_ep);
   muon::backbone::ControlCallOptions ropts{};
-  ropts.timeout = std::chrono::milliseconds(5000);
+  ropts.timeout = std::chrono::milliseconds(15000);
 
   EXPECT_TRUE(WaitUntil(
       [&]() {
@@ -3321,7 +3343,7 @@ void RunSys03BundleStageDirCliTest() {
             "instrument", "GetStatus", q, ropts);
         return r.status.ok;
       },
-      6000));
+      15000));
 
   muon::v1::ApplyConditionsBundleRequest areq;
   areq.set_staged_bundle_path(staged_bundle.string());

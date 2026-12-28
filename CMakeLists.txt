@@ -76,6 +76,7 @@ muon_provide_cli11()
 muon_provide_libmodbus()
 muon_provide_sqlite3()
 muon_provide_ftxui()
+muon_provide_replxx()
 muon_provide_psb_sdk()
 
 # Inject build-time git SHA for service identity / provenance.
@@ -447,8 +448,10 @@ muon_apply_compile_options(muon-hil-simd PEDANTIC)
 add_library(muonctl_lib STATIC
   apps/muonctl_gateway.cc
   apps/muonctl_hw.cc
+  apps/muonctl_shell.cc
   apps/muonctl_support.cc
   apps/muonctl_tui.cc
+  apps/replxx_line_editor.cc
 )
 target_include_directories(muonctl_lib PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -467,6 +470,7 @@ target_link_libraries(muonctl_lib
     Threads::Threads
   PRIVATE
     $<BUILD_INTERFACE:Muon::Asio>
+    Muon::Replxx
     Muon::TomlPlusPlus
     CLI11::CLI11
 )
@@ -1067,6 +1071,31 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
   add_test(NAME instrument.muonctl_tunnel_tui_test COMMAND muonctl_tunnel_tui_test)
   set_tests_properties(instrument.muonctl_tunnel_tui_test PROPERTIES
     LABELS "instrument:FR-004;instrument:FR-005;instrument:FR-006;instrument:FR-007"
+  )
+
+  add_executable(muonctl_shell_repl_test
+    tests/muonctl_shell_repl_test.cc
+  )
+  target_link_libraries(muonctl_shell_repl_test PRIVATE
+    muonctl_lib
+    Muon::WireFx3
+    Threads::Threads
+  )
+  muon_apply_compile_options(muonctl_shell_repl_test PEDANTIC)
+  target_compile_definitions(muonctl_shell_repl_test PRIVATE
+    MUON_INSTRUMENT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    MUON_WORKSPACE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/.."
+    MUON_ACTIVE_BUILD_PRESET_DIR="${_active_preset_name}"
+    MUON_CTL_BIN_HINT="$<TARGET_FILE:muonctl>"
+    MUON_DAQD_BIN_HINT="${_muon_daqd_hint}"
+  )
+  add_dependencies(muonctl_shell_repl_test muonctl)
+  if(TARGET muon-daqd)
+    add_dependencies(muonctl_shell_repl_test muon-daqd)
+  endif()
+  add_test(NAME instrument.muonctl_shell_repl_test COMMAND muonctl_shell_repl_test)
+  set_tests_properties(instrument.muonctl_shell_repl_test PROPERTIES
+    LABELS "instrument:FR-006;instrument:FR-007;ADR-032"
   )
 
   add_executable(instrument_config_service_test

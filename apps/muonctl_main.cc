@@ -43,6 +43,7 @@
 #include "muon/v1/vibration.pb.h"
 #include "muonctl_gateway.hh"
 #include "muonctl_hw.hh"
+#include "muonctl_shell.hh"
 #include "muonctl_support.hh"
 #include "muonctl_tui.hh"
 
@@ -53,6 +54,41 @@ using Json = nlohmann::json;
 std::atomic<bool> g_stop_watch{false};
 
 void OnSignal(int /*sig*/) { g_stop_watch.store(true, std::memory_order_release); }
+
+class ScopedWatchSignalGuard {
+ public:
+  ScopedWatchSignalGuard() noexcept {
+    g_stop_watch.store(false, std::memory_order_release);
+    struct sigaction sa{};
+    sa.sa_handler = OnSignal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;  // Non-SA_RESTART so foreground streaming aborts cleanly on Ctrl-C
+    if (::sigaction(SIGINT, &sa, &prev_int_) == 0) {
+      has_int_ = true;
+    }
+    if (::sigaction(SIGTERM, &sa, &prev_term_) == 0) {
+      has_term_ = true;
+    }
+  }
+
+  ~ScopedWatchSignalGuard() noexcept {
+    if (has_int_) {
+      (void)::sigaction(SIGINT, &prev_int_, nullptr);
+    }
+    if (has_term_) {
+      (void)::sigaction(SIGTERM, &prev_term_, nullptr);
+    }
+  }
+
+  ScopedWatchSignalGuard(const ScopedWatchSignalGuard&) = delete;
+  ScopedWatchSignalGuard& operator=(const ScopedWatchSignalGuard&) = delete;
+
+ private:
+  struct sigaction prev_int_{};
+  struct sigaction prev_term_{};
+  bool has_int_{false};
+  bool has_term_{false};
+};
 
 template <typename TProto>
 Json ProtoToJson(const TProto& msg) {
@@ -268,7 +304,8 @@ void WriteBreakGlassJournalEntry(const std::string& explicit_path,
       {"detail", std::string(detail)},
   };
   const std::string line = row.dump() + "\n";
-  (void)::write(fd, line.data(), line.size());
+  const ssize_t wr = ::write(fd, line.data(), line.size());
+  (void)wr;
   ::close(fd);
 }
 
@@ -303,9 +340,35 @@ void NotifyStationBreakGlassIfReachable(muon::backbone::BackboneContext& ctx,
   srpc.stop();
 }
 
-}  // namespace
+int RunMuonctlInvocation(int argc,
+                         char** argv,
+                         bool allow_tty_auto_shell,
+                         std::string_view inherited_authority_token);
 
-int main(int argc, char** argv) {
+int DispatchMuonctlFromShell(const std::vector<std::string>& args,
+                             std::string_view default_authority_token) {
+  std::vector<std::string> storage;
+  storage.reserve(args.size() + 1U);
+  storage.emplace_back("muonctl");
+  storage.insert(storage.end(), args.begin(), args.end());
+
+  std::vector<char*> ptrs;
+  ptrs.reserve(storage.size() + 1U);
+  for (auto& s : storage) {
+    ptrs.push_back(s.data());
+  }
+  ptrs.push_back(nullptr);
+  return RunMuonctlInvocation(
+      static_cast<int>(storage.size()), ptrs.data(), /*allow_tty_auto_shell=*/false,
+      default_authority_token);
+}
+
+int RunMuonctlInvocation(int argc,
+                         char** argv,
+                         bool allow_tty_auto_shell,
+                         std::string_view inherited_authority_token) {
+  g_stop_watch.store(false, std::memory_order_release);
+
   std::string topology_path;
   std::string station_rpc = "ipc:///tmp/muon-station.control.ipc";
   std::string global_rpc;
@@ -321,11 +384,18 @@ int main(int argc, char** argv) {
   int timeout_ms = 2000;
   bool as_json = false;
 
-  CLI::App app{"muonctl - Unified Muon v3 Operator CLI & Tunnel TUI (Zero libhv / Zero libusb)"};
+  const bool interactive_zero_cmd_eligible =
+      allow_tty_auto_shell && (::isatty(STDIN_FILENO) != 0) && (::isatty(STDOUT_FILENO) != 0);
+
+  CLI::App app{"muonctl - Unified Muon v3 Operator CLI, Conversational REPL & Tunnel TUI"};
   muon::instrument::ConfigureCliConfigFile(
       app, "--config", "MUONCTL_CONFIG", "Read CLI options from INI/TOML config file", argc, argv);
   app.fallthrough();
-  app.require_subcommand(1);
+  if (interactive_zero_cmd_eligible) {
+    app.require_subcommand(0, 1);
+  } else {
+    app.require_subcommand(1);
+  }
 
   auto* opt_topology =
       app.add_option("--topology", topology_path,
@@ -364,11 +434,11 @@ int main(int argc, char** argv) {
           ->envname("MUON_REPLAY_CONTROL");
   auto* opt_gateway_url =
       app.add_option("--url,-u", gateway_url,
-                     "Remote muon-gatewayd base URL (for `muonctl gateway` or remote `muonctl --url ... daq`)")
-          ->envname("MUON_GATEWAY_URL");
-  app.add_option("--token,--gateway-token,--control-token", gateway_token,
-                 "Control Bearer token for remote muon-gatewayd HTTP/WS operations")
-      ->envname("MUON_CONTROL_TOKEN");
+                     "Remote muon-gatewayd base URL (env MUON_GATEWAY_URL used by `muonctl gateway` or when no local IPC socket exists)");
+  auto* opt_gateway_token =
+      app.add_option("--token,--gateway-token,--control-token", gateway_token,
+                     "Control Bearer token for remote muon-gatewayd HTTP/WS operations")
+          ->envname("MUON_CONTROL_TOKEN");
   auto* opt_timeout_ms = app.add_option("--timeout-ms", timeout_ms, "ControlBus/HTTP call timeout in ms")
                              ->envname("MUONCTL_TIMEOUT_MS");
   app.add_flag("--json", as_json, "Output structured JSON")
@@ -717,11 +787,32 @@ int main(int argc, char** argv) {
   std::string vib_ack_reason = "operator_ack_shock";
   std::string vib_lease;
   std::string vib_rpc;
+  auto bind_vib_ack_opts = [&](CLI::App* cmd) {
+    cmd->add_option("--zone", vib_zone, "vibration/internal | vibration/external");
+    cmd->add_option("--reason", vib_ack_reason, "Reason");
+    cmd->add_option("--lease-token", vib_lease, "Optional lease token");
+    cmd->add_option("--rpc", vib_rpc, "Override Vibration RPC endpoint");
+  };
   auto* sc_vib_ack = app.add_subcommand("vib-ack-shock", "Acknowledge latched vibration shock alarm");
-  sc_vib_ack->add_option("--zone", vib_zone, "vibration/internal | vibration/external");
-  sc_vib_ack->add_option("--reason", vib_ack_reason, "Reason");
-  sc_vib_ack->add_option("--lease-token", vib_lease, "Optional lease token");
-  sc_vib_ack->add_option("--rpc", vib_rpc, "Override Vibration RPC endpoint");
+  bind_vib_ack_opts(sc_vib_ack);
+
+  std::string vib_noun_zone = "vibration";
+  auto* sc_vib = app.add_subcommand(
+      "vibration", "Inspect or command Vibration domain (status|ack-shock)");
+  sc_vib->require_subcommand(0, 1);
+  sc_vib->fallthrough();
+  sc_vib->add_option("--zone", vib_noun_zone, "vibration | vibration/internal | vibration/external");
+  sc_vib->add_option("--rpc", dom_rpc_override, "Override Vibration RPC endpoint");
+  auto* sc_vib_noun_status =
+      sc_vib->add_subcommand("status", "Inspect vibration domain status");
+  sc_vib_noun_status->fallthrough();
+  sc_vib_noun_status->add_option("--zone", vib_noun_zone,
+                                 "vibration | vibration/internal | vibration/external");
+  sc_vib_noun_status->add_option("--rpc", dom_rpc_override, "Override Vibration RPC endpoint");
+  auto* sc_vib_noun_ack =
+      sc_vib->add_subcommand("ack-shock", "Acknowledge latched vibration shock alarm");
+  sc_vib_noun_ack->fallthrough();
+  bind_vib_ack_opts(sc_vib_noun_ack);
 
   std::string pose_rpc;
   std::string pose_lease;
@@ -1219,6 +1310,25 @@ int main(int argc, char** argv) {
   sc_tui->add_option("--modal", tui_opts.initial_modal,
                      "Optional initial modal for --dump-frame (safe_standby|abort|slowctrl_edit)");
 
+  muon::instrument::cli::MuonctlShellOptions shell_opts{};
+  auto* sc_shell = app.add_subcommand(
+      "shell",
+      "Interactive conversational Three-Bus REPL shell (replxx Tab completion, lease heartbeat & StateBus alarms)");
+  sc_shell->alias("repl");
+  sc_shell->fallthrough();
+  sc_shell->add_option(
+      "--focus", shell_opts.focus,
+      "Initial focus scope (station|daq|pipe|hv|lv|gas|env|env/internal|env/external|"
+      "vibration|vibration/internal|vibration/external|pose|regime|conditions|gateway)");
+  sc_shell->add_option("--history-file", shell_opts.history_file,
+                       "Override 0600 history file path (default: $MUON_SHELL_HISTORY or XDG state)");
+  sc_shell->add_flag("--no-history", shell_opts.no_history,
+                     "Disable persistent history file loading and saving");
+  sc_shell->add_flag("--no-async-events", shell_opts.no_async_events,
+                     "Disable background StateBus subscriber & async fault/alarm prompt notifications");
+  sc_shell->add_option("--script,-f", shell_opts.script_file,
+                       "Execute REPL commands sequentially from a batch script file");
+
   // Split passthrough tail for `muonctl daq <args...>` and `muonctl gateway <args...>` before
   // CLI11_PARSE so `app.fallthrough()` never hijacks or rejects subcommand arguments or `--help`.
   int parse_argc = argc;
@@ -1258,12 +1368,58 @@ int main(int argc, char** argv) {
 
   CLI11_PARSE(app, parse_argc, argv);
 
+  auto populate_shell_inherited_opts = [&](muon::instrument::cli::MuonctlShellOptions& sopts) {
+    if (opt_topology->count() > 0) sopts.endpoint_overrides.explicit_topology_path = topology_path;
+    sopts.endpoint_overrides.has_station_rpc = (opt_station_rpc->count() > 0);
+    sopts.endpoint_overrides.station_rpc = station_rpc;
+    sopts.endpoint_overrides.has_rpc_override = (opt_global_rpc->count() > 0);
+    sopts.endpoint_overrides.rpc_override = global_rpc;
+    sopts.endpoint_overrides.has_station_state = (opt_station_state->count() > 0);
+    sopts.endpoint_overrides.station_state = station_state;
+    sopts.endpoint_overrides.has_state_sub_override = (opt_state_sub->count() > 0);
+    sopts.endpoint_overrides.state_sub_override = global_state_sub;
+    sopts.endpoint_overrides.has_daq_rpc = (opt_daq_rpc->count() > 0);
+    sopts.endpoint_overrides.daq_rpc = daq_rpc;
+    sopts.endpoint_overrides.has_pipe_rpc = (opt_pipe_rpc->count() > 0);
+    sopts.endpoint_overrides.pipe_rpc = pipe_rpc;
+    sopts.endpoint_overrides.has_pipe_state = (opt_pipe_state->count() > 0);
+    sopts.endpoint_overrides.pipe_state = pipe_state;
+    sopts.endpoint_overrides.has_regime_rpc = (opt_regime_rpc->count() > 0);
+    sopts.endpoint_overrides.regime_rpc = regime_rpc;
+    sopts.endpoint_overrides.has_replay_rpc = (opt_replay_rpc->count() > 0);
+    sopts.endpoint_overrides.replay_rpc = replay_rpc;
+    sopts.has_gateway_url = (opt_gateway_url->count() > 0);
+    sopts.gateway_url = gateway_url;
+    sopts.has_gateway_token = (opt_gateway_token->count() > 0);
+    sopts.gateway_token = gateway_token;
+    sopts.has_timeout_ms = (opt_timeout_ms->count() > 0);
+    sopts.timeout_ms = timeout_ms;
+    sopts.as_json = as_json;
+  };
+
+  // Explicit `muonctl shell` / `muonctl repl`, OR interactive TTY zero-subcommand auto-entry.
+  if (*sc_shell || (interactive_zero_cmd_eligible && app.get_subcommands().empty())) {
+    populate_shell_inherited_opts(shell_opts);
+    return muon::instrument::cli::RunMuonctlShell(shell_opts, DispatchMuonctlFromShell);
+  }
+
   // `muonctl gateway {health,overview,taps,metrics,state,rpc,sse,ws,tap-ws,control}` runs directly
   // over Asio TCP without loading Backbone descriptors or topology files.
   if (*sc_gateway) {
+    if (!passthrough_sub_args.empty() &&
+        (passthrough_sub_args[0] == "shell" || passthrough_sub_args[0] == "repl")) {
+      populate_shell_inherited_opts(shell_opts);
+      shell_opts.focus = "gateway";
+      return muon::instrument::cli::RunMuonctlShell(shell_opts, DispatchMuonctlFromShell);
+    }
+    const char* env_gw_url = std::getenv("MUON_GATEWAY_URL");
+    const std::string_view eff_gw_url =
+        (opt_gateway_url->count() > 0)
+            ? std::string_view(gateway_url)
+            : ((env_gw_url != nullptr) ? std::string_view(env_gw_url) : std::string_view{});
     return muon::instrument::cli::RunGatewayCliArgs(
         passthrough_sub_args,
-        opt_gateway_url->count() > 0 ? std::string_view(gateway_url) : std::string_view{},
+        eff_gw_url,
         gateway_token,
         opt_timeout_ms->count() > 0 ? timeout_ms : 0,
         as_json);
@@ -1343,6 +1499,9 @@ int main(int argc, char** argv) {
   auto make_opts = [&]() {
     muon::backbone::ControlCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(std::max(100, timeout_ms));
+    if (!inherited_authority_token.empty()) {
+      ropts.lease_token = std::string(inherited_authority_token);
+    }
     if (break_glass) {
       ropts.auth_source = "local_break_glass";
       ropts.role = "break_glass";
@@ -1398,12 +1557,14 @@ int main(int argc, char** argv) {
   const bool is_gas_status =
       *sc_gas && (!*sc_gas_noun_set && !*sc_gas_noun_flow && !*sc_gas_noun_stop);
   const bool is_env_status = static_cast<bool>(*sc_env);
+  const bool is_vib_status = *sc_vib && !*sc_vib_noun_ack;
   const bool is_pose_status = *sc_pose && !*sc_pose_noun_tare;
 
   (void)sc_hv_noun_status;
   (void)sc_lv_noun_status;
   (void)sc_gas_noun_status;
   (void)sc_env_noun_status;
+  (void)sc_vib_noun_status;
   (void)sc_pose_noun_status;
 
   if (*sc_status) {
@@ -1870,12 +2031,13 @@ int main(int argc, char** argv) {
       handle_cmd_res(st_res, "instrument", *sc_safety_abort ? "safety:abort" : "safety:standby");
     }
   } else if (*sc_domains || is_hv_status || is_lv_status || is_gas_status || is_env_status ||
-             is_pose_status) {
+             is_vib_status || is_pose_status) {
     std::string eff_dom = dom_name;
     if (is_hv_status) eff_dom = "hv";
     else if (is_lv_status) eff_dom = "lv";
     else if (is_gas_status) eff_dom = "gas";
     else if (is_env_status) eff_dom = env_noun_zone;
+    else if (is_vib_status) eff_dom = vib_noun_zone;
     else if (is_pose_status) eff_dom = "pose";
 
     std::vector<std::string> targets;
@@ -1884,13 +2046,15 @@ int main(int argc, char** argv) {
                  "env/external", "vibration/internal", "vibration/external", "pose"};
     } else if (eff_dom == "env") {
       targets = {"env/internal", "env/external"};
+    } else if (eff_dom == "vibration") {
+      targets = {"vibration/internal", "vibration/external"};
     } else {
       targets = {eff_dom};
     }
     Json out_map = Json::object();
     for (const auto& d : targets) {
       const std::string target_ep = topo.RpcForService(d, dom_rpc_override);
-      if ((eff_dom == "all" || eff_dom == "env") &&
+      if ((eff_dom == "all" || eff_dom == "env" || eff_dom == "vibration") &&
           !muon::instrument::cli::IsEndpointLikelyReachable(target_ep)) {
         continue;
       }
@@ -1927,6 +2091,17 @@ int main(int argc, char** argv) {
         auto r = rpc.call<muon::v1::GetStatusRequest, muon::v1::EnvStatus>(
             "env", "GetStatus", req, make_opts());
         if (r.status.ok) out_map["env"] = ProtoToJson(r.reply);
+        rpc.stop();
+      }
+    } else if (eff_dom == "vibration" && out_map.empty()) {
+      const std::string fallback_ep = topo.RpcForService("vibration", dom_rpc_override);
+      if (muon::instrument::cli::IsEndpointLikelyReachable(fallback_ep)) {
+        muon::backbone::ControlClient rpc(ctx, fallback_ep);
+        muon::v1::GetStatusRequest req;
+        req.set_request_id("muonctl-dom-vib");
+        auto r = rpc.call<muon::v1::GetStatusRequest, muon::v1::VibrationStatus>(
+            "vibration", "GetStatus", req, make_opts());
+        if (r.status.ok) out_map["vibration"] = ProtoToJson(r.reply);
         rpc.stop();
       }
     }
@@ -2089,8 +2264,13 @@ int main(int argc, char** argv) {
     handle_cmd_res(rpc.call<muon::v1::GasStopFlowRequest, muon::v1::CommandResponse>(
         "gas", "StopFlow", req, make_opts()),
         "gas", "StopFlow");
-  } else if (*sc_vib_ack) {
-    const std::string ep = topo.RpcForService(vib_zone, vib_rpc);
+  } else if (*sc_vib_ack || *sc_vib_noun_ack) {
+    const std::string eff_zone =
+        (*sc_vib_noun_ack && vib_noun_zone != "vibration" && vib_zone == "vibration/internal")
+            ? vib_noun_zone
+            : vib_zone;
+    const std::string eff_rpc = !vib_rpc.empty() ? vib_rpc : dom_rpc_override;
+    const std::string ep = topo.RpcForService(eff_zone, eff_rpc);
     if (break_glass && RejectNonLocalBreakGlass(ep, as_json)) {
       ctx.shutdown();
       return 1;
@@ -2101,8 +2281,8 @@ int main(int argc, char** argv) {
     req.set_reason(break_glass ? eff_bg_reason : vib_ack_reason);
     req.set_lease_token(vib_lease);
     handle_cmd_res(rpc.call<muon::v1::VibrationAckShockRequest, muon::v1::CommandResponse>(
-        vib_zone, "AckShock", req, make_opts()),
-        vib_zone, "AckShock");
+        eff_zone, "AckShock", req, make_opts()),
+        eff_zone, "AckShock");
   } else if (*sc_pose_tare || *sc_pose_noun_tare) {
     const std::string eff_rpc = !pose_rpc.empty() ? pose_rpc : dom_rpc_override;
     const std::string ep = topo.RpcForService("pose", eff_rpc);
@@ -2159,6 +2339,31 @@ int main(int argc, char** argv) {
   } else if (*sc_daq) {
     std::vector<std::string> daq_raw_args = passthrough_sub_args;
 
+    if (!daq_raw_args.empty() && (daq_raw_args[0] == "shell" || daq_raw_args[0] == "repl")) {
+      populate_shell_inherited_opts(shell_opts);
+      shell_opts.focus = "daq";
+      CLI::App dshell{"muonctl daq shell", "muonctl daq shell"};
+      dshell.add_option("--history-file", shell_opts.history_file);
+      dshell.add_flag("--no-history", shell_opts.no_history);
+      dshell.add_flag("--no-async-events", shell_opts.no_async_events);
+      dshell.add_option("--script,-f", shell_opts.script_file);
+      std::vector<const char*> ptrs;
+      ptrs.reserve(daq_raw_args.size() + 1U);
+      ptrs.push_back("muonctl daq shell");
+      for (std::size_t idx = 1U; idx < daq_raw_args.size(); ++idx) {
+        ptrs.push_back(daq_raw_args[idx].c_str());
+      }
+      ptrs.push_back(nullptr);
+      try {
+        dshell.parse(static_cast<int>(ptrs.size() - 1U), ptrs.data());
+      } catch (const CLI::ParseError& e) {
+        ctx.shutdown();
+        return dshell.exit(e);
+      }
+      ctx.shutdown();
+      return muon::instrument::cli::RunMuonctlShell(shell_opts, DispatchMuonctlFromShell);
+    }
+
     bool has_inline_url = false;
     bool has_inline_json = false;
     bool has_inline_control_ep = false;
@@ -2187,10 +2392,33 @@ int main(int argc, char** argv) {
     }
 
     const bool eff_daq_json = as_json || has_inline_json;
-    const bool use_remote_url = (opt_gateway_url->count() > 0) || has_inline_url;
+    const bool explicit_remote_url = (opt_gateway_url->count() > 0) || has_inline_url;
+    const char* env_daq_gw = std::getenv("MUON_GATEWAY_URL");
+    bool local_daq_ipc_present = has_inline_control_ep || (opt_daq_rpc->count() > 0);
+    if (!local_daq_ipc_present && topo.daq_rpc.rfind("ipc://", 0U) == 0U) {
+      std::error_code ec;
+      local_daq_ipc_present = std::filesystem::exists(topo.daq_rpc.substr(6U), ec);
+    }
+    std::string first_daq_positional;
+    for (const auto& tok : daq_raw_args) {
+      if (!tok.empty() && tok.front() != '-') {
+        first_daq_positional = tok;
+        break;
+      }
+    }
+    const bool is_local_only_hmi_verb =
+        (first_daq_positional == "board-params" || first_daq_positional == "watch" ||
+         first_daq_positional == "tap-raw" || first_daq_positional == "tui" ||
+         first_daq_positional == "tail-state" || first_daq_positional == "lease" ||
+         first_daq_positional == "replay");
+    const bool use_remote_url =
+        explicit_remote_url ||
+        (env_daq_gw != nullptr && *env_daq_gw != '\0' && !local_daq_ipc_present &&
+         !is_local_only_hmi_verb);
 
     if (use_remote_url) {
-      std::string rem_url = gateway_url;
+      std::string rem_url =
+          !gateway_url.empty() ? gateway_url : (env_daq_gw != nullptr ? env_daq_gw : "");
       std::string rem_tok = gateway_token;
       std::string daq_op = "status";
       std::string daq_lease;
@@ -2546,8 +2774,7 @@ int main(int argc, char** argv) {
       }
     }
   } else if (*sc_watch) {
-    std::signal(SIGINT, OnSignal);
-    std::signal(SIGTERM, OnSignal);
+    ScopedWatchSignalGuard watch_sig_guard;
     if (watch_eps.empty()) {
       watch_eps = topo.StateEndpointsForWatch();
     } else {
@@ -2610,8 +2837,24 @@ int main(int argc, char** argv) {
       }
     }
   } else if (*sc_tap) {
-    std::signal(SIGINT, OnSignal);
-    std::signal(SIGTERM, OnSignal);
+    ScopedWatchSignalGuard tap_sig_guard;
+    if (tap_stage_id == "tap/daq/raw_diag" || tap_stage_id == "daq/raw_diag") {
+      std::vector<std::string> daq_tap_args = {
+          "--state-endpoint", topo.daq_state,
+          "tail-state",
+          "--topic", "tap/daq/raw_diag",
+          "--count", std::to_string(tap_count),
+          "--wait-ms", std::to_string(tap_duration_ms > 0 ? tap_duration_ms : 0),
+      };
+      if (as_json) {
+        daq_tap_args.push_back("--json");
+      }
+      ctx.shutdown();
+      return muon::daq::hmi::RunDaqCliArgs(daq_tap_args);
+    }
+    if (tap_stage_id.rfind("tap/pipeline/", 0U) == 0U) {
+      tap_stage_id.erase(0U, std::string("tap/pipeline/").size());
+    }
 
     muon::backbone::ControlClient rpc(ctx, pipe_rpc);
     muon::v1::ConfigureTapRequest en_req;
@@ -3417,8 +3660,7 @@ int main(int argc, char** argv) {
       }
       rpc.stop();
     } else if (*sc_png_watch) {
-      std::signal(SIGINT, OnSignal);
-      std::signal(SIGTERM, OnSignal);
+      ScopedWatchSignalGuard pwatch_sig_guard;
       muon::backbone::ControlClient rpc(ctx, target_pipe_rpc);
 
       auto run_one_reload_pass = [&](const std::string& toml_text) -> bool {
@@ -3504,8 +3746,10 @@ int main(int argc, char** argv) {
       }
       rpc.stop();
     } else if (*sc_png_tap) {
-      std::signal(SIGINT, OnSignal);
-      std::signal(SIGTERM, OnSignal);
+      ScopedWatchSignalGuard ptap_sig_guard;
+      if (png_tap_stage.rfind("tap/pipeline/", 0U) == 0U) {
+        png_tap_stage.erase(0U, std::string("tap/pipeline/").size());
+      }
       muon::backbone::ControlClient rpc(ctx, target_pipe_rpc);
       muon::v1::ConfigureTapRequest en_req;
       en_req.set_stage_id(png_tap_stage);
@@ -3685,4 +3929,10 @@ int main(int argc, char** argv) {
 
   ctx.shutdown();
   return exit_code;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  return RunMuonctlInvocation(argc, argv, /*allow_tty_auto_shell=*/true, {});
 }

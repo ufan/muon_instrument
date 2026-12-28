@@ -106,3 +106,10 @@ Domain daemons and `muon_daqd` SHALL require `InstrumentCore` lease ownership (`
 #### Scenario: Pure-Python GatewayClient runs without native C++ libraries while relocated C/C++ consumer runs without workspace paths
 - **WHEN** `muon_sdk.GatewayClient` is imported in an isolated Python `venv` without native `.so` libraries and `instrument.package_consumer` runs without `CONSUMER_WORKSPACE_ROOT`
 - **THEN** `GatewayClient` drives live Gateway RPC/stream calls cleanly, `muonctl actions --json` reflects `(muon.v1.action)` specs, and the relocated C11/C++17 SDK consumer passes using installed `share/` resources
+
+### Requirement: `TelemHistorian` (`muon-telemd`) and Canonical `state/*` / `event/*` Topics
+`instrument` SHALL package the SQLite time-series rollup archiver as `Muon::TelemHistorian` (`muon-telemd`, `backend = "telem_historian_sqlite"`) and SHALL publish single-source canonical `state/instrument/*`, `state/domain/*`, `state/regime/status`, `state/pipeline/*`, `state/hil_sim/status`, `state/workbench_replay/session`, and `event/*` topics without duplicate alias broadcasts.
+
+#### Scenario: Multi-instance domain publishes canonical topic once
+- **WHEN** `muon-domaind` or `muon-stationd` publishes status for `env/internal`
+- **THEN** it publishes `state/domain/env/internal/status` without duplicate base-topic alias broadcasts
