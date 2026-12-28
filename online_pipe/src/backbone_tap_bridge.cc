@@ -87,6 +87,7 @@ struct BackboneTapBridge::Impl : public std::enable_shared_from_this<BackboneTap
   double default_max_mbps{0.0};
 
   mutable std::mutex ctrl_mu;
+  mutable std::mutex run_id_mu;
   muon::pipeline::CompiledPipeline* pipe{nullptr};
   std::unordered_map<std::string, std::uint32_t> pending_topic_refs;
   std::unordered_map<std::string, std::shared_ptr<StageTapRuntime>> stage_states;
@@ -101,6 +102,11 @@ struct BackboneTapBridge::Impl : public std::enable_shared_from_this<BackboneTap
         run_id(std::move(rid)),
         default_max_hz(hz > 0.0 ? hz : 0.0),
         default_max_mbps(mbps >= 0.0 ? mbps : 0.0) {}
+
+  std::string CurrentRunId() const {
+    std::lock_guard<std::mutex> rlk(run_id_mu);
+    return run_id;
+  }
 
   std::shared_ptr<StageTapRuntime> GetOrCreateStage(const std::string& compiled_id) {
     auto it = stage_states.find(compiled_id);
@@ -142,17 +148,17 @@ struct BackboneTapBridge::Impl : public std::enable_shared_from_this<BackboneTap
 
     if (should_be_active && !st->tap_active) {
       const muon::edm::BatchSchema* schema_ptr = &pipe->schema();
-      const std::string rid = run_id;
       std::weak_ptr<Impl> weak_self = weak_from_this();
       std::string err;
       if (pipe->EnableTap(
               st->compiled_stage_id, target_enable_hz,
-              [weak_self, st, schema_ptr, rid](std::string_view /*stage*/,
-                                               const muon::edm::FrameLease& lease) {
+              [weak_self, st, schema_ptr](std::string_view /*stage*/,
+                                          const muon::edm::FrameLease& lease) {
                 auto self = weak_self.lock();
                 if (!self || !lease.valid()) {
                   return;
                 }
+                const std::string rid = self->CurrentRunId();
                 std::vector<std::string> topics;
                 double mbps_cap = 0.0;
                 double eff_pub_hz = 0.0;
@@ -347,7 +353,11 @@ void BackboneTapBridge::AttachPipeline(muon::pipeline::CompiledPipeline& pipe) {
       std::lock_guard<std::mutex> tlk(st->topic_mu);
       st->topic_refcounts[kv.first] = kv.second;
     }
-    impl_->SyncStageTapLocked(st);
+  }
+  for (auto& kv : impl_->stage_states) {
+    if (kv.second) {
+      impl_->SyncStageTapLocked(kv.second);
+    }
   }
 }
 
@@ -364,6 +374,14 @@ void BackboneTapBridge::DetachPipeline() {
     }
   }
   impl_->pipe = nullptr;
+}
+
+void BackboneTapBridge::SetRunId(std::string run_id) {
+  if (run_id.empty()) {
+    return;
+  }
+  std::lock_guard<std::mutex> rlk(impl_->run_id_mu);
+  impl_->run_id = std::move(run_id);
 }
 
 bool BackboneTapBridge::ConfigureTap(const muon::v1::ConfigureTapRequest& req,

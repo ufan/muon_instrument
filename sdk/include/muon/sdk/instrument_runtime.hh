@@ -91,6 +91,10 @@ class InstrumentRuntime {
                                  std::uint64_t timestamp_ns = 0ULL,
                                  std::string* error_out = nullptr);
 
+  /// Synchronously notifies the embedded `OnlinePipeApp` of a new stream/replay epoch identifier
+  /// so `TriggerEventBuilder` flushes open triggers and resets per-run trigger deduplication.
+  void AdvanceOnlineRunEpoch(std::string_view wire_run_id);
+
   /// Window-close safety interlock: returns `false` while an acquisition run is active or any HV
   /// channel exceeds `50.0 V` magnitude.
   [[nodiscard]] bool CanCloseSafely(SafetyCloseCheck* detail_out = nullptr) const;

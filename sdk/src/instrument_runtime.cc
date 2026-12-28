@@ -757,6 +757,7 @@ struct InstrumentRuntime::Impl {
   std::mutex proxy_mu;
   std::unique_ptr<muon::bb::RpcClient> domains_proxy_client;
   std::unique_ptr<muon::bb::RpcClient> daq_proxy_client;
+  std::unique_ptr<muon::bb::RpcClient> pipe_proxy_client;
 
   std::unique_ptr<muon::domains::IDomainServer> hv_server;
   std::unique_ptr<muon::daq::DaqDaemon> daq_daemon;
@@ -1418,10 +1419,15 @@ bool InstrumentRuntime::Start(std::string& error_out) {
           const bool is_daq =
               (rctx.service == "daq" || rctx.service == "muon.v1.DaqService" ||
                rctx.service.rfind("daq/", 0U) == 0U);
+          const bool is_pipe =
+              (rctx.service == "pipeline" || rctx.service == "muon.v1.PipelineService" ||
+               rctx.service.rfind("pipeline/", 0U) == 0U);
           muon::bb::RpcClient* proxy = nullptr;
           {
             std::lock_guard<std::mutex> plk(impl_->proxy_mu);
-            proxy = is_daq ? impl_->daq_proxy_client.get() : impl_->domains_proxy_client.get();
+            proxy = is_daq ? impl_->daq_proxy_client.get()
+                           : (is_pipe ? impl_->pipe_proxy_client.get()
+                                      : impl_->domains_proxy_client.get());
           }
           if (proxy == nullptr) {
             return {muon::bb::RpcStatus::Error(503, "UNAVAILABLE", "SDK internal proxy not ready"),
@@ -1474,6 +1480,7 @@ bool InstrumentRuntime::Start(std::string& error_out) {
     pcfg.slab_endpoint = impl_->slab_ep;
     pcfg.state_pub_endpoint = impl_->pipe_state_ep;
     pcfg.rpc_endpoint = impl_->pipe_rpc_ep;
+    pcfg.daq_state_endpoint = impl_->state_ep;
     pcfg.workers = std::max<std::uint32_t>(1U, impl_->cfg.pipeline_workers);
     pcfg.telemetry_period_ms = std::max<std::uint32_t>(50U, impl_->cfg.telemetry_period_ms);
     pcfg.quiet = true;
@@ -1491,6 +1498,8 @@ bool InstrumentRuntime::Start(std::string& error_out) {
           std::make_unique<muon::bb::RpcClient>(*impl_->bb_ctx, impl_->internal_daq_rpc_ep);
       impl_->domains_proxy_client =
           std::make_unique<muon::bb::RpcClient>(*impl_->bb_ctx, impl_->internal_domains_rpc_ep);
+      impl_->pipe_proxy_client =
+          std::make_unique<muon::bb::RpcClient>(*impl_->bb_ctx, impl_->pipe_rpc_ep);
     }
 
     impl_->overview_sub =
@@ -1646,6 +1655,10 @@ void InstrumentRuntime::Stop() noexcept {
   impl_->daq_client.reset();
   {
     std::lock_guard<std::mutex> plk(impl_->proxy_mu);
+    if (impl_->pipe_proxy_client) {
+      impl_->pipe_proxy_client->stop();
+      impl_->pipe_proxy_client.reset();
+    }
     if (impl_->daq_proxy_client) {
       impl_->daq_proxy_client->stop();
       impl_->daq_proxy_client.reset();
@@ -1802,6 +1815,9 @@ bool InstrumentRuntime::StartRun(std::string_view run_id,
   if (!wait_state({muon::v1::DAQ_STATE_RUNNING}, 2500)) {
     impl_->RecordError("DAQ did not reach RUNNING state", error_out);
     return false;
+  }
+  if (impl_->pipe_app) {
+    impl_->pipe_app->NotifyActiveRunContext(eff_run_id, eff_mode == "baseline");
   }
   impl_->daq_daemon->SyncTelemetryNow();
   impl_->FeedCoreObservation(0ULL);
@@ -2034,6 +2050,12 @@ bool InstrumentRuntime::PushWireFx3(const void* data,
     return false;
   }
   return impl_->InjectWireBytes(data, size_bytes, timestamp_ns, 1U, error_out);
+}
+
+void InstrumentRuntime::AdvanceOnlineRunEpoch(std::string_view wire_run_id) {
+  if (is_running() && impl_->pipe_app && !wire_run_id.empty()) {
+    impl_->pipe_app->NotifyActiveRunContext(wire_run_id, false);
+  }
 }
 
 bool InstrumentRuntime::CanCloseSafely(SafetyCloseCheck* detail_out) const {

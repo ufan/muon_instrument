@@ -136,6 +136,7 @@ class OnlinePipeApp {
   [[nodiscard]] std::string last_error() const;
 
   /// Direct in-process inspection & control helpers mirroring `muon.v1.PipelineService` RPCs.
+  void NotifyActiveRunContext(std::string_view run_id, bool is_baseline_mode);
   [[nodiscard]] bool GetStatusSnapshot(muon::v1::PipelineMetricsSnapshot& out) const;
   [[nodiscard]] bool GetTopologySnapshot(muon::v1::PipelineTopologySnapshot& out) const;
   bool ReloadTopology(std::string_view topology_toml,
