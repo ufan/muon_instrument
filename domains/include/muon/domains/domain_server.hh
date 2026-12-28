@@ -54,9 +54,9 @@ struct DomainServerConfig {
 
   // Shared Backbone objects for consolidated in-process hosting (inproc:// / shared IPC).
   // When non-null, server registers onto shared_endpoint / shared_state_pub without owning them.
-  muon::bb::BackboneContext* shared_context{nullptr};
-  muon::bb::ServiceEndpoint* shared_rpc_endpoint{nullptr};
-  muon::bb::StatePublisher* shared_state_pub{nullptr};
+  muon::backbone::BackboneContext* shared_context{nullptr};
+  muon::backbone::ControlServer* shared_rpc_endpoint{nullptr};
+  muon::backbone::StatePublisher* shared_state_pub{nullptr};
 
   bool require_lease_for_commands{true};
   bool enable_background_loop{false};
@@ -118,7 +118,7 @@ class IDomainServer {
 // BackboneContext (supports io_threads=0 inproc:// or ipc:// / tcp:// endpoints).
 class StationDomainBundle {
  public:
-  explicit StationDomainBundle(muon::bb::BackboneContext* external_ctx = nullptr);
+  explicit StationDomainBundle(muon::backbone::BackboneContext* external_ctx = nullptr);
   ~StationDomainBundle();
 
   StationDomainBundle(const StationDomainBundle&) = delete;
@@ -152,11 +152,11 @@ class StationDomainBundle {
   }
 
  private:
-  muon::bb::BackboneContext* external_ctx_{nullptr};
-  std::unique_ptr<muon::bb::BackboneContext> owned_ctx_;
-  std::unique_ptr<muon::bb::NodeHost> node_host_;
-  muon::bb::ServiceEndpoint* endpoint_{nullptr};
-  std::unique_ptr<muon::bb::StatePublisher> state_pub_;
+  muon::backbone::BackboneContext* external_ctx_{nullptr};
+  std::unique_ptr<muon::backbone::BackboneContext> owned_ctx_;
+  std::unique_ptr<muon::backbone::ControlNodeHost> node_host_;
+  muon::backbone::ControlServer* endpoint_{nullptr};
+  std::unique_ptr<muon::backbone::StatePublisher> state_pub_;
   std::shared_ptr<BoardSessionRegistry> board_sessions_;
   std::string rpc_endpoint_;
   std::string state_endpoint_;

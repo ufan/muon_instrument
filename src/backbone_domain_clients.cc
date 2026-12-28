@@ -169,7 +169,7 @@ std::string OriginTierToString(muon::v1::OriginTier t) {
 
 class RpcEndpointClientBase {
  public:
-  RpcEndpointClientBase(muon::bb::BackboneContext& ctx, std::string endpoint, int timeout_ms)
+  RpcEndpointClientBase(muon::backbone::BackboneContext& ctx, std::string endpoint, int timeout_ms)
       : ctx_(ctx), endpoint_(std::move(endpoint)), timeout_ms_(std::max(50, timeout_ms)) {}
 
   ~RpcEndpointClientBase() {
@@ -182,18 +182,18 @@ class RpcEndpointClientBase {
 
  protected:
   template <typename TReq, typename TRep>
-  muon::bb::TypedRpcResult<TRep> Call(std::string_view service,
+  muon::backbone::TypedControlResult<TRep> Call(std::string_view service,
                                       std::string_view method,
                                       const TReq& req) {
-    muon::bb::RpcClient* cli = nullptr;
+    muon::backbone::ControlClient* cli = nullptr;
     {
       std::lock_guard<std::mutex> lk(mu_);
       if (!rpc_) {
-        rpc_ = std::make_unique<muon::bb::RpcClient>(ctx_, endpoint_);
+        rpc_ = std::make_unique<muon::backbone::ControlClient>(ctx_, endpoint_);
       }
       cli = rpc_.get();
     }
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::ControlCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(timeout_ms_);
     ropts.caller = "muon_instrument_core";
     ropts.principal = "instrument_core";
@@ -201,15 +201,15 @@ class RpcEndpointClientBase {
     return cli->call<TReq, TRep>(std::string(service), std::string(method), req, ropts);
   }
 
-  muon::bb::BackboneContext& ctx_;
+  muon::backbone::BackboneContext& ctx_;
   std::string endpoint_;
   int timeout_ms_;
   std::mutex mu_;
-  std::unique_ptr<muon::bb::RpcClient> rpc_;
+  std::unique_ptr<muon::backbone::ControlClient> rpc_;
 };
 
 DomainSafetyActionDto CallDomainSafetyCommand(
-    const std::function<muon::bb::TypedRpcResult<muon::v1::CommandResponse>()>& fn) {
+    const std::function<muon::backbone::TypedControlResult<muon::v1::CommandResponse>()>& fn) {
   DomainSafetyActionDto out{};
   const auto res = fn();
   if (!res.status.ok) {
@@ -340,7 +340,7 @@ std::string ResolveRunDirFromProto(const muon::v1::DaqStatus& s) {
 
 class BackboneDaqServiceClient final : public IDaqServiceClient, public RpcEndpointClientBase {
  public:
-  BackboneDaqServiceClient(muon::bb::BackboneContext& ctx,
+  BackboneDaqServiceClient(muon::backbone::BackboneContext& ctx,
                            std::string rpc_endpoint,
                            int timeout_ms,
                            std::string /*state_endpoint*/)
@@ -776,7 +776,7 @@ class BackboneDaqServiceClient final : public IDaqServiceClient, public RpcEndpo
   }
 
 DaqCommandResultDto MapCommandReply(
-      const muon::bb::TypedRpcResult<muon::v1::CommandResponse>& res) {
+      const muon::backbone::TypedControlResult<muon::v1::CommandResponse>& res) {
     DaqCommandResultDto out{};
     out.status_code = res.status.ok ? 200 : (res.status.status != 0 ? res.status.status : 503);
     if (!res.status.ok) {
@@ -805,7 +805,7 @@ DaqCommandResultDto MapCommandReply(
 
 class BackboneDqmServiceClient final : public IDqmServiceClient, public RpcEndpointClientBase {
  public:
-  BackboneDqmServiceClient(muon::bb::BackboneContext& ctx,
+  BackboneDqmServiceClient(muon::backbone::BackboneContext& ctx,
                            std::string rpc_endpoint,
                            int timeout_ms,
                            std::string /*state_endpoint*/)
@@ -878,7 +878,7 @@ class BackboneDqmServiceClient final : public IDqmServiceClient, public RpcEndpo
 class BackboneContextServiceClient final : public IContextServiceClient,
                                          public RpcEndpointClientBase {
  public:
-  BackboneContextServiceClient(muon::bb::BackboneContext& ctx,
+  BackboneContextServiceClient(muon::backbone::BackboneContext& ctx,
                                std::string rpc_endpoint,
                                int timeout_ms,
                                std::string /*state_endpoint*/)
@@ -994,7 +994,7 @@ class BackboneContextServiceClient final : public IContextServiceClient,
 
 class BackboneLvDomainClient final : public ILvDomainClient, public RpcEndpointClientBase {
  public:
-  BackboneLvDomainClient(muon::bb::BackboneContext& ctx,
+  BackboneLvDomainClient(muon::backbone::BackboneContext& ctx,
                          std::string rpc_endpoint,
                          int timeout_ms,
                          std::string service_name)
@@ -1112,7 +1112,7 @@ class BackboneLvDomainClient final : public ILvDomainClient, public RpcEndpointC
 
 class BackboneHvDomainClient final : public IHvDomainClient, public RpcEndpointClientBase {
  public:
-  BackboneHvDomainClient(muon::bb::BackboneContext& ctx,
+  BackboneHvDomainClient(muon::backbone::BackboneContext& ctx,
                          std::string rpc_endpoint,
                          int timeout_ms,
                          std::string service_name)
@@ -1259,7 +1259,7 @@ class BackboneHvDomainClient final : public IHvDomainClient, public RpcEndpointC
 
 class BackboneGasDomainClient final : public IGasDomainClient, public RpcEndpointClientBase {
  public:
-  BackboneGasDomainClient(muon::bb::BackboneContext& ctx,
+  BackboneGasDomainClient(muon::backbone::BackboneContext& ctx,
                           std::string rpc_endpoint,
                           int timeout_ms,
                           std::string service_name)
@@ -1403,7 +1403,7 @@ class BackboneGasDomainClient final : public IGasDomainClient, public RpcEndpoin
 
 class BackboneEnvDomainClient final : public IEnvDomainClient, public RpcEndpointClientBase {
  public:
-  BackboneEnvDomainClient(muon::bb::BackboneContext& ctx,
+  BackboneEnvDomainClient(muon::backbone::BackboneContext& ctx,
                           std::string rpc_endpoint,
                           int timeout_ms,
                           std::string service_name)
@@ -1464,7 +1464,7 @@ class BackboneEnvDomainClient final : public IEnvDomainClient, public RpcEndpoin
 class BackboneVibrationDomainClient final : public IVibrationDomainClient,
                                           public RpcEndpointClientBase {
  public:
-  BackboneVibrationDomainClient(muon::bb::BackboneContext& ctx,
+  BackboneVibrationDomainClient(muon::backbone::BackboneContext& ctx,
                                 std::string rpc_endpoint,
                                 int timeout_ms,
                                 std::string service_name)
@@ -1545,7 +1545,7 @@ class BackboneVibrationDomainClient final : public IVibrationDomainClient,
 
 class BackbonePoseDomainClient final : public IPoseDomainClient, public RpcEndpointClientBase {
  public:
-  BackbonePoseDomainClient(muon::bb::BackboneContext& ctx,
+  BackbonePoseDomainClient(muon::backbone::BackboneContext& ctx,
                            std::string rpc_endpoint,
                            int timeout_ms,
                            std::string service_name)
@@ -2196,7 +2196,7 @@ class SubprocessCalibrationRunner final : public ICalibrationRunner {
 
 }  // namespace
 
-std::unique_ptr<IDaqServiceClient> MakeBackboneDaqServiceClient(muon::bb::BackboneContext& ctx,
+std::unique_ptr<IDaqServiceClient> MakeBackboneDaqServiceClient(muon::backbone::BackboneContext& ctx,
                                                                 std::string rpc_endpoint,
                                                                 int timeout_ms,
                                                                 std::string state_endpoint) {
@@ -2204,7 +2204,7 @@ std::unique_ptr<IDaqServiceClient> MakeBackboneDaqServiceClient(muon::bb::Backbo
       ctx, std::move(rpc_endpoint), timeout_ms, std::move(state_endpoint));
 }
 
-std::unique_ptr<IDqmServiceClient> MakeBackboneDqmServiceClient(muon::bb::BackboneContext& ctx,
+std::unique_ptr<IDqmServiceClient> MakeBackboneDqmServiceClient(muon::backbone::BackboneContext& ctx,
                                                                 std::string rpc_endpoint,
                                                                 int timeout_ms,
                                                                 std::string state_endpoint) {
@@ -2213,7 +2213,7 @@ std::unique_ptr<IDqmServiceClient> MakeBackboneDqmServiceClient(muon::bb::Backbo
 }
 
 std::unique_ptr<IContextServiceClient> MakeBackboneContextServiceClient(
-    muon::bb::BackboneContext& ctx,
+    muon::backbone::BackboneContext& ctx,
     std::string rpc_endpoint,
     int timeout_ms,
     std::string state_endpoint) {
@@ -2221,7 +2221,7 @@ std::unique_ptr<IContextServiceClient> MakeBackboneContextServiceClient(
       ctx, std::move(rpc_endpoint), timeout_ms, std::move(state_endpoint));
 }
 
-std::unique_ptr<ILvDomainClient> MakeBackboneLvDomainClient(muon::bb::BackboneContext& ctx,
+std::unique_ptr<ILvDomainClient> MakeBackboneLvDomainClient(muon::backbone::BackboneContext& ctx,
                                                             std::string rpc_endpoint,
                                                             int timeout_ms,
                                                             std::string service_name,
@@ -2230,7 +2230,7 @@ std::unique_ptr<ILvDomainClient> MakeBackboneLvDomainClient(muon::bb::BackboneCo
       ctx, std::move(rpc_endpoint), timeout_ms, std::move(service_name));
 }
 
-std::unique_ptr<IHvDomainClient> MakeBackboneHvDomainClient(muon::bb::BackboneContext& ctx,
+std::unique_ptr<IHvDomainClient> MakeBackboneHvDomainClient(muon::backbone::BackboneContext& ctx,
                                                             std::string rpc_endpoint,
                                                             int timeout_ms,
                                                             std::string service_name,
@@ -2239,7 +2239,7 @@ std::unique_ptr<IHvDomainClient> MakeBackboneHvDomainClient(muon::bb::BackboneCo
       ctx, std::move(rpc_endpoint), timeout_ms, std::move(service_name));
 }
 
-std::unique_ptr<IGasDomainClient> MakeBackboneGasDomainClient(muon::bb::BackboneContext& ctx,
+std::unique_ptr<IGasDomainClient> MakeBackboneGasDomainClient(muon::backbone::BackboneContext& ctx,
                                                               std::string rpc_endpoint,
                                                               int timeout_ms,
                                                               std::string service_name,
@@ -2248,7 +2248,7 @@ std::unique_ptr<IGasDomainClient> MakeBackboneGasDomainClient(muon::bb::Backbone
       ctx, std::move(rpc_endpoint), timeout_ms, std::move(service_name));
 }
 
-std::unique_ptr<IEnvDomainClient> MakeBackboneEnvDomainClient(muon::bb::BackboneContext& ctx,
+std::unique_ptr<IEnvDomainClient> MakeBackboneEnvDomainClient(muon::backbone::BackboneContext& ctx,
                                                               std::string rpc_endpoint,
                                                               int timeout_ms,
                                                               std::string service_name,
@@ -2258,7 +2258,7 @@ std::unique_ptr<IEnvDomainClient> MakeBackboneEnvDomainClient(muon::bb::Backbone
 }
 
 std::unique_ptr<IVibrationDomainClient> MakeBackboneVibrationDomainClient(
-    muon::bb::BackboneContext& ctx,
+    muon::backbone::BackboneContext& ctx,
     std::string rpc_endpoint,
     int timeout_ms,
     std::string service_name,
@@ -2267,7 +2267,7 @@ std::unique_ptr<IVibrationDomainClient> MakeBackboneVibrationDomainClient(
       ctx, std::move(rpc_endpoint), timeout_ms, std::move(service_name));
 }
 
-std::unique_ptr<IPoseDomainClient> MakeBackbonePoseDomainClient(muon::bb::BackboneContext& ctx,
+std::unique_ptr<IPoseDomainClient> MakeBackbonePoseDomainClient(muon::backbone::BackboneContext& ctx,
                                                                 std::string rpc_endpoint,
                                                                 int timeout_ms,
                                                                 std::string service_name,

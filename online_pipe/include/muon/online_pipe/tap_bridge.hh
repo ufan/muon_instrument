@@ -11,7 +11,7 @@
 #include "muon/v1/common.pb.h"
 #include "muon/v1/telemetry.pb.h"
 
-namespace muon::online {
+namespace muon::online_pipe {
 
 struct TapBridgeStats {
   std::uint64_t dynamic_enables{0};
@@ -25,7 +25,7 @@ struct TapBridgeStats {
 /// ConfigureTap RPCs dynamically to CompiledPipeline::EnableTap / DisableTap without stalling.
 class BackboneTapBridge {
  public:
-  BackboneTapBridge(muon::bb::StatePublisher& state_pub,
+  BackboneTapBridge(muon::backbone::StatePublisher& state_pub,
                     std::string run_id,
                     double default_max_hz = 30.0,
                     double default_max_mbps = 0.0);
@@ -67,4 +67,4 @@ class BackboneTapBridge {
   std::shared_ptr<Impl> impl_;
 };
 
-}  // namespace muon::online
+}  // namespace muon::online_pipe

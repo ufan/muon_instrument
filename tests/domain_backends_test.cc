@@ -59,14 +59,14 @@ namespace {
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
 
-muon::bb::RpcCallOptions RpcOpts() {
-  muon::bb::RpcCallOptions opts;
+muon::backbone::ControlCallOptions RpcOpts() {
+  muon::backbone::ControlCallOptions opts;
   opts.timeout = std::chrono::milliseconds(2000);
   return opts;
 }
 
 template <typename TReq, typename TRep>
-bool CallRpc(muon::bb::RpcClient& cli,
+bool CallRpc(muon::backbone::ControlClient& cli,
              const std::string& service,
              const std::string& method,
              const TReq& req,
@@ -382,7 +382,7 @@ class VirtualPsbFirmwareTransport final : public psb::IModbusTransport {
 // 1. [P0-1] Fail-closed hardware liveness (gen1_modbus & unbound require_hardware)
 // ---------------------------------------------------------------------------
 void TestP01FailClosedHardwareLiveness() {
-  muon::bb::BackboneContext ctx(0);
+  muon::backbone::BackboneContext ctx(0);
   auto sim_bus = std::make_shared<muon::hal::SimModbusBus>();
   muon::domains::Gen1HvModbusAdapter::SeedSimInputRegisters(
       *sim_bus, 8, {880.0, 880.0, 880.0, 880.0}, {12.0, 11.5, 11.8, 12.2});
@@ -404,7 +404,7 @@ void TestP01FailClosedHardwareLiveness() {
   MUON_TEST_ASSERT(srv->Start(err));
   MUON_TEST_ASSERT(srv->TickOnce(0.1, err));
 
-  muon::bb::RpcClient cli(ctx, cfg.rpc_endpoint);
+  muon::backbone::ControlClient cli(ctx, cfg.rpc_endpoint);
   muon::v1::HvStatus st1;
   MUON_TEST_ASSERT(CallRpc(cli, "hv", "GetStatus", muon::v1::GetStatusRequest{}, st1));
   MUON_TEST_ASSERT(st1.health() == muon::v1::HEALTH_OK);
@@ -440,7 +440,7 @@ void TestP01FailClosedHardwareLiveness() {
   MUON_TEST_ASSERT(unbound_srv->Start(err));
   MUON_TEST_ASSERT(!unbound_srv->TickOnce(0.2, err));
 
-  muon::bb::RpcClient gas_cli(ctx, unbound_cfg.rpc_endpoint);
+  muon::backbone::ControlClient gas_cli(ctx, unbound_cfg.rpc_endpoint);
   muon::v1::GasStatus gst;
   MUON_TEST_ASSERT(CallRpc(gas_cli, "gas", "GetStatus", muon::v1::GetStatusRequest{}, gst));
   MUON_TEST_ASSERT(gst.health() == muon::v1::HEALTH_FAULT);
@@ -536,10 +536,10 @@ rails = [
   auto sessions = std::make_shared<muon::domains::BoardSessionRegistry>(&map);
   sessions->InjectPsbTransport("bus_psb_rs485", psb_transport);
 
-  muon::bb::BackboneContext ctx(0);
-  muon::bb::NodeHost host(ctx);
+  muon::backbone::BackboneContext ctx(0);
+  muon::backbone::ControlNodeHost host(ctx);
   auto& ep = host.add_endpoint("domains", "inproc://muon/test/psb/rpc");
-  muon::bb::StatePublisher pub(ctx, "inproc://muon/test/psb/state");
+  muon::backbone::StatePublisher pub(ctx, "inproc://muon/test/psb/state");
 
   auto make_srv = [&](const std::string& dom) {
     muon::domains::DomainServerConfig c{};
@@ -569,7 +569,7 @@ rails = [
   MUON_TEST_ASSERT(sessions->BoardWirePollCount("hvb_2") == 1ULL);
   MUON_TEST_ASSERT(sessions->BoardWirePollCount("lvb_1") == 1ULL);
 
-  muon::bb::RpcClient cli(ctx, "inproc://muon/test/psb/rpc");
+  muon::backbone::ControlClient cli(ctx, "inproc://muon/test/psb/rpc");
 
   // Verify 4-channel HV aggregation across hvb_1 + hvb_2, polarity, and picoamp current_na.
   muon::v1::HvStatus hv_st;
@@ -716,7 +716,7 @@ void TestDynamicCotsDomainBackendPlugin() {
   MUON_TEST_ASSERT(!err.empty());
 
   // Valid plugin instantiation inside BackboneDomainServer via plugin_paths:
-  muon::bb::BackboneContext ctx(0);
+  muon::backbone::BackboneContext ctx(0);
   muon::domains::DomainServerConfig cfg{};
   cfg.domain_instance = "gas/aux";
   cfg.backend_id = "mock_cots_gas";
@@ -732,7 +732,7 @@ void TestDynamicCotsDomainBackendPlugin() {
   MUON_TEST_ASSERT(srv->Start(err));
   MUON_TEST_ASSERT(srv->TickOnce(0.1, err));
 
-  muon::bb::RpcClient cli(ctx, cfg.rpc_endpoint);
+  muon::backbone::ControlClient cli(ctx, cfg.rpc_endpoint);
   muon::v1::GasSetFlowRequest f_req;
   f_req.set_flow_set_sccm(42.5);
   muon::v1::CommandResponse f_resp;
@@ -786,7 +786,7 @@ void TestDynamicCotsDomainBackendPlugin() {
   cfg.require_lease_for_commands = true;
   auto leased_srv = muon::domains::MakeBackboneDomainServer(cfg);
   MUON_TEST_ASSERT(leased_srv->Start(err));
-  muon::bb::RpcClient lcli(ctx, cfg.rpc_endpoint);
+  muon::backbone::ControlClient lcli(ctx, cfg.rpc_endpoint);
 
   muon::v1::CommandRequest ro_diag;
   ro_diag.set_command("read_mfc_diagnostics");
@@ -871,7 +871,7 @@ pose = "disabled"
 
   // Energize extra domain "hv/dut" via StationHost's unified rpc_endpoint(),
   // then trigger InstrumentCoordinator SafetyPreempt(ABORT) and confirm "hv/dut" is preempted to 0 V!
-  muon::bb::RpcClient dom_cli(*host.backbone_context(), host.rpc_endpoint());
+  muon::backbone::ControlClient dom_cli(*host.backbone_context(), host.rpc_endpoint());
   muon::v1::HvSetChannelRequest set_dut;
   set_dut.set_channel_id("mesh_top");
   set_dut.set_setpoint_v(700.0);

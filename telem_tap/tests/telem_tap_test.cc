@@ -45,7 +45,7 @@
 
 namespace {
 
-using namespace muon::telem_tap;
+using namespace muon::telem_historian;
 using Json = nlohmann::json;
 
 void TestHistoricalEventTimePreservation() {
@@ -177,9 +177,9 @@ void TestBackboneStateBusAndBoundedSqliteSpool() {
   const std::string spool_file = base + "/telem_spool.jsonl";
   const std::string sqlite_file = base + "/telem_spool.db";
 
-  muon::bb::BackboneContext pub_ctx(1);
-  muon::bb::StatePublisher daq_pub(pub_ctx, daq_state_ep);
-  muon::bb::StatePublisher dom_pub(pub_ctx, dom_state_ep);
+  muon::backbone::BackboneContext pub_ctx(1);
+  muon::backbone::StatePublisher daq_pub(pub_ctx, daq_state_ep);
+  muon::backbone::StatePublisher dom_pub(pub_ctx, dom_state_ep);
 
   const std::uint64_t kDaqHistNs = 1700555666777888999ULL;
   const std::uint64_t kHvHistNs = 1700555666000111222ULL;
@@ -469,9 +469,9 @@ void TestQueryRollupsAndTelemetryHistoryRpc() {
 
   // 3. Backbone RPC round-trip over muon.v1.TelemetryHistoryService/QueryRollups + max_buckets cap
   {
-    muon::bb::BackboneContext cli_ctx(1);
-    muon::bb::RpcClient cli(cli_ctx, hist_rpc_ep);
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::BackboneContext cli_ctx(1);
+    muon::backbone::ControlClient cli(cli_ctx, hist_rpc_ep);
+    muon::backbone::ControlCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(2000);
 
     muon::v1::QueryRollupsRequest req;

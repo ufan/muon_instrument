@@ -10,11 +10,11 @@
 #include "muon/backbone/backbone.hh"
 #include "muon/pipeline/data_endpoint.hh"
 
-namespace muon::online {
+namespace muon::online_pipe {
 
 struct SlabSourceConfig {
   std::string endpoint{"ipc:///tmp/muon_daq_raw.ipc"};
-  muon::bb::SlabTransportPattern pattern{muon::bb::SlabTransportPattern::PubSub};
+  muon::backbone::DataTransportPattern pattern{muon::backbone::DataTransportPattern::PubSub};
   int rcvhwm{2048};
   int reconnect_ivl_ms{25};
   int reconnect_ivl_max_ms{250};
@@ -42,12 +42,12 @@ struct SlabSourceStats {
   bool eos_reached{false};
 };
 
-/// Live Backbone SlabSubscriber data source feeding MuonCore ReadoutDepot BatchFrames ("raw.bytes").
+/// Live Backbone DataSubscriber data source feeding MuonCore ReadoutDepot BatchFrames ("raw.bytes").
 /// Reconstructs exact FX3 packet-aligned batches via Muon::WireFx3::Fx3StreamDemuxer for
 /// deterministic online-vs-offline parity with RawDatFileSource / McapFileSource.
 class BackboneSlabSource final : public muon::pipeline::IDataSource {
  public:
-  BackboneSlabSource(muon::bb::BackboneContext& ctx, SlabSourceConfig config);
+  BackboneSlabSource(muon::backbone::BackboneContext& ctx, SlabSourceConfig config);
   ~BackboneSlabSource() override;
 
   BackboneSlabSource(const BackboneSlabSource&) = delete;
@@ -78,7 +78,7 @@ class BackboneSlabSource final : public muon::pipeline::IDataSource {
   /// Updates the active DAQ run_id and baseline-mode filter dynamically from StateBus `daq/status`.
   void SetActiveRunContext(std::string run_id, bool is_baseline_mode);
 
-  /// Optional notification fired once Open() has started the underlying SlabSubscriber.
+  /// Optional notification fired once Open() has started the underlying DataSubscriber.
   void SetOnOpenCallback(std::function<void()> cb);
 
   [[nodiscard]] SlabSourceStats Stats() const noexcept;
@@ -88,4 +88,4 @@ class BackboneSlabSource final : public muon::pipeline::IDataSource {
   std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace muon::online
+}  // namespace muon::online_pipe

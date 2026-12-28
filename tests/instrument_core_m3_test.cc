@@ -1157,8 +1157,8 @@ void TestStationHostCoordinatorRole() {
   EXPECT_TRUE(host.domain_server("hv") == nullptr);   // Coordinator role runs no embedded domain bundle!
   EXPECT_TRUE(host.domain_server("lv") == nullptr);
 
-  muon::bb::RpcClient rpc(*host.backbone_context(), host.rpc_endpoint());
-  muon::bb::RpcCallOptions ropts{};
+  muon::backbone::ControlClient rpc(*host.backbone_context(), host.rpc_endpoint());
+  muon::backbone::ControlCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(1500);
 
   muon::v1::GetStatusRequest qreq;
@@ -1525,8 +1525,8 @@ void TestM35OptionCAndSplitBrainRegressions() {
     StationHost host(hcfg);
     std::string herr;
     EXPECT_TRUE(host.Start(herr));
-    muon::bb::RpcClient rpc(*host.backbone_context(), host.rpc_endpoint());
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::ControlClient rpc(*host.backbone_context(), host.rpc_endpoint());
+    muon::backbone::ControlCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(1500);
 
     muon::v1::RequestAuthorityRequest areq;
@@ -1641,14 +1641,14 @@ void TestM4BreakGlassFaultAndLeaseRecovery() {
     StationHost host(hcfg);
     std::string herr;
     EXPECT_TRUE(host.Start(herr));
-    muon::bb::RpcClient rpc(*host.backbone_context(), host.rpc_endpoint());
+    muon::backbone::ControlClient rpc(*host.backbone_context(), host.rpc_endpoint());
 
     // Gateway principal spoofing must fail 403!
     muon::v1::RequestAuthorityRequest spoof;
     spoof.set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
     spoof.set_principal("admin_other");
     spoof.set_ttl_seconds(30U);
-    muon::bb::RpcCallOptions gw_op{};
+    muon::backbone::ControlCallOptions gw_op{};
     gw_op.auth_source = "gateway";
     gw_op.principal = "alice";
     gw_op.role = "operator";
@@ -1664,7 +1664,7 @@ void TestM4BreakGlassFaultAndLeaseRecovery() {
     EXPECT_TRUE(!cres.status.ok && cres.status.status == 403);
 
     // Engineer succeeds and author is bound to principal!
-    muon::bb::RpcCallOptions gw_eng = gw_op;
+    muon::backbone::ControlCallOptions gw_eng = gw_op;
     gw_eng.role = "engineer";
     gw_eng.principal = "eng_bob";
     const auto eres = rpc.call<muon::v1::ApplyStationConfigRequest, muon::v1::ApplyStationConfigResponse>(

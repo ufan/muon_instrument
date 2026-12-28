@@ -11,9 +11,9 @@
 #include "muon/instrument/conditions_bridge.hh"
 #include "muon/instrument/instrument_types.hh"
 
-namespace muon::bb {
+namespace muon::backbone {
 class BackboneContext;
-}  // namespace muon::bb
+}  // namespace muon::backbone
 
 namespace muon::v1 {
 class DomainCommandRequest;
@@ -615,52 +615,52 @@ class ICalibrationRunner {
 
 // Concrete Muon::Backbone RPC/StateBus + subprocess factory functions (implemented in backbone_domain_clients.cc).
 std::unique_ptr<IDaqServiceClient> MakeBackboneDaqServiceClient(
-    muon::bb::BackboneContext& ctx,
+    muon::backbone::BackboneContext& ctx,
     std::string rpc_endpoint,
     int timeout_ms = 3000,
     std::string state_endpoint = {});
 std::unique_ptr<IDqmServiceClient> MakeBackboneDqmServiceClient(
-    muon::bb::BackboneContext& ctx,
+    muon::backbone::BackboneContext& ctx,
     std::string rpc_endpoint,
     int timeout_ms = 2000,
     std::string state_endpoint = {});
 std::unique_ptr<IContextServiceClient> MakeBackboneContextServiceClient(
-    muon::bb::BackboneContext& ctx,
+    muon::backbone::BackboneContext& ctx,
     std::string rpc_endpoint,
     int timeout_ms = 2000,
     std::string state_endpoint = {});
 std::unique_ptr<ILvDomainClient> MakeBackboneLvDomainClient(
-    muon::bb::BackboneContext& ctx,
+    muon::backbone::BackboneContext& ctx,
     std::string rpc_endpoint,
     int timeout_ms = 2000,
     std::string service_name = "lv",
     std::string state_endpoint = {});
 std::unique_ptr<IHvDomainClient> MakeBackboneHvDomainClient(
-    muon::bb::BackboneContext& ctx,
+    muon::backbone::BackboneContext& ctx,
     std::string rpc_endpoint,
     int timeout_ms = 2000,
     std::string service_name = "hv",
     std::string state_endpoint = {});
 std::unique_ptr<IGasDomainClient> MakeBackboneGasDomainClient(
-    muon::bb::BackboneContext& ctx,
+    muon::backbone::BackboneContext& ctx,
     std::string rpc_endpoint,
     int timeout_ms = 2000,
     std::string service_name = "gas",
     std::string state_endpoint = {});
 std::unique_ptr<IEnvDomainClient> MakeBackboneEnvDomainClient(
-    muon::bb::BackboneContext& ctx,
+    muon::backbone::BackboneContext& ctx,
     std::string rpc_endpoint,
     int timeout_ms = 2000,
     std::string service_name = "env/internal",
     std::string state_endpoint = {});
 std::unique_ptr<IVibrationDomainClient> MakeBackboneVibrationDomainClient(
-    muon::bb::BackboneContext& ctx,
+    muon::backbone::BackboneContext& ctx,
     std::string rpc_endpoint,
     int timeout_ms = 2000,
     std::string service_name = "vibration/internal",
     std::string state_endpoint = {});
 std::unique_ptr<IPoseDomainClient> MakeBackbonePoseDomainClient(
-    muon::bb::BackboneContext& ctx,
+    muon::backbone::BackboneContext& ctx,
     std::string rpc_endpoint,
     int timeout_ms = 2000,
     std::string service_name = "pose",

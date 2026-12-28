@@ -393,7 +393,7 @@ void TestStationHostConfigServiceRpcWiring() {
   EXPECT_TRUE(host.Start(err));
   EXPECT_TRUE(host.config_service() != nullptr);
 
-  muon::bb::RpcClient cli(*host.backbone_context(), host.rpc_endpoint());
+  muon::backbone::ControlClient cli(*host.backbone_context(), host.rpc_endpoint());
   muon::v1::GetStationConfigRequest greq;
   greq.set_include_raw_toml(true);
   greq.set_include_history(true);

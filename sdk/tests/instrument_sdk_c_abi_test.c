@@ -83,7 +83,7 @@ int main(void) {
   CHECK_C(muon_sdk_start_run(rt, "oem-run-1", "cosmic") == 0);
   CHECK_C(muon_sdk_can_close_safely(rt) == 0);
 
-  /* Push a minimal raw byte buffer into SlabPublisher via C ABI */
+  /* Push a minimal raw byte buffer into DataPublisher via C ABI */
   uint8_t dummy_fx3[64];
   memset(dummy_fx3, 0, sizeof(dummy_fx3));
   CHECK_C(muon_sdk_push_wire_fx3(rt, dummy_fx3, sizeof(dummy_fx3), 123456ULL) == 0);

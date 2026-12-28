@@ -458,10 +458,10 @@ void RunS3W9CoordinatorTests() {
   }
   std::cout << "  [PASS] Boot recovery <run_dir>/conditions.cond.db.zst validated via OpenInMemoryFromZstd\n";
 
-  muon::bb::BackboneContext cctx(1);
-  muon::bb::RpcClient inst_rpc(cctx, host.rpc_endpoint());
-  muon::bb::RpcClient sync2_rpc(cctx, host.sync2_rpc_endpoint());
-  muon::bb::RpcCallOptions ropts{};
+  muon::backbone::BackboneContext cctx(1);
+  muon::backbone::ControlClient inst_rpc(cctx, host.rpc_endpoint());
+  muon::backbone::ControlClient sync2_rpc(cctx, host.sync2_rpc_endpoint());
+  muon::backbone::ControlCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(5000);
   ropts.caller = "s3w9_test";
   ropts.principal = "s3w9_eng";
@@ -925,8 +925,8 @@ void RunS3W9CoordinatorTests() {
     StationHost day0_host(dcfg);
     EXPECT_TRUE(day0_host.Start(gerr));
 
-    muon::bb::BackboneContext dctx(1);
-    muon::bb::RpcClient dcli(dctx, day0_host.rpc_endpoint());
+    muon::backbone::BackboneContext dctx(1);
+    muon::backbone::ControlClient dcli(dctx, day0_host.rpc_endpoint());
     muon::v1::GetStatusRequest q;
     const auto st = dcli.call<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
         "instrument", "GetStatus", q, ropts);
@@ -1348,8 +1348,8 @@ void RunS3W9CoordinatorTests() {
 
     std::atomic<bool> big_done{false};
     std::thread big_loader([&]() {
-      muon::bb::RpcClient s2cli(cctx, host.sync2_rpc_endpoint());
-      muon::bb::RpcCallOptions bopts = ropts;
+      muon::backbone::ControlClient s2cli(cctx, host.sync2_rpc_endpoint());
+      muon::backbone::ControlCallOptions bopts = ropts;
       bopts.timeout = std::chrono::milliseconds(15000);
       muon::v1::ApplyConditionsBundleRequest req;
       req.set_staged_bundle_path(big_bundle.string());
@@ -1437,9 +1437,9 @@ void RunS3W9CoordinatorTests() {
     const std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
     const std::string bundle_sha = ConditionsBridge::ComputeSha256Hex(raw);
 
-    muon::bb::BackboneContext ictx(1);
-    muon::bb::RpcClient isync2(ictx, idle_host.sync2_rpc_endpoint());
-    muon::bb::RpcClient istation(ictx, idle_host.rpc_endpoint());
+    muon::backbone::BackboneContext ictx(1);
+    muon::backbone::ControlClient isync2(ictx, idle_host.sync2_rpc_endpoint());
+    muon::backbone::ControlClient istation(ictx, idle_host.rpc_endpoint());
     EXPECT_TRUE(WaitUntil(
         [&]() {
           muon::v1::GetStatusRequest q;
@@ -1831,12 +1831,12 @@ void RunS3W9CoordinatorTests() {
 
       // 1) Insufficient roles ("operator", "monitor_ro", or gateway with empty role) MUST fail 403.
       for (const char* bad_role : {"operator", "monitor_ro", ""}) {
-        muon::bb::RpcCallOptions bopts = ropts;
+        muon::backbone::ControlCallOptions bopts = ropts;
         bopts.role = bad_role;
         if (std::string_view(bad_role).empty()) {
           bopts.auth_source = "gateway";
         }
-        for (muon::bb::RpcClient* cli : {&istation, &isync2}) {
+        for (muon::backbone::ControlClient* cli : {&istation, &isync2}) {
           muon::v1::ApplyConditionsBundleRequest areq;
           areq.set_staged_bundle_path(rbac_bundle.string());
           areq.set_upgrade_mode(muon::v1::CONDITIONS_UPGRADE_MODE_HOT_U1);
@@ -1858,7 +1858,7 @@ void RunS3W9CoordinatorTests() {
 
       // 2) Spoofed break_glass (gateway + break_glass role, or local_break_glass + operator role) -> 403.
       {
-        muon::bb::RpcCallOptions spoof_gw = ropts;
+        muon::backbone::ControlCallOptions spoof_gw = ropts;
         spoof_gw.auth_source = "gateway";
         spoof_gw.role = "break_glass";
         muon::v1::RollbackConditionsEpochRequest rreq;
@@ -1869,7 +1869,7 @@ void RunS3W9CoordinatorTests() {
                 "instrument", "RollbackConditionsEpoch", rreq, spoof_gw);
         EXPECT_TRUE(!rr1.status.ok && rr1.status.status == 403);
 
-        muon::bb::RpcCallOptions bad_bg_role = ropts;
+        muon::backbone::ControlCallOptions bad_bg_role = ropts;
         bad_bg_role.auth_source = "local_break_glass";
         bad_bg_role.role = "operator";
         const auto rr2 =
@@ -1899,7 +1899,7 @@ void RunS3W9CoordinatorTests() {
         return idle_world->daq_stop_calls;
       }();
 
-      for (muon::bb::RpcClient* cli : {&istation, &isync2}) {
+      for (muon::backbone::ControlClient* cli : {&istation, &isync2}) {
         // Without lease_token (including CONTROLLED_QUIESCE_NOW!) -> 403 AUTHORITY_REQUIRED
         muon::v1::ApplyConditionsBundleRequest u2_no_tok;
         u2_no_tok.set_staged_bundle_path(rbac_bundle.string());
@@ -1924,7 +1924,7 @@ void RunS3W9CoordinatorTests() {
         EXPECT_TRUE(ar_bad.status.code == muon::v1::ERROR_CODE_AUTHORITY_REQUIRED);
 
         // Mismatched req.lease_token() vs rctx.lease_token -> 403 AUTHORITY_REQUIRED
-        muon::bb::RpcCallOptions mis_opts = ropts;
+        muon::backbone::ControlCallOptions mis_opts = ropts;
         mis_opts.lease_token = op_tok;
         const auto ar_mis =
             cli->call<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
@@ -2026,7 +2026,7 @@ void RunS3W9CoordinatorTests() {
                 "instrument", "ApplyConditionsBundle", ok_apply2, ropts);
         EXPECT_TRUE(ar_ok2.status.ok && ar_ok2.reply.accepted());
 
-        muon::bb::RpcCallOptions bg_opts = ropts;
+        muon::backbone::ControlCallOptions bg_opts = ropts;
         bg_opts.auth_source = "local_break_glass";
         bg_opts.role = "break_glass";
         muon::v1::RollbackConditionsEpochRequest bg_rb;
@@ -2071,7 +2071,7 @@ void RunS3W9CoordinatorTests() {
                 "instrument", "ReleaseAuthority", rel, ropts);
         EXPECT_TRUE(rrep.status.ok && rrep.reply.released());
 
-        muon::bb::RpcCallOptions bg_opts = ropts;
+        muon::backbone::ControlCallOptions bg_opts = ropts;
         bg_opts.auth_source = "local_break_glass";
         bg_opts.role = "break_glass";
         muon::v1::RequestAuthorityRequest bg_req;
@@ -2348,7 +2348,7 @@ void RunCrossModuleRealDaqWireThresholdTests() {
     })};
     EXPECT_TRUE(daqd_guard.pid > 0);
 
-    muon::bb::BackboneContext bb_ctx(1);
+    muon::backbone::BackboneContext bb_ctx(1);
     auto daq = MakeBackboneDaqServiceClient(bb_ctx, rpc_ep, 4000, state_ep);
     EXPECT_TRUE(WaitUntil([&]() { return daq->GetStatus().ok; }, 8000));
     if (daq->GetStatus().state == "disconnected") {
@@ -2482,7 +2482,7 @@ void RunCrossModuleRealDaqWireThresholdTests() {
         "--quiet",
     })};
 
-    muon::bb::BackboneContext bb_ctx(1);
+    muon::backbone::BackboneContext bb_ctx(1);
     auto dprobe = MakeBackboneDaqServiceClient(bb_ctx, rpc_ep, 3000, state_ep);
     auto pprobe = MakeBackboneDqmServiceClient(bb_ctx, pipe_rpc, 2000, pipe_state);
     EXPECT_TRUE(
@@ -2669,16 +2669,16 @@ void RunSecS3Round3HardwareLifecycleTests() {
   })};
   EXPECT_TRUE(daqd_guard.pid > 0);
 
-  muon::bb::BackboneContext probe_ctx(1);
+  muon::backbone::BackboneContext probe_ctx(1);
   auto daq_probe = MakeBackboneDaqServiceClient(probe_ctx, daq_rpc_ep, 3000, daq_state_ep);
   EXPECT_TRUE(WaitUntil([&]() { return daq_probe->GetStatus().ok; }, 8000));
   daq_probe.reset();
 
-  muon::bb::RpcClient raw_daq_cli(probe_ctx, daq_rpc_ep);
+  muon::backbone::ControlClient raw_daq_cli(probe_ctx, daq_rpc_ep);
   auto query_daq_proto = [&]() -> muon::v1::DaqStatus {
     muon::v1::GetStatusRequest q;
     q.set_request_id("sec-r3-probe");
-    muon::bb::RpcCallOptions opts{};
+    muon::backbone::ControlCallOptions opts{};
     opts.timeout = std::chrono::milliseconds(3000);
     const auto rep =
         raw_daq_cli.call<muon::v1::GetStatusRequest, muon::v1::DaqStatus>("daq", "GetStatus", q,
@@ -2766,10 +2766,10 @@ void RunSecS3Round3HardwareLifecycleTests() {
   }
   EXPECT_TRUE(host.Start(err));
 
-  muon::bb::BackboneContext cctx(1);
-  muon::bb::RpcClient inst_rpc(cctx, host.rpc_endpoint());
-  muon::bb::RpcClient sync2_rpc(cctx, host.sync2_rpc_endpoint());
-  muon::bb::RpcCallOptions ropts{};
+  muon::backbone::BackboneContext cctx(1);
+  muon::backbone::ControlClient inst_rpc(cctx, host.rpc_endpoint());
+  muon::backbone::ControlClient sync2_rpc(cctx, host.sync2_rpc_endpoint());
+  muon::backbone::ControlCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(15000);
 
   // Seed initial LKG thresholds cleanly via real muon_daqd Configure + cosmic_run!
@@ -3297,10 +3297,10 @@ void RunSys03BundleStageDirCliTest() {
 
   const std::string station_ep = "ipc://" + (ipc_dir / "station_rpc.ipc").string();
   const std::string sync2_ep = "ipc://" + (ipc_dir / "station_sync2_rpc.ipc").string();
-  muon::bb::BackboneContext cctx(1);
-  muon::bb::RpcClient station_cli(cctx, station_ep);
-  muon::bb::RpcClient sync2_cli(cctx, sync2_ep);
-  muon::bb::RpcCallOptions ropts{};
+  muon::backbone::BackboneContext cctx(1);
+  muon::backbone::ControlClient station_cli(cctx, station_ep);
+  muon::backbone::ControlClient sync2_cli(cctx, sync2_ep);
+  muon::backbone::ControlCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(5000);
 
   EXPECT_TRUE(WaitUntil(

@@ -50,7 +50,7 @@ bool IsInprocEndpoint(std::string_view ep) noexcept {
   return ep.empty() || ep == "none" || ep.rfind("inproc://", 0U) == 0U;
 }
 
-std::string ResolveSync2CallerRole(const muon::bb::RpcContext& rctx,
+std::string ResolveSync2CallerRole(const muon::backbone::ControlContext& rctx,
                                    std::string_view server_endpoint) {
   if (!rctx.role.empty()) {
     return rctx.role;
@@ -58,17 +58,17 @@ std::string ResolveSync2CallerRole(const muon::bb::RpcContext& rctx,
   if (rctx.auth_source.rfind("gateway", 0U) == 0U) {
     return "monitor_ro";
   }
-  if (server_endpoint.rfind("inproc://", 0U) == 0U || muon::bb::IsLocalKernelPeer(rctx)) {
+  if (server_endpoint.rfind("inproc://", 0U) == 0U || muon::backbone::IsLocalKernelPeer(rctx)) {
     return "engineer";
   }
   return "monitor_ro";
 }
 
-bool BuildSync2RpcAuth(const muon::bb::RpcContext& rctx,
+bool BuildSync2RpcAuth(const muon::backbone::ControlContext& rctx,
                        std::string_view server_endpoint,
                        std::string_view req_lease_token,
                        ConditionsRpcAuth& auth_out,
-                       muon::bb::RpcStatus& err_out) {
+                       muon::backbone::ControlStatus& err_out) {
   auth_out = ConditionsRpcAuth{};
   auto is_bg_role = [](std::string_view r) noexcept {
     std::string low;
@@ -84,10 +84,10 @@ bool BuildSync2RpcAuth(const muon::bb::RpcContext& rctx,
     const bool inproc_ep = server_endpoint.rfind("inproc://", 0U) == 0U;
     const bool local_ok =
         (rctx.auth_source == "local_break_glass") &&
-        (inproc_ep ? muon::bb::IsLocalKernelPeer(rctx)
-                   : muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx, &bg_deny));
+        (inproc_ep ? muon::backbone::IsLocalKernelPeer(rctx)
+                   : muon::backbone::IsAuthorizedLocalBreakGlassPeer(rctx, &bg_deny));
     if (!local_ok) {
-      err_out = muon::bb::RpcStatus::FromErrorCode(
+      err_out = muon::backbone::ControlStatus::FromErrorCode(
           muon::v1::ERROR_CODE_BREAK_GLASS_LOCAL_ONLY,
           !bg_deny.empty() ? bg_deny
                            : "BREAK_GLASS is restricted to local ipc:// kernel peers");
@@ -98,8 +98,8 @@ bool BuildSync2RpcAuth(const muon::bb::RpcContext& rctx,
   }
   auth_out.caller_role = ResolveSync2CallerRole(rctx, server_endpoint);
   if (!req_lease_token.empty() && !rctx.lease_token.empty() &&
-      !muon::bb::ConstantTimeTokenEquals(req_lease_token, rctx.lease_token)) {
-    err_out = muon::bb::RpcStatus::FromErrorCode(
+      !muon::backbone::ConstantTimeTokenEquals(req_lease_token, rctx.lease_token)) {
+    err_out = muon::backbone::ControlStatus::FromErrorCode(
         muon::v1::ERROR_CODE_AUTHORITY_REQUIRED,
         "Conflicting lease_token between request payload and RPC envelope");
     err_out.request_id = rctx.request_id;
@@ -138,15 +138,15 @@ struct StationHost::Impl {
   std::string sync2_rpc_ep;
   std::string state_ep;
 
-  std::unique_ptr<muon::bb::BackboneContext> bb_ctx;
-  std::unique_ptr<muon::bb::NodeHost> node_host;
-  muon::bb::ServiceEndpoint* rpc_endpoint_ptr{nullptr};
-  muon::bb::ServiceEndpoint* sync2_endpoint_ptr{nullptr};
+  std::unique_ptr<muon::backbone::BackboneContext> bb_ctx;
+  std::unique_ptr<muon::backbone::ControlNodeHost> node_host;
+  muon::backbone::ControlServer* rpc_endpoint_ptr{nullptr};
+  muon::backbone::ControlServer* sync2_endpoint_ptr{nullptr};
   std::string internal_domains_rpc_ep{};
-  muon::bb::ServiceEndpoint* domains_rpc_endpoint_ptr{nullptr};
+  muon::backbone::ControlServer* domains_rpc_endpoint_ptr{nullptr};
   std::mutex domain_proxy_mu;
-  std::unique_ptr<muon::bb::RpcClient> domain_proxy_client;
-  std::unique_ptr<muon::bb::StatePublisher> state_pub;
+  std::unique_ptr<muon::backbone::ControlClient> domain_proxy_client;
+  std::unique_ptr<muon::backbone::StatePublisher> state_pub;
 
   hal::DeviceMap device_map;
   bool has_device_map{false};
@@ -154,7 +154,7 @@ struct StationHost::Impl {
   std::unique_ptr<regime::TbmReplaySource> tbm_replay;
   std::mutex replay_mu;
   std::mutex replay_rpc_client_mu;
-  std::unique_ptr<muon::bb::RpcClient> replay_daq_rpc_client;
+  std::unique_ptr<muon::backbone::ControlClient> replay_daq_rpc_client;
   bool replay_stopped{false};
   bool has_prev_replay_rec_utc{false};
   std::uint64_t prev_replay_rec_utc_ns{0};
@@ -181,10 +181,10 @@ struct StationHost::Impl {
   std::mutex coord_ready_mu;
   std::condition_variable coord_ready_cv;
   bool coord_ready{false};
-  std::unique_ptr<telem_tap::TelemTap> telem_tap;
+  std::unique_ptr<telem_historian::TelemTap> telem_tap;
   std::unique_ptr<config_service::StationConfigService> config_service;
 
-  std::vector<std::unique_ptr<muon::bb::StateSubscriber>> overview_subs;
+  std::vector<std::unique_ptr<muon::backbone::StateSubscriber>> overview_subs;
   std::mutex cache_mu;
   std::map<std::string, std::string> cached_topic_bytes;
   muon::v1::PipelineMetricsSnapshot cached_pipe_metrics;
@@ -492,23 +492,23 @@ struct StationHost::Impl {
     return out;
   }
 
-  muon::bb::RpcClient* GetOrCreateReplayDaqRpcClientLocked() {
+  muon::backbone::ControlClient* GetOrCreateReplayDaqRpcClientLocked() {
     if (cfg.replay_daq_rpc_endpoint.empty() || cfg.replay_daq_rpc_endpoint == "none" || !bb_ctx) {
       return nullptr;
     }
     if (!replay_daq_rpc_client) {
       replay_daq_rpc_client =
-          std::make_unique<muon::bb::RpcClient>(*bb_ctx, cfg.replay_daq_rpc_endpoint);
+          std::make_unique<muon::backbone::ControlClient>(*bb_ctx, cfg.replay_daq_rpc_endpoint);
     }
     return replay_daq_rpc_client.get();
   }
 
   void PollDaqReplayStatusBestEffort() {
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::ControlCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(150);
     muon::v1::GetStatusRequest req;
     req.set_request_id("scenario-replay-poll");
-    muon::bb::TypedRpcResult<muon::v1::ReplayStatus> res{};
+    muon::backbone::TypedControlResult<muon::v1::ReplayStatus> res{};
     {
       std::lock_guard<std::mutex> clk(replay_rpc_client_mu);
       auto* cli = GetOrCreateReplayDaqRpcClientLocked();
@@ -523,7 +523,7 @@ struct StationHost::Impl {
   }
 
   void ForwardDaqReplayControlBestEffort(const ScenarioReplayCommand& cmd) {
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::ControlCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(500);
     std::string sync_err;
     {
@@ -1149,14 +1149,14 @@ bool StationHost::Start(std::string& error_out) {
                             sync2_rpc_is_inproc &&
                             ((c.role == StationRole::kFull) || coord_domains_inproc);
 
-    // 1. Create shared BackboneContext + NodeHost + StatePublisher.
-    // For kFull, isolate embedded domains + regime onto an internal inproc:// ServiceEndpoint actor
+    // 1. Create shared BackboneContext + ControlNodeHost + StatePublisher.
+    // For kFull, isolate embedded domains + regime onto an internal inproc:// ControlServer actor
     // so synchronous InstrumentControlService -> domain RPCs never re-enter the station RPC actor.
-    impl_->bb_ctx = std::make_unique<muon::bb::BackboneContext>(all_inproc ? 0 : 1);
-    impl_->node_host = std::make_unique<muon::bb::NodeHost>(*impl_->bb_ctx);
+    impl_->bb_ctx = std::make_unique<muon::backbone::BackboneContext>(all_inproc ? 0 : 1);
+    impl_->node_host = std::make_unique<muon::backbone::ControlNodeHost>(*impl_->bb_ctx);
     impl_->rpc_endpoint_ptr = &impl_->node_host->add_endpoint("station", impl_->rpc_ep);
     impl_->sync2_endpoint_ptr = &impl_->node_host->add_endpoint("sync2", impl_->sync2_rpc_ep);
-    impl_->state_pub = std::make_unique<muon::bb::StatePublisher>(*impl_->bb_ctx, impl_->state_ep);
+    impl_->state_pub = std::make_unique<muon::backbone::StatePublisher>(*impl_->bb_ctx, impl_->state_ep);
 
     // 2 & 3. Consolidated in-process domain + regime servers (only in kFull host role).
     if (c.role == StationRole::kFull) {
@@ -1362,22 +1362,22 @@ bool StationHost::Start(std::string& error_out) {
                                      muon::v1::ERROR_CODE_UNAVAILABLE};
     };
 
-    // Register dedicated worker ServiceEndpoint `Sync-2` for synchronous bundle imports & exports
+    // Register dedicated worker ControlServer `Sync-2` for synchronous bundle imports & exports
     // without ever blocking `station` RPC / SafetyPreempt!
     const std::string sync2_ep_copy = impl_->sync2_rpc_ep;
     for (const char* sname : {"sync2", "instrument", "muon.v1.InstrumentControlService"}) {
       impl_->sync2_endpoint_ptr
           ->register_handler<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
               sname, "ApplyConditionsBundle",
-              [safe_coord, sync2_ep_copy](const muon::bb::RpcContext& rctx,
+              [safe_coord, sync2_ep_copy](const muon::backbone::ControlContext& rctx,
                                           const muon::v1::ApplyConditionsBundleRequest& req,
                                           muon::v1::CommandResponse& rep) {
                 auto* p = safe_coord();
                 if (p == nullptr) {
-                  return muon::bb::RpcStatus::Error(503, "STARTING", "coordinator starting");
+                  return muon::backbone::ControlStatus::Error(503, "STARTING", "coordinator starting");
                 }
                 ConditionsRpcAuth auth{};
-                muon::bb::RpcStatus auth_err;
+                muon::backbone::ControlStatus auth_err;
                 if (!BuildSync2RpcAuth(rctx, sync2_ep_copy, req.lease_token(), auth, auth_err)) {
                   rep.set_request_id(rctx.request_id);
                   rep.set_accepted(false);
@@ -1404,30 +1404,30 @@ bool StationHost::Start(std::string& error_out) {
                 rep.set_message(r.detail);
                 rep.set_state(r.error_code.empty() ? "SYNC2_DONE" : r.error_code);
                 if (r.ok) {
-                  return muon::bb::RpcStatus::Ok();
+                  return muon::backbone::ControlStatus::Ok();
                 }
                 if (r.code != muon::v1::ERROR_CODE_UNSPECIFIED) {
-                  auto st = muon::bb::RpcStatus::FromErrorCode(r.code, r.detail);
+                  auto st = muon::backbone::ControlStatus::FromErrorCode(r.code, r.detail);
                   if (r.status_code >= 400 && r.status_code < 600) {
                     st.status = r.status_code;
                   }
                   st.request_id = rctx.request_id;
                   return st;
                 }
-                return muon::bb::RpcStatus::Error(r.status_code, r.error_code, r.detail);
+                return muon::backbone::ControlStatus::Error(r.status_code, r.error_code, r.detail);
               });
       impl_->sync2_endpoint_ptr
           ->register_handler<muon::v1::RollbackConditionsEpochRequest, muon::v1::CommandResponse>(
               sname, "RollbackConditionsEpoch",
-              [safe_coord, sync2_ep_copy](const muon::bb::RpcContext& rctx,
+              [safe_coord, sync2_ep_copy](const muon::backbone::ControlContext& rctx,
                                           const muon::v1::RollbackConditionsEpochRequest& req,
                                           muon::v1::CommandResponse& rep) {
                 auto* p = safe_coord();
                 if (p == nullptr) {
-                  return muon::bb::RpcStatus::Error(503, "STARTING", "coordinator starting");
+                  return muon::backbone::ControlStatus::Error(503, "STARTING", "coordinator starting");
                 }
                 ConditionsRpcAuth auth{};
-                muon::bb::RpcStatus auth_err;
+                muon::backbone::ControlStatus auth_err;
                 if (!BuildSync2RpcAuth(rctx, sync2_ep_copy, req.lease_token(), auth, auth_err)) {
                   rep.set_request_id(rctx.request_id);
                   rep.set_accepted(false);
@@ -1450,17 +1450,17 @@ bool StationHost::Start(std::string& error_out) {
                 rep.set_message(r.detail);
                 rep.set_state(r.error_code.empty() ? "ROLLED_BACK_LKG" : r.error_code);
                 if (r.ok) {
-                  return muon::bb::RpcStatus::Ok();
+                  return muon::backbone::ControlStatus::Ok();
                 }
                 if (r.code != muon::v1::ERROR_CODE_UNSPECIFIED) {
-                  auto st = muon::bb::RpcStatus::FromErrorCode(r.code, r.detail);
+                  auto st = muon::backbone::ControlStatus::FromErrorCode(r.code, r.detail);
                   if (r.status_code >= 400 && r.status_code < 600) {
                     st.status = r.status_code;
                   }
                   st.request_id = rctx.request_id;
                   return st;
                 }
-                return muon::bb::RpcStatus::Error(r.status_code, r.error_code, r.detail);
+                return muon::backbone::ControlStatus::Error(r.status_code, r.error_code, r.detail);
               });
     }
 
@@ -1471,7 +1471,7 @@ bool StationHost::Start(std::string& error_out) {
     }
 
     if (enable_embedded_telem_tap) {
-      telem_tap::TelemTapConfig tcfg{};
+      telem_historian::TelemTapConfig tcfg{};
       tcfg.station_id = coord_opts.topology.machine_id;
       tcfg.shared_context = impl_->bb_ctx.get();
       tcfg.sqlite_spool_path =
@@ -1483,13 +1483,13 @@ bool StationHost::Start(std::string& error_out) {
       if (!c.pipe_state_endpoint.empty() && c.pipe_state_endpoint != "none") {
         tcfg.state_endpoints.push_back(c.pipe_state_endpoint);
       }
-      impl_->telem_tap = std::make_unique<telem_tap::TelemTap>(std::move(tcfg));
+      impl_->telem_tap = std::make_unique<telem_historian::TelemTap>(std::move(tcfg));
       if (!eff_history_rpc.empty() && eff_history_rpc != "none") {
-        muon::bb::ServiceEndpoint* hist_ep =
+        muon::backbone::ControlServer* hist_ep =
             (eff_history_rpc == impl_->rpc_ep || eff_history_rpc == "shared")
                 ? impl_->rpc_endpoint_ptr
                 : &impl_->node_host->add_endpoint("telemetry_history", eff_history_rpc);
-        telem_tap::RegisterTelemetryHistoryRpcHandlers(*hist_ep, *impl_->telem_tap);
+        telem_historian::RegisterTelemetryHistoryRpcHandlers(*hist_ep, *impl_->telem_tap);
       }
     }
 
@@ -1647,7 +1647,7 @@ bool StationHost::Start(std::string& error_out) {
           coord_opts.active_recipe = gcsnap.active_recipe();
         }
       }
-      muon::bb::ServiceEndpoint* cfg_ep =
+      muon::backbone::ControlServer* cfg_ep =
           (c.config_rpc_endpoint.empty() || c.config_rpc_endpoint == "shared" ||
            c.config_rpc_endpoint == impl_->rpc_ep)
               ? impl_->rpc_endpoint_ptr
@@ -1661,22 +1661,22 @@ bool StationHost::Start(std::string& error_out) {
 
     if (c.role == StationRole::kFull) {
       impl_->rpc_endpoint_ptr->set_fallback_handler(
-          [this](const muon::bb::RpcContext& rctx,
-                 const std::string& req_bytes) -> muon::bb::RawRpcResponse {
-            muon::bb::RpcClient* proxy = nullptr;
+          [this](const muon::backbone::ControlContext& rctx,
+                 const std::string& req_bytes) -> muon::backbone::RawControlResponse {
+            muon::backbone::ControlClient* proxy = nullptr;
             {
               std::lock_guard<std::mutex> dlk(impl_->domain_proxy_mu);
               proxy = impl_->domain_proxy_client.get();
             }
             if (proxy == nullptr) {
-              return {muon::bb::RpcStatus::Error(503, "UNAVAILABLE",
+              return {muon::backbone::ControlStatus::Error(503, "UNAVAILABLE",
                                                  "Station domain proxy not ready"),
                       {}};
             }
             std::string bg_deny;
             const bool is_bg = (rctx.auth_source == "local_break_glass");
-            if (is_bg && !muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx, &bg_deny)) {
-              return {muon::bb::RpcStatus::Error(
+            if (is_bg && !muon::backbone::IsAuthorizedLocalBreakGlassPeer(rctx, &bg_deny)) {
+              return {muon::backbone::ControlStatus::Error(
                           403, "BREAK_GLASS_LOCAL_ONLY",
                           !bg_deny.empty()
                               ? bg_deny
@@ -1687,8 +1687,8 @@ bool StationHost::Start(std::string& error_out) {
               muon::v1::ManageLeaseRequest lreq;
               if (lreq.ParseFromArray(req_bytes.data(), static_cast<int>(req_bytes.size())) &&
                   lreq.action() == muon::v1::LEASE_ACTION_FORCE_RECLAIM &&
-                  !muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx, &bg_deny)) {
-                return {muon::bb::RpcStatus::Error(
+                  !muon::backbone::IsAuthorizedLocalBreakGlassPeer(rctx, &bg_deny)) {
+                return {muon::backbone::ControlStatus::Error(
                             403,
                             is_bg ? "BREAK_GLASS_LOCAL_ONLY" : "FORCE_RECLAIM_FORBIDDEN",
                             !bg_deny.empty()
@@ -1697,7 +1697,7 @@ bool StationHost::Start(std::string& error_out) {
                         {}};
               }
             }
-            muon::bb::RpcCallOptions opts{};
+            muon::backbone::ControlCallOptions opts{};
             opts.timeout = std::chrono::milliseconds(3000);
             opts.request_id = rctx.request_id;
             opts.lease_token = rctx.lease_token;
@@ -1722,14 +1722,14 @@ bool StationHost::Start(std::string& error_out) {
           });
     }
 
-    // 5. Bind ALL Backbone sockets BEFORE any StateSubscriber or RpcClient connects (ZMQ inproc:// rule!).
+    // 5. Bind ALL Backbone sockets BEFORE any StateSubscriber or ControlClient connects (ZMQ inproc:// rule!).
     impl_->accepting_rpcs.store(true, std::memory_order_release);
     impl_->state_pub->start();
     impl_->node_host->start_all();
 
     if (c.role == StationRole::kFull) {
       std::lock_guard<std::mutex> dlk(impl_->domain_proxy_mu);
-      impl_->domain_proxy_client = std::make_unique<muon::bb::RpcClient>(
+      impl_->domain_proxy_client = std::make_unique<muon::backbone::ControlClient>(
           *impl_->bb_ctx, impl_->internal_domains_rpc_ep);
     }
 
@@ -1742,7 +1742,7 @@ bool StationHost::Start(std::string& error_out) {
 
     // 6. Attach overview cache subscriber(s).
     if (c.role == StationRole::kFull) {
-      auto sub = std::make_unique<muon::bb::StateSubscriber>(*impl_->bb_ctx, impl_->state_ep);
+      auto sub = std::make_unique<muon::backbone::StateSubscriber>(*impl_->bb_ctx, impl_->state_ep);
       sub->subscribe("domains/");
       sub->subscribe("regime/");
       sub->set_handler([this](std::string_view topic, std::string_view payload) {
@@ -1779,7 +1779,7 @@ bool StationHost::Start(std::string& error_out) {
         }
       }
       for (const auto& state_ep : ext_eps) {
-        auto sub = std::make_unique<muon::bb::StateSubscriber>(*impl_->bb_ctx, state_ep);
+        auto sub = std::make_unique<muon::backbone::StateSubscriber>(*impl_->bb_ctx, state_ep);
         sub->subscribe("domains/");
         sub->subscribe("regime/");
         sub->set_handler([this](std::string_view topic, std::string_view payload) {
@@ -1792,7 +1792,7 @@ bool StationHost::Start(std::string& error_out) {
 
     if (!c.daq_state_endpoint.empty() && c.daq_state_endpoint != "none") {
       auto sub =
-          std::make_unique<muon::bb::StateSubscriber>(*impl_->bb_ctx, c.daq_state_endpoint);
+          std::make_unique<muon::backbone::StateSubscriber>(*impl_->bb_ctx, c.daq_state_endpoint);
       sub->subscribe("daq/");
       sub->set_handler([this](std::string_view topic, std::string_view payload) {
         impl_->CacheTopicBytes(topic, payload);
@@ -1808,7 +1808,7 @@ bool StationHost::Start(std::string& error_out) {
 
     if (!c.pipe_state_endpoint.empty() && c.pipe_state_endpoint != "none") {
       auto sub =
-          std::make_unique<muon::bb::StateSubscriber>(*impl_->bb_ctx, c.pipe_state_endpoint);
+          std::make_unique<muon::backbone::StateSubscriber>(*impl_->bb_ctx, c.pipe_state_endpoint);
       sub->subscribe("pipeline/metrics");
       sub->set_handler([this](std::string_view topic, std::string_view payload) {
         impl_->CacheTopicBytes(topic, payload);
@@ -2066,7 +2066,7 @@ void StationHost::Stop() {
   }
   impl_->overview_subs.clear();
 
-  // Stop shared NodeHost BEFORE destroying services/handlers registered on its endpoints!
+  // Stop shared ControlNodeHost BEFORE destroying services/handlers registered on its endpoints!
   if (impl_->node_host) {
     impl_->node_host->stop_all();
     impl_->node_host.reset();
@@ -2122,7 +2122,7 @@ void StationHost::Stop() {
 
 void StationHost::TickDomainsOnce(double dt_s) { impl_->TickDomains(dt_s); }
 
-muon::bb::BackboneContext* StationHost::backbone_context() noexcept { return impl_->bb_ctx.get(); }
+muon::backbone::BackboneContext* StationHost::backbone_context() noexcept { return impl_->bb_ctx.get(); }
 
 int StationHost::backbone_io_threads() const noexcept {
   return impl_->bb_ctx ? impl_->bb_ctx->io_threads() : -1;
@@ -2149,7 +2149,7 @@ regime::RegimeEngine* StationHost::regime_engine() noexcept {
   return impl_->regime_engine.get();
 }
 
-telem_tap::TelemTap* StationHost::telem_tap() noexcept {
+telem_historian::TelemTap* StationHost::telem_tap() noexcept {
   return impl_->telem_tap.get();
 }
 

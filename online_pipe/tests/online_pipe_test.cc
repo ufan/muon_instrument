@@ -102,21 +102,21 @@ bool TestSlabSourceFramingParity(const fs::path& tmp_dir, const fs::path& dat_pa
   const std::vector<std::byte> raw_bytes = ReadFileBytes(dat_path);
   const std::string ep = "ipc://" + (tmp_dir / "slab_parity.ipc").string();
 
-  muon::bb::BackboneContext pub_ctx(1);
-  muon::bb::SlabStore store(64U, 8192U);
-  muon::bb::SlabPublisherOptions popts{};
-  popts.pattern = muon::bb::SlabTransportPattern::PushPull;
+  muon::backbone::BackboneContext pub_ctx(1);
+  muon::backbone::SlabPool store(64U, 8192U);
+  muon::backbone::DataPublisherOptions popts{};
+  popts.pattern = muon::backbone::DataTransportPattern::PushPull;
   popts.sndhwm = 512;
-  muon::bb::SlabPublisher pub(pub_ctx, store, ep, popts);
+  muon::backbone::DataPublisher pub(pub_ctx, store, ep, popts);
   pub.start();
 
-  muon::bb::BackboneContext sub_ctx(1);
-  muon::online::SlabSourceConfig scfg{};
+  muon::backbone::BackboneContext sub_ctx(1);
+  muon::online_pipe::SlabSourceConfig scfg{};
   scfg.endpoint = ep;
-  scfg.pattern = muon::bb::SlabTransportPattern::PushPull;
+  scfg.pattern = muon::backbone::DataTransportPattern::PushPull;
   scfg.frames_per_batch = 64U;
   scfg.stop_on_eos = true;
-  muon::online::BackboneSlabSource live_src(sub_ctx, scfg);
+  muon::online_pipe::BackboneSlabSource live_src(sub_ctx, scfg);
 
   muon::edm::BatchSchema live_schema;
   if (!live_src.DeclareOutputColumns(live_schema, "primary", err) ||
@@ -131,7 +131,7 @@ bool TestSlabSourceFramingParity(const fs::path& tmp_dir, const fs::path& dat_pa
     const auto before = pub.published_count();
     auto s = store.acquire();
     s.set_size(0U);
-    (void)pub.publish(std::move(s), 1U, 0U, 0U, muon::online::kSlabFlagSync, 0x46583331U);
+    (void)pub.publish(std::move(s), 1U, 0U, 0U, muon::online_pipe::kSlabFlagSync, 0x46583331U);
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
     if (pub.published_count() > before) {
       connected = true;
@@ -156,7 +156,7 @@ bool TestSlabSourceFramingParity(const fs::path& tmp_dir, const fs::path& dat_pa
       std::memcpy(slab.data(), raw_bytes.data() + off, step);
       slab.set_size(step);
       while (!pub.publish(std::move(slab), 1U, seq, seq * 1000ULL,
-                          muon::online::kSlabFlagNone, 0x46583331U)) {
+                          muon::online_pipe::kSlabFlagNone, 0x46583331U)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         slab = store.acquire();
         std::memcpy(slab.data(), raw_bytes.data() + off, step);
@@ -172,7 +172,7 @@ bool TestSlabSourceFramingParity(const fs::path& tmp_dir, const fs::path& dat_pa
     }
     eos.set_size(0U);
     (void)pub.publish(std::move(eos), 1U, seq, seq * 1000ULL,
-                      muon::online::kSlabFlagEndOfStream, 0x46583331U);
+                      muon::online_pipe::kSlabFlagEndOfStream, 0x46583331U);
   });
 
   std::vector<std::vector<std::byte>> live_batches;
@@ -223,20 +223,20 @@ bool TestRunOnlinePipeAppEndToEnd(const fs::path& tmp_dir, const fs::path& dat_p
   const fs::path metrics_csv = tmp_dir / "online_t1_metrics.csv";
 
   const std::vector<std::byte> raw_bytes = ReadFileBytes(dat_path);
-  muon::bb::BackboneContext pub_ctx(1);
-  muon::bb::SlabStore store(64U, 65536U);
-  muon::bb::SlabPublisherOptions popts{};
-  popts.pattern = muon::bb::SlabTransportPattern::PushPull;
+  muon::backbone::BackboneContext pub_ctx(1);
+  muon::backbone::SlabPool store(64U, 65536U);
+  muon::backbone::DataPublisherOptions popts{};
+  popts.pattern = muon::backbone::DataTransportPattern::PushPull;
   popts.sndhwm = 512;
-  muon::bb::SlabPublisher pub(pub_ctx, store, slab_ep, popts);
+  muon::backbone::DataPublisher pub(pub_ctx, store, slab_ep, popts);
   pub.start();
 
-  muon::online::OnlinePipeConfig cfg{};
+  muon::online_pipe::OnlinePipeConfig cfg{};
   cfg.config_path =
       (fs::path(MUON_WORKSPACE_ROOT) / "core/configs/topologies/T1_standard_muon.toml").string();
   cfg.detector = "shentie";
   cfg.slab_endpoint = slab_ep;
-  cfg.pattern = muon::bb::SlabTransportPattern::PushPull;
+  cfg.pattern = muon::backbone::DataTransportPattern::PushPull;
   cfg.stop_on_eos = true;
   cfg.state_pub_endpoint = state_ep;
   cfg.rpc_endpoint = rpc_ep;
@@ -249,7 +249,7 @@ bool TestRunOnlinePipeAppEndToEnd(const fs::path& tmp_dir, const fs::path& dat_p
   std::string app_err;
   std::atomic<std::sig_atomic_t> stop_flag{0};
   std::thread app_thread([&]() {
-    app_rc.store(muon::online::RunOnlinePipeApp(cfg, &stop_flag, app_err),
+    app_rc.store(muon::online_pipe::RunOnlinePipeApp(cfg, &stop_flag, app_err),
                  std::memory_order_release);
   });
 
@@ -259,7 +259,7 @@ bool TestRunOnlinePipeAppEndToEnd(const fs::path& tmp_dir, const fs::path& dat_p
     const auto before = pub.published_count();
     auto s = store.acquire();
     s.set_size(0U);
-    (void)pub.publish(std::move(s), 1U, 0U, 0U, muon::online::kSlabFlagSync, 0x46583331U);
+    (void)pub.publish(std::move(s), 1U, 0U, 0U, muon::online_pipe::kSlabFlagSync, 0x46583331U);
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
     if (pub.published_count() > before) {
       connected = true;
@@ -274,8 +274,8 @@ bool TestRunOnlinePipeAppEndToEnd(const fs::path& tmp_dir, const fs::path& dat_p
   }
 
   // Now connect metrics & tracks subscriber once state_ep is already bound.
-  muon::bb::BackboneContext mon_ctx(1);
-  muon::bb::StateSubscriber mon_sub(mon_ctx, state_ep);
+  muon::backbone::BackboneContext mon_ctx(1);
+  muon::backbone::StateSubscriber mon_sub(mon_ctx, state_ep);
   mon_sub.subscribe("pipeline/metrics");
   mon_sub.subscribe("pipeline/tracks");
 
@@ -287,7 +287,7 @@ bool TestRunOnlinePipeAppEndToEnd(const fs::path& tmp_dir, const fs::path& dat_p
   mon_sub.set_handler([&](std::string_view topic, std::string_view payload) {
     if (topic == "pipeline/metrics") {
       muon::v1::PipelineMetricsSnapshot snap;
-      if (muon::bb::StateSubscriber::parse_proto(payload, snap) && snap.stages_size() > 0) {
+      if (muon::backbone::StateSubscriber::parse_proto(payload, snap) && snap.stages_size() > 0) {
         metrics_msgs.fetch_add(1, std::memory_order_relaxed);
         if (snap.total_frames() > max_reported_frames.load()) {
           max_reported_frames.store(snap.total_frames(), std::memory_order_relaxed);
@@ -297,7 +297,7 @@ bool TestRunOnlinePipeAppEndToEnd(const fs::path& tmp_dir, const fs::path& dat_p
       }
     } else if (topic == "pipeline/tracks") {
       muon::v1::PipelineTapSample sample;
-      if (muon::bb::StateSubscriber::parse_proto(payload, sample) &&
+      if (muon::backbone::StateSubscriber::parse_proto(payload, sample) &&
           !sample.stage_id().empty()) {
         track_msgs.fetch_add(1, std::memory_order_relaxed);
       }
@@ -314,9 +314,9 @@ bool TestRunOnlinePipeAppEndToEnd(const fs::path& tmp_dir, const fs::path& dat_p
   bool saw_stage_output_columns = false;
   bool rec_started = false;
   {
-    muon::bb::RpcClient rpc_cli(mon_ctx, rpc_ep);
+    muon::backbone::ControlClient rpc_cli(mon_ctx, rpc_ep);
     muon::v1::GetStatusRequest req;
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::ControlCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(1500);
     const auto res =
         rpc_cli.call<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
@@ -360,7 +360,7 @@ bool TestRunOnlinePipeAppEndToEnd(const fs::path& tmp_dir, const fs::path& dat_p
     std::memcpy(slab.data(), raw_bytes.data() + off, step);
     slab.set_size(step);
     while (!pub.publish(std::move(slab), 1U, seq, seq * 1000ULL,
-                        muon::online::kSlabFlagNone, 0x46583331U)) {
+                        muon::online_pipe::kSlabFlagNone, 0x46583331U)) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
       slab = store.acquire();
       std::memcpy(slab.data(), raw_bytes.data() + off, step);
@@ -374,8 +374,8 @@ bool TestRunOnlinePipeAppEndToEnd(const fs::path& tmp_dir, const fs::path& dat_p
   {
     // Wait briefly so frames finish processing through strip_cluster & sinks.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
-    muon::bb::RpcClient rpc_cli(mon_ctx, rpc_ep);
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::ControlClient rpc_cli(mon_ctx, rpc_ep);
+    muon::backbone::ControlCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(1500);
     while (std::chrono::steady_clock::now() < deadline) {
       muon::v1::GetStatusRequest greq;
@@ -427,7 +427,7 @@ bool TestRunOnlinePipeAppEndToEnd(const fs::path& tmp_dir, const fs::path& dat_p
   auto eos = store.acquire();
   eos.set_size(0U);
   (void)pub.publish(std::move(eos), 1U, seq, seq * 1000ULL,
-                    muon::online::kSlabFlagEndOfStream, 0x46583331U);
+                    muon::online_pipe::kSlabFlagEndOfStream, 0x46583331U);
 
   app_thread.join();
   const auto snap_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
@@ -535,7 +535,7 @@ bool TestTapReflectionNoClobberAndMultiOutput(const fs::path& tmp_dir) {
   frame.MarkSlotWritten(sp_s);
 
   muon::v1::PipelineTapSample sample;
-  muon::online::PopulateTapSampleFromFrame(frame, schema, "track_mux", "run-test", 7U, sample, 0U);
+  muon::online_pipe::PopulateTapSampleFromFrame(frame, schema, "track_mux", "run-test", 7U, sample, 0U);
   if (sample.column_payloads_size() != 3 || sample.spacepoints_size() != 4 ||
       sample.tracks_size() != 4) {
     std::cerr << "Tap reflection count mismatch: cols=" << sample.column_payloads_size()
@@ -567,23 +567,23 @@ bool TestSlabSourceBoundedOverflowDropOldest(const fs::path& tmp_dir, const fs::
   }
 
   const std::string ep = "ipc://" + (tmp_dir / "slab_overflow.ipc").string();
-  muon::bb::BackboneContext pub_ctx(1);
-  muon::bb::SlabStore store(64U, 16384U);
-  muon::bb::SlabPublisherOptions popts{};
-  popts.pattern = muon::bb::SlabTransportPattern::PubSub;
+  muon::backbone::BackboneContext pub_ctx(1);
+  muon::backbone::SlabPool store(64U, 16384U);
+  muon::backbone::DataPublisherOptions popts{};
+  popts.pattern = muon::backbone::DataTransportPattern::PubSub;
   popts.sndhwm = 512;
-  muon::bb::SlabPublisher pub(pub_ctx, store, ep, popts);
+  muon::backbone::DataPublisher pub(pub_ctx, store, ep, popts);
   pub.start();
 
-  muon::bb::BackboneContext sub_ctx(1);
-  muon::online::SlabSourceConfig scfg{};
+  muon::backbone::BackboneContext sub_ctx(1);
+  muon::online_pipe::SlabSourceConfig scfg{};
   scfg.endpoint = ep;
-  scfg.pattern = muon::bb::SlabTransportPattern::PubSub;
+  scfg.pattern = muon::backbone::DataTransportPattern::PubSub;
   scfg.frames_per_batch = 64U;
   scfg.stop_on_eos = true;
   scfg.max_queued_bytes = 64U * 1024U;
   scfg.drop_oldest_on_overflow = true;
-  muon::online::BackboneSlabSource src(sub_ctx, scfg);
+  muon::online_pipe::BackboneSlabSource src(sub_ctx, scfg);
 
   std::string err;
   muon::edm::BatchSchema schema;
@@ -596,7 +596,7 @@ bool TestSlabSourceBoundedOverflowDropOldest(const fs::path& tmp_dir, const fs::
   for (int i = 0; i < 200; ++i) {
     auto s = store.acquire();
     s.set_size(0U);
-    if (pub.publish(std::move(s), 1U, 0U, 0U, muon::online::kSlabFlagSync, 0x46583331U)) {
+    if (pub.publish(std::move(s), 1U, 0U, 0U, muon::online_pipe::kSlabFlagSync, 0x46583331U)) {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
       if (src.Stats().sync_slabs_ignored > 0U) {
         break;
@@ -617,7 +617,7 @@ bool TestSlabSourceBoundedOverflowDropOldest(const fs::path& tmp_dir, const fs::
     std::memcpy(slab.data(), raw_bytes.data(), std::min(chunk_sz, raw_bytes.size()));
     slab.set_size(std::min(chunk_sz, raw_bytes.size()));
     (void)pub.publish(std::move(slab), 1U, seq, seq * 1000ULL,
-                      muon::online::kSlabFlagNone, 0x46583331U);
+                      muon::online_pipe::kSlabFlagNone, 0x46583331U);
     ++seq;
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
   }
@@ -629,7 +629,7 @@ bool TestSlabSourceBoundedOverflowDropOldest(const fs::path& tmp_dir, const fs::
   }
   eos.set_size(0U);
   (void)pub.publish(std::move(eos), 1U, seq, seq * 1000ULL,
-                    muon::online::kSlabFlagEndOfStream, 0x46583331U);
+                    muon::online_pipe::kSlabFlagEndOfStream, 0x46583331U);
 
   for (int i = 0; i < 200 && !src.Stats().eos_reached; ++i) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -674,23 +674,23 @@ bool TestSlabSourceFastStopUnderActiveStream(const fs::path& tmp_dir, const fs::
   in.read(reinterpret_cast<char*>(raw_bytes.data()), static_cast<std::streamsize>(raw_bytes.size()));
 
   const std::string ep = "ipc://" + (tmp_dir / "fast_stop_slab.ipc").string();
-  muon::bb::BackboneContext pub_ctx(1);
-  muon::bb::BackboneContext sub_ctx(1);
-  muon::bb::SlabStore store(64U, 16384U);
-  muon::bb::SlabPublisherOptions popts{};
-  popts.pattern = muon::bb::SlabTransportPattern::PubSub;
+  muon::backbone::BackboneContext pub_ctx(1);
+  muon::backbone::BackboneContext sub_ctx(1);
+  muon::backbone::SlabPool store(64U, 16384U);
+  muon::backbone::DataPublisherOptions popts{};
+  popts.pattern = muon::backbone::DataTransportPattern::PubSub;
   popts.sndhwm = 128;
-  muon::bb::SlabPublisher pub(pub_ctx, store, ep, popts);
+  muon::backbone::DataPublisher pub(pub_ctx, store, ep, popts);
   pub.start();
 
   muon::edm::BatchSchema schema;
   std::string err;
-  muon::online::SlabSourceConfig scfg{};
+  muon::online_pipe::SlabSourceConfig scfg{};
   scfg.endpoint = ep;
-  scfg.pattern = muon::bb::SlabTransportPattern::PubSub;
+  scfg.pattern = muon::backbone::DataTransportPattern::PubSub;
   scfg.frames_per_batch = 16U;
   scfg.stop_on_eos = false;
-  muon::online::BackboneSlabSource src(sub_ctx, scfg);
+  muon::online_pipe::BackboneSlabSource src(sub_ctx, scfg);
   if (!src.DeclareOutputColumns(schema, "slab_src", err) || !src.Open(schema, err)) {
     std::cerr << "fast_stop Open failed: " << err << "\n";
     return false;
@@ -710,7 +710,7 @@ bool TestSlabSourceFastStopUnderActiveStream(const fs::path& tmp_dir, const fs::
       slab.set_size(step);
       const std::uint64_t s = seq++;
       (void)pub.publish(std::move(slab), 1U, s, s * 1000ULL,
-                        muon::online::kSlabFlagNone, 0x46583331U);
+                        muon::online_pipe::kSlabFlagNone, 0x46583331U);
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
   });
@@ -771,9 +771,9 @@ bool TestTrackSinkSegmentedBoundedRotation(const fs::path& tmp_dir) {
     return false;
   }
 
-  muon::online::BackboneTrackSink sink(
+  muon::online_pipe::BackboneTrackSink sink(
       nullptr, "fitter", "run-ring", base_path.string(), {"tracks"}, "jsonl");
-  muon::online::TrackRotationPolicy rot{};
+  muon::online_pipe::TrackRotationPolicy rot{};
   rot.max_segment_bytes = 64ULL;  // Rotate after every frame (~100+ B JSONL line)
   rot.max_retained_segments = 2U;
   sink.SetRotationPolicy(rot);
@@ -821,20 +821,20 @@ bool TestSlabSourcePerSlabHostMonoPreservation(const fs::path& tmp_dir,
     return false;
   }
   const std::string ep = "ipc://" + (tmp_dir / "slab_mono.ipc").string();
-  muon::bb::BackboneContext pub_ctx(1);
-  muon::bb::BackboneContext sub_ctx(1);
-  muon::bb::SlabStore store(16U, 64U * 1024U);
-  muon::bb::SlabPublisherOptions popts{};
-  popts.pattern = muon::bb::SlabTransportPattern::PubSub;
-  muon::bb::SlabPublisher pub(pub_ctx, store, ep, popts);
+  muon::backbone::BackboneContext pub_ctx(1);
+  muon::backbone::BackboneContext sub_ctx(1);
+  muon::backbone::SlabPool store(16U, 64U * 1024U);
+  muon::backbone::DataPublisherOptions popts{};
+  popts.pattern = muon::backbone::DataTransportPattern::PubSub;
+  muon::backbone::DataPublisher pub(pub_ctx, store, ep, popts);
   pub.start();
 
-  muon::online::SlabSourceConfig scfg{};
+  muon::online_pipe::SlabSourceConfig scfg{};
   scfg.endpoint = ep;
-  scfg.pattern = muon::bb::SlabTransportPattern::PubSub;
+  scfg.pattern = muon::backbone::DataTransportPattern::PubSub;
   scfg.frames_per_batch = 64U;
   scfg.stop_on_eos = true;
-  muon::online::BackboneSlabSource src(sub_ctx, scfg);
+  muon::online_pipe::BackboneSlabSource src(sub_ctx, scfg);
 
   muon::edm::BatchSchema schema;
   std::string err;
@@ -846,7 +846,7 @@ bool TestSlabSourcePerSlabHostMonoPreservation(const fs::path& tmp_dir,
   for (int i = 0; i < 200; ++i) {
     auto s = store.acquire();
     s.set_size(0U);
-    if (pub.publish(std::move(s), 1U, 0U, 0U, muon::online::kSlabFlagSync, 0x46583331U)) {
+    if (pub.publish(std::move(s), 1U, 0U, 0U, muon::online_pipe::kSlabFlagSync, 0x46583331U)) {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
       if (src.Stats().sync_slabs_ignored > 0U) break;
     }
@@ -870,9 +870,9 @@ bool TestSlabSourcePerSlabHostMonoPreservation(const fs::path& tmp_dir,
     slab.set_size(len);
     (void)pub.publish(std::move(slab), 1U, seq, ts, flags, 0x46583331U);
   };
-  pub_chunk(raw.data(), half, 1U, t0, muon::online::kSlabFlagNone);
-  pub_chunk(raw.data() + half, half, 2U, t1, muon::online::kSlabFlagNone);
-  pub_chunk(nullptr, 0U, 3U, t1 + 1'000'000'000ULL, muon::online::kSlabFlagEndOfStream);
+  pub_chunk(raw.data(), half, 1U, t0, muon::online_pipe::kSlabFlagNone);
+  pub_chunk(raw.data() + half, half, 2U, t1, muon::online_pipe::kSlabFlagNone);
+  pub_chunk(nullptr, 0U, 3U, t1 + 1'000'000'000ULL, muon::online_pipe::kSlabFlagEndOfStream);
 
   bool saw_t0 = false;
   bool saw_t1 = false;
@@ -914,13 +914,13 @@ bool TestDualWorkingPointOnlinePublishing(const fs::path& tmp_dir) {
   }
 
   const std::string state_ep = "ipc://" + (tmp_dir / "dual_wp_state.ipc").string();
-  muon::bb::BackboneContext pub_ctx(1);
-  muon::bb::StatePublisher state_pub(pub_ctx, state_ep);
+  muon::backbone::BackboneContext pub_ctx(1);
+  muon::backbone::StatePublisher state_pub(pub_ctx, state_ep);
   state_pub.start();
 
-  muon::bb::BackboneContext sub_ctx(1);
-  muon::bb::StateSubscriber sub(sub_ctx, state_ep);
-  sub.subscribe(muon::online::kTopicPipelineTracks);  // prefix matches tight & mva subtopics too!
+  muon::backbone::BackboneContext sub_ctx(1);
+  muon::backbone::StateSubscriber sub(sub_ctx, state_ep);
+  sub.subscribe(muon::online_pipe::kTopicPipelineTracks);  // prefix matches tight & mva subtopics too!
 
   std::mutex rx_mu;
   muon::v1::PipelineTapSample got_all;
@@ -931,15 +931,15 @@ bool TestDualWorkingPointOnlinePublishing(const fs::path& tmp_dir) {
   bool has_mva = false;
   sub.set_handler([&](std::string_view topic, std::string_view payload) {
     muon::v1::PipelineTapSample s;
-    if (!muon::bb::StateSubscriber::parse_proto(payload, s)) return;
+    if (!muon::backbone::StateSubscriber::parse_proto(payload, s)) return;
     std::lock_guard<std::mutex> lk(rx_mu);
-    if (topic == muon::online::kTopicPipelineTracks) {
+    if (topic == muon::online_pipe::kTopicPipelineTracks) {
       got_all = std::move(s);
       has_all = true;
-    } else if (topic == muon::online::kTopicPipelineTracksTight) {
+    } else if (topic == muon::online_pipe::kTopicPipelineTracksTight) {
       got_tight = std::move(s);
       has_tight = true;
-    } else if (topic == muon::online::kTopicPipelineTracksMva) {
+    } else if (topic == muon::online_pipe::kTopicPipelineTracksMva) {
       got_mva = std::move(s);
       has_mva = true;
     }
@@ -947,7 +947,7 @@ bool TestDualWorkingPointOnlinePublishing(const fs::path& tmp_dir) {
   sub.start();
   std::this_thread::sleep_for(std::chrono::milliseconds(60));
 
-  muon::online::BackboneTrackSink sink(&state_pub, "site_transform", "run-dual-wp");
+  muon::online_pipe::BackboneTrackSink sink(&state_pub, "site_transform", "run-dual-wp");
   sink.SetDualCategoryPublishing(true);
   std::uint64_t cb_t1 = 0, cb_t2 = 0, cb_guard = 0;
   sink.SetWorkingPointTrackCallback(
@@ -1070,22 +1070,22 @@ bool TestPipelineServiceTopologyValidateAndIdleGuardedReload(const fs::path& tmp
   const std::string rpc_ep = "ipc://" + (tmp_dir / "topo_rpc.ipc").string();
   const std::string daq_state_ep = "ipc://" + (tmp_dir / "topo_daq_state.ipc").string();
 
-  muon::bb::BackboneContext ext_ctx(1);
-  muon::bb::SlabStore store(64U, 65536U);
-  muon::bb::SlabPublisherOptions popts{};
-  popts.pattern = muon::bb::SlabTransportPattern::PubSub;
+  muon::backbone::BackboneContext ext_ctx(1);
+  muon::backbone::SlabPool store(64U, 65536U);
+  muon::backbone::DataPublisherOptions popts{};
+  popts.pattern = muon::backbone::DataTransportPattern::PubSub;
   popts.sndhwm = 512;
-  muon::bb::SlabPublisher pub(ext_ctx, store, slab_ep, popts);
+  muon::backbone::DataPublisher pub(ext_ctx, store, slab_ep, popts);
   pub.start();
 
-  muon::bb::StatePublisher daq_state_pub(ext_ctx, daq_state_ep);
+  muon::backbone::StatePublisher daq_state_pub(ext_ctx, daq_state_ep);
   daq_state_pub.start();
 
-  muon::online::OnlinePipeConfig cfg{};
+  muon::online_pipe::OnlinePipeConfig cfg{};
   cfg.config_path = active_toml_path.string();
   cfg.detector = "shentie";
   cfg.slab_endpoint = slab_ep;
-  cfg.pattern = muon::bb::SlabTransportPattern::PubSub;
+  cfg.pattern = muon::backbone::DataTransportPattern::PubSub;
   cfg.stop_on_eos = false;
   cfg.state_pub_endpoint = state_ep;
   cfg.rpc_endpoint = rpc_ep;
@@ -1097,7 +1097,7 @@ bool TestPipelineServiceTopologyValidateAndIdleGuardedReload(const fs::path& tmp
   std::string app_err;
   std::atomic<std::sig_atomic_t> stop_flag{0};
   std::thread app_thread([&]() {
-    app_rc.store(muon::online::RunOnlinePipeApp(cfg, &stop_flag, app_err),
+    app_rc.store(muon::online_pipe::RunOnlinePipeApp(cfg, &stop_flag, app_err),
                  std::memory_order_release);
   });
 
@@ -1117,8 +1117,8 @@ bool TestPipelineServiceTopologyValidateAndIdleGuardedReload(const fs::path& tmp
     if (app_rc.load(std::memory_order_acquire) != -1) {
       break;
     }
-    muon::bb::RpcClient probe_rpc(ext_ctx, rpc_ep);
-    muon::bb::RpcCallOptions popts_rpc{};
+    muon::backbone::ControlClient probe_rpc(ext_ctx, rpc_ep);
+    muon::backbone::ControlCallOptions popts_rpc{};
     popts_rpc.timeout = std::chrono::milliseconds(100);
     muon::v1::GetStatusRequest preq;
     const auto pres =
@@ -1138,8 +1138,8 @@ bool TestPipelineServiceTopologyValidateAndIdleGuardedReload(const fs::path& tmp
     return false;
   }
 
-  muon::bb::RpcClient rpc(ext_ctx, rpc_ep);
-  muon::bb::RpcCallOptions ropts{};
+  muon::backbone::ControlClient rpc(ext_ctx, rpc_ep);
+  muon::backbone::ControlCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(3000);
 
   // 1. GetTopology while idle: inspect nodes, edges, and StageRegistry catalog.
@@ -1418,7 +1418,7 @@ ports = { spacepoints = "digis.raw" }
       std::memcpy(slab.data(), raw_bytes.data() + off, step);
       slab.set_size(step);
       while (!pub.publish(std::move(slab), 1U, seq, seq * 1000ULL,
-                          muon::online::kSlabFlagNone, 0x46583331U)) {
+                          muon::online_pipe::kSlabFlagNone, 0x46583331U)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         slab = store.acquire();
         std::memcpy(slab.data(), raw_bytes.data() + off, step);
@@ -1430,7 +1430,7 @@ ports = { spacepoints = "digis.raw" }
     auto eos = store.acquire();
     eos.set_size(0U);
     (void)pub.publish(std::move(eos), 1U, seq, seq * 1000ULL,
-                      muon::online::kSlabFlagEndOfStream, 0x46583331U);
+                      muon::online_pipe::kSlabFlagEndOfStream, 0x46583331U);
 
     // Wait for the streamed EOS fixture (`f2_cosmic_t0.dat`) to completely drain through all
     // pipeline stages and QcEngine (event pool empty + counters unchanged across 4 consecutive
@@ -1576,17 +1576,17 @@ bool TestConditionsLiveWalWatchAndReload(const fs::path& tmp_dir) {
   const std::string state_ep = "ipc://" + (tmp_dir / "wal_state.ipc").string();
   const std::string rpc_ep = "ipc://" + (tmp_dir / "wal_rpc.ipc").string();
 
-  muon::bb::BackboneContext ext_ctx(1);
-  muon::bb::SlabStore store(64U, 65536U);
-  muon::bb::SlabPublisher pub(ext_ctx, store, slab_ep,
-                              muon::bb::SlabPublisherOptions{muon::bb::SlabTransportPattern::PubSub, 256});
+  muon::backbone::BackboneContext ext_ctx(1);
+  muon::backbone::SlabPool store(64U, 65536U);
+  muon::backbone::DataPublisher pub(ext_ctx, store, slab_ep,
+                              muon::backbone::DataPublisherOptions{muon::backbone::DataTransportPattern::PubSub, 256});
   pub.start();
 
-  muon::online::OnlinePipeConfig cfg{};
+  muon::online_pipe::OnlinePipeConfig cfg{};
   cfg.config_path = src_t1.string();
   cfg.conditions_db_dir = db_dir.string();
   cfg.slab_endpoint = slab_ep;
-  cfg.pattern = muon::bb::SlabTransportPattern::PubSub;
+  cfg.pattern = muon::backbone::DataTransportPattern::PubSub;
   cfg.stop_on_eos = false;
   cfg.state_pub_endpoint = state_ep;
   cfg.rpc_endpoint = rpc_ep;
@@ -1597,7 +1597,7 @@ bool TestConditionsLiveWalWatchAndReload(const fs::path& tmp_dir) {
   std::string app_err;
   std::atomic<std::sig_atomic_t> stop_flag{0};
   std::thread app_thread([&]() {
-    app_rc.store(muon::online::RunOnlinePipeApp(cfg, &stop_flag, app_err),
+    app_rc.store(muon::online_pipe::RunOnlinePipeApp(cfg, &stop_flag, app_err),
                  std::memory_order_release);
   });
 
@@ -1610,14 +1610,14 @@ bool TestConditionsLiveWalWatchAndReload(const fs::path& tmp_dir) {
 
   bool connected = false;
   {
-    muon::bb::RpcClient probe(ext_ctx, rpc_ep);
+    muon::backbone::ControlClient probe(ext_ctx, rpc_ep);
     for (int i = 0; i < 200; ++i) {
       if (app_rc.load(std::memory_order_acquire) != -1) break;
       if (!fs::exists(tmp_dir / "wal_rpc.ipc")) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         continue;
       }
-      muon::bb::RpcCallOptions ropts{};
+      muon::backbone::ControlCallOptions ropts{};
       ropts.timeout = std::chrono::milliseconds(250);
       muon::v1::GetStatusRequest qreq;
       const auto res =
@@ -1684,8 +1684,8 @@ bool TestConditionsLiveWalWatchAndReload(const fs::path& tmp_dir) {
     }
   }
 
-  muon::bb::RpcClient rpc(ext_ctx, rpc_ep);
-  muon::bb::RpcCallOptions ropts{};
+  muon::backbone::ControlClient rpc(ext_ctx, rpc_ep);
+  muon::backbone::ControlCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(1500);
   muon::v1::ReloadConditionsRequest rreq;
   rreq.set_reason("s3_w9_probe_now");
@@ -1719,19 +1719,19 @@ bool TestSlabSourcePreservesHistoricalEpochUtcTimestamp(const fs::path& tmp_dir,
   constexpr std::uint64_t kHistoricalUtcNs = 1'700'000'123'456'000'000ULL;
   const std::string ep = "inproc://slab_hist_utc_" + std::to_string(static_cast<long>(::getpid()));
 
-  muon::bb::BackboneContext ctx(0);
-  muon::bb::SlabStore store(16U, 16384U);
-  muon::bb::SlabPublisherOptions popts{};
-  popts.pattern = muon::bb::SlabTransportPattern::PushPull;
-  muon::bb::SlabPublisher pub(ctx, store, ep, popts);
+  muon::backbone::BackboneContext ctx(0);
+  muon::backbone::SlabPool store(16U, 16384U);
+  muon::backbone::DataPublisherOptions popts{};
+  popts.pattern = muon::backbone::DataTransportPattern::PushPull;
+  muon::backbone::DataPublisher pub(ctx, store, ep, popts);
   pub.start();
 
-  muon::online::SlabSourceConfig scfg{};
+  muon::online_pipe::SlabSourceConfig scfg{};
   scfg.endpoint = ep;
-  scfg.pattern = muon::bb::SlabTransportPattern::PushPull;
+  scfg.pattern = muon::backbone::DataTransportPattern::PushPull;
   scfg.frames_per_batch = 16U;
   scfg.stop_on_eos = true;
-  muon::online::BackboneSlabSource src(ctx, scfg);
+  muon::online_pipe::BackboneSlabSource src(ctx, scfg);
   muon::edm::BatchSchema schema;
   std::string err;
   if (!src.DeclareOutputColumns(schema, "primary", err) || !src.Open(schema, err)) {
@@ -1742,7 +1742,7 @@ bool TestSlabSourcePreservesHistoricalEpochUtcTimestamp(const fs::path& tmp_dir,
     const auto before = pub.published_count();
     auto s = store.acquire();
     s.set_size(0U);
-    (void)pub.publish(std::move(s), 1U, 0U, 0U, muon::online::kSlabFlagSync, 0x46583331U);
+    (void)pub.publish(std::move(s), 1U, 0U, 0U, muon::online_pipe::kSlabFlagSync, 0x46583331U);
     std::this_thread::sleep_for(std::chrono::milliseconds(3));
     if (pub.published_count() > before) break;
   }
@@ -1752,13 +1752,13 @@ bool TestSlabSourcePreservesHistoricalEpochUtcTimestamp(const fs::path& tmp_dir,
     std::memcpy(s.data(), raw_bytes.data(), n);
     s.set_size(n);
     (void)pub.publish(std::move(s), 1U, 1U, kHistoricalUtcNs,
-                      muon::online::kSlabFlagNone, 0x46583331U);
+                      muon::online_pipe::kSlabFlagNone, 0x46583331U);
   }
   {
     auto eos = store.acquire();
     eos.set_size(0U);
     (void)pub.publish(std::move(eos), 1U, 2U, kHistoricalUtcNs,
-                      muon::online::kSlabFlagEndOfStream, 0x46583331U);
+                      muon::online_pipe::kSlabFlagEndOfStream, 0x46583331U);
   }
   muon::edm::BatchFrame fr(schema);
   std::uint64_t bid = 0, sno = 0, ekey = 0;
@@ -1792,9 +1792,9 @@ bool TestTrackSinkRecoversExistingSegmentsAcrossRestart(const fs::path& tmp_dir)
       schema.DeclareColumn("tracks", muon::edm::Track::kTypeName, "fitter", &err);
   if (trk_slot == muon::edm::kInvalidSlotId) return false;
 
-  muon::online::BackboneTrackSink sink(
+  muon::online_pipe::BackboneTrackSink sink(
       nullptr, "fitter", "run-restart", base_path.string(), {"tracks"}, "jsonl");
-  muon::online::TrackRotationPolicy rot{};
+  muon::online_pipe::TrackRotationPolicy rot{};
   rot.max_segment_bytes = 4096ULL;
   rot.max_retained_segments = 2U;
   sink.SetRotationPolicy(rot);
@@ -1837,13 +1837,13 @@ bool TestRelocatedShareDiscoveryBareTopologyAndQc(const fs::path& tmp_dir) {
     }
   } restore{saved_cwd};
 
-  muon::bb::BackboneContext ctx(0);
-  muon::bb::SlabStore store(8U, 4096U);
+  muon::backbone::BackboneContext ctx(0);
+  muon::backbone::SlabPool store(8U, 4096U);
   const std::string slab_ep = "inproc://reloc_share_slab";
-  muon::bb::SlabPublisher pub(ctx, store, slab_ep);
+  muon::backbone::DataPublisher pub(ctx, store, slab_ep);
   pub.start();
 
-  muon::online::OnlinePipeConfig cfg{};
+  muon::online_pipe::OnlinePipeConfig cfg{};
   cfg.shared_context = &ctx;
   cfg.config_path = "T1_standard_muon.toml";  // bare filename resolved via share/muon_core/topologies
   cfg.detector = "shentie";                   // resolved via share/muon_core/conditions/shentie
@@ -1854,7 +1854,7 @@ bool TestRelocatedShareDiscoveryBareTopologyAndQc(const fs::path& tmp_dir) {
   cfg.workers = 1U;
   cfg.quiet = true;
 
-  muon::online::OnlinePipeApp app(cfg);
+  muon::online_pipe::OnlinePipeApp app(cfg);
   std::string err;
   if (!app.Start(err)) {
     std::cerr << "Bare topology OnlinePipeApp::Start failed: " << err << "\n";

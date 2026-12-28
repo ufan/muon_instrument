@@ -91,7 +91,7 @@ int muon_sdk_set_hv(muon_sdk_runtime_t* rt,
 
 /**
  * Injects one or more raw `WireFx3` USB acquisition frame bytes directly into the zero-copy
- * `inproc://` SlabStore -> MuonCore pipeline (for OEM hardware-integration partners & custom USB3 feeders).
+ * `inproc://` SlabPool -> MuonCore pipeline (for OEM hardware-integration partners & custom USB3 feeders).
  * Returns 0 on success.
  */
 int muon_sdk_push_wire_fx3(muon_sdk_runtime_t* rt,

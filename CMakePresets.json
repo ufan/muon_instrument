@@ -62,6 +62,7 @@
         "CMAKE_INSTALL_LIBDIR": "lib",
         "BUILD_TESTING": "OFF",
         "MUON_INSTRUMENT_BUILD_ONLINE_PIPE": "ON",
+        "MUON_INSTRUMENT_BUILD_PYTHON": "OFF",
         "MUON_INSTRUMENT_BUILD_TESTS": "OFF"
       }
     },
@@ -72,6 +73,7 @@
       "binaryDir": "${sourceDir}/build/cross-test",
       "cacheVariables": {
         "BUILD_TESTING": "ON",
+        "MUON_INSTRUMENT_BUILD_PYTHON": "OFF",
         "MUON_INSTRUMENT_BUILD_TESTS": "ON",
         "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O2 -g",
         "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g"

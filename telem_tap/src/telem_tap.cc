@@ -33,7 +33,7 @@
 #include "muon/v1/telemetry.pb.h"
 #include "muon/v1/vibration.pb.h"
 
-namespace muon::telem_tap {
+namespace muon::telem_historian {
 
 namespace {
 
@@ -813,7 +813,7 @@ bool TelemTap::Start(std::string& error_out) {
       if (all_inproc && has_own_rpc_ep && !IsInprocEndpoint(cfg_.history_rpc_endpoint)) {
         all_inproc = false;
       }
-      owned_ctx_ = std::make_unique<muon::bb::BackboneContext>(all_inproc ? 0 : 1);
+      owned_ctx_ = std::make_unique<muon::backbone::BackboneContext>(all_inproc ? 0 : 1);
       ctx_ = owned_ctx_.get();
     }
   }
@@ -821,7 +821,7 @@ bool TelemTap::Start(std::string& error_out) {
   if (cfg_.shared_rpc_endpoint != nullptr) {
     RegisterTelemetryHistoryRpcHandlers(*cfg_.shared_rpc_endpoint, *this);
   } else if (has_own_rpc_ep && ctx_ != nullptr) {
-    rpc_host_ = std::make_unique<muon::bb::NodeHost>(*ctx_);
+    rpc_host_ = std::make_unique<muon::backbone::ControlNodeHost>(*ctx_);
     auto& ep = rpc_host_->add_endpoint("telem_tap_history_rpc", cfg_.history_rpc_endpoint);
     RegisterTelemetryHistoryRpcHandlers(ep, *this);
     rpc_host_->start_all();
@@ -836,9 +836,9 @@ bool TelemTap::Start(std::string& error_out) {
 
     for (const auto& ep : cfg_.state_endpoints) {
       if (ep.empty()) continue;
-      muon::bb::StateSubscriberOptions sopts{};
+      muon::backbone::StateSubscriberOptions sopts{};
       sopts.rcvhwm = cfg_.subscriber_rcvhwm;
-      auto sub = std::make_unique<muon::bb::StateSubscriber>(*ctx_, ep, sopts);
+      auto sub = std::make_unique<muon::backbone::StateSubscriber>(*ctx_, ep, sopts);
       for (const auto& pfx : prefixes) {
         sub->subscribe(pfx);
       }
@@ -1666,19 +1666,19 @@ bool TelemTap::QueryRollups(const muon::v1::QueryRollupsRequest& req,
   return ok;
 }
 
-void RegisterTelemetryHistoryRpcHandlers(muon::bb::ServiceEndpoint& endpoint, TelemTap& tap) {
-  auto handler = [&tap](const muon::bb::RpcContext&,
+void RegisterTelemetryHistoryRpcHandlers(muon::backbone::ControlServer& endpoint, TelemTap& tap) {
+  auto handler = [&tap](const muon::backbone::ControlContext&,
                         const muon::v1::QueryRollupsRequest& req,
-                        muon::v1::QueryRollupsResponse& rep) -> muon::bb::RpcStatus {
+                        muon::v1::QueryRollupsResponse& rep) -> muon::backbone::ControlStatus {
     std::string err;
     if (!tap.QueryRollups(req, rep, &err)) {
       const bool bad_arg = err.find("unsupported rollup resolution") != std::string::npos;
-      return muon::bb::RpcStatus::Error(
+      return muon::backbone::ControlStatus::Error(
           bad_arg ? 400 : 500,
           bad_arg ? "INVALID_ARGUMENT" : "SQLITE_QUERY_FAILED",
           err.empty() ? "QueryRollups failed" : err);
     }
-    return muon::bb::RpcStatus::Ok();
+    return muon::backbone::ControlStatus::Ok();
   };
 
   for (const char* svc_name : {
@@ -1692,4 +1692,4 @@ void RegisterTelemetryHistoryRpcHandlers(muon::bb::ServiceEndpoint& endpoint, Te
   }
 }
 
-}  // namespace muon::telem_tap
+}  // namespace muon::telem_historian

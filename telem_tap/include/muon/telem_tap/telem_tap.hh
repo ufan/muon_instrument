@@ -19,7 +19,7 @@
 struct sqlite3;
 struct sqlite3_stmt;
 
-namespace muon::telem_tap {
+namespace muon::telem_historian {
 
 enum class OutputFormat : std::uint8_t {
   kInfluxLineProtocol = 0,
@@ -50,7 +50,7 @@ struct TelemTapConfig {
   std::vector<std::string> state_prefixes;
   int subscriber_rcvhwm{512};
   // Optional shared BackboneContext (for inproc:// embedding).
-  muon::bb::BackboneContext* shared_context{nullptr};
+  muon::backbone::BackboneContext* shared_context{nullptr};
 
   // Non-blocking downstream sinks (rotating file spool, bounded SQLite WAL spool, AF_UNIX socket).
   OutputFormat format{OutputFormat::kJsonl};
@@ -63,7 +63,7 @@ struct TelemTapConfig {
 
   // Optional Backbone RPC endpoint serving muon.v1.TelemetryHistoryService (QueryRollups).
   std::string history_rpc_endpoint;
-  muon::bb::ServiceEndpoint* shared_rpc_endpoint{nullptr};
+  muon::backbone::ControlServer* shared_rpc_endpoint{nullptr};
 };
 
 struct TelemTapCounters {
@@ -139,10 +139,10 @@ class TelemTap {
   };
 
   TelemTapConfig cfg_;
-  std::unique_ptr<muon::bb::BackboneContext> owned_ctx_;
-  muon::bb::BackboneContext* ctx_{nullptr};
-  std::unique_ptr<muon::bb::NodeHost> rpc_host_;
-  std::vector<std::unique_ptr<muon::bb::StateSubscriber>> subs_;
+  std::unique_ptr<muon::backbone::BackboneContext> owned_ctx_;
+  muon::backbone::BackboneContext* ctx_{nullptr};
+  std::unique_ptr<muon::backbone::ControlNodeHost> rpc_host_;
+  std::vector<std::unique_ptr<muon::backbone::StateSubscriber>> subs_;
   std::atomic<bool> running_{false};
 
   mutable std::mutex sink_mu_;
@@ -170,9 +170,9 @@ class TelemTap {
   std::atomic<std::uint64_t> spool_rotations_{0};
 };
 
-// Registers muon.v1.TelemetryHistoryService (QueryRollups) handlers onto a Backbone ServiceEndpoint.
-void RegisterTelemetryHistoryRpcHandlers(muon::bb::ServiceEndpoint& endpoint, TelemTap& tap);
+// Registers muon.v1.TelemetryHistoryService (QueryRollups) handlers onto a Backbone ControlServer.
+void RegisterTelemetryHistoryRpcHandlers(muon::backbone::ControlServer& endpoint, TelemTap& tap);
 
-}  // namespace muon::telem_tap
+}  // namespace muon::telem_historian
 
 #endif  // MUON_TELEM_TAP_TELEM_TAP_HH_

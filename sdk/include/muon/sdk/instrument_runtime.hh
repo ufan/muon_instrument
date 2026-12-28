@@ -9,9 +9,9 @@
 
 #include "muon/sdk/client_session.hh"
 
-namespace muon::bb {
+namespace muon::backbone {
 class BackboneContext;
-}  // namespace muon::bb
+}  // namespace muon::backbone
 
 namespace muon::sdk {
 
@@ -84,7 +84,7 @@ class InstrumentRuntime {
                            std::string* error_out = nullptr);
   [[nodiscard]] bool RampAllHvOff(std::string* error_out = nullptr);
 
-  /// Directly pushes raw `WireFx3` acquisition frame bytes into the `inproc://` SlabPublisher
+  /// Directly pushes raw `WireFx3` acquisition frame bytes into the `inproc://` DataPublisher
   /// feeding `OnlinePipeApp` (`MuonCore`). Usable by OEM USB3/PCIe/FPGA hardware integrations.
   [[nodiscard]] bool PushWireFx3(const void* data,
                                  std::size_t size_bytes,
@@ -117,7 +117,7 @@ class InstrumentRuntime {
   [[nodiscard]] std::unique_ptr<IClientSession> CreateClientSession();
 
   /// Direct `inproc://` Backbone handles for zero-overhead native C++ subscribers.
-  [[nodiscard]] muon::bb::BackboneContext* backbone_context() noexcept;
+  [[nodiscard]] muon::backbone::BackboneContext* backbone_context() noexcept;
   [[nodiscard]] const std::string& rpc_endpoint() const noexcept;
   [[nodiscard]] const std::string& state_endpoint() const noexcept;
   [[nodiscard]] const std::string& pipe_rpc_endpoint() const noexcept;

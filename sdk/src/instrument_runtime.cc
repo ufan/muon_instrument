@@ -745,25 +745,25 @@ struct InstrumentRuntime::Impl {
   mutable std::mutex err_mu;
   std::string last_err;
 
-  std::unique_ptr<muon::bb::BackboneContext> bb_ctx;
-  std::unique_ptr<muon::bb::NodeHost> node_host;
-  muon::bb::ServiceEndpoint* shared_rpc_ep{nullptr};
-  muon::bb::ServiceEndpoint* domains_rpc_ep_ptr{nullptr};
-  muon::bb::ServiceEndpoint* daq_rpc_ep_ptr{nullptr};
-  std::unique_ptr<muon::bb::StatePublisher> state_pub;
-  std::shared_ptr<muon::bb::SlabStore> slab_store;
-  std::shared_ptr<muon::bb::SlabPublisher> slab_pub;
+  std::unique_ptr<muon::backbone::BackboneContext> bb_ctx;
+  std::unique_ptr<muon::backbone::ControlNodeHost> node_host;
+  muon::backbone::ControlServer* shared_rpc_ep{nullptr};
+  muon::backbone::ControlServer* domains_rpc_ep_ptr{nullptr};
+  muon::backbone::ControlServer* daq_rpc_ep_ptr{nullptr};
+  std::unique_ptr<muon::backbone::StatePublisher> state_pub;
+  std::shared_ptr<muon::backbone::SlabPool> slab_store;
+  std::shared_ptr<muon::backbone::DataPublisher> slab_pub;
 
   std::mutex proxy_mu;
-  std::unique_ptr<muon::bb::RpcClient> domains_proxy_client;
-  std::unique_ptr<muon::bb::RpcClient> daq_proxy_client;
-  std::unique_ptr<muon::bb::RpcClient> pipe_proxy_client;
+  std::unique_ptr<muon::backbone::ControlClient> domains_proxy_client;
+  std::unique_ptr<muon::backbone::ControlClient> daq_proxy_client;
+  std::unique_ptr<muon::backbone::ControlClient> pipe_proxy_client;
 
   std::unique_ptr<muon::domains::IDomainServer> hv_server;
   std::unique_ptr<muon::daq::DaqDaemon> daq_daemon;
   std::unique_ptr<muon::config_service::StationConfigService> config_service;
   std::unique_ptr<muon::instrument::IInstrumentServer> inst_server;
-  std::unique_ptr<muon::online::OnlinePipeApp> pipe_app;
+  std::unique_ptr<muon::online_pipe::OnlinePipeApp> pipe_app;
 
   std::unique_ptr<muon::instrument::IDaqServiceClient> daq_client;
   std::unique_ptr<muon::instrument::IDqmServiceClient> dqm_client;
@@ -771,7 +771,7 @@ struct InstrumentRuntime::Impl {
   std::shared_ptr<muon::instrument_core::IDaqPort> daq_port;
   std::unique_ptr<muon::instrument_core::InstrumentCore> core;
 
-  std::unique_ptr<muon::bb::StateSubscriber> overview_sub;
+  std::unique_ptr<muon::backbone::StateSubscriber> overview_sub;
   mutable std::mutex cache_mu;
   std::map<std::string, std::string> cached_topic_bytes;
 
@@ -837,8 +837,8 @@ struct InstrumentRuntime::Impl {
       }
     }
     if (!bb_ctx) return out;
-    muon::bb::RpcClient cli(*bb_ctx, internal_domains_rpc_ep);
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::ControlClient cli(*bb_ctx, internal_domains_rpc_ep);
+    muon::backbone::ControlCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(300);
     muon::v1::GetStatusRequest req;
     req.set_request_id("sdk-hv-status");
@@ -963,7 +963,7 @@ struct InstrumentRuntime::Impl {
       return false;
     }
     if (!daq_daemon->InjectExternalRawBytes(data, size_bytes, ts_ns)) {
-      RecordError("DaqDaemon::InjectExternalRawBytes failed (SlabStore backpressure)", err_out);
+      RecordError("DaqDaemon::InjectExternalRawBytes failed (SlabPool backpressure)", err_out);
       return false;
     }
     bytes_published.fetch_add(size_bytes, std::memory_order_relaxed);
@@ -1263,17 +1263,17 @@ bool InstrumentRuntime::Start(std::string& error_out) {
     }
 
     // 2. Single zero-port `inproc://` BackboneContext (`io_threads = 0`).
-    impl_->bb_ctx = std::make_unique<muon::bb::BackboneContext>(0);
-    impl_->node_host = std::make_unique<muon::bb::NodeHost>(*impl_->bb_ctx);
+    impl_->bb_ctx = std::make_unique<muon::backbone::BackboneContext>(0);
+    impl_->node_host = std::make_unique<muon::backbone::ControlNodeHost>(*impl_->bb_ctx);
     impl_->shared_rpc_ep = &impl_->node_host->add_endpoint("sdk_station", impl_->rpc_ep);
     impl_->domains_rpc_ep_ptr =
         &impl_->node_host->add_endpoint("sdk_domains", impl_->internal_domains_rpc_ep);
     impl_->daq_rpc_ep_ptr =
         &impl_->node_host->add_endpoint("sdk_daq", impl_->internal_daq_rpc_ep);
     impl_->state_pub =
-        std::make_unique<muon::bb::StatePublisher>(*impl_->bb_ctx, impl_->state_ep);
-    impl_->slab_store = std::make_shared<muon::bb::SlabStore>(128U, 65536U);
-    impl_->slab_pub = std::make_shared<muon::bb::SlabPublisher>(
+        std::make_unique<muon::backbone::StatePublisher>(*impl_->bb_ctx, impl_->state_ep);
+    impl_->slab_store = std::make_shared<muon::backbone::SlabPool>(128U, 65536U);
+    impl_->slab_pub = std::make_shared<muon::backbone::DataPublisher>(
         *impl_->bb_ctx, *impl_->slab_store, impl_->slab_ep);
 
     // 3. Optional HvController on internal `inproc://` endpoint with core-held lease enforcement.
@@ -1414,15 +1414,15 @@ bool InstrumentRuntime::Start(std::string& error_out) {
 
     // Fallback proxy on `shared_rpc_ep` forwarding domain/DAQ status & leased calls safely.
     impl_->shared_rpc_ep->set_fallback_handler(
-        [this](const muon::bb::RpcContext& rctx,
-               const std::string& req_bytes) -> muon::bb::RawRpcResponse {
+        [this](const muon::backbone::ControlContext& rctx,
+               const std::string& req_bytes) -> muon::backbone::RawControlResponse {
           const bool is_daq =
               (rctx.service == "daq" || rctx.service == "muon.v1.DaqService" ||
                rctx.service.rfind("daq/", 0U) == 0U);
           const bool is_pipe =
               (rctx.service == "pipeline" || rctx.service == "muon.v1.PipelineService" ||
                rctx.service.rfind("pipeline/", 0U) == 0U);
-          muon::bb::RpcClient* proxy = nullptr;
+          muon::backbone::ControlClient* proxy = nullptr;
           {
             std::lock_guard<std::mutex> plk(impl_->proxy_mu);
             proxy = is_daq ? impl_->daq_proxy_client.get()
@@ -1430,10 +1430,10 @@ bool InstrumentRuntime::Start(std::string& error_out) {
                                       : impl_->domains_proxy_client.get());
           }
           if (proxy == nullptr) {
-            return {muon::bb::RpcStatus::Error(503, "UNAVAILABLE", "SDK internal proxy not ready"),
+            return {muon::backbone::ControlStatus::Error(503, "UNAVAILABLE", "SDK internal proxy not ready"),
                     {}};
           }
-          muon::bb::RpcCallOptions opts{};
+          muon::backbone::ControlCallOptions opts{};
           opts.timeout = std::chrono::milliseconds(3000);
           opts.request_id = rctx.request_id;
           opts.lease_token = rctx.lease_token;
@@ -1465,7 +1465,7 @@ bool InstrumentRuntime::Start(std::string& error_out) {
     }
 
     // 8. Start OnlinePipeApp (`MuonCore`) on the shared `inproc://` BackboneContext.
-    muon::online::OnlinePipeConfig pcfg{};
+    muon::online_pipe::OnlinePipeConfig pcfg{};
     pcfg.shared_context = impl_->bb_ctx.get();
     pcfg.conditions_db_dir = impl_->resolved_conditions_dir.string();
     pcfg.detector = impl_->cfg.detector_model;
@@ -1485,7 +1485,7 @@ bool InstrumentRuntime::Start(std::string& error_out) {
     pcfg.telemetry_period_ms = std::max<std::uint32_t>(50U, impl_->cfg.telemetry_period_ms);
     pcfg.quiet = true;
 
-    impl_->pipe_app = std::make_unique<muon::online::OnlinePipeApp>(std::move(pcfg));
+    impl_->pipe_app = std::make_unique<muon::online_pipe::OnlinePipeApp>(std::move(pcfg));
     if (!impl_->pipe_app->Start(error_out)) {
       impl_->RecordError(error_out);
       Stop();
@@ -1495,15 +1495,15 @@ bool InstrumentRuntime::Start(std::string& error_out) {
     {
       std::lock_guard<std::mutex> plk(impl_->proxy_mu);
       impl_->daq_proxy_client =
-          std::make_unique<muon::bb::RpcClient>(*impl_->bb_ctx, impl_->internal_daq_rpc_ep);
+          std::make_unique<muon::backbone::ControlClient>(*impl_->bb_ctx, impl_->internal_daq_rpc_ep);
       impl_->domains_proxy_client =
-          std::make_unique<muon::bb::RpcClient>(*impl_->bb_ctx, impl_->internal_domains_rpc_ep);
+          std::make_unique<muon::backbone::ControlClient>(*impl_->bb_ctx, impl_->internal_domains_rpc_ep);
       impl_->pipe_proxy_client =
-          std::make_unique<muon::bb::RpcClient>(*impl_->bb_ctx, impl_->pipe_rpc_ep);
+          std::make_unique<muon::backbone::ControlClient>(*impl_->bb_ctx, impl_->pipe_rpc_ep);
     }
 
     impl_->overview_sub =
-        std::make_unique<muon::bb::StateSubscriber>(*impl_->bb_ctx, impl_->state_ep);
+        std::make_unique<muon::backbone::StateSubscriber>(*impl_->bb_ctx, impl_->state_ep);
     impl_->overview_sub->subscribe("domains/");
     impl_->overview_sub->subscribe("daq/");
     impl_->overview_sub->set_handler([this](std::string_view topic, std::string_view payload) {
@@ -1794,8 +1794,8 @@ bool InstrumentRuntime::StartRun(std::string_view run_id,
     }
   }
 
-  muon::bb::RpcClient cli(*impl_->bb_ctx, impl_->internal_daq_rpc_ep);
-  muon::bb::RpcCallOptions ropts{};
+  muon::backbone::ControlClient cli(*impl_->bb_ctx, impl_->internal_daq_rpc_ep);
+  muon::backbone::ControlCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(2000);
   ropts.lease_token = tok;
   ropts.caller = "muon_instrument_core";
@@ -2198,8 +2198,8 @@ bool InstrumentRuntime::CallRpcJson(std::string_view service,
 
   const std::string& target_ep =
       (binding.group_key == "pipeline") ? impl_->pipe_rpc_ep : impl_->rpc_ep;
-  muon::bb::RpcClient cli(*impl_->bb_ctx, target_ep);
-  muon::bb::RpcCallOptions ropts{};
+  muon::backbone::ControlClient cli(*impl_->bb_ctx, target_ep);
+  muon::backbone::ControlCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(3000);
   ropts.caller = "muon_sdk";
   ropts.role = "engineer";
@@ -2251,7 +2251,7 @@ std::unique_ptr<IClientSession> InstrumentRuntime::CreateClientSession() {
   return detail::MakeInprocClientSession(impl_->session_bridge);
 }
 
-muon::bb::BackboneContext* InstrumentRuntime::backbone_context() noexcept {
+muon::backbone::BackboneContext* InstrumentRuntime::backbone_context() noexcept {
   return impl_->bb_ctx.get();
 }
 

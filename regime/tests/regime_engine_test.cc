@@ -35,8 +35,8 @@ namespace {
 using namespace muon::regime;
 using Json = nlohmann::json;
 
-muon::bb::RpcCallOptions DefaultRpcOpts() {
-  muon::bb::RpcCallOptions opts;
+muon::backbone::ControlCallOptions DefaultRpcOpts() {
+  muon::backbone::ControlCallOptions opts;
   opts.timeout = std::chrono::milliseconds(1500);
   return opts;
 }
@@ -284,22 +284,22 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
   engine.AttachServer(server.get());
   EXPECT_TRUE(server->Start(err));
 
-  muon::bb::BackboneContext cli_ctx(1);
-  muon::bb::RpcClient rpc(cli_ctx, rpc_ep);
+  muon::backbone::BackboneContext cli_ctx(1);
+  muon::backbone::ControlClient rpc(cli_ctx, rpc_ep);
 
   // Subscribe on StateBus XPUB to capture LVC replay + live RegimeStatus / telemetry events!
   std::atomic<int> regime_status_msgs{0};
   std::atomic<int> regime_event_msgs{0};
   std::atomic<bool> saw_backfill_event{false};
   std::atomic<bool> saw_transition_event{false};
-  muon::bb::StateSubscriber sub(cli_ctx, state_ep);
+  muon::backbone::StateSubscriber sub(cli_ctx, state_ep);
   sub.subscribe("regime/status");
   sub.subscribe("station/context");
   sub.subscribe("telemetry/regime_events");
   sub.set_handler([&](std::string_view topic, std::string_view payload) {
     if (topic == "regime/status") {
       muon::v1::RegimeStatus rs;
-      if (muon::bb::StateSubscriber::parse_proto(payload, rs) &&
+      if (muon::backbone::StateSubscriber::parse_proto(payload, rs) &&
           rs.identity().domain() == "regime") {
         regime_status_msgs.fetch_add(1, std::memory_order_relaxed);
       }
@@ -500,10 +500,10 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
 
   // Also verify shared inproc:// BackboneContext(0) mode for consolidated stationd hosting!
   {
-    muon::bb::BackboneContext inproc_ctx(0);
-    muon::bb::NodeHost host(inproc_ctx);
+    muon::backbone::BackboneContext inproc_ctx(0);
+    muon::backbone::ControlNodeHost host(inproc_ctx);
     auto& ep = host.add_endpoint("regime", "inproc://test/regime/rpc");
-    muon::bb::StatePublisher pub(inproc_ctx, "inproc://test/regime/state");
+    muon::backbone::StatePublisher pub(inproc_ctx, "inproc://test/regime/state");
 
     RegimeServerConfig icfg{};
     icfg.shared_context = &inproc_ctx;
@@ -518,7 +518,7 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
     pub.start();
     host.start_all();
 
-    muon::bb::RpcClient irpc(inproc_ctx, "inproc://test/regime/rpc");
+    muon::backbone::ControlClient irpc(inproc_ctx, "inproc://test/regime/rpc");
     muon::v1::GetStatusRequest qreq;
     qreq.set_request_id("inproc-regime-get");
     const auto ires = irpc.call<muon::v1::GetStatusRequest, muon::v1::RegimeStatus>(

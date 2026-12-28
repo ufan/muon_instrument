@@ -649,16 +649,16 @@ struct ActiveReplaySession {
   std::vector<muon::v1::ReplayIovMarker> iov_markers{};
   std::vector<muon::v1::ReplayAnomalyMarker> anomaly_markers{};
 
-  std::unique_ptr<muon::bb::BackboneContext> inproc_ctx;
-  std::unique_ptr<muon::bb::SlabStore> store_a;
-  std::unique_ptr<muon::bb::SlabPublisher> pub_a;
-  std::unique_ptr<muon::online::OnlinePipeApp> pipe_a;
-  std::unique_ptr<muon::bb::StateSubscriber> sub_a;
+  std::unique_ptr<muon::backbone::BackboneContext> inproc_ctx;
+  std::unique_ptr<muon::backbone::SlabPool> store_a;
+  std::unique_ptr<muon::backbone::DataPublisher> pub_a;
+  std::unique_ptr<muon::online_pipe::OnlinePipeApp> pipe_a;
+  std::unique_ptr<muon::backbone::StateSubscriber> sub_a;
 
-  std::unique_ptr<muon::bb::SlabStore> store_b;
-  std::unique_ptr<muon::bb::SlabPublisher> pub_b;
-  std::unique_ptr<muon::online::OnlinePipeApp> pipe_b;
-  std::unique_ptr<muon::bb::StateSubscriber> sub_b;
+  std::unique_ptr<muon::backbone::SlabPool> store_b;
+  std::unique_ptr<muon::backbone::DataPublisher> pub_b;
+  std::unique_ptr<muon::online_pipe::OnlinePipeApp> pipe_b;
+  std::unique_ptr<muon::backbone::StateSubscriber> sub_b;
 
   std::thread worker;
 
@@ -1291,14 +1291,14 @@ void WorkbenchReplayService::StartReplaySession(
     effective_db_for_session = sess_base_copy.string();
   }
 
-  sess->inproc_ctx = std::make_unique<muon::bb::BackboneContext>(0);
+  sess->inproc_ctx = std::make_unique<muon::backbone::BackboneContext>(0);
 
-  muon::bb::SlabPublisherOptions popts{};
-  popts.pattern = muon::bb::SlabTransportPattern::PushPull;
+  muon::backbone::DataPublisherOptions popts{};
+  popts.pattern = muon::backbone::DataTransportPattern::PushPull;
   popts.sndhwm = 512;
 
-  sess->store_a = std::make_unique<muon::bb::SlabStore>(64U, 65536U);
-  sess->pub_a = std::make_unique<muon::bb::SlabPublisher>(
+  sess->store_a = std::make_unique<muon::backbone::SlabPool>(64U, 65536U);
+  sess->pub_a = std::make_unique<muon::backbone::DataPublisher>(
       *sess->inproc_ctx, *sess->store_a, pfx + "/slab_a", popts);
   sess->pub_a->start();
 
@@ -1311,7 +1311,7 @@ void WorkbenchReplayService::StartReplaySession(
   const std::string base_eval_mode =
       (sess->conditions_mode == "offline_bracketed") ? "bracketed_interp" : "step_hold";
 
-  muon::online::OnlinePipeConfig cfg_a{};
+  muon::online_pipe::OnlinePipeConfig cfg_a{};
   cfg_a.shared_context = sess->inproc_ctx.get();
   cfg_a.conditions_db_dir = sess->has_comparison ? base_db_path : effective_db_for_session;
   cfg_a.allow_replay_conditions_mode = true;
@@ -1320,7 +1320,7 @@ void WorkbenchReplayService::StartReplaySession(
   if (!sess->has_comparison && !overlay_db_path.empty()) {
     cfg_a.replay_overlay_db_paths.push_back(overlay_db_path);
   }
-  cfg_a.pattern = muon::bb::SlabTransportPattern::PushPull;
+  cfg_a.pattern = muon::backbone::DataTransportPattern::PushPull;
   cfg_a.stop_on_eos = !sess->loop;
   cfg_a.slab_endpoint = pfx + "/slab_a";
   cfg_a.state_pub_endpoint = pfx + "/state_a";
@@ -1340,7 +1340,7 @@ void WorkbenchReplayService::StartReplaySession(
   }
 
   std::string err_a;
-  sess->pipe_a = std::make_unique<muon::online::OnlinePipeApp>(std::move(cfg_a));
+  sess->pipe_a = std::make_unique<muon::online_pipe::OnlinePipeApp>(std::move(cfg_a));
   if (!sess->pipe_a->Start(err_a)) {
     sess->state = "error";
     sess->status_message = "Primary pipeline compile/start failed: " + err_a;
@@ -1355,14 +1355,14 @@ void WorkbenchReplayService::StartReplaySession(
   }
 
   std::weak_ptr<ActiveReplaySession> sess_weak = sess;
-  sess->sub_a = std::make_unique<muon::bb::StateSubscriber>(*sess->inproc_ctx, pfx + "/state_a");
+  sess->sub_a = std::make_unique<muon::backbone::StateSubscriber>(*sess->inproc_ctx, pfx + "/state_a");
   sess->sub_a->subscribe("pipeline/metrics");
   sess->sub_a->set_handler([sess_weak](std::string_view topic, std::string_view payload) {
     if (topic != "pipeline/metrics") return;
     auto sp = sess_weak.lock();
     if (!sp) return;
     muon::v1::PipelineMetricsSnapshot snap;
-    if (!muon::bb::StateSubscriber::parse_proto(payload, snap)) return;
+    if (!muon::backbone::StateSubscriber::parse_proto(payload, snap)) return;
     std::lock_guard<std::mutex> lk(sp->mu);
     if (snap.total_events() > sp->final_primary_metrics.total_events() ||
         (snap.total_events() == sp->final_primary_metrics.total_events() &&
@@ -1373,12 +1373,12 @@ void WorkbenchReplayService::StartReplaySession(
   sess->sub_a->start();
 
   if (sess->has_comparison) {
-    sess->store_b = std::make_unique<muon::bb::SlabStore>(64U, 65536U);
-    sess->pub_b = std::make_unique<muon::bb::SlabPublisher>(
+    sess->store_b = std::make_unique<muon::backbone::SlabPool>(64U, 65536U);
+    sess->pub_b = std::make_unique<muon::backbone::DataPublisher>(
         *sess->inproc_ctx, *sess->store_b, pfx + "/slab_b", popts);
     sess->pub_b->start();
 
-    muon::online::OnlinePipeConfig cfg_b{};
+    muon::online_pipe::OnlinePipeConfig cfg_b{};
     cfg_b.shared_context = sess->inproc_ctx.get();
     cfg_b.conditions_db_dir = effective_db_for_session;
     cfg_b.allow_replay_conditions_mode = true;
@@ -1387,7 +1387,7 @@ void WorkbenchReplayService::StartReplaySession(
     if (!overlay_db_path.empty()) {
       cfg_b.replay_overlay_db_paths.push_back(overlay_db_path);
     }
-    cfg_b.pattern = muon::bb::SlabTransportPattern::PushPull;
+    cfg_b.pattern = muon::backbone::DataTransportPattern::PushPull;
     cfg_b.stop_on_eos = !sess->loop;
     cfg_b.slab_endpoint = pfx + "/slab_b";
     cfg_b.state_pub_endpoint = pfx + "/state_b";
@@ -1399,7 +1399,7 @@ void WorkbenchReplayService::StartReplaySession(
     cfg_b.topology_toml = req.comparison_topology_toml();
 
     std::string err_b;
-    sess->pipe_b = std::make_unique<muon::online::OnlinePipeApp>(std::move(cfg_b));
+    sess->pipe_b = std::make_unique<muon::online_pipe::OnlinePipeApp>(std::move(cfg_b));
     if (!sess->pipe_b->Start(err_b)) {
       sess->state = "error";
       sess->status_message = "Comparison (Pipeline B) compile/start failed: " + err_b;
@@ -1413,14 +1413,14 @@ void WorkbenchReplayService::StartReplaySession(
       return;
     }
 
-    sess->sub_b = std::make_unique<muon::bb::StateSubscriber>(*sess->inproc_ctx, pfx + "/state_b");
+    sess->sub_b = std::make_unique<muon::backbone::StateSubscriber>(*sess->inproc_ctx, pfx + "/state_b");
     sess->sub_b->subscribe("pipeline/metrics");
     sess->sub_b->set_handler([sess_weak](std::string_view topic, std::string_view payload) {
       if (topic != "pipeline/metrics") return;
       auto sp = sess_weak.lock();
       if (!sp) return;
       muon::v1::PipelineMetricsSnapshot snap;
-      if (!muon::bb::StateSubscriber::parse_proto(payload, snap)) return;
+      if (!muon::backbone::StateSubscriber::parse_proto(payload, snap)) return;
       std::lock_guard<std::mutex> lk(sp->mu);
       if (snap.total_events() > sp->final_comparison_metrics.total_events() ||
           (snap.total_events() == sp->final_comparison_metrics.total_events() &&
@@ -1441,16 +1441,16 @@ void WorkbenchReplayService::StartReplaySession(
     impl_->latest_session_id = sess->session_id;
   }
 
-  muon::bb::StatePublisher* ext_pub = impl_->cfg.shared_state_pub;
+  muon::backbone::StatePublisher* ext_pub = impl_->cfg.shared_state_pub;
   sess->worker = std::thread([sess, bytes = std::move(raw_bytes),
                               utc_sched = std::move(chunk_utc_schedule), ext_pub]() {
-    auto wait_pushpull = [](muon::bb::SlabPublisher& pub, muon::bb::SlabStore& store) {
+    auto wait_pushpull = [](muon::backbone::DataPublisher& pub, muon::backbone::SlabPool& store) {
       for (int i = 0; i < 200; ++i) {
         const auto before = pub.published_count();
         auto s = store.acquire();
         if (s) {
           s.set_size(0U);
-          (void)pub.publish(std::move(s), 1U, 0U, 0U, muon::online::kSlabFlagSync, 0x46583331U);
+          (void)pub.publish(std::move(s), 1U, 0U, 0U, muon::online_pipe::kSlabFlagSync, 0x46583331U);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(3));
         if (pub.published_count() > before) {
@@ -1494,7 +1494,7 @@ void WorkbenchReplayService::StartReplaySession(
       return NowMonoNs();
     };
 
-    auto publish_chunk_to = [&](muon::bb::SlabPublisher& pub, muon::bb::SlabStore& store,
+    auto publish_chunk_to = [&](muon::backbone::DataPublisher& pub, muon::backbone::SlabPool& store,
                                 const std::byte* ptr, std::size_t len, std::uint64_t s_no,
                                 std::uint64_t ts_ns) {
       while (!sess->stop_flag.load(std::memory_order_acquire)) {
@@ -1505,7 +1505,7 @@ void WorkbenchReplayService::StartReplaySession(
         }
         std::memcpy(slab.data(), ptr, len);
         slab.set_size(len);
-        if (pub.publish(std::move(slab), 1U, s_no, ts_ns, muon::online::kSlabFlagNone,
+        if (pub.publish(std::move(slab), 1U, s_no, ts_ns, muon::online_pipe::kSlabFlagNone,
                         0x46583331U)) {
           break;
         }
@@ -1595,7 +1595,7 @@ void WorkbenchReplayService::StartReplaySession(
 
     // Send End-Of-Stream slab so TriggerEventBuilder flushes buffered sliding-window events and
     // OnlinePipeApp emits its final drained `pipeline/metrics` snapshot!
-    auto publish_eos_to = [&](muon::bb::SlabPublisher& pub, muon::bb::SlabStore& store,
+    auto publish_eos_to = [&](muon::backbone::DataPublisher& pub, muon::backbone::SlabPool& store,
                               std::uint64_t s_no) {
       for (int tries = 0; tries < 50 && !sess->stop_flag.load(std::memory_order_acquire); ++tries) {
         auto slab = store.acquire();
@@ -1604,7 +1604,7 @@ void WorkbenchReplayService::StartReplaySession(
           continue;
         }
         slab.set_size(0U);
-        if (pub.publish(std::move(slab), 1U, s_no, NowMonoNs(), muon::online::kSlabFlagEndOfStream,
+        if (pub.publish(std::move(slab), 1U, s_no, NowMonoNs(), muon::online_pipe::kSlabFlagEndOfStream,
                         0x46583331U)) {
           break;
         }
@@ -1795,39 +1795,39 @@ void WorkbenchReplayService::GetReplaySession(
   sess->FillSnapshot(resp);
 }
 
-void RegisterWorkbenchReplayRpcHandlers(muon::bb::ServiceEndpoint& endpoint,
+void RegisterWorkbenchReplayRpcHandlers(muon::backbone::ControlServer& endpoint,
                                         WorkbenchReplayService& service) {
   WorkbenchReplayService* svc_ptr = &service;
   for (const char* svc_name : {"workbench_replay", "muon.v1.WorkbenchReplayService"}) {
     endpoint.register_handler<muon::v1::ListArchiveCatalogRequest,
                               muon::v1::ListArchiveCatalogResponse>(
         svc_name, "ListArchiveCatalog",
-        [svc_ptr](const muon::bb::RpcContext&, const muon::v1::ListArchiveCatalogRequest& req,
+        [svc_ptr](const muon::backbone::ControlContext&, const muon::v1::ListArchiveCatalogRequest& req,
                   muon::v1::ListArchiveCatalogResponse& rep) {
           svc_ptr->ListArchiveCatalog(req, rep);
-          return muon::bb::RpcStatus::Ok();
+          return muon::backbone::ControlStatus::Ok();
         });
     endpoint.register_handler<muon::v1::StartReplaySessionRequest, muon::v1::ReplaySessionSnapshot>(
         svc_name, "StartReplaySession",
-        [svc_ptr](const muon::bb::RpcContext&, const muon::v1::StartReplaySessionRequest& req,
+        [svc_ptr](const muon::backbone::ControlContext&, const muon::v1::StartReplaySessionRequest& req,
                   muon::v1::ReplaySessionSnapshot& rep) {
           svc_ptr->StartReplaySession(req, rep);
-          return muon::bb::RpcStatus::Ok();
+          return muon::backbone::ControlStatus::Ok();
         });
     endpoint
         .register_handler<muon::v1::ControlReplaySessionRequest, muon::v1::ReplaySessionSnapshot>(
             svc_name, "ControlReplaySession",
-            [svc_ptr](const muon::bb::RpcContext&, const muon::v1::ControlReplaySessionRequest& req,
+            [svc_ptr](const muon::backbone::ControlContext&, const muon::v1::ControlReplaySessionRequest& req,
                       muon::v1::ReplaySessionSnapshot& rep) {
               svc_ptr->ControlReplaySession(req, rep);
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             });
     endpoint.register_handler<muon::v1::GetReplaySessionRequest, muon::v1::ReplaySessionSnapshot>(
         svc_name, "GetReplaySession",
-        [svc_ptr](const muon::bb::RpcContext&, const muon::v1::GetReplaySessionRequest& req,
+        [svc_ptr](const muon::backbone::ControlContext&, const muon::v1::GetReplaySessionRequest& req,
                   muon::v1::ReplaySessionSnapshot& rep) {
           svc_ptr->GetReplaySession(req, rep);
-          return muon::bb::RpcStatus::Ok();
+          return muon::backbone::ControlStatus::Ok();
         });
   }
 }

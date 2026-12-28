@@ -19,7 +19,7 @@
 #include <vector>
 
 int main(int argc, char** argv) {
-  muon::telem_tap::TelemTapConfig cfg{};
+  muon::telem_historian::TelemTapConfig cfg{};
   std::string format_str = "jsonl";
   std::uint32_t poll_ms = 1000U;
   std::string log_file;
@@ -68,18 +68,18 @@ int main(int argc, char** argv) {
   CLI11_PARSE(app, argc, argv);
 
   if (format_str == "lp" || format_str == "influx") {
-    cfg.format = muon::telem_tap::OutputFormat::kInfluxLineProtocol;
+    cfg.format = muon::telem_historian::OutputFormat::kInfluxLineProtocol;
   } else if (format_str == "jsonl") {
-    cfg.format = muon::telem_tap::OutputFormat::kJsonl;
+    cfg.format = muon::telem_historian::OutputFormat::kJsonl;
   } else if (format_str == "both") {
-    cfg.format = muon::telem_tap::OutputFormat::kBoth;
+    cfg.format = muon::telem_historian::OutputFormat::kBoth;
   } else {
     std::cerr << "unknown --format: " << format_str << " (expected lp|jsonl|both)\n";
     return 2;
   }
   poll_ms = std::max<std::uint32_t>(50U, poll_ms);
 
-  muon::telem_tap::TelemTap tap(cfg);
+  muon::telem_historian::TelemTap tap(cfg);
   std::string err;
   if (!tap.Start(err)) {
     std::cerr << "failed to start muon_telem_tap: " << err << "\n";

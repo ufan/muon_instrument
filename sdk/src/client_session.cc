@@ -267,7 +267,7 @@ class ClientSessionEngine {
 
   ~ClientSessionEngine() { StopTransport(); }
 
-  bool StartTransport(muon::bb::BackboneContext& ctx,
+  bool StartTransport(muon::backbone::BackboneContext& ctx,
                       const std::vector<std::string>& state_endpoints,
                       EndpointResolver rpc_resolver,
                       std::string& error_out) {
@@ -303,7 +303,7 @@ class ClientSessionEngine {
       subscribers_.reserve(unique_state_eps.size());
 
       for (const auto& ep : unique_state_eps) {
-        auto sub = std::make_unique<muon::bb::StateSubscriber>(ctx, ep);
+        auto sub = std::make_unique<muon::backbone::StateSubscriber>(ctx, ep);
         sub->set_handler([this](std::string_view topic, std::string_view payload) {
           OnIncomingMessage(topic, payload);
         });
@@ -560,7 +560,7 @@ class ClientSessionEngine {
       return false;
     }
 
-    std::shared_ptr<muon::bb::RpcClient> cli;
+    std::shared_ptr<muon::backbone::ControlClient> cli;
     {
       std::lock_guard<std::mutex> tlk(transport_mu_);
       if (!running_.load(std::memory_order_acquire) || ctx_ == nullptr || !rpc_resolver_) {
@@ -578,9 +578,9 @@ class ClientSessionEngine {
       }
       auto it = rpc_clients_.find(target_ep);
       if (it == rpc_clients_.end()) {
-        muon::bb::RpcClientOptions copts{};
+        muon::backbone::ControlClientOptions copts{};
         copts.default_timeout = std::chrono::milliseconds(rpc_timeout_ms_);
-        auto created = std::make_shared<muon::bb::RpcClient>(*ctx_, target_ep, copts);
+        auto created = std::make_shared<muon::backbone::ControlClient>(*ctx_, target_ep, copts);
         it = rpc_clients_.emplace(target_ep, std::move(created)).first;
       }
       cli = it->second;
@@ -591,7 +591,7 @@ class ClientSessionEngine {
       req_payload.assign(static_cast<const char*>(req_bytes), req_size);
     }
 
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::ControlCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(rpc_timeout_ms_);
     ropts.caller = "muon_sdk_session";
 
@@ -844,10 +844,10 @@ class ClientSessionEngine {
   const std::uint32_t rpc_timeout_ms_;
 
   std::mutex transport_mu_;
-  muon::bb::BackboneContext* ctx_{nullptr};
+  muon::backbone::BackboneContext* ctx_{nullptr};
   EndpointResolver rpc_resolver_;
-  std::vector<std::unique_ptr<muon::bb::StateSubscriber>> subscribers_;
-  std::unordered_map<std::string, std::shared_ptr<muon::bb::RpcClient>> rpc_clients_;
+  std::vector<std::unique_ptr<muon::backbone::StateSubscriber>> subscribers_;
+  std::unordered_map<std::string, std::shared_ptr<muon::backbone::ControlClient>> rpc_clients_;
   std::atomic<bool> running_{false};
 
   // Leaf lock: NEVER held across user callbacks or ZMQ actor calls.
@@ -901,7 +901,7 @@ class InprocClientSession final : public IClientSession {
       return false;
     }
 
-    muon::bb::BackboneContext* ctx = nullptr;
+    muon::backbone::BackboneContext* ctx = nullptr;
     std::string rpc_ep;
     std::string pipe_rpc_ep;
     std::string state_ep;
@@ -1037,7 +1037,7 @@ class BackboneClientSession final : public IClientSession {
       check_ep(ep);
     }
 
-    owned_ctx_ = std::make_unique<muon::bb::BackboneContext>(all_inproc ? 0 : 1);
+    owned_ctx_ = std::make_unique<muon::backbone::BackboneContext>(all_inproc ? 0 : 1);
 
     if (!engine_.StartTransport(
             *owned_ctx_, state_eps,
@@ -1164,7 +1164,7 @@ class BackboneClientSession final : public IClientSession {
   }
 
   RemoteSessionEndpoints cfg_;
-  std::unique_ptr<muon::bb::BackboneContext> owned_ctx_;
+  std::unique_ptr<muon::backbone::BackboneContext> owned_ctx_;
   ClientSessionEngine engine_;
 };
 

@@ -52,7 +52,7 @@
 #include "muon/v1/daq.pb.h"
 #include "muon/v1/telemetry.pb.h"
 
-namespace muon::online {
+namespace muon::online_pipe {
 
 namespace {
 
@@ -255,7 +255,7 @@ class StageRecordingManager {
                         std::string run_id,
                         BackboneTapBridge* tap_bridge,
                         BackboneTelemetrySink* telemetry_sink,
-                        muon::bb::StatePublisher* state_pub)
+                        muon::backbone::StatePublisher* state_pub)
       : pipe_(pipe),
         run_id_(std::move(run_id)),
         tap_bridge_(tap_bridge),
@@ -648,7 +648,7 @@ class StageRecordingManager {
   std::string run_id_;
   BackboneTapBridge* tap_bridge_{nullptr};
   BackboneTelemetrySink* telemetry_sink_{nullptr};
-  muon::bb::StatePublisher* state_pub_{nullptr};
+  muon::backbone::StatePublisher* state_pub_{nullptr};
 
   mutable std::mutex mu_;
   std::vector<std::string> session_order_;
@@ -1442,13 +1442,13 @@ struct OnlinePipeApp::Impl {
   const std::atomic<std::sig_atomic_t>* external_stop_flag_{nullptr};
   std::string base_dir_;
 
-  std::unique_ptr<muon::bb::BackboneContext> owned_ctx_;
-  muon::bb::BackboneContext* ctx_{nullptr};
-  std::unique_ptr<muon::bb::StatePublisher> state_pub_;
+  std::unique_ptr<muon::backbone::BackboneContext> owned_ctx_;
+  muon::backbone::BackboneContext* ctx_{nullptr};
+  std::unique_ptr<muon::backbone::StatePublisher> state_pub_;
   std::shared_ptr<BackboneTapBridge> tap_bridge_;
-  std::unique_ptr<muon::bb::NodeHost> rpc_host_;
-  std::unique_ptr<muon::bb::StateSubscriber> replay_state_sub_;
-  std::unique_ptr<muon::bb::StateSubscriber> daq_state_sub_;
+  std::unique_ptr<muon::backbone::ControlNodeHost> rpc_host_;
+  std::unique_ptr<muon::backbone::StateSubscriber> replay_state_sub_;
+  std::unique_ptr<muon::backbone::StateSubscriber> daq_state_sub_;
   quill::Logger* logger_{nullptr};
 
   std::atomic<bool> running_{false};
@@ -1507,7 +1507,7 @@ struct OnlinePipeApp::Impl {
     scfg.frames_per_batch = g->pipe->config().sources[0].batch_frames;
     scfg.stop_on_eos = cfg_.stop_on_eos;
     scfg.max_queued_bytes = cfg_.max_slab_queue_mb * 1024ULL * 1024ULL;
-    scfg.drop_oldest_on_overflow = (cfg_.pattern == muon::bb::SlabTransportPattern::PubSub);
+    scfg.drop_oldest_on_overflow = (cfg_.pattern == muon::backbone::DataTransportPattern::PubSub);
     scfg.run_id = eff_run_id;
     if (!g->pipe->config().sources[0].column_tag.empty()) {
       scfg.column_tag = g->pipe->config().sources[0].column_tag;
@@ -1721,7 +1721,7 @@ struct OnlinePipeApp::Impl {
                          std::string_view payload) {
     if (topic == "daq/status") {
       muon::v1::DaqStatus ds;
-      if (!muon::bb::StateSubscriber::parse_proto(payload, ds)) return;
+      if (!muon::backbone::StateSubscriber::parse_proto(payload, ds)) return;
       const bool is_running = (ds.state() == muon::v1::DAQ_STATE_RUNNING ||
                                ds.state() == muon::v1::DAQ_STATE_STARTING);
       const bool is_replay_dom = from_replay_ep || (ds.identity().domain() == "replay");
@@ -1757,7 +1757,7 @@ struct OnlinePipeApp::Impl {
       }
     } else if (topic == "replay/status") {
       muon::v1::ReplayStatus rs;
-      if (!muon::bb::StateSubscriber::parse_proto(payload, rs)) return;
+      if (!muon::backbone::StateSubscriber::parse_proto(payload, rs)) return;
       std::lock_guard<std::mutex> lk(pipe_mu_);
       lvc_state_seen_ = true;
       lvc_replay_running_ = (rs.state() == muon::v1::DAQ_STATE_RUNNING);
@@ -2128,7 +2128,7 @@ struct OnlinePipeApp::Impl {
     return true;
   }
 
-  void RegisterRpcHandlers(muon::bb::ServiceEndpoint& ep) {
+  void RegisterRpcHandlers(muon::backbone::ControlServer& ep) {
     auto register_pipe_rpc = [&](const char* method, auto handler) {
       using HandlerT = decltype(handler);
       for (const char* svc : {"pipeline", "PipelineService", "muon.v1.PipelineService"}) {
@@ -2138,59 +2138,59 @@ struct OnlinePipeApp::Impl {
 
     register_pipe_rpc(
         "GetStatus",
-        muon::bb::ServiceEndpoint::TypedHandler<muon::v1::GetStatusRequest,
+        muon::backbone::ControlServer::TypedHandler<muon::v1::GetStatusRequest,
                                                 muon::v1::PipelineMetricsSnapshot>(
-            [this](const muon::bb::RpcContext&,
+            [this](const muon::backbone::ControlContext&,
                    const muon::v1::GetStatusRequest&,
                    muon::v1::PipelineMetricsSnapshot& rep) {
               if (!GetStatusSnapshot(rep)) {
-                return muon::bb::RpcStatus::Error(
+                return muon::backbone::ControlStatus::Error(
                     503, "SHUTTING_DOWN", "online_pipe shutting down");
               }
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             }));
 
     register_pipe_rpc(
         "ConfigureTap",
-        muon::bb::ServiceEndpoint::TypedHandler<muon::v1::ConfigureTapRequest,
+        muon::backbone::ControlServer::TypedHandler<muon::v1::ConfigureTapRequest,
                                                 muon::v1::CommandResponse>(
-            [this](const muon::bb::RpcContext&,
+            [this](const muon::backbone::ControlContext&,
                    const muon::v1::ConfigureTapRequest& req,
                    muon::v1::CommandResponse& rep) {
               (void)ConfigureTap(req, rep);
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             }));
 
     register_pipe_rpc(
         "RecordStage",
-        muon::bb::ServiceEndpoint::TypedHandler<muon::v1::RecordStageRequest,
+        muon::backbone::ControlServer::TypedHandler<muon::v1::RecordStageRequest,
                                                 muon::v1::RecordStageStatus>(
-            [this](const muon::bb::RpcContext&,
+            [this](const muon::backbone::ControlContext&,
                    const muon::v1::RecordStageRequest& req,
                    muon::v1::RecordStageStatus& rep) {
               rep = RecordStage(req);
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             }));
 
     register_pipe_rpc(
         "GetRecordings",
-        muon::bb::ServiceEndpoint::TypedHandler<muon::v1::GetStatusRequest,
+        muon::backbone::ControlServer::TypedHandler<muon::v1::GetStatusRequest,
                                                 muon::v1::GetRecordingsResponse>(
-            [this](const muon::bb::RpcContext&,
+            [this](const muon::backbone::ControlContext&,
                    const muon::v1::GetStatusRequest&,
                    muon::v1::GetRecordingsResponse& rep) {
               if (!SnapshotRecordings(rep)) {
-                return muon::bb::RpcStatus::Error(
+                return muon::backbone::ControlStatus::Error(
                     503, "SHUTTING_DOWN", "online_pipe shutting down");
               }
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             }));
 
     register_pipe_rpc(
         "Stop",
-        muon::bb::ServiceEndpoint::TypedHandler<muon::v1::PipelineStopRequest,
+        muon::backbone::ControlServer::TypedHandler<muon::v1::PipelineStopRequest,
                                                 muon::v1::CommandResponse>(
-            [this](const muon::bb::RpcContext&,
+            [this](const muon::backbone::ControlContext&,
                    const muon::v1::PipelineStopRequest& req,
                    muon::v1::CommandResponse& rep) {
               user_stop_requested_.store(true, std::memory_order_release);
@@ -2208,70 +2208,70 @@ struct OnlinePipeApp::Impl {
               rep.set_action_summary(
                   req.has_reason() ? req.reason() : std::string("stop requested"));
               rep.set_health(muon::v1::HEALTH_OK);
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             }));
 
     register_pipe_rpc(
         "GetTopology",
-        muon::bb::ServiceEndpoint::TypedHandler<muon::v1::GetStatusRequest,
+        muon::backbone::ControlServer::TypedHandler<muon::v1::GetStatusRequest,
                                                 muon::v1::PipelineTopologySnapshot>(
-            [this](const muon::bb::RpcContext&,
+            [this](const muon::backbone::ControlContext&,
                    const muon::v1::GetStatusRequest&,
                    muon::v1::PipelineTopologySnapshot& rep) {
               if (!GetTopologySnapshot(rep)) {
-                return muon::bb::RpcStatus::Error(
+                return muon::backbone::ControlStatus::Error(
                     503, "SHUTTING_DOWN", "online_pipe shutting down");
               }
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             }));
 
     register_pipe_rpc(
         "ValidateTopology",
-        muon::bb::ServiceEndpoint::TypedHandler<muon::v1::ValidateTopologyRequest,
+        muon::backbone::ControlServer::TypedHandler<muon::v1::ValidateTopologyRequest,
                                                 muon::v1::ValidateTopologyResponse>(
-            [this](const muon::bb::RpcContext&,
+            [this](const muon::backbone::ControlContext&,
                    const muon::v1::ValidateTopologyRequest& req,
                    muon::v1::ValidateTopologyResponse& rep) {
               if (shutting_down_.load(std::memory_order_acquire)) {
-                return muon::bb::RpcStatus::Error(
+                return muon::backbone::ControlStatus::Error(
                     503, "SHUTTING_DOWN", "online_pipe shutting down");
               }
               (void)ValidatePipelineTopologyToml(
                   req.topology_toml(), cfg_, base_dir_, rep, nullptr);
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             }));
 
     register_pipe_rpc(
         "ReloadTopology",
-        muon::bb::ServiceEndpoint::TypedHandler<muon::v1::ReloadTopologyRequest,
+        muon::backbone::ControlServer::TypedHandler<muon::v1::ReloadTopologyRequest,
                                                 muon::v1::ReloadTopologyResponse>(
-            [this](const muon::bb::RpcContext&,
+            [this](const muon::backbone::ControlContext&,
                    const muon::v1::ReloadTopologyRequest& req,
                    muon::v1::ReloadTopologyResponse& rep) {
               (void)ReloadTopology(req.topology_toml(), req.persist_to_active_path(), rep);
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             }));
 
     register_pipe_rpc(
         "ResetQc",
-        muon::bb::ServiceEndpoint::TypedHandler<muon::v1::ResetQcRequest,
+        muon::backbone::ControlServer::TypedHandler<muon::v1::ResetQcRequest,
                                                 muon::v1::CommandResponse>(
-            [this](const muon::bb::RpcContext&,
+            [this](const muon::backbone::ControlContext&,
                    const muon::v1::ResetQcRequest& req,
                    muon::v1::CommandResponse& rep) {
               (void)ResetQc(req, rep);
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             }));
 
     register_pipe_rpc(
         "ReloadConditions",
-        muon::bb::ServiceEndpoint::TypedHandler<muon::v1::ReloadConditionsRequest,
+        muon::backbone::ControlServer::TypedHandler<muon::v1::ReloadConditionsRequest,
                                                 muon::v1::CommandResponse>(
-            [this](const muon::bb::RpcContext&,
+            [this](const muon::backbone::ControlContext&,
                    const muon::v1::ReloadConditionsRequest& req,
                    muon::v1::CommandResponse& rep) {
               (void)ReloadConditions(req, rep);
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             }));
   }
 
@@ -2593,13 +2593,13 @@ struct OnlinePipeApp::Impl {
       ctx_ = cfg_.shared_context;
     } else {
       owned_ctx_ =
-          std::make_unique<muon::bb::BackboneContext>(std::max(0, cfg_.backbone_io_threads));
+          std::make_unique<muon::backbone::BackboneContext>(std::max(0, cfg_.backbone_io_threads));
       ctx_ = owned_ctx_.get();
     }
 
     // Start StatePublisher + BackboneTapBridge BEFORE Run() so XPUB catches early subscribers.
     if (!cfg_.state_pub_endpoint.empty() && cfg_.state_pub_endpoint != "none") {
-      state_pub_ = std::make_unique<muon::bb::StatePublisher>(*ctx_, cfg_.state_pub_endpoint);
+      state_pub_ = std::make_unique<muon::backbone::StatePublisher>(*ctx_, cfg_.state_pub_endpoint);
       tap_bridge_ = std::make_shared<BackboneTapBridge>(
           *state_pub_, initial_run_id, cfg_.tap_default_max_hz, cfg_.tap_max_mbps);
       tap_bridge_->InstallSubscriptionHook();
@@ -2623,7 +2623,7 @@ struct OnlinePipeApp::Impl {
     }
 
     if (!cfg_.rpc_endpoint.empty() && cfg_.rpc_endpoint != "none") {
-      rpc_host_ = std::make_unique<muon::bb::NodeHost>(*ctx_);
+      rpc_host_ = std::make_unique<muon::backbone::ControlNodeHost>(*ctx_);
       auto& ep = rpc_host_->add_endpoint("online_pipe_rpc", cfg_.rpc_endpoint);
       RegisterRpcHandlers(ep);
       rpc_host_->start_all();
@@ -2632,7 +2632,7 @@ struct OnlinePipeApp::Impl {
     // Optional replay handshake (for --pattern pubsub + muon_replay --wait-subscribers).
     if (!cfg_.replay_state_endpoint.empty() && cfg_.replay_state_endpoint != "none") {
       replay_state_sub_ =
-          std::make_unique<muon::bb::StateSubscriber>(*ctx_, cfg_.replay_state_endpoint);
+          std::make_unique<muon::backbone::StateSubscriber>(*ctx_, cfg_.replay_state_endpoint);
       replay_state_sub_->subscribe("daq/status");
       replay_state_sub_->subscribe("replay/status");
       replay_state_sub_->set_handler([this](std::string_view topic, std::string_view payload) {
@@ -2647,7 +2647,7 @@ struct OnlinePipeApp::Impl {
       daq_state_ep = "ipc:///tmp/muon_daq_state.ipc";
     }
     if (!daq_state_ep.empty() && daq_state_ep != "none") {
-      daq_state_sub_ = std::make_unique<muon::bb::StateSubscriber>(*ctx_, daq_state_ep);
+      daq_state_sub_ = std::make_unique<muon::backbone::StateSubscriber>(*ctx_, daq_state_ep);
       daq_state_sub_->subscribe("daq/status");
       daq_state_sub_->subscribe("replay/status");
       daq_state_sub_->set_handler([this](std::string_view topic, std::string_view payload) {
@@ -2657,10 +2657,10 @@ struct OnlinePipeApp::Impl {
     }
 
     if (!cfg_.replay_rpc_endpoint.empty()) {
-      muon::bb::RpcClient cli(*ctx_, cfg_.replay_rpc_endpoint);
+      muon::backbone::ControlClient cli(*ctx_, cfg_.replay_rpc_endpoint);
       muon::v1::ReplaySimpleRequest req;
       req.set_reason("muon_online_pipe");
-      muon::bb::RpcCallOptions ropts{};
+      muon::backbone::ControlCallOptions ropts{};
       ropts.timeout = std::chrono::milliseconds(1000);
       (void)cli.call<muon::v1::ReplaySimpleRequest, muon::v1::CommandResponse>(
           "replay", "SubscribeReady", req, ropts);
@@ -2873,4 +2873,4 @@ int RunOnlinePipeApp(const OnlinePipeConfig& cfg,
   return app.Wait(error_out);
 }
 
-}  // namespace muon::online
+}  // namespace muon::online_pipe

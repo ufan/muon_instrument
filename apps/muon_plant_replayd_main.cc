@@ -425,7 +425,7 @@ struct ReplayEngineState {
   }
 };
 
-void ForwardTbmBatchToRegime(muon::bb::RpcClient* regime_rpc,
+void ForwardTbmBatchToRegime(muon::backbone::ControlClient* regime_rpc,
                              bool replay_mode,
                              std::uint64_t reference_utc_ns,
                              const std::vector<muon::regime::TbmReplayRecord>& batch,
@@ -466,7 +466,7 @@ void ForwardTbmBatchToRegime(muon::bb::RpcClient* regime_rpc,
     }
   }
 
-  muon::bb::RpcCallOptions ropts{};
+  muon::backbone::ControlCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(1000);
   const auto res =
       regime_rpc->call<muon::v1::IngestObservationsRequest, muon::v1::IngestObservationsResponse>(
@@ -478,12 +478,12 @@ void ForwardTbmBatchToRegime(muon::bb::RpcClient* regime_rpc,
   }
 }
 
-void ForwardDaqReplayControl(muon::bb::RpcClient* daq_rpc,
+void ForwardDaqReplayControl(muon::backbone::ControlClient* daq_rpc,
                              const muon::v1::ScenarioReplayControlRequest& cmd,
                              std::uint64_t& daq_frames_out,
                              std::string& last_err_out) {
   if (daq_rpc == nullptr) return;
-  muon::bb::RpcCallOptions ropts{};
+  muon::backbone::ControlCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(1000);
   const auto& action = cmd.action();
   if (action == "start") {
@@ -801,17 +801,17 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  muon::bb::BackboneContext bb_ctx(1);
-  muon::bb::NodeHost host(bb_ctx);
+  muon::backbone::BackboneContext bb_ctx(1);
+  muon::backbone::ControlNodeHost host(bb_ctx);
   auto& ep = host.add_endpoint("scenario_replay", rpc_endpoint);
 
-  std::unique_ptr<muon::bb::RpcClient> daq_rpc_cli;
+  std::unique_ptr<muon::backbone::ControlClient> daq_rpc_cli;
   if (!daq_replay_rpc.empty() && daq_replay_rpc != "none") {
-    daq_rpc_cli = std::make_unique<muon::bb::RpcClient>(bb_ctx, daq_replay_rpc);
+    daq_rpc_cli = std::make_unique<muon::backbone::ControlClient>(bb_ctx, daq_replay_rpc);
   }
-  std::unique_ptr<muon::bb::RpcClient> regime_rpc_cli;
+  std::unique_ptr<muon::backbone::ControlClient> regime_rpc_cli;
   if (!regime_rpc.empty() && regime_rpc != "none") {
-    regime_rpc_cli = std::make_unique<muon::bb::RpcClient>(bb_ctx, regime_rpc);
+    regime_rpc_cli = std::make_unique<muon::backbone::ControlClient>(bb_ctx, regime_rpc);
   }
 
   ControlSink ctrl_sink;
@@ -821,11 +821,11 @@ int main(int argc, char** argv) {
 
   ep.register_handler<muon::v1::GetStatusRequest, muon::v1::ScenarioReplayStatus>(
       "scenario_replay", "GetStatus",
-      [&](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
           muon::v1::ScenarioReplayStatus& rep) {
         if (daq_rpc_cli) {
           muon::v1::GetStatusRequest greq;
-          muon::bb::RpcCallOptions ropts{};
+          muon::backbone::ControlCallOptions ropts{};
           ropts.timeout = std::chrono::milliseconds(500);
           const auto dr = daq_rpc_cli->call<muon::v1::GetStatusRequest, muon::v1::ReplayStatus>(
               "replay", "GetReplayStatus", greq, ropts);
@@ -836,17 +836,17 @@ int main(int argc, char** argv) {
         }
         std::lock_guard<std::mutex> lk(engine.mu);
         rep = engine.ToStatusProtoLocked();
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
 
   ep.register_handler<muon::v1::ScenarioReplayControlRequest, muon::v1::ScenarioReplayStatus>(
       "scenario_replay", "Control",
-      [&](const muon::bb::RpcContext&, const muon::v1::ScenarioReplayControlRequest& req,
+      [&](const muon::backbone::ControlContext&, const muon::v1::ScenarioReplayControlRequest& req,
           muon::v1::ScenarioReplayStatus& rep) {
         const auto& act = req.action();
         if (act != "start" && act != "pause" && act != "resume" && act != "stop" &&
             act != "seek" && act != "set_speedup") {
-          return muon::bb::RpcStatus::Error(
+          return muon::backbone::ControlStatus::Error(
               400, "INVALID_ARGUMENT", "unsupported scenario_replay action: " + act,
               "INVALID_ARGUMENT");
         }
@@ -952,7 +952,7 @@ int main(int argc, char** argv) {
         if (daq_rpc_cli) engine.daq_frames_reported = df;
         if (!sync_err.empty()) engine.last_error = sync_err;
         rep = engine.ToStatusProtoLocked();
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
 
   host.start_all();
@@ -1228,7 +1228,7 @@ int main(int argc, char** argv) {
   // Final DAQ replay status snapshot before writing drain/completeness summary.
   if (daq_rpc_cli) {
     muon::v1::GetStatusRequest greq;
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::ControlCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(500);
     const auto dr = daq_rpc_cli->call<muon::v1::GetStatusRequest, muon::v1::ReplayStatus>(
         "replay", "GetReplayStatus", greq, ropts);

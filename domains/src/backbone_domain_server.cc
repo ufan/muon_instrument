@@ -47,12 +47,12 @@ bool IsInprocEndpoint(std::string_view ep) noexcept {
   return ep.rfind("inproc://", 0U) == 0U;
 }
 
-bool IsServiceOrCoreCaller(const muon::bb::RpcContext* rctx) noexcept {
+bool IsServiceOrCoreCaller(const muon::backbone::ControlContext* rctx) noexcept {
   if (rctx == nullptr) return false;
   if (rctx->auth_source.rfind("gateway", 0U) == 0U || rctx->auth_source == "tcp_unverified") {
     return false;
   }
-  if (!muon::bb::IsLocalKernelPeer(*rctx)) {
+  if (!muon::backbone::IsLocalKernelPeer(*rctx)) {
     return false;
   }
   return rctx->role == "service" || rctx->caller == "muon_instrument_core" ||
@@ -60,17 +60,17 @@ bool IsServiceOrCoreCaller(const muon::bb::RpcContext* rctx) noexcept {
          rctx->principal == "coordinator" || rctx->principal == "service";
 }
 
-bool IsLocalBreakGlassRequest(const muon::bb::RpcContext* rctx) noexcept {
+bool IsLocalBreakGlassRequest(const muon::backbone::ControlContext* rctx) noexcept {
   return rctx != nullptr && rctx->auth_source == "local_break_glass";
 }
 
-muon::bb::RpcStatus MakeRpcError(int status,
+muon::backbone::ControlStatus MakeRpcError(int status,
                                  const std::string& code,
                                  const std::string& detail,
                                  const std::string& title = {},
                                  const std::string& req_id = {}) {
-  muon::bb::RpcStatus st =
-      muon::bb::RpcStatus::Error(status, code, detail, title.empty() ? code : title);
+  muon::backbone::ControlStatus st =
+      muon::backbone::ControlStatus::Error(status, code, detail, title.empty() ? code : title);
   st.request_id = req_id;
   return st;
 }
@@ -271,7 +271,7 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
                              IsInprocEndpoint(cfg_.state_endpoint)) &&
                             (cfg_.local_env_rpc_endpoint.empty() ||
                              IsInprocEndpoint(cfg_.local_env_rpc_endpoint));
-        owned_ctx_ = std::make_unique<muon::bb::BackboneContext>(inproc ? 0 : 1);
+        owned_ctx_ = std::make_unique<muon::backbone::BackboneContext>(inproc ? 0 : 1);
         ctx_ = owned_ctx_.get();
       }
 
@@ -279,13 +279,13 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
         state_pub_ = cfg_.shared_state_pub;
       } else if (!cfg_.state_endpoint.empty() && cfg_.state_endpoint != "none") {
         owned_state_pub_ =
-            std::make_unique<muon::bb::StatePublisher>(*ctx_, cfg_.state_endpoint);
+            std::make_unique<muon::backbone::StatePublisher>(*ctx_, cfg_.state_endpoint);
         state_pub_ = owned_state_pub_.get();
       }
 
-      muon::bb::ServiceEndpoint* ep = cfg_.shared_rpc_endpoint;
+      muon::backbone::ControlServer* ep = cfg_.shared_rpc_endpoint;
       if (ep == nullptr) {
-        owned_host_ = std::make_unique<muon::bb::NodeHost>(*ctx_);
+        owned_host_ = std::make_unique<muon::backbone::ControlNodeHost>(*ctx_);
         ep = &owned_host_->add_endpoint("domain_" + cfg_.domain_instance, cfg_.rpc_endpoint);
       }
 
@@ -530,12 +530,12 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
     }
     if (!local_env_rpc_client_) {
       local_env_rpc_client_ =
-          std::make_unique<muon::bb::RpcClient>(*ctx_, cfg_.local_env_rpc_endpoint);
+          std::make_unique<muon::backbone::ControlClient>(*ctx_, cfg_.local_env_rpc_endpoint);
     }
     muon::v1::GetStatusRequest req;
     req.set_request_id("hv-local-env");
     req.set_include_alarms(false);
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::ControlCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(300);
     const auto res = local_env_rpc_client_->call<muon::v1::GetStatusRequest, muon::v1::EnvStatus>(
         cfg_.local_env_rpc_service, "GetStatus", req, ropts);
@@ -649,8 +649,8 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
   bool AuthorizeMutationLocked(const std::string& lease_tok,
                                bool bypass_lease,
                                const std::string& req_id,
-                               muon::bb::RpcStatus& err_out,
-                               const muon::bb::RpcContext* rctx = nullptr) {
+                               muon::backbone::ControlStatus& err_out,
+                               const muon::backbone::ControlContext* rctx = nullptr) {
     if (cfg_.read_only) {
       err_out = MakeRpcError(
           409, "READ_ONLY_MODE",
@@ -661,13 +661,13 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
     if (!bypass_lease) {
       if (IsLocalBreakGlassRequest(rctx)) {
         std::string bg_deny;
-        if (!muon::bb::IsAuthorizedLocalBreakGlassPeer(*rctx, &bg_deny)) {
+        if (!muon::backbone::IsAuthorizedLocalBreakGlassPeer(*rctx, &bg_deny)) {
           err_out = MakeRpcError(403, "BREAK_GLASS_LOCAL_ONLY", bg_deny,
                                  "Break-Glass Local Only", req_id);
           return false;
         }
         const std::string bg_owner =
-            "break_glass:" + muon::bb::ResolvePeerUsername(rctx->peer_uid);
+            "break_glass:" + muon::backbone::ResolvePeerUsername(rctx->peer_uid);
         (void)lease_.ForceReclaim(bg_owner, 300.0);
         PublishCurrentStateLocked();
         return true;
@@ -684,11 +684,11 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
     return true;
   }
 
-  muon::bb::RpcStatus ExecuteSafetyVerbLocked(muon::v1::SafetyPreemptionVerb verb,
+  muon::backbone::ControlStatus ExecuteSafetyVerbLocked(muon::v1::SafetyPreemptionVerb verb,
                                               const std::string& req_id,
                                               const std::string& reason,
                                               muon::v1::CommandResponse& rep) {
-    muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+    muon::backbone::ControlStatus err_st = muon::backbone::ControlStatus::Ok();
     if (!AuthorizeMutationLocked("", /*bypass_lease=*/true, req_id, err_st)) {
       rep.set_request_id(req_id);
       rep.set_accepted(false);
@@ -715,13 +715,13 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
       return MakeRpcError(500, "SAFETY_PREEMPT_FAILED", hw_err, "Safety Preempt Failed", req_id);
     }
     rep.set_message(reason);
-    return muon::bb::RpcStatus::Ok();
+    return muon::backbone::ControlStatus::Ok();
   }
 
-  muon::bb::RpcStatus HandleLeaseActionLocked(const Json& p,
+  muon::backbone::ControlStatus HandleLeaseActionLocked(const Json& p,
                                               const std::string& req_id,
                                               muon::v1::CommandResponse& rep,
-                                              const muon::bb::RpcContext* rctx = nullptr) {
+                                              const muon::backbone::ControlContext* rctx = nullptr) {
     const std::string action = p.value("action", p.value("op", std::string{"status"}));
     LeaseResult res{};
     if (action == "status" || action == "get") {
@@ -739,7 +739,7 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
     } else if (action == "force_reclaim") {
       std::string bg_deny;
       const bool is_bg = rctx != nullptr && IsLocalBreakGlassRequest(rctx) &&
-                         muon::bb::IsAuthorizedLocalBreakGlassPeer(*rctx, &bg_deny);
+                         muon::backbone::IsAuthorizedLocalBreakGlassPeer(*rctx, &bg_deny);
       if (!IsServiceOrCoreCaller(rctx) && !is_bg) {
         const std::string ec = IsLocalBreakGlassRequest(rctx) ? "BREAK_GLASS_LOCAL_ONLY"
                                                               : "FORCE_RECLAIM_FORBIDDEN";
@@ -750,7 +750,7 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
         return MakeRpcError(403, ec, msg, "Force Reclaim Forbidden", req_id);
       }
       const std::string owner =
-          is_bg ? ("break_glass:" + muon::bb::ResolvePeerUsername(rctx->peer_uid))
+          is_bg ? ("break_glass:" + muon::backbone::ResolvePeerUsername(rctx->peer_uid))
                 : p.value("owner", p.value("holder", std::string{"instrument_core"}));
       const double ttl = p.value("ttl_seconds", 30.0);
       res = lease_.ForceReclaim(owner, ttl);
@@ -772,16 +772,16 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
       return MakeRpcError(code, res.error_code, res.message, "Control Lease Error", req_id);
     }
     PublishCurrentStateLocked();
-    return muon::bb::RpcStatus::Ok();
+    return muon::backbone::ControlStatus::Ok();
   }
 
-  muon::bb::RpcStatus HandleBypassActionLocked(const Json& p,
+  muon::backbone::ControlStatus HandleBypassActionLocked(const Json& p,
                                                const std::string& req_id,
                                                const std::string& issued_by,
                                                muon::v1::CommandResponse& rep,
                                                const std::string& lease_tok = {},
-                                               const muon::bb::RpcContext* rctx = nullptr) {
-    muon::bb::RpcStatus auth_err = muon::bb::RpcStatus::Ok();
+                                               const muon::backbone::ControlContext* rctx = nullptr) {
+    muon::backbone::ControlStatus auth_err = muon::backbone::ControlStatus::Ok();
     if (!AuthorizeMutationLocked(lease_tok, IsServiceOrCoreCaller(rctx), req_id, auth_err, rctx)) {
       return auth_err;
     }
@@ -822,10 +822,10 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
     rep.set_health(ToDomainProtoHealth(CurrentHealthLocked()));
     rep.set_action_summary(BypassSnapshotToJson(bypass_.GetSnapshot()).dump());
     rep.set_message("maintenance_bypass updated");
-    return muon::bb::RpcStatus::Ok();
+    return muon::backbone::ControlStatus::Ok();
   }
 
-  muon::bb::RpcStatus HandleCommandRequest(const muon::bb::RpcContext& rctx,
+  muon::backbone::ControlStatus HandleCommandRequest(const muon::backbone::ControlContext& rctx,
                                            const muon::v1::CommandRequest& req,
                                            muon::v1::CommandResponse& rep) {
     const std::string req_id = !req.request_id().empty() ? req.request_id() : rctx.request_id;
@@ -882,7 +882,7 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
       rep.set_action_summary("get_custom_telemetry");
       const std::string ct = backend_ ? backend_->ReadCustomTelemetryJson() : std::string{};
       rep.set_result_json(ct.empty() ? "{}" : ct);
-      return muon::bb::RpcStatus::Ok();
+      return muon::backbone::ControlStatus::Ok();
     }
 
     // Check if `cmd` matches a backend-advertised custom action (DescribeCapabilities().custom_actions)
@@ -902,7 +902,7 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
 
     if (matched_custom.has_value()) {
       if (matched_custom->mutating()) {
-        muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+        muon::backbone::ControlStatus err_st = muon::backbone::ControlStatus::Ok();
         if (!AuthorizeMutationLocked(tok, /*bypass_lease=*/false, req_id, err_st, &rctx)) {
           rep.set_request_id(req_id);
           rep.set_accepted(false);
@@ -946,10 +946,10 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
         return MakeRpcError(st_code, ec.empty() ? "CUSTOM_COMMAND_FAILED" : ec, em,
                             ec.empty() ? "CUSTOM_COMMAND_FAILED" : ec, req_id);
       }
-      return muon::bb::RpcStatus::Ok();
+      return muon::backbone::ControlStatus::Ok();
     }
 
-    muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+    muon::backbone::ControlStatus err_st = muon::backbone::ControlStatus::Ok();
     if (!AuthorizeMutationLocked(tok, /*bypass_lease=*/false, req_id, err_st, &rctx)) {
       rep.set_request_id(req_id);
       rep.set_accepted(false);
@@ -1094,10 +1094,10 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
     }
 
     PublishCurrentStateLocked();
-    return muon::bb::RpcStatus::Ok();
+    return muon::backbone::ControlStatus::Ok();
   }
 
-  void RegisterHandlers(muon::bb::ServiceEndpoint& ep) {
+  void RegisterHandlers(muon::backbone::ControlServer& ep) {
     std::vector<std::string> services{cfg_.domain_instance};
     if (cfg_.domain_instance == "env/internal") {
       services.emplace_back("env_internal");
@@ -1123,15 +1123,15 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
     for (const auto& svc : services) {
       ep.register_handler<muon::v1::GetStatusRequest, muon::v1::DomainBackendCapabilities>(
           svc, "GetCapabilities",
-          [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+          [this](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
                  muon::v1::DomainBackendCapabilities& rep) {
             rep = DescribeBackendCapabilities();
-            return muon::bb::RpcStatus::Ok();
+            return muon::backbone::ControlStatus::Ok();
           });
 
       ep.register_handler<muon::v1::CommandRequest, muon::v1::CommandResponse>(
           svc, "CustomCommand",
-          [this](const muon::bb::RpcContext& rctx, const muon::v1::CommandRequest& req,
+          [this](const muon::backbone::ControlContext& rctx, const muon::v1::CommandRequest& req,
                  muon::v1::CommandResponse& rep) {
             return HandleCommandRequest(rctx, req, rep);
           });
@@ -1139,7 +1139,7 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
       if (!gas_) {
         ep.register_handler<muon::v1::CommandRequest, muon::v1::CommandResponse>(
             svc, "Command",
-            [this](const muon::bb::RpcContext& rctx, const muon::v1::CommandRequest& req,
+            [this](const muon::backbone::ControlContext& rctx, const muon::v1::CommandRequest& req,
                    muon::v1::CommandResponse& rep) {
               return HandleCommandRequest(rctx, req, rep);
             });
@@ -1147,7 +1147,7 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
 
       ep.register_handler<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>(
           svc, "ManageLease",
-          [this](const muon::bb::RpcContext& rctx, const muon::v1::ManageLeaseRequest& req,
+          [this](const muon::backbone::ControlContext& rctx, const muon::v1::ManageLeaseRequest& req,
                  muon::v1::ManageLeaseResponse& rep) {
             std::lock_guard<std::mutex> lk(mu_);
             const double ttl = req.ttl_seconds() > 0U ? static_cast<double>(req.ttl_seconds())
@@ -1173,7 +1173,7 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
               case muon::v1::LEASE_ACTION_FORCE_RECLAIM: {
                 std::string bg_deny;
                 const bool is_bg = IsLocalBreakGlassRequest(&rctx) &&
-                                   muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx, &bg_deny);
+                                   muon::backbone::IsAuthorizedLocalBreakGlassPeer(rctx, &bg_deny);
                 if (!IsServiceOrCoreCaller(&rctx) && !is_bg) {
                   rep.set_ok(false);
                   const std::string ec = IsLocalBreakGlassRequest(&rctx)
@@ -1189,7 +1189,7 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
                   return MakeRpcError(403, ec, msg, "Force Reclaim Forbidden", rctx.request_id);
                 }
                 const std::string bg_owner =
-                    is_bg ? ("break_glass:" + muon::bb::ResolvePeerUsername(rctx.peer_uid))
+                    is_bg ? ("break_glass:" + muon::backbone::ResolvePeerUsername(rctx.peer_uid))
                           : owner;
                 res = lease_.ForceReclaim(bg_owner, ttl);
                 break;
@@ -1215,17 +1215,17 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
                                   rctx.request_id);
             }
             PublishCurrentStateLocked();
-            return muon::bb::RpcStatus::Ok();
+            return muon::backbone::ControlStatus::Ok();
           });
 
       ep.register_handler<muon::v1::SetBypassRequest, muon::v1::SetBypassResponse>(
           svc, "SetBypass",
-          [this](const muon::bb::RpcContext& rctx, const muon::v1::SetBypassRequest& req,
+          [this](const muon::backbone::ControlContext& rctx, const muon::v1::SetBypassRequest& req,
                  muon::v1::SetBypassResponse& rep) {
             std::lock_guard<std::mutex> lk(mu_);
             const std::string tok = !req.lease_token().empty() ? req.lease_token()
                                                                : rctx.lease_token;
-            muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+            muon::backbone::ControlStatus err_st = muon::backbone::ControlStatus::Ok();
             if (!AuthorizeMutationLocked(tok, IsServiceOrCoreCaller(&rctx), rctx.request_id,
                                          err_st, &rctx)) {
               rep.set_ok(false);
@@ -1258,12 +1258,12 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
             rep.set_ok(true);
             rep.set_message("maintenance_bypass updated");
             FillProtoBypass(bypass_.GetSnapshot(), rep.mutable_bypass());
-            return muon::bb::RpcStatus::Ok();
+            return muon::backbone::ControlStatus::Ok();
           });
 
       ep.register_handler<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
           svc, "SafetyCommand",
-          [this](const muon::bb::RpcContext& rctx, const muon::v1::SafetyCommandRequest& req,
+          [this](const muon::backbone::ControlContext& rctx, const muon::v1::SafetyCommandRequest& req,
                  muon::v1::CommandResponse& rep) {
             std::lock_guard<std::mutex> lk(mu_);
             return ExecuteSafetyVerbLocked(req.verb(), rctx.request_id, req.reason(), rep);
@@ -1272,21 +1272,21 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
       if (lv_) {
         ep.register_handler<muon::v1::GetStatusRequest, muon::v1::LvStatus>(
             svc, "GetStatus",
-            [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+            [this](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
                    muon::v1::LvStatus& rep) {
               std::lock_guard<std::mutex> lk(mu_);
               rep = BuildLvStatusLocked();
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             });
         ep.register_handler<muon::v1::LvSetRailRequest, muon::v1::CommandResponse>(
             svc, "SetRail",
-            [this](const muon::bb::RpcContext& rctx, const muon::v1::LvSetRailRequest& req,
+            [this](const muon::backbone::ControlContext& rctx, const muon::v1::LvSetRailRequest& req,
                    muon::v1::CommandResponse& rep) {
               const std::string req_id = rctx.request_id;
               const std::string tok = !req.lease_token().empty() ? req.lease_token()
                                                                  : rctx.lease_token;
               std::lock_guard<std::mutex> lk(mu_);
-              muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+              muon::backbone::ControlStatus err_st = muon::backbone::ControlStatus::Ok();
               if (!AuthorizeMutationLocked(tok, false, req_id, err_st, &rctx)) {
                 return err_st;
               }
@@ -1306,17 +1306,17 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
                 return MakeRpcError(ec == "PROTECTED_RAIL_IMMUTABLE" ? 409 : 400, ec, em, ec,
                                     req_id);
               }
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             });
         ep.register_handler<muon::v1::LvAllOffRequest, muon::v1::CommandResponse>(
             svc, "AllOff",
-            [this](const muon::bb::RpcContext& rctx, const muon::v1::LvAllOffRequest& req,
+            [this](const muon::backbone::ControlContext& rctx, const muon::v1::LvAllOffRequest& req,
                    muon::v1::CommandResponse& rep) {
               const std::string req_id = rctx.request_id;
               const std::string tok = !req.lease_token().empty() ? req.lease_token()
                                                                  : rctx.lease_token;
               std::lock_guard<std::mutex> lk(mu_);
-              muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+              muon::backbone::ControlStatus err_st = muon::backbone::ControlStatus::Ok();
               if (!AuthorizeMutationLocked(tok, false, req_id, err_st, &rctx)) {
                 return err_st;
               }
@@ -1335,26 +1335,26 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
               if (!ok) {
                 return MakeRpcError(400, ec, em, ec, req_id);
               }
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             });
       } else if (hv_) {
         ep.register_handler<muon::v1::GetStatusRequest, muon::v1::HvStatus>(
             svc, "GetStatus",
-            [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+            [this](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
                    muon::v1::HvStatus& rep) {
               std::lock_guard<std::mutex> lk(mu_);
               rep = BuildHvStatusLocked();
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             });
         ep.register_handler<muon::v1::HvSetChannelRequest, muon::v1::CommandResponse>(
             svc, "SetChannel",
-            [this](const muon::bb::RpcContext& rctx, const muon::v1::HvSetChannelRequest& req,
+            [this](const muon::backbone::ControlContext& rctx, const muon::v1::HvSetChannelRequest& req,
                    muon::v1::CommandResponse& rep) {
               const std::string req_id = rctx.request_id;
               const std::string tok = !req.lease_token().empty() ? req.lease_token()
                                                                  : rctx.lease_token;
               std::lock_guard<std::mutex> lk(mu_);
-              muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+              muon::backbone::ControlStatus err_st = muon::backbone::ControlStatus::Ok();
               if (!AuthorizeMutationLocked(tok, false, req_id, err_st, &rctx)) {
                 return err_st;
               }
@@ -1402,17 +1402,17 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
                         : 400;
                 return MakeRpcError(st_code, ec, em, ec, req_id);
               }
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             });
         ep.register_handler<muon::v1::HvRampAllOffRequest, muon::v1::CommandResponse>(
             svc, "RampAllOff",
-            [this](const muon::bb::RpcContext& rctx, const muon::v1::HvRampAllOffRequest& req,
+            [this](const muon::backbone::ControlContext& rctx, const muon::v1::HvRampAllOffRequest& req,
                    muon::v1::CommandResponse& rep) {
               const std::string req_id = rctx.request_id;
               const std::string tok = !req.lease_token().empty() ? req.lease_token()
                                                                  : rctx.lease_token;
               std::lock_guard<std::mutex> lk(mu_);
-              muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+              muon::backbone::ControlStatus err_st = muon::backbone::ControlStatus::Ok();
               if (!AuthorizeMutationLocked(tok, false, req_id, err_st, &rctx)) {
                 return err_st;
               }
@@ -1431,17 +1431,17 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
               if (!ok) {
                 return MakeRpcError(400, ec, em, ec, req_id);
               }
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             });
         ep.register_handler<muon::v1::HvClearTripRequest, muon::v1::CommandResponse>(
             svc, "ClearTrip",
-            [this](const muon::bb::RpcContext& rctx, const muon::v1::HvClearTripRequest& req,
+            [this](const muon::backbone::ControlContext& rctx, const muon::v1::HvClearTripRequest& req,
                    muon::v1::CommandResponse& rep) {
               const std::string req_id = rctx.request_id;
               const std::string tok = !req.lease_token().empty() ? req.lease_token()
                                                                  : rctx.lease_token;
               std::lock_guard<std::mutex> lk(mu_);
-              muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+              muon::backbone::ControlStatus err_st = muon::backbone::ControlStatus::Ok();
               if (!AuthorizeMutationLocked(tok, false, req_id, err_st, &rctx)) {
                 return err_st;
               }
@@ -1465,25 +1465,25 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
                                                                                              : 400;
                 return MakeRpcError(st_code, ec, em, ec, req_id);
               }
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             });
       } else if (gas_) {
         ep.register_handler<muon::v1::GetStatusRequest, muon::v1::GasStatus>(
             svc, "GetStatus",
-            [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+            [this](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
                    muon::v1::GasStatus& rep) {
               std::lock_guard<std::mutex> lk(mu_);
               rep = BuildGasStatusLocked();
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             });
-        auto handle_gas_cmd = [this](const muon::bb::RpcContext& rctx,
+        auto handle_gas_cmd = [this](const muon::backbone::ControlContext& rctx,
                                      const muon::v1::GasCommandRequest& req,
                                      muon::v1::CommandResponse& rep) {
           const std::string req_id = rctx.request_id;
           const std::string tok = !req.lease_token().empty() ? req.lease_token()
                                                              : rctx.lease_token;
           std::lock_guard<std::mutex> lk(mu_);
-          muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+          muon::backbone::ControlStatus err_st = muon::backbone::ControlStatus::Ok();
           if (!AuthorizeMutationLocked(tok, false, req_id, err_st, &rctx)) {
             return err_st;
           }
@@ -1525,7 +1525,7 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
           if (!ok) {
             return MakeRpcError(400, ec, em, ec, req_id);
           }
-          return muon::bb::RpcStatus::Ok();
+          return muon::backbone::ControlStatus::Ok();
         };
         ep.register_handler<muon::v1::GasCommandRequest, muon::v1::CommandResponse>(
             svc, "Command", handle_gas_cmd);
@@ -1535,13 +1535,13 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
             svc, "ConfigureDuty", handle_gas_cmd);
         ep.register_handler<muon::v1::GasSetFlowRequest, muon::v1::CommandResponse>(
             svc, "SetFlow",
-            [this](const muon::bb::RpcContext& rctx, const muon::v1::GasSetFlowRequest& req,
+            [this](const muon::backbone::ControlContext& rctx, const muon::v1::GasSetFlowRequest& req,
                    muon::v1::CommandResponse& rep) {
               const std::string req_id = rctx.request_id;
               const std::string tok = !req.lease_token().empty() ? req.lease_token()
                                                                  : rctx.lease_token;
               std::lock_guard<std::mutex> lk(mu_);
-              muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+              muon::backbone::ControlStatus err_st = muon::backbone::ControlStatus::Ok();
               if (!AuthorizeMutationLocked(tok, false, req_id, err_st, &rctx)) {
                 return err_st;
               }
@@ -1566,17 +1566,17 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
               if (!ok) {
                 return MakeRpcError(400, ec, em, ec, req_id);
               }
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             });
         ep.register_handler<muon::v1::GasStopFlowRequest, muon::v1::CommandResponse>(
             svc, "StopFlow",
-            [this](const muon::bb::RpcContext& rctx, const muon::v1::GasStopFlowRequest& req,
+            [this](const muon::backbone::ControlContext& rctx, const muon::v1::GasStopFlowRequest& req,
                    muon::v1::CommandResponse& rep) {
               const std::string req_id = rctx.request_id;
               const std::string tok = !req.lease_token().empty() ? req.lease_token()
                                                                  : rctx.lease_token;
               std::lock_guard<std::mutex> lk(mu_);
-              muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+              muon::backbone::ControlStatus err_st = muon::backbone::ControlStatus::Ok();
               if (!AuthorizeMutationLocked(tok, false, req_id, err_st, &rctx)) {
                 return err_st;
               }
@@ -1595,35 +1595,35 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
               if (!ok) {
                 return MakeRpcError(400, ec, em, ec, req_id);
               }
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             });
       } else if (env_) {
         ep.register_handler<muon::v1::GetStatusRequest, muon::v1::EnvStatus>(
             svc, "GetStatus",
-            [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+            [this](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
                    muon::v1::EnvStatus& rep) {
               std::lock_guard<std::mutex> lk(mu_);
               rep = BuildEnvStatusLocked();
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             });
       } else if (vib_) {
         ep.register_handler<muon::v1::GetStatusRequest, muon::v1::VibrationStatus>(
             svc, "GetStatus",
-            [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+            [this](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
                    muon::v1::VibrationStatus& rep) {
               std::lock_guard<std::mutex> lk(mu_);
               rep = BuildVibStatusLocked();
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             });
         ep.register_handler<muon::v1::VibrationAckShockRequest, muon::v1::CommandResponse>(
             svc, "AckShock",
-            [this](const muon::bb::RpcContext& rctx, const muon::v1::VibrationAckShockRequest& req,
+            [this](const muon::backbone::ControlContext& rctx, const muon::v1::VibrationAckShockRequest& req,
                    muon::v1::CommandResponse& rep) {
               const std::string req_id = rctx.request_id;
               const std::string tok = !req.lease_token().empty() ? req.lease_token()
                                                                  : rctx.lease_token;
               std::lock_guard<std::mutex> lk(mu_);
-              muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+              muon::backbone::ControlStatus err_st = muon::backbone::ControlStatus::Ok();
               if (!AuthorizeMutationLocked(tok, false, req_id, err_st, &rctx)) {
                 return err_st;
               }
@@ -1642,26 +1642,26 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
               if (!ok) {
                 return MakeRpcError(400, ec, em, ec, req_id);
               }
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             });
       } else if (pose_) {
         ep.register_handler<muon::v1::GetStatusRequest, muon::v1::PoseStatus>(
             svc, "GetStatus",
-            [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+            [this](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
                    muon::v1::PoseStatus& rep) {
               std::lock_guard<std::mutex> lk(mu_);
               rep = BuildPoseStatusLocked();
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             });
         ep.register_handler<muon::v1::PoseTareRequest, muon::v1::CommandResponse>(
             svc, "Tare",
-            [this](const muon::bb::RpcContext& rctx, const muon::v1::PoseTareRequest& req,
+            [this](const muon::backbone::ControlContext& rctx, const muon::v1::PoseTareRequest& req,
                    muon::v1::CommandResponse& rep) {
               const std::string req_id = rctx.request_id;
               const std::string tok = !req.lease_token().empty() ? req.lease_token()
                                                                  : rctx.lease_token;
               std::lock_guard<std::mutex> lk(mu_);
-              muon::bb::RpcStatus err_st = muon::bb::RpcStatus::Ok();
+              muon::backbone::ControlStatus err_st = muon::backbone::ControlStatus::Ok();
               if (!AuthorizeMutationLocked(tok, false, req_id, err_st, &rctx)) {
                 return err_st;
               }
@@ -1691,7 +1691,7 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
                 const int http_st = (ec == "MAINTENANCE_BYPASS_REQUIRED") ? 409 : 400;
                 return MakeRpcError(http_st, ec, em, ec, req_id);
               }
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             });
       }
     }
@@ -1705,14 +1705,14 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
   std::atomic<bool> stop_bg_{false};
   std::thread bg_thread_;
 
-  std::unique_ptr<muon::bb::BackboneContext> owned_ctx_;
-  std::unique_ptr<muon::bb::NodeHost> owned_host_;
-  std::unique_ptr<muon::bb::StatePublisher> owned_state_pub_;
-  muon::bb::BackboneContext* ctx_{nullptr};
-  muon::bb::StatePublisher* state_pub_{nullptr};
+  std::unique_ptr<muon::backbone::BackboneContext> owned_ctx_;
+  std::unique_ptr<muon::backbone::ControlNodeHost> owned_host_;
+  std::unique_ptr<muon::backbone::StatePublisher> owned_state_pub_;
+  muon::backbone::BackboneContext* ctx_{nullptr};
+  muon::backbone::StatePublisher* state_pub_{nullptr};
   std::string state_topic_;
 
-  std::unique_ptr<muon::bb::RpcClient> local_env_rpc_client_;
+  std::unique_ptr<muon::backbone::ControlClient> local_env_rpc_client_;
 
   mutable std::mutex mu_;
   std::unique_ptr<IDomainBackend> backend_;
@@ -1734,7 +1734,7 @@ std::unique_ptr<IDomainServer> MakeBackboneDomainServer(
                                                 std::move(explicit_backend));
 }
 
-StationDomainBundle::StationDomainBundle(muon::bb::BackboneContext* external_ctx)
+StationDomainBundle::StationDomainBundle(muon::backbone::BackboneContext* external_ctx)
     : external_ctx_(external_ctx) {}
 
 StationDomainBundle::~StationDomainBundle() { StopAll(); }
@@ -1758,19 +1758,19 @@ bool StationDomainBundle::StartAll(const std::string& target_id,
   trace_cursor_ = trace_cursor;
   advance_cursor_on_tick_all_ = advance_cursor_on_tick_all;
 
-  muon::bb::BackboneContext* ctx = external_ctx_;
+  muon::backbone::BackboneContext* ctx = external_ctx_;
   if (ctx == nullptr) {
     const bool inproc = IsInprocEndpoint(rpc_endpoint_) &&
                         (state_endpoint_.empty() || IsInprocEndpoint(state_endpoint_));
-    owned_ctx_ = std::make_unique<muon::bb::BackboneContext>(inproc ? 0 : 1);
+    owned_ctx_ = std::make_unique<muon::backbone::BackboneContext>(inproc ? 0 : 1);
     ctx = owned_ctx_.get();
   }
 
   try {
-    node_host_ = std::make_unique<muon::bb::NodeHost>(*ctx);
+    node_host_ = std::make_unique<muon::backbone::ControlNodeHost>(*ctx);
     endpoint_ = &node_host_->add_endpoint("station_domains", rpc_endpoint_);
     if (!state_endpoint_.empty() && state_endpoint_ != "none") {
-      state_pub_ = std::make_unique<muon::bb::StatePublisher>(*ctx, state_endpoint_);
+      state_pub_ = std::make_unique<muon::backbone::StatePublisher>(*ctx, state_endpoint_);
     }
 
     if (device_map != nullptr && !sim_only) {

@@ -20,7 +20,7 @@ void HandleSignal(int) noexcept { g_stop_requested.store(1, std::memory_order_re
 }  // namespace
 
 int main(int argc, char** argv) {
-  muon::online::OnlinePipeConfig cfg{};
+  muon::online_pipe::OnlinePipeConfig cfg{};
   std::string pattern_str = "pubsub";
 
   CLI::App app{"muon_online_pipe - Streaming Backbone + MuonCore Online Reconstruction Process"};
@@ -53,11 +53,11 @@ int main(int argc, char** argv) {
       ->envname("MUON_PIPE_METRICS");
   app.add_option("--workers,-j", cfg.workers, "oneTBB worker threads (0 = auto)")
       ->envname("MUON_PIPE_WORKERS");
-  app.add_option("--slab-endpoint,--slab-sub", cfg.slab_endpoint, "SlabSubscriber endpoint URI")
+  app.add_option("--slab-endpoint,--slab-sub", cfg.slab_endpoint, "DataSubscriber endpoint URI")
       ->envname("MUON_DAQ_SLAB");
   app.add_option("--pattern", pattern_str, "Slab transport pattern (pubsub | pushpull)")
       ->envname("MUON_PIPE_PATTERN");
-  app.add_option("--rcvhwm", cfg.rcvhwm, "SlabSubscriber ZMQ_RCVHWM")
+  app.add_option("--rcvhwm", cfg.rcvhwm, "DataSubscriber ZMQ_RCVHWM")
       ->envname("MUON_PIPE_RCVHWM");
   app.add_option("--max-slab-queue-mb", cfg.max_slab_queue_mb,
                  "Bounded slab queue memory ceiling in MiB (0 = unlimited)")
@@ -66,7 +66,7 @@ int main(int argc, char** argv) {
       ->envname("MUON_PIPE_STOP_ON_EOS");
   app.add_option("--state-pub", cfg.state_pub_endpoint, "StatePublisher XPUB URI ('none' disables)")
       ->envname("MUON_PIPE_STATE");
-  app.add_option("--rpc-endpoint", cfg.rpc_endpoint, "ServiceEndpoint RPC bind URI ('none' disables)")
+  app.add_option("--rpc-endpoint", cfg.rpc_endpoint, "ControlServer RPC bind URI ('none' disables)")
       ->envname("MUON_PIPE_RPC");
   app.add_option("--replay-rpc", cfg.replay_rpc_endpoint, "Optional muon_replay RPC URI for readiness")
       ->envname("MUON_REPLAY_RPC");
@@ -110,9 +110,9 @@ int main(int argc, char** argv) {
   CLI11_PARSE(app, argc, argv);
 
   if (pattern_str == "pubsub") {
-    cfg.pattern = muon::bb::SlabTransportPattern::PubSub;
+    cfg.pattern = muon::backbone::DataTransportPattern::PubSub;
   } else if (pattern_str == "pushpull") {
-    cfg.pattern = muon::bb::SlabTransportPattern::PushPull;
+    cfg.pattern = muon::backbone::DataTransportPattern::PushPull;
   } else {
     std::cerr << "error: invalid --pattern '" << pattern_str << "' (expected pubsub | pushpull)\n";
     return EXIT_FAILURE;
@@ -123,7 +123,7 @@ int main(int argc, char** argv) {
   std::signal(SIGPIPE, SIG_IGN);
 
   std::string err;
-  const int rc = muon::online::RunOnlinePipeApp(cfg, &g_stop_requested, err);
+  const int rc = muon::online_pipe::RunOnlinePipeApp(cfg, &g_stop_requested, err);
   if (rc != 0 && !err.empty()) {
     std::cerr << "error: " << err << "\n";
   }

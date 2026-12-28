@@ -18,7 +18,7 @@
 #include "muon/io/data_sinks.hh"
 #include "muon/online_pipe/frame_proto.hh"
 
-namespace muon::online {
+namespace muon::online_pipe {
 
 namespace {
 
@@ -106,7 +106,7 @@ void FillDeltaPlaneEffProto(const muon::qc::PlaneEfficiencySummary& cur,
 }  // namespace
 
 struct BackboneTelemetrySink::Impl {
-  muon::bb::StatePublisher* state_pub{nullptr};
+  muon::backbone::StatePublisher* state_pub{nullptr};
   std::string pipeline_name;
   std::string run_id;
   std::string metrics_out_path;
@@ -158,7 +158,7 @@ struct BackboneTelemetrySink::Impl {
   mutable std::deque<QcCheckpoint> qc_checkpoints;
   std::atomic<std::int64_t> last_reset_utc_ms{NowUtcMs()};
 
-  Impl(muon::bb::StatePublisher* pub,
+  Impl(muon::backbone::StatePublisher* pub,
        std::string pname,
        std::string rid,
        std::string mout)
@@ -178,7 +178,7 @@ struct BackboneTelemetrySink::Impl {
   }
 };
 
-BackboneTelemetrySink::BackboneTelemetrySink(muon::bb::StatePublisher* state_pub,
+BackboneTelemetrySink::BackboneTelemetrySink(muon::backbone::StatePublisher* state_pub,
                                              std::string pipeline_name,
                                              std::string run_id,
                                              std::string metrics_out_path)
@@ -919,4 +919,4 @@ std::uint32_t BackboneTelemetrySink::active_recordings() const noexcept {
   return impl_->active_recordings.load(std::memory_order_relaxed);
 }
 
-}  // namespace muon::online
+}  // namespace muon::online_pipe

@@ -34,7 +34,7 @@
 #include "muon/v1/instrument.pb.h"
 #include "muon/v1/telemetry.pb.h"
 
-namespace muon::ctl {
+namespace muon::instrument::cli {
 
 namespace {
 
@@ -618,7 +618,7 @@ std::string FormatHwModbusHuman(const Json& report) {
 // 3. muonctl hw ipc
 // ============================================================================
 
-Json InspectHwIpc(muon::bb::BackboneContext& ctx,
+Json InspectHwIpc(muon::backbone::BackboneContext& ctx,
                   const MuonctlResolvedTopology& topo,
                   const HwIpcOptions& opts) {
   struct EpEntry {
@@ -689,8 +689,8 @@ Json InspectHwIpc(muon::bb::BackboneContext& ctx,
 
     if (opts.probe_zmq_rpc && item.kind == "rpc" && transport_reachable &&
         !item.service_probe.empty()) {
-      muon::bb::RpcClient cli(ctx, item.uri);
-      muon::bb::RpcCallOptions ropts{};
+      muon::backbone::ControlClient cli(ctx, item.uri);
+      muon::backbone::ControlCallOptions ropts{};
       ropts.timeout = std::chrono::milliseconds(std::clamp(opts.timeout_ms, 80, 600));
       muon::v1::GetStatusRequest req;
       req.set_request_id("hw-ipc-probe");
@@ -984,4 +984,4 @@ std::string FormatHwClockHuman(const Json& report) {
   return oss.str();
 }
 
-}  // namespace muon::ctl
+}  // namespace muon::instrument::cli

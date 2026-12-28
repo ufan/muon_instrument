@@ -9,7 +9,7 @@
 #include "muon/backbone/backbone.hh"
 #include "muonctl_support.hh"
 
-namespace muon::ctl {
+namespace muon::instrument::cli {
 
 struct HwUsbOptions {
   std::string sysfs_root{"/sys/bus/usb/devices"};
@@ -46,7 +46,7 @@ struct HwSqliteOptions {
 [[nodiscard]] nlohmann::json InspectHwModbus(const HwModbusOptions& opts);
 [[nodiscard]] std::string FormatHwModbusHuman(const nlohmann::json& report);
 
-[[nodiscard]] nlohmann::json InspectHwIpc(muon::bb::BackboneContext& ctx,
+[[nodiscard]] nlohmann::json InspectHwIpc(muon::backbone::BackboneContext& ctx,
                                           const MuonctlResolvedTopology& topo,
                                           const HwIpcOptions& opts = {});
 [[nodiscard]] std::string FormatHwIpcHuman(const nlohmann::json& report);
@@ -58,4 +58,4 @@ struct HwSqliteOptions {
 [[nodiscard]] nlohmann::json InspectHwClock();
 [[nodiscard]] std::string FormatHwClockHuman(const nlohmann::json& report);
 
-}  // namespace muon::ctl
+}  // namespace muon::instrument::cli

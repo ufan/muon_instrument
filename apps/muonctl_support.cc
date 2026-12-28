@@ -46,7 +46,7 @@
 #pragma GCC diagnostic pop
 #endif
 
-namespace muon::ctl {
+namespace muon::instrument::cli {
 
 namespace {
 
@@ -1069,7 +1069,7 @@ std::string DynamicRpcCatalog::FormatServicesTable() const {
   return oss.str();
 }
 
-bool DynamicRpcCatalog::InvokeRpc(muon::bb::BackboneContext& ctx,
+bool DynamicRpcCatalog::InvokeRpc(muon::backbone::BackboneContext& ctx,
                                   const MuonctlResolvedTopology& topo,
                                   std::string_view service_name,
                                   std::string_view method_name,
@@ -1077,17 +1077,17 @@ bool DynamicRpcCatalog::InvokeRpc(muon::bb::BackboneContext& ctx,
                                   std::string_view rpc_endpoint_override,
                                   int timeout_ms,
                                   std::string& reply_json_out,
-                                  muon::bb::RpcStatus& rpc_status_out) const {
+                                  muon::backbone::ControlStatus& rpc_status_out) const {
   if (!is_loaded()) {
     rpc_status_out =
-        muon::bb::RpcStatus::Error(500, "DESCRIPTORS_NOT_LOADED", "DescriptorPool is not loaded");
+        muon::backbone::ControlStatus::Error(500, "DESCRIPTORS_NOT_LOADED", "DescriptorPool is not loaded");
     return false;
   }
 
   const std::string route_key = ToLowerAscii(service_name) + "/" + ToLowerAscii(method_name);
   const auto it = impl_->route_map.find(route_key);
   if (it == impl_->route_map.end()) {
-    rpc_status_out = muon::bb::RpcStatus::Error(
+    rpc_status_out = muon::backbone::ControlStatus::Error(
         404, "UNKNOWN_RPC_METHOD",
         "Unknown service/method '" + std::string(service_name) + "/" + std::string(method_name) +
             "' in loaded Protobuf descriptors");
@@ -1098,7 +1098,7 @@ bool DynamicRpcCatalog::InvokeRpc(muon::bb::BackboneContext& ctx,
   const auto* in_proto = impl_->factory->GetPrototype(binding.method_desc->input_type());
   const auto* out_proto = impl_->factory->GetPrototype(binding.method_desc->output_type());
   if (in_proto == nullptr || out_proto == nullptr) {
-    rpc_status_out = muon::bb::RpcStatus::Error(
+    rpc_status_out = muon::backbone::ControlStatus::Error(
         500, "DYNAMIC_PROTOTYPE_ERROR", "Failed to build DynamicMessageFactory prototype");
     return false;
   }
@@ -1109,7 +1109,7 @@ bool DynamicRpcCatalog::InvokeRpc(muon::bb::BackboneContext& ctx,
   parse_opts.ignore_unknown_fields = false;
   const auto jst = google::protobuf::util::JsonStringToMessage(eff_json, req_msg.get(), parse_opts);
   if (!jst.ok()) {
-    rpc_status_out = muon::bb::RpcStatus::Error(
+    rpc_status_out = muon::backbone::ControlStatus::Error(
         400, "INVALID_JSON_PAYLOAD",
         "JsonStringToMessage failed for " + binding.method_desc->input_type()->full_name() + ": " +
             std::string(jst.message()));
@@ -1118,14 +1118,14 @@ bool DynamicRpcCatalog::InvokeRpc(muon::bb::BackboneContext& ctx,
 
   std::string req_bytes;
   if (!req_msg->SerializeToString(&req_bytes)) {
-    rpc_status_out = muon::bb::RpcStatus::Error(
+    rpc_status_out = muon::backbone::ControlStatus::Error(
         500, "SERIALIZE_FAILED", "Failed to serialize dynamic Protobuf request");
     return false;
   }
 
   const std::string endpoint = topo.RpcForService(service_name, rpc_endpoint_override);
-  muon::bb::RpcClient client(ctx, endpoint);
-  muon::bb::RpcCallOptions ropts{};
+  muon::backbone::ControlClient client(ctx, endpoint);
+  muon::backbone::ControlCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(std::max(100, timeout_ms));
   ropts.caller = "muonctl-rpc";
 
@@ -1136,7 +1136,7 @@ bool DynamicRpcCatalog::InvokeRpc(muon::bb::BackboneContext& ctx,
     AppendUniqueEndpoint(candidates, wc);
   }
 
-  muon::bb::RawRpcResponse raw_res{};
+  muon::backbone::RawControlResponse raw_res{};
   for (std::size_t i = 0; i < candidates.size(); ++i) {
     raw_res = client.call_raw(candidates[i], binding.method_desc->name(), req_bytes, ropts);
     if (raw_res.status.ok) {
@@ -1160,7 +1160,7 @@ bool DynamicRpcCatalog::InvokeRpc(muon::bb::BackboneContext& ctx,
   std::unique_ptr<google::protobuf::Message> rep_msg(out_proto->New());
   if (!rep_msg->ParseFromArray(raw_res.payload.data(),
                                static_cast<int>(raw_res.payload.size()))) {
-    rpc_status_out = muon::bb::RpcStatus::Error(
+    rpc_status_out = muon::backbone::ControlStatus::Error(
         502, "BAD_REPLY_PROTO",
         "Failed to parse binary reply as " + binding.method_desc->output_type()->full_name());
     return false;
@@ -1174,7 +1174,7 @@ bool DynamicRpcCatalog::InvokeRpc(muon::bb::BackboneContext& ctx,
   const auto pst =
       google::protobuf::util::MessageToJsonString(*rep_msg, &reply_json_out, print_opts);
   if (!pst.ok()) {
-    rpc_status_out = muon::bb::RpcStatus::Error(
+    rpc_status_out = muon::backbone::ControlStatus::Error(
         500, "JSON_ENCODE_FAILED",
         "MessageToJsonString failed: " + std::string(pst.message()));
     return false;
@@ -1576,7 +1576,7 @@ muon::v1::QcReportSnapshot SynthesizeDefaultNineCheckQcReport(std::string_view r
   return qc;
 }
 
-bool QueryPipelineMetricsOrLvc(muon::bb::BackboneContext& ctx,
+bool QueryPipelineMetricsOrLvc(muon::backbone::BackboneContext& ctx,
                                const MuonctlResolvedTopology& topo,
                                int timeout_ms,
                                muon::v1::PipelineMetricsSnapshot& snapshot_out,
@@ -1584,8 +1584,8 @@ bool QueryPipelineMetricsOrLvc(muon::bb::BackboneContext& ctx,
                                std::string& error_out) {
   std::string rpc_err;
   if (IsEndpointLikelyReachable(topo.pipe_rpc)) {
-    muon::bb::RpcClient rpc(ctx, topo.pipe_rpc);
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::ControlClient rpc(ctx, topo.pipe_rpc);
+    muon::backbone::ControlCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(std::max(150, timeout_ms));
     muon::v1::GetStatusRequest req;
     req.set_request_id("muonctl-qc");
@@ -1621,9 +1621,9 @@ bool QueryPipelineMetricsOrLvc(muon::bb::BackboneContext& ctx,
     std::atomic<bool> got{false};
     muon::v1::PipelineMetricsSnapshot lvc_snap;
     std::string got_ep;
-    std::vector<std::unique_ptr<muon::bb::StateSubscriber>> subs;
+    std::vector<std::unique_ptr<muon::backbone::StateSubscriber>> subs;
     for (const auto& ep : reachable_eps) {
-      auto sub = std::make_unique<muon::bb::StateSubscriber>(ctx, ep);
+      auto sub = std::make_unique<muon::backbone::StateSubscriber>(ctx, ep);
       sub->subscribe("pipeline/metrics");
       sub->subscribe("state/pipeline/metrics");
       sub->set_handler([&, ep](std::string_view /*topic*/, std::string_view payload) {
@@ -1833,15 +1833,15 @@ std::string FormatTapSampleHuman(const muon::v1::PipelineTapSample& sample, bool
   return oss.str();
 }
 
-bool CheckLiveDaqInactiveForReplay(muon::bb::BackboneContext& ctx,
+bool CheckLiveDaqInactiveForReplay(muon::backbone::BackboneContext& ctx,
                                    const MuonctlResolvedTopology& topo,
                                    int timeout_ms,
                                    std::string& conflict_reason_out) {
   if (!IsEndpointLikelyReachable(topo.daq_rpc)) {
     return true;
   }
-  muon::bb::RpcClient daq_cli(ctx, topo.daq_rpc);
-  muon::bb::RpcCallOptions ropts{};
+  muon::backbone::ControlClient daq_cli(ctx, topo.daq_rpc);
+  muon::backbone::ControlCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(std::clamp(timeout_ms, 150, 1000));
 
   muon::v1::GetStatusRequest req;
@@ -1880,17 +1880,17 @@ bool CheckLiveDaqInactiveForReplay(muon::bb::BackboneContext& ctx,
   return true;
 }
 
-bool CheckReplayInactiveForLiveDaq(muon::bb::BackboneContext& ctx,
+bool CheckReplayInactiveForLiveDaq(muon::backbone::BackboneContext& ctx,
                                    const MuonctlResolvedTopology& topo,
                                    int timeout_ms,
                                    std::string& conflict_reason_out) {
-  muon::bb::RpcCallOptions ropts{};
+  muon::backbone::ControlCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(std::clamp(timeout_ms, 150, 1000));
   muon::v1::GetStatusRequest req;
   req.set_request_id("muonctl-excl-check-replay");
 
   if (IsEndpointLikelyReachable(topo.replay_rpc)) {
-    muon::bb::RpcClient rep_cli(ctx, topo.replay_rpc);
+    muon::backbone::ControlClient rep_cli(ctx, topo.replay_rpc);
     const auto rres = rep_cli.call<muon::v1::GetStatusRequest, muon::v1::ReplayStatus>(
         "replay", "GetReplayStatus", req, ropts);
     rep_cli.stop();
@@ -1907,7 +1907,7 @@ bool CheckReplayInactiveForLiveDaq(muon::bb::BackboneContext& ctx,
 
   const std::string sr_ep = topo.RpcForService("scenario_replay");
   if (IsEndpointLikelyReachable(sr_ep)) {
-    muon::bb::RpcClient sr_cli(ctx, sr_ep);
+    muon::backbone::ControlClient sr_cli(ctx, sr_ep);
     const auto sres = sr_cli.call<muon::v1::GetStatusRequest, muon::v1::ScenarioReplayStatus>(
         "scenario_replay", "GetStatus", req, ropts);
     sr_cli.stop();
@@ -1921,4 +1921,4 @@ bool CheckReplayInactiveForLiveDaq(muon::bb::BackboneContext& ctx,
   return true;
 }
 
-}  // namespace muon::ctl
+}  // namespace muon::instrument::cli

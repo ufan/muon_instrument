@@ -20,9 +20,9 @@ struct RegimeServerConfig {
   std::string instance_id{"muon-regime-01"};
 
   // Shared Backbone objects for consolidated in-process hosting (inproc:// / shared IPC).
-  muon::bb::BackboneContext* shared_context{nullptr};
-  muon::bb::ServiceEndpoint* shared_rpc_endpoint{nullptr};
-  muon::bb::StatePublisher* shared_state_pub{nullptr};
+  muon::backbone::BackboneContext* shared_context{nullptr};
+  muon::backbone::ControlServer* shared_rpc_endpoint{nullptr};
+  muon::backbone::StatePublisher* shared_state_pub{nullptr};
 };
 
 struct RegimeServerCallbacks {

@@ -28,11 +28,11 @@ bool IsInprocEndpoint(std::string_view ep) noexcept {
   return ep.rfind("inproc://", 0U) == 0U;
 }
 
-bool IsServiceOrCoreCaller(const muon::bb::RpcContext& rctx) noexcept {
+bool IsServiceOrCoreCaller(const muon::backbone::ControlContext& rctx) noexcept {
   if (rctx.auth_source.rfind("gateway", 0U) == 0U || rctx.auth_source == "tcp_unverified") {
     return false;
   }
-  if (!muon::bb::IsLocalKernelPeer(rctx)) {
+  if (!muon::backbone::IsLocalKernelPeer(rctx)) {
     return false;
   }
   return rctx.role == "service" || rctx.caller == "muon_instrument_core" ||
@@ -40,7 +40,7 @@ bool IsServiceOrCoreCaller(const muon::bb::RpcContext& rctx) noexcept {
          rctx.principal == "coordinator" || rctx.principal == "service";
 }
 
-bool IsLocalBreakGlassRequest(const muon::bb::RpcContext& rctx) noexcept {
+bool IsLocalBreakGlassRequest(const muon::backbone::ControlContext& rctx) noexcept {
   return rctx.auth_source == "local_break_glass";
 }
 
@@ -95,11 +95,11 @@ muon::v1::OriginTier ToProtoOriginTier(OriginTier o) noexcept {
   return muon::v1::ORIGIN_TIER_UNSPECIFIED;
 }
 
-muon::bb::RpcStatus MakeRpcError(int status,
+muon::backbone::ControlStatus MakeRpcError(int status,
                                   const std::string& code,
                                   const std::string& detail,
                                   const std::string& req_id = {}) {
-  muon::bb::RpcStatus st = muon::bb::RpcStatus::Error(status, code, detail, code);
+  muon::backbone::ControlStatus st = muon::backbone::ControlStatus::Error(status, code, detail, code);
   st.request_id = req_id;
   return st;
 }
@@ -268,7 +268,7 @@ class BackboneRegimeServer final : public IRegimeServer {
         const bool inproc = IsInprocEndpoint(cfg_.rpc_endpoint) &&
                             (cfg_.state_endpoint.empty() || cfg_.state_endpoint == "none" ||
                              IsInprocEndpoint(cfg_.state_endpoint));
-        owned_ctx_ = std::make_unique<muon::bb::BackboneContext>(inproc ? 0 : 1);
+        owned_ctx_ = std::make_unique<muon::backbone::BackboneContext>(inproc ? 0 : 1);
         ctx_ = owned_ctx_.get();
       }
 
@@ -276,13 +276,13 @@ class BackboneRegimeServer final : public IRegimeServer {
         state_pub_ = cfg_.shared_state_pub;
       } else if (!cfg_.state_endpoint.empty() && cfg_.state_endpoint != "none") {
         owned_state_pub_ =
-            std::make_unique<muon::bb::StatePublisher>(*ctx_, cfg_.state_endpoint);
+            std::make_unique<muon::backbone::StatePublisher>(*ctx_, cfg_.state_endpoint);
         state_pub_ = owned_state_pub_.get();
       }
 
-      muon::bb::ServiceEndpoint* ep = cfg_.shared_rpc_endpoint;
+      muon::backbone::ControlServer* ep = cfg_.shared_rpc_endpoint;
       if (ep == nullptr) {
-        owned_host_ = std::make_unique<muon::bb::NodeHost>(*ctx_);
+        owned_host_ = std::make_unique<muon::backbone::ControlNodeHost>(*ctx_);
         ep = &owned_host_->add_endpoint("regime", cfg_.rpc_endpoint);
       }
 
@@ -369,23 +369,23 @@ class BackboneRegimeServer final : public IRegimeServer {
     ctx_ = nullptr;
   }
 
-  void RegisterHandlers(muon::bb::ServiceEndpoint& ep) {
+  void RegisterHandlers(muon::backbone::ControlServer& ep) {
     for (const char* svc : {"regime", "muon.v1.RegimeService"}) {
       ep.register_handler<muon::v1::GetStatusRequest, muon::v1::RegimeStatus>(
           svc, "GetStatus",
-          [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+          [this](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
                  muon::v1::RegimeStatus& rep) {
             if (!cb_.get_status) {
               return MakeRpcError(500, "NO_CALLBACK", "get_status callback missing");
             }
             rep = RegimeSnapshotToProto(cb_.get_status());
-            return muon::bb::RpcStatus::Ok();
+            return muon::backbone::ControlStatus::Ok();
           });
 
       ep.register_handler<muon::v1::IngestObservationsRequest,
                           muon::v1::IngestObservationsResponse>(
           svc, "IngestObservations",
-          [this](const muon::bb::RpcContext& rctx,
+          [this](const muon::backbone::ControlContext& rctx,
                  const muon::v1::IngestObservationsRequest& req,
                  muon::v1::IngestObservationsResponse& rep) {
             const std::string rid = rctx.request_id;
@@ -422,12 +422,12 @@ class BackboneRegimeServer final : public IRegimeServer {
               return MakeRpcError(res.status_code != 0 ? res.status_code : 400, res.error_code,
                                   res.detail, rid);
             }
-            return muon::bb::RpcStatus::Ok();
+            return muon::backbone::ControlStatus::Ok();
           });
 
       ep.register_handler<muon::v1::GetBackfillRequest, muon::v1::GetBackfillResponse>(
           svc, "GetBackfill",
-          [this](const muon::bb::RpcContext& rctx,
+          [this](const muon::backbone::ControlContext& rctx,
                  const muon::v1::GetBackfillRequest& req,
                  muon::v1::GetBackfillResponse& rep) {
             const std::string rid = rctx.request_id;
@@ -459,7 +459,7 @@ class BackboneRegimeServer final : public IRegimeServer {
                 dst->set_stop_utc_ns(ri.end_utc_ns);
                 dst->set_valid(true);
               }
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             }
             if (!cb_.get_backfill) {
               return MakeRpcError(500, "NO_CALLBACK", "get_backfill missing", rid);
@@ -504,12 +504,12 @@ class BackboneRegimeServer final : public IRegimeServer {
                 dst->set_valid(true);
               }
             }
-            return muon::bb::RpcStatus::Ok();
+            return muon::backbone::ControlStatus::Ok();
           });
 
       ep.register_handler<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>(
           svc, "ManageLease",
-          [this](const muon::bb::RpcContext& rctx,
+          [this](const muon::backbone::ControlContext& rctx,
                  const muon::v1::ManageLeaseRequest& req,
                  muon::v1::ManageLeaseResponse& rep) {
             std::lock_guard<std::mutex> lk(lease_mu_);
@@ -535,7 +535,7 @@ class BackboneRegimeServer final : public IRegimeServer {
                   rep.mutable_lease()->clear_token();
                 }
               }
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             };
             auto fail_with = [&](int code, std::string ec, std::string msg) {
               rep.set_ok(false);
@@ -555,13 +555,13 @@ class BackboneRegimeServer final : public IRegimeServer {
               case muon::v1::LEASE_ACTION_ACQUIRE: {
                 const bool valid_existing =
                     lease_active_ && !req.token().empty() && !lease_.token().empty() &&
-                    muon::bb::ConstantTimeTokenEquals(req.token(), lease_.token());
+                    muon::backbone::ConstantTimeTokenEquals(req.token(), lease_.token());
                 if (lease_active_ && !valid_existing) {
                   return fail_with(423, "LEASE_LOCKED_BY_OTHER",
                                    "regime lease held by '" + lease_.holder() + "'");
                 }
                 if (!lease_active_) {
-                  lease_.set_token(muon::bb::GenerateCsprngToken("regime-lease-"));
+                  lease_.set_token(muon::backbone::GenerateCsprngToken("regime-lease-"));
                 }
                 lease_.set_holder(owner);
                 lease_.set_acquired_mono_ns(now_ns);
@@ -575,7 +575,7 @@ class BackboneRegimeServer final : public IRegimeServer {
                   return fail_with(400, "LEASE_NOT_ACTIVE", "no active regime lease");
                 }
                 if (req.token().empty() || lease_.token().empty() ||
-                    !muon::bb::ConstantTimeTokenEquals(req.token(), lease_.token())) {
+                    !muon::backbone::ConstantTimeTokenEquals(req.token(), lease_.token())) {
                   return fail_with(423, "LEASE_LOCKED_BY_OTHER",
                                    "regime lease token mismatch");
                 }
@@ -586,7 +586,7 @@ class BackboneRegimeServer final : public IRegimeServer {
                   return fill_ok("no active lease", false);
                 }
                 if (req.token().empty() || lease_.token().empty() ||
-                    !muon::bb::ConstantTimeTokenEquals(req.token(), lease_.token())) {
+                    !muon::backbone::ConstantTimeTokenEquals(req.token(), lease_.token())) {
                   return fail_with(423, "LEASE_LOCKED_BY_OTHER",
                                    "regime lease token mismatch");
                 }
@@ -596,7 +596,7 @@ class BackboneRegimeServer final : public IRegimeServer {
               case muon::v1::LEASE_ACTION_FORCE_RECLAIM: {
                 std::string bg_deny;
                 const bool is_bg = IsLocalBreakGlassRequest(rctx) &&
-                                   muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx, &bg_deny);
+                                   muon::backbone::IsAuthorizedLocalBreakGlassPeer(rctx, &bg_deny);
                 if (!IsServiceOrCoreCaller(rctx) && !is_bg) {
                   return fail_with(
                       403,
@@ -607,9 +607,9 @@ class BackboneRegimeServer final : public IRegimeServer {
                           : "FORCE_RECLAIM is restricted to InstrumentCore or local SO_PEERCRED break-glass");
                 }
                 const std::string eff_owner =
-                    is_bg ? ("break_glass:" + muon::bb::ResolvePeerUsername(rctx.peer_uid))
+                    is_bg ? ("break_glass:" + muon::backbone::ResolvePeerUsername(rctx.peer_uid))
                           : owner;
-                lease_.set_token(muon::bb::GenerateCsprngToken("regime-lease-"));
+                lease_.set_token(muon::backbone::GenerateCsprngToken("regime-lease-"));
                 lease_.set_holder(eff_owner);
                 lease_.set_acquired_mono_ns(now_ns);
                 lease_.set_expires_mono_ns(now_ns + ttl_ns);
@@ -632,11 +632,11 @@ class BackboneRegimeServer final : public IRegimeServer {
   bool lease_active_{false};
   muon::v1::ControlLease lease_{};
   std::atomic<bool> running_{false};
-  std::unique_ptr<muon::bb::BackboneContext> owned_ctx_;
-  std::unique_ptr<muon::bb::NodeHost> owned_host_;
-  std::unique_ptr<muon::bb::StatePublisher> owned_state_pub_;
-  muon::bb::BackboneContext* ctx_{nullptr};
-  muon::bb::StatePublisher* state_pub_{nullptr};
+  std::unique_ptr<muon::backbone::BackboneContext> owned_ctx_;
+  std::unique_ptr<muon::backbone::ControlNodeHost> owned_host_;
+  std::unique_ptr<muon::backbone::StatePublisher> owned_state_pub_;
+  muon::backbone::BackboneContext* ctx_{nullptr};
+  muon::backbone::StatePublisher* state_pub_{nullptr};
 };
 
 std::unique_ptr<IRegimeServer> MakeBackboneRegimeServer(RegimeServerConfig config,

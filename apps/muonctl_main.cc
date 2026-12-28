@@ -67,7 +67,7 @@ Json ProtoToJson(const TProto& msg) {
   return Json::object();
 }
 
-void PrintRpcFailure(const muon::bb::RpcStatus& st, bool as_json) {
+void PrintRpcFailure(const muon::backbone::ControlStatus& st, bool as_json) {
   if (as_json) {
     std::cout << Json{
         {"ok", false},
@@ -203,7 +203,7 @@ bool IsLocalIpcEndpoint(std::string_view ep) noexcept {
 
 bool RejectNonLocalBreakGlass(std::string_view ep, bool as_json) {
   if (IsLocalIpcEndpoint(ep)) return false;
-  muon::bb::RpcStatus st = muon::bb::RpcStatus::Error(
+  muon::backbone::ControlStatus st = muon::backbone::ControlStatus::Error(
       403, "BREAK_GLASS_LOCAL_ONLY",
       "ERROR_CODE_BREAK_GLASS_LOCAL_ONLY: --break-glass requires a local ipc:// Unix socket "
       "endpoint (refused endpoint '" +
@@ -267,15 +267,15 @@ void WriteBreakGlassJournalEntry(const std::string& explicit_path,
   ::close(fd);
 }
 
-void NotifyStationBreakGlassIfReachable(muon::bb::BackboneContext& ctx,
+void NotifyStationBreakGlassIfReachable(muon::backbone::BackboneContext& ctx,
                                         std::string_view station_rpc,
                                         int timeout_ms,
                                         std::string_view reason) {
-  if (!IsLocalIpcEndpoint(station_rpc) || !muon::ctl::IsEndpointLikelyReachable(station_rpc)) {
+  if (!IsLocalIpcEndpoint(station_rpc) || !muon::instrument::cli::IsEndpointLikelyReachable(station_rpc)) {
     return;
   }
-  muon::bb::RpcClient srpc(ctx, std::string(station_rpc));
-  muon::bb::RpcCallOptions ropts{};
+  muon::backbone::ControlClient srpc(ctx, std::string(station_rpc));
+  muon::backbone::ControlCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(std::max(100, timeout_ms));
   ropts.auth_source = "local_break_glass";
   ropts.role = "break_glass";
@@ -865,10 +865,10 @@ int main(int argc, char** argv) {
   sc_hw->require_subcommand(1);
   sc_hw->fallthrough();
 
-  muon::ctl::HwUsbOptions hw_usb_opts{};
-  muon::ctl::HwModbusOptions hw_mb_opts{};
-  muon::ctl::HwIpcOptions hw_ipc_opts{};
-  muon::ctl::HwSqliteOptions hw_sql_opts{};
+  muon::instrument::cli::HwUsbOptions hw_usb_opts{};
+  muon::instrument::cli::HwModbusOptions hw_mb_opts{};
+  muon::instrument::cli::HwIpcOptions hw_ipc_opts{};
+  muon::instrument::cli::HwSqliteOptions hw_sql_opts{};
 
   auto* sc_hw_status =
       sc_hw->add_subcommand("status", "Unified hardware ground-truth report (usb+modbus+ipc+sqlite+clock)");
@@ -1187,7 +1187,7 @@ int main(int argc, char** argv) {
   sc_png_rqc->add_option("--endpoint", pipe_ng_endpoint,
                          "Override PipelineService RPC endpoint");
 
-  muon::ctl::MuonctlTuiOptions tui_opts{};
+  muon::instrument::cli::MuonctlTuiOptions tui_opts{};
   auto* sc_tui = app.add_subcommand(
       "tui", "Full-screen 6-tab FTXUI console (Rich UTF-8/Braille default; Serial-ASCII --ascii fallback)");
   sc_tui->fallthrough();
@@ -1209,18 +1209,18 @@ int main(int argc, char** argv) {
 
   // Offline `muonctl actions` reflects compiled (muon.v1.action) MethodOptions directly.
   if (*sc_actions) {
-    const auto entries = muon::ctl::ReflectCompiledActionCatalog(actions_service_filter);
+    const auto entries = muon::instrument::cli::ReflectCompiledActionCatalog(actions_service_filter);
     if (as_json) {
-      std::cout << muon::ctl::ActionCatalogToJson(entries).dump(2) << "\n";
+      std::cout << muon::instrument::cli::ActionCatalogToJson(entries).dump(2) << "\n";
     } else {
-      std::cout << muon::ctl::FormatActionCatalogTable(entries);
+      std::cout << muon::instrument::cli::FormatActionCatalogTable(entries);
     }
     return entries.empty() ? 1 : 0;
   }
 
   // Offline `muonctl rpc --list` requires zero Backbone sockets or topology files.
   if (*sc_rpc && rpc_list_only) {
-    muon::ctl::DynamicRpcCatalog catalog;
+    muon::instrument::cli::DynamicRpcCatalog catalog;
     std::string derr;
     if (!catalog.LoadDefaultOrPath(rpc_desc_path, derr)) {
       if (as_json) {
@@ -1238,7 +1238,7 @@ int main(int argc, char** argv) {
     return 0;
   }
 
-  muon::ctl::MuonctlEndpointOverrides ep_ov{};
+  muon::instrument::cli::MuonctlEndpointOverrides ep_ov{};
   if (opt_topology->count() > 0) ep_ov.explicit_topology_path = topology_path;
   ep_ov.has_station_rpc = (opt_station_rpc->count() > 0);
   ep_ov.station_rpc = station_rpc;
@@ -1259,9 +1259,9 @@ int main(int argc, char** argv) {
   ep_ov.has_replay_rpc = (opt_replay_rpc->count() > 0);
   ep_ov.replay_rpc = replay_rpc;
 
-  muon::ctl::MuonctlResolvedTopology topo{};
+  muon::instrument::cli::MuonctlResolvedTopology topo{};
   std::string topo_err;
-  if (!muon::ctl::ResolveMuonctlEndpoints(ep_ov, topo, topo_err)) {
+  if (!muon::instrument::cli::ResolveMuonctlEndpoints(ep_ov, topo, topo_err)) {
     if (as_json) {
       std::cout << Json{{"ok", false}, {"error_code", "TOPOLOGY_ERROR"}, {"detail", topo_err}}
                        .dump(2)
@@ -1279,7 +1279,7 @@ int main(int argc, char** argv) {
   const std::string resolved_regime_rpc = topo.regime_rpc;
 
   auto make_opts = [&]() {
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::ControlCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(std::max(100, timeout_ms));
     if (break_glass) {
       ropts.auth_source = "local_break_glass";
@@ -1307,7 +1307,7 @@ int main(int argc, char** argv) {
   }
 
   auto is_inproc = [](std::string_view ep) { return ep.rfind("inproc://", 0U) == 0U; };
-  muon::bb::BackboneContext ctx(is_inproc(station_rpc) ? 0 : 1);
+  muon::backbone::BackboneContext ctx(is_inproc(station_rpc) ? 0 : 1);
   int exit_code = 0;
 
   auto handle_cmd_res = [&](const auto& res, std::string_view bg_target = {},
@@ -1345,7 +1345,7 @@ int main(int argc, char** argv) {
   (void)sc_pose_noun_status;
 
   if (*sc_status) {
-    muon::bb::RpcClient rpc(ctx, station_rpc);
+    muon::backbone::ControlClient rpc(ctx, station_rpc);
     muon::v1::GetStatusRequest req;
     req.set_request_id("muonctl-status");
     const auto res = rpc.call<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
@@ -1370,7 +1370,7 @@ int main(int argc, char** argv) {
                 << "\n";
     }
   } else if (*sc_overview) {
-    muon::bb::RpcClient rpc(ctx, station_rpc);
+    muon::backbone::ControlClient rpc(ctx, station_rpc);
     muon::v1::GetStatusRequest req;
     req.set_request_id("muonctl-overview");
     const auto res = rpc.call<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
@@ -1399,20 +1399,20 @@ int main(int argc, char** argv) {
                 << "\n";
     }
   } else if (*sc_start) {
-    muon::bb::RpcClient rpc(ctx, station_rpc);
+    muon::backbone::ControlClient rpc(ctx, station_rpc);
     muon::v1::StartRecipeRequest req;
     req.set_recipe_id("continuous_campaign");
     req.set_reason("muonctl start-campaign");
     handle_cmd_res(rpc.call<muon::v1::StartRecipeRequest, muon::v1::CommandResponse>(
         "instrument", "StartRecipe", req, make_opts()));
   } else if (*sc_stop) {
-    muon::bb::RpcClient rpc(ctx, station_rpc);
+    muon::backbone::ControlClient rpc(ctx, station_rpc);
     muon::v1::StopRecipeRequest req;
     req.set_reason("muonctl stop-campaign");
     handle_cmd_res(rpc.call<muon::v1::StopRecipeRequest, muon::v1::CommandResponse>(
         "instrument", "StopRecipe", req, make_opts()));
   } else if (*sc_cal) {
-    muon::bb::RpcClient rpc(ctx, station_rpc);
+    muon::backbone::ControlClient rpc(ctx, station_rpc);
     muon::v1::StartRecipeRequest req;
     req.set_recipe_id(cal_kind == "alignment" ? "alignment" : "pedestal");
     req.set_reason("muonctl run-calibration:" + cal_kind);
@@ -1424,7 +1424,7 @@ int main(int argc, char** argv) {
     handle_cmd_res(rpc.call<muon::v1::StartRecipeRequest, muon::v1::CommandResponse>(
         "instrument", "StartRecipe", req, make_opts()));
   } else if (*sc_mode) {
-    muon::bb::RpcClient rpc(ctx, station_rpc);
+    muon::backbone::ControlClient rpc(ctx, station_rpc);
     if (mode_val == "autonomous") {
       muon::v1::ReleaseAuthorityRequest req;
       req.set_authority_token(lease_token);
@@ -1478,7 +1478,7 @@ int main(int argc, char** argv) {
       ctx.shutdown();
       return 1;
     }
-    muon::bb::RpcClient rpc(ctx, target_ep);
+    muon::backbone::ControlClient rpc(ctx, target_ep);
     if (eff_target == "instrument") {
       if (lease_op == "release") {
         muon::v1::ReleaseAuthorityRequest req;
@@ -1586,7 +1586,7 @@ int main(int argc, char** argv) {
       }
     }
   } else if (*sc_ack) {
-    muon::bb::RpcClient rpc(ctx, station_rpc);
+    muon::backbone::ControlClient rpc(ctx, station_rpc);
     muon::v1::SafetyAckRequest req;
     req.set_reason(ack_reason);
     req.set_issued_by("muonctl");
@@ -1595,7 +1595,7 @@ int main(int argc, char** argv) {
   } else if (*sc_bypass) {
     const std::string eff_bp_target =
         (bp_target == "station" || bp_target == "coordinator") ? "instrument" : bp_target;
-    muon::bb::RpcClient rpc(
+    muon::backbone::ControlClient rpc(
         ctx, (eff_bp_target == "instrument") ? station_rpc : topo.RpcForService(eff_bp_target));
     muon::v1::SetBypassRequest req;
     req.set_enable(!bp_cancel && bp_ttl > 0U);
@@ -1623,7 +1623,7 @@ int main(int argc, char** argv) {
       ctx.shutdown();
       return 1;
     }
-    muon::bb::RpcClient rpc(ctx, sp_ep);
+    muon::backbone::ControlClient rpc(ctx, sp_ep);
     muon::v1::SafetyCommandRequest req;
     req.set_verb(sp_verb == "abort" ? muon::v1::SAFETY_PREEMPTION_ABORT
                                     : muon::v1::SAFETY_PREEMPTION_SAFE_STANDBY);
@@ -1638,8 +1638,8 @@ int main(int argc, char** argv) {
       ctx.shutdown();
       return 1;
     }
-    muon::bb::RpcClient rpc(ctx, station_rpc);
-    muon::bb::RpcCallOptions maint_opts = make_opts();
+    muon::backbone::ControlClient rpc(ctx, station_rpc);
+    muon::backbone::ControlCallOptions maint_opts = make_opts();
     if (!break_glass) maint_opts.role = "engineer";
     if (*sc_maint_acq) {
       muon::v1::RequestAuthorityRequest req;
@@ -1733,7 +1733,7 @@ int main(int argc, char** argv) {
       ctx.shutdown();
       return 1;
     }
-    muon::bb::RpcClient srpc(ctx, station_rpc);
+    muon::backbone::ControlClient srpc(ctx, station_rpc);
     muon::v1::SafetyCommandRequest req;
     req.set_verb(verb);
     req.set_issued_by(CurrentLocalUsername());
@@ -1760,7 +1760,7 @@ int main(int argc, char** argv) {
             };
           }
           for (const auto& cand : candidates) {
-            if (muon::ctl::IsEndpointLikelyReachable(cand)) return cand;
+            if (muon::instrument::cli::IsEndpointLikelyReachable(cand)) return cand;
           }
           return candidates.back();
         }
@@ -1768,16 +1768,16 @@ int main(int argc, char** argv) {
       };
       for (const char* dom : {"hv", "lv", "gas"}) {
         const std::string ep = direct_ep(dom);
-        if (!muon::ctl::IsEndpointLikelyReachable(ep)) continue;
-        muon::bb::RpcClient drpc(ctx, ep);
+        if (!muon::instrument::cli::IsEndpointLikelyReachable(ep)) continue;
+        muon::backbone::ControlClient drpc(ctx, ep);
         auto r = drpc.call<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
             dom, "SafetyCommand", req, make_opts());
         dir_rep[dom] = r.status.ok && r.reply.accepted();
         drpc.stop();
       }
       const std::string daq_ep = direct_ep("daq");
-      if (muon::ctl::IsEndpointLikelyReachable(daq_ep)) {
-        muon::bb::RpcClient drpc(ctx, daq_ep);
+      if (muon::instrument::cli::IsEndpointLikelyReachable(daq_ep)) {
+        muon::backbone::ControlClient drpc(ctx, daq_ep);
         if (*sc_safety_abort) {
           muon::v1::DaqLifecycleRequest dreq;
           dreq.set_issued_by(CurrentLocalUsername());
@@ -1829,10 +1829,10 @@ int main(int argc, char** argv) {
     for (const auto& d : targets) {
       const std::string target_ep = topo.RpcForService(d, dom_rpc_override);
       if ((eff_dom == "all" || eff_dom == "env") &&
-          !muon::ctl::IsEndpointLikelyReachable(target_ep)) {
+          !muon::instrument::cli::IsEndpointLikelyReachable(target_ep)) {
         continue;
       }
-      muon::bb::RpcClient rpc(ctx, target_ep);
+      muon::backbone::ControlClient rpc(ctx, target_ep);
       muon::v1::GetStatusRequest req;
       req.set_request_id("muonctl-dom-" + d);
       if (d == "lv") {
@@ -1858,8 +1858,8 @@ int main(int argc, char** argv) {
     }
     if (eff_dom == "env" && out_map.empty()) {
       const std::string fallback_ep = topo.RpcForService("env", dom_rpc_override);
-      if (muon::ctl::IsEndpointLikelyReachable(fallback_ep)) {
-        muon::bb::RpcClient rpc(ctx, fallback_ep);
+      if (muon::instrument::cli::IsEndpointLikelyReachable(fallback_ep)) {
+        muon::backbone::ControlClient rpc(ctx, fallback_ep);
         muon::v1::GetStatusRequest req;
         req.set_request_id("muonctl-dom-env");
         auto r = rpc.call<muon::v1::GetStatusRequest, muon::v1::EnvStatus>(
@@ -1886,7 +1886,7 @@ int main(int argc, char** argv) {
       return 1;
     }
     const auto& refs = *sc_hv_noun_set ? hv_set_opts_noun : hv_set_opts_flat;
-    muon::bb::RpcClient rpc(ctx, ep);
+    muon::backbone::ControlClient rpc(ctx, ep);
     muon::v1::HvSetChannelRequest req;
     req.set_channel_id(hv_ch);
     if (refs.en->count() > 0) req.set_enable(hv_enable);
@@ -1907,7 +1907,7 @@ int main(int argc, char** argv) {
       ctx.shutdown();
       return 1;
     }
-    muon::bb::RpcClient rpc(ctx, ep);
+    muon::backbone::ControlClient rpc(ctx, ep);
     muon::v1::HvClearTripRequest req;
     req.set_channel_id(hv_clr_ch);
     req.set_issued_by("muonctl");
@@ -1925,7 +1925,7 @@ int main(int argc, char** argv) {
       ctx.shutdown();
       return 1;
     }
-    muon::bb::RpcClient rpc(ctx, ep);
+    muon::backbone::ControlClient rpc(ctx, ep);
     muon::v1::HvRampAllOffRequest req;
     req.set_issued_by("muonctl");
     req.set_reason(break_glass ? eff_bg_reason : hv_off_reason);
@@ -1942,7 +1942,7 @@ int main(int argc, char** argv) {
       ctx.shutdown();
       return 1;
     }
-    muon::bb::RpcClient rpc(ctx, ep);
+    muon::backbone::ControlClient rpc(ctx, ep);
     muon::v1::LvSetRailRequest req;
     req.set_rail_id(lv_rail);
     req.set_enable(lv_enable);
@@ -1960,7 +1960,7 @@ int main(int argc, char** argv) {
       ctx.shutdown();
       return 1;
     }
-    muon::bb::RpcClient rpc(ctx, ep);
+    muon::backbone::ControlClient rpc(ctx, ep);
     muon::v1::LvAllOffRequest req;
     req.set_issued_by("muonctl");
     req.set_reason(break_glass ? eff_bg_reason : lv_off_reason);
@@ -1978,7 +1978,7 @@ int main(int argc, char** argv) {
       return 1;
     }
     const auto& refs = *sc_gas_noun_set ? gas_set_opts_noun : gas_set_opts_flat;
-    muon::bb::RpcClient rpc(ctx, ep);
+    muon::backbone::ControlClient rpc(ctx, ep);
     muon::v1::GasCommandRequest req;
     if (refs.mode->count() > 0) {
       if (gas_mode == "continuous") req.set_mode(muon::v1::GAS_MODE_CONTINUOUS);
@@ -2003,7 +2003,7 @@ int main(int argc, char** argv) {
       return 1;
     }
     auto* eff_purge = *sc_gas_noun_flow ? opt_gsf_purge_noun : opt_gsf_purge;
-    muon::bb::RpcClient rpc(ctx, ep);
+    muon::backbone::ControlClient rpc(ctx, ep);
     muon::v1::GasSetFlowRequest req;
     req.set_flow_set_sccm(gas_sf_sccm);
     if (eff_purge->count() > 0) req.set_purge(gas_sf_purge);
@@ -2019,7 +2019,7 @@ int main(int argc, char** argv) {
       ctx.shutdown();
       return 1;
     }
-    muon::bb::RpcClient rpc(ctx, ep);
+    muon::backbone::ControlClient rpc(ctx, ep);
     muon::v1::GasStopFlowRequest req;
     req.set_issued_by("muonctl");
     req.set_reason(break_glass ? eff_bg_reason : gas_stop_reason);
@@ -2033,7 +2033,7 @@ int main(int argc, char** argv) {
       ctx.shutdown();
       return 1;
     }
-    muon::bb::RpcClient rpc(ctx, ep);
+    muon::backbone::ControlClient rpc(ctx, ep);
     muon::v1::VibrationAckShockRequest req;
     req.set_issued_by("muonctl");
     req.set_reason(break_glass ? eff_bg_reason : vib_ack_reason);
@@ -2049,7 +2049,7 @@ int main(int argc, char** argv) {
       return 1;
     }
     const auto& refs = *sc_pose_noun_tare ? pose_tare_opts_noun : pose_tare_opts_flat;
-    muon::bb::RpcClient rpc(ctx, ep);
+    muon::backbone::ControlClient rpc(ctx, ep);
     muon::v1::PoseTareRequest req;
     req.set_issued_by("muonctl");
     req.set_lease_token(pose_lease);
@@ -2061,7 +2061,7 @@ int main(int argc, char** argv) {
         "pose", "Tare", req, make_opts()),
         "pose", "Tare");
   } else if (*sc_regime) {
-    muon::bb::RpcClient rpc(ctx, resolved_regime_rpc);
+    muon::backbone::ControlClient rpc(ctx, resolved_regime_rpc);
     if (reg_op == "backfill") {
       muon::v1::GetBackfillRequest req;
       req.set_start_utc_ns(reg_start_ns);
@@ -2101,7 +2101,7 @@ int main(int argc, char** argv) {
       ctx.shutdown();
       return 1;
     }
-    muon::bb::RpcClient rpc(ctx, daq_rpc);
+    muon::backbone::ControlClient rpc(ctx, daq_rpc);
     if (daq_op == "status") {
       muon::v1::GetStatusRequest req;
       req.set_request_id("muonctl-daq");
@@ -2142,7 +2142,7 @@ int main(int argc, char** argv) {
           "daq", "SetThresholds", req, make_opts()));
     } else if (daq_op == "start-baseline" || daq_op == "start") {
       std::string conflict;
-      if (!muon::ctl::CheckReplayInactiveForLiveDaq(ctx, topo, timeout_ms, conflict)) {
+      if (!muon::instrument::cli::CheckReplayInactiveForLiveDaq(ctx, topo, timeout_ms, conflict)) {
         if (as_json) {
           std::cout << Json{{"ok", false},
                             {"status", 409},
@@ -2195,7 +2195,7 @@ int main(int argc, char** argv) {
           "daq", method);
     }
   } else if (*sc_pipe || *sc_pipe_rec) {
-    muon::bb::RpcClient rpc(ctx, pipe_rpc);
+    muon::backbone::ControlClient rpc(ctx, pipe_rpc);
     const std::string eff_op = *sc_pipe_rec ? std::string{"record"} : pipe_op;
     if (eff_op == "tap") {
       muon::v1::ConfigureTapRequest req;
@@ -2265,7 +2265,7 @@ int main(int argc, char** argv) {
       }
     }
   } else if (*sc_sreplay) {
-    muon::bb::RpcClient rpc(ctx, topo.RpcForService("scenario_replay"));
+    muon::backbone::ControlClient rpc(ctx, topo.RpcForService("scenario_replay"));
     if (sr_op == "status") {
       muon::v1::GetStatusRequest req;
       req.set_request_id("muonctl-sreplay");
@@ -2301,7 +2301,7 @@ int main(int argc, char** argv) {
     if (watch_eps.empty()) {
       watch_eps = topo.StateEndpointsForWatch();
     } else {
-      for (auto& ep : watch_eps) ep = muon::ctl::ExpandRuntimeDirUri(std::move(ep));
+      for (auto& ep : watch_eps) ep = muon::instrument::cli::ExpandRuntimeDirUri(std::move(ep));
     }
     if (watch_prefixes.empty()) {
       watch_prefixes = {"instrument/", "station/", "domains/", "regime/",
@@ -2310,9 +2310,9 @@ int main(int argc, char** argv) {
     }
 
     std::atomic<int> seen{0};
-    std::vector<std::unique_ptr<muon::bb::StateSubscriber>> subs;
+    std::vector<std::unique_ptr<muon::backbone::StateSubscriber>> subs;
     for (const auto& ep : watch_eps) {
-      auto sub = std::make_unique<muon::bb::StateSubscriber>(ctx, ep);
+      auto sub = std::make_unique<muon::backbone::StateSubscriber>(ctx, ep);
       for (const auto& pfx : watch_prefixes) sub->subscribe(pfx);
       sub->set_handler([&](std::string_view topic, std::string_view payload) {
         std::cout << DecodeStatePayloadSummary(topic, payload, as_json) << std::endl;
@@ -2342,7 +2342,7 @@ int main(int argc, char** argv) {
     muon::v1::PipelineMetricsSnapshot snap;
     std::string source;
     std::string qerr;
-    if (!muon::ctl::QueryPipelineMetricsOrLvc(ctx, topo, timeout_ms, snap, source, qerr)) {
+    if (!muon::instrument::cli::QueryPipelineMetricsOrLvc(ctx, topo, timeout_ms, snap, source, qerr)) {
       if (as_json) {
         std::cout << Json{{"ok", false}, {"error_code", "QC_UNAVAILABLE"}, {"detail", qerr}}
                          .dump(2)
@@ -2354,18 +2354,18 @@ int main(int argc, char** argv) {
     } else {
       const muon::v1::QcReportSnapshot qc =
           snap.has_live_qc() ? snap.live_qc()
-                             : muon::ctl::SynthesizeDefaultNineCheckQcReport(snap.run_id());
+                             : muon::instrument::cli::SynthesizeDefaultNineCheckQcReport(snap.run_id());
       if (as_json) {
-        std::cout << muon::ctl::QcReportToJson(qc, snap.pipeline_name(), source).dump(2) << "\n";
+        std::cout << muon::instrument::cli::QcReportToJson(qc, snap.pipeline_name(), source).dump(2) << "\n";
       } else {
-        std::cout << muon::ctl::FormatQcReportHuman(qc, snap.pipeline_name(), source);
+        std::cout << muon::instrument::cli::FormatQcReportHuman(qc, snap.pipeline_name(), source);
       }
     }
   } else if (*sc_tap) {
     std::signal(SIGINT, OnSignal);
     std::signal(SIGTERM, OnSignal);
 
-    muon::bb::RpcClient rpc(ctx, pipe_rpc);
+    muon::backbone::ControlClient rpc(ctx, pipe_rpc);
     muon::v1::ConfigureTapRequest en_req;
     en_req.set_stage_id(tap_stage_id);
     en_req.set_enable(true);
@@ -2384,9 +2384,9 @@ int main(int argc, char** argv) {
     } else {
       // RAII scope guard guaranteeing ConfigureTap(enable: false) is sent on every exit path!
       struct TapDisableGuard {
-        muon::bb::RpcClient& client;
+        muon::backbone::ControlClient& client;
         std::string stage;
-        muon::bb::RpcCallOptions opts;
+        muon::backbone::ControlCallOptions opts;
         ~TapDisableGuard() {
           muon::v1::ConfigureTapRequest dis_req;
           dis_req.set_stage_id(stage);
@@ -2399,9 +2399,9 @@ int main(int argc, char** argv) {
 
       const std::string tap_topic = "tap/pipeline/" + tap_stage_id;
       std::atomic<int> received{0};
-      std::vector<std::unique_ptr<muon::bb::StateSubscriber>> subs;
+      std::vector<std::unique_ptr<muon::backbone::StateSubscriber>> subs;
       for (const auto& ep : topo.StateEndpointsForTap()) {
-        auto sub = std::make_unique<muon::bb::StateSubscriber>(ctx, ep);
+        auto sub = std::make_unique<muon::backbone::StateSubscriber>(ctx, ep);
         sub->subscribe(tap_topic);
         sub->set_handler([&](std::string_view /*topic*/, std::string_view payload) {
           muon::v1::PipelineTapSample sample;
@@ -2414,9 +2414,9 @@ int main(int argc, char** argv) {
             return;
           }
           if (as_json) {
-            std::cout << muon::ctl::TapSampleToJson(sample).dump() << std::endl;
+            std::cout << muon::instrument::cli::TapSampleToJson(sample).dump() << std::endl;
           } else {
-            std::cout << muon::ctl::FormatTapSampleHuman(sample) << std::endl;
+            std::cout << muon::instrument::cli::FormatTapSampleHuman(sample) << std::endl;
           }
           if (tap_count > 0 && (prev + 1) >= tap_count) {
             g_stop_watch.store(true, std::memory_order_release);
@@ -2447,7 +2447,7 @@ int main(int argc, char** argv) {
     const std::string target_rep_ep = topo.RpcForService("replay", rep_sub_rpc);
     if (rep_op == "start" || rep_op == "resume") {
       std::string conflict;
-      if (!muon::ctl::CheckLiveDaqInactiveForReplay(ctx, topo, timeout_ms, conflict)) {
+      if (!muon::instrument::cli::CheckLiveDaqInactiveForReplay(ctx, topo, timeout_ms, conflict)) {
         if (as_json) {
           std::cout << Json{{"ok", false},
                             {"status", 409},
@@ -2463,7 +2463,7 @@ int main(int argc, char** argv) {
       }
     }
 
-    muon::bb::RpcClient rpc(ctx, target_rep_ep);
+    muon::backbone::ControlClient rpc(ctx, target_rep_ep);
     if (rep_op == "status") {
       muon::v1::GetStatusRequest req;
       req.set_request_id("muonctl-replay-status");
@@ -2513,7 +2513,7 @@ int main(int argc, char** argv) {
       ctx.shutdown();
       return 2;
     }
-    muon::ctl::DynamicRpcCatalog catalog;
+    muon::instrument::cli::DynamicRpcCatalog catalog;
     std::string derr;
     if (!catalog.LoadDefaultOrPath(rpc_desc_path, derr)) {
       if (as_json) {
@@ -2527,7 +2527,7 @@ int main(int argc, char** argv) {
       return 1;
     }
     std::string reply_json;
-    muon::bb::RpcStatus st;
+    muon::backbone::ControlStatus st;
     if (!catalog.InvokeRpc(ctx, topo, rpc_service, rpc_method, rpc_body, rpc_sub_ep, timeout_ms,
                            reply_json, st)) {
       PrintRpcFailure(st, as_json);
@@ -2544,52 +2544,52 @@ int main(int argc, char** argv) {
     hw_ipc_opts.timeout_ms = std::clamp(timeout_ms, 80, 1000);
 
     if (*sc_hw_usb) {
-      const auto rep = muon::ctl::InspectHwUsb(hw_usb_opts);
+      const auto rep = muon::instrument::cli::InspectHwUsb(hw_usb_opts);
       if (as_json) {
         std::cout << rep.dump(2) << "\n";
       } else {
-        std::cout << muon::ctl::FormatHwUsbHuman(rep);
+        std::cout << muon::instrument::cli::FormatHwUsbHuman(rep);
       }
     } else if (*sc_hw_modbus) {
       hw_mb_opts.explicit_register_bank = (opt_hw_mb_bank->count() > 0U);
       hw_mb_opts.explicit_reg_addr = (opt_hw_mb_addr->count() > 0U);
-      const auto rep = muon::ctl::InspectHwModbus(hw_mb_opts);
+      const auto rep = muon::instrument::cli::InspectHwModbus(hw_mb_opts);
       if (as_json) {
         std::cout << rep.dump(2) << "\n";
       } else {
-        std::cout << muon::ctl::FormatHwModbusHuman(rep);
+        std::cout << muon::instrument::cli::FormatHwModbusHuman(rep);
       }
       if (!rep.value("ok", false)) exit_code = 1;
     } else if (*sc_hw_ipc) {
-      const auto rep = muon::ctl::InspectHwIpc(ctx, topo, hw_ipc_opts);
+      const auto rep = muon::instrument::cli::InspectHwIpc(ctx, topo, hw_ipc_opts);
       if (as_json) {
         std::cout << rep.dump(2) << "\n";
       } else {
-        std::cout << muon::ctl::FormatHwIpcHuman(rep);
+        std::cout << muon::instrument::cli::FormatHwIpcHuman(rep);
       }
     } else if (*sc_hw_sqlite) {
       bool sql_ok = true;
-      const auto rep = muon::ctl::InspectHwSqlite(hw_sql_opts, &sql_ok);
+      const auto rep = muon::instrument::cli::InspectHwSqlite(hw_sql_opts, &sql_ok);
       if (as_json) {
         std::cout << rep.dump(2) << "\n";
       } else {
-        std::cout << muon::ctl::FormatHwSqliteHuman(rep);
+        std::cout << muon::instrument::cli::FormatHwSqliteHuman(rep);
       }
       if (!sql_ok) exit_code = 1;
     } else if (*sc_hw_clock) {
-      const auto rep = muon::ctl::InspectHwClock();
+      const auto rep = muon::instrument::cli::InspectHwClock();
       if (as_json) {
         std::cout << rep.dump(2) << "\n";
       } else {
-        std::cout << muon::ctl::FormatHwClockHuman(rep);
+        std::cout << muon::instrument::cli::FormatHwClockHuman(rep);
       }
     } else if (*sc_hw_status) {
-      const auto r_usb = muon::ctl::InspectHwUsb(hw_usb_opts);
-      const auto r_mb = muon::ctl::InspectHwModbus(hw_mb_opts);
-      const auto r_ipc = muon::ctl::InspectHwIpc(ctx, topo, hw_ipc_opts);
+      const auto r_usb = muon::instrument::cli::InspectHwUsb(hw_usb_opts);
+      const auto r_mb = muon::instrument::cli::InspectHwModbus(hw_mb_opts);
+      const auto r_ipc = muon::instrument::cli::InspectHwIpc(ctx, topo, hw_ipc_opts);
       bool sql_ok = true;
-      const auto r_sql = muon::ctl::InspectHwSqlite(hw_sql_opts, &sql_ok);
-      const auto r_clk = muon::ctl::InspectHwClock();
+      const auto r_sql = muon::instrument::cli::InspectHwSqlite(hw_sql_opts, &sql_ok);
+      const auto r_clk = muon::instrument::cli::InspectHwClock();
       if (as_json) {
         std::cout << Json{
             {"usb", r_usb},
@@ -2599,17 +2599,17 @@ int main(int argc, char** argv) {
             {"clock", r_clk},
         }.dump(2) << "\n";
       } else {
-        std::cout << muon::ctl::FormatHwUsbHuman(r_usb) << "\n"
-                  << muon::ctl::FormatHwModbusHuman(r_mb) << "\n"
-                  << muon::ctl::FormatHwIpcHuman(r_ipc) << "\n"
-                  << muon::ctl::FormatHwSqliteHuman(r_sql) << "\n"
-                  << muon::ctl::FormatHwClockHuman(r_clk);
+        std::cout << muon::instrument::cli::FormatHwUsbHuman(r_usb) << "\n"
+                  << muon::instrument::cli::FormatHwModbusHuman(r_mb) << "\n"
+                  << muon::instrument::cli::FormatHwIpcHuman(r_ipc) << "\n"
+                  << muon::instrument::cli::FormatHwSqliteHuman(r_sql) << "\n"
+                  << muon::instrument::cli::FormatHwClockHuman(r_clk);
       }
       if (!sql_ok) exit_code = 1;
     }
   } else if (*sc_cfg) {
     const std::string target_cfg_ep = topo.RpcForService("config", cfg_rpc_override);
-    muon::bb::RpcClient rpc(ctx, target_cfg_ep);
+    muon::backbone::ControlClient rpc(ctx, target_cfg_ep);
 
     auto read_staged_file = [&](const std::string& path, std::string& out) -> bool {
       std::ifstream ifs(path, std::ios::in | std::ios::binary);
@@ -2760,7 +2760,7 @@ int main(int argc, char** argv) {
                                    ? cond_rpc_ov
                                    : topo.RpcForService("config", station_rpc);
     if (*sc_cond_status) {
-      muon::bb::RpcClient rpc(ctx, target_ep);
+      muon::backbone::ControlClient rpc(ctx, target_ep);
       muon::v1::GetStatusRequest req;
       req.set_request_id("muonctl-cond-status");
       const auto res = rpc.call<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
@@ -2788,7 +2788,7 @@ int main(int argc, char** argv) {
       }
       rpc.stop();
     } else if (*sc_cond_hist) {
-      muon::bb::RpcClient rpc(ctx, cfg_ep);
+      muon::backbone::ControlClient rpc(ctx, cfg_ep);
       muon::v1::QueryConditionsSwimlanesRequest req;
       req.set_condition_set(cond_hist_set);
       req.set_max_buckets(cond_hist_buckets);
@@ -2812,7 +2812,7 @@ int main(int argc, char** argv) {
       }
       rpc.stop();
     } else if (*sc_cond_diff) {
-      muon::bb::RpcClient rpc(ctx, cfg_ep);
+      muon::backbone::ControlClient rpc(ctx, cfg_ep);
       muon::v1::DiffConditionPayloadsRequest req;
       req.set_condition_type(cond_diff_type);
       req.set_lhs_sha256(cond_diff_lhs_sha);
@@ -2839,7 +2839,7 @@ int main(int argc, char** argv) {
       }
       rpc.stop();
     } else if (*sc_cond_apply) {
-      muon::bb::RpcClient rpc(ctx, target_ep);
+      muon::backbone::ControlClient rpc(ctx, target_ep);
       muon::v1::ApplyConditionsBundleRequest req;
       req.set_expected_sha256(cond_apply_sha);
       req.set_issued_by(cond_apply_by);
@@ -2856,12 +2856,12 @@ int main(int argc, char** argv) {
         (void)cond_apply_inline;  // Always stream bytes over RPC rather than sending unconfined host paths.
         std::ifstream ifs(cond_apply_path, std::ios::binary | std::ios::ate);
         if (!ifs) {
-          PrintRpcFailure(muon::bb::RpcStatus::Error(400, "FILE_ERROR", "Cannot open bundle"), as_json);
+          PrintRpcFailure(muon::backbone::ControlStatus::Error(400, "FILE_ERROR", "Cannot open bundle"), as_json);
           exit_code = 1;
         } else {
           const auto sz = ifs.tellg();
           if (sz <= 0 || sz > static_cast<std::streamoff>(16ULL * 1024ULL * 1024ULL)) {
-            PrintRpcFailure(muon::bb::RpcStatus::Error(400, "FILE_ERROR",
+            PrintRpcFailure(muon::backbone::ControlStatus::Error(400, "FILE_ERROR",
                                                        "Bundle file empty or exceeds 16 MiB limit"),
                             as_json);
             exit_code = 1;
@@ -2869,7 +2869,7 @@ int main(int argc, char** argv) {
             ifs.seekg(0, std::ios::beg);
             std::string raw(static_cast<std::size_t>(sz), '\0');
             if (!ifs.read(raw.data(), sz)) {
-              PrintRpcFailure(muon::bb::RpcStatus::Error(400, "FILE_ERROR", "Failed reading bundle"),
+              PrintRpcFailure(muon::backbone::ControlStatus::Error(400, "FILE_ERROR", "Failed reading bundle"),
                               as_json);
               exit_code = 1;
             } else {
@@ -2892,7 +2892,7 @@ int main(int argc, char** argv) {
       }
       rpc.stop();
     } else if (*sc_cond_rb) {
-      muon::bb::RpcClient rpc(ctx, target_ep);
+      muon::backbone::ControlClient rpc(ctx, target_ep);
       muon::v1::RollbackConditionsEpochRequest req;
       req.set_reason(cond_rb_reason);
       req.set_issued_by(cond_rb_by);
@@ -2908,7 +2908,7 @@ int main(int argc, char** argv) {
       handle_cmd_res(res, "instrument", "rollback_conditions_epoch");
       rpc.stop();
     } else if (*sc_cond_exp) {
-      muon::bb::RpcClient rpc(ctx, cfg_ep);
+      muon::backbone::ControlClient rpc(ctx, cfg_ep);
       muon::v1::ExportConditionsBundleRequest req;
       req.set_condition_set(cond_exp_set);
       req.set_inline_bytes(cond_exp_inline || !cond_exp_out.empty());
@@ -2945,7 +2945,7 @@ int main(int argc, char** argv) {
     }
   } else if (*sc_pipe_ng) {
     const std::string target_pipe_rpc =
-        !pipe_ng_endpoint.empty() ? muon::ctl::ExpandRuntimeDirUri(pipe_ng_endpoint) : pipe_rpc;
+        !pipe_ng_endpoint.empty() ? muon::instrument::cli::ExpandRuntimeDirUri(pipe_ng_endpoint) : pipe_rpc;
 
     auto read_toml_file = [&](const std::string& path, std::string& content_out) -> bool {
       if (path == "-") {
@@ -2982,7 +2982,7 @@ int main(int argc, char** argv) {
     };
 
     if (*sc_png_status) {
-      muon::bb::RpcClient rpc(ctx, target_pipe_rpc);
+      muon::backbone::ControlClient rpc(ctx, target_pipe_rpc);
       muon::v1::GetStatusRequest req;
       req.set_request_id("muonctl-pipe-status");
       const auto res = rpc.call<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
@@ -3008,7 +3008,7 @@ int main(int argc, char** argv) {
                   << " qc=" << qc_st << "\n";
       }
     } else if (*sc_png_topo) {
-      muon::bb::RpcClient rpc(ctx, target_pipe_rpc);
+      muon::backbone::ControlClient rpc(ctx, target_pipe_rpc);
       muon::v1::GetStatusRequest req;
       req.set_request_id("muonctl-pipe-topology");
       const auto res = rpc.call<muon::v1::GetStatusRequest, muon::v1::PipelineTopologySnapshot>(
@@ -3047,7 +3047,7 @@ int main(int argc, char** argv) {
       if (!read_toml_file(png_toml_file, toml_text)) {
         exit_code = 1;
       } else {
-        muon::bb::RpcClient rpc(ctx, target_pipe_rpc);
+        muon::backbone::ControlClient rpc(ctx, target_pipe_rpc);
         muon::v1::ValidateTopologyRequest req;
         req.set_topology_toml(toml_text);
         const auto res =
@@ -3075,7 +3075,7 @@ int main(int argc, char** argv) {
       if (!read_toml_file(png_toml_file, toml_text)) {
         exit_code = 1;
       } else {
-        muon::bb::RpcClient rpc(ctx, target_pipe_rpc);
+        muon::backbone::ControlClient rpc(ctx, target_pipe_rpc);
         muon::v1::ReloadTopologyRequest req;
         req.set_topology_toml(toml_text);
         req.set_persist_to_active_path(png_persist);
@@ -3100,7 +3100,7 @@ int main(int argc, char** argv) {
         }
       }
     } else if (*sc_png_set) {
-      muon::bb::RpcClient rpc(ctx, target_pipe_rpc);
+      muon::backbone::ControlClient rpc(ctx, target_pipe_rpc);
       muon::v1::GetStatusRequest greq;
       greq.set_request_id("muonctl-pipe-set-get");
       const auto gres = rpc.call<muon::v1::GetStatusRequest, muon::v1::PipelineTopologySnapshot>(
@@ -3111,7 +3111,7 @@ int main(int argc, char** argv) {
       } else {
         std::string patched_toml;
         std::string perr;
-        if (!muon::ctl::PatchPipelineTopologyToml(gres.reply.topology_toml(), png_set_exprs,
+        if (!muon::instrument::cli::PatchPipelineTopologyToml(gres.reply.topology_toml(), png_set_exprs,
                                                   patched_toml, perr)) {
           if (as_json) {
             std::cout << Json{{"ok", false}, {"error_code", "PATCH_ERROR"}, {"detail", perr}}
@@ -3171,7 +3171,7 @@ int main(int argc, char** argv) {
     } else if (*sc_png_watch) {
       std::signal(SIGINT, OnSignal);
       std::signal(SIGTERM, OnSignal);
-      muon::bb::RpcClient rpc(ctx, target_pipe_rpc);
+      muon::backbone::ControlClient rpc(ctx, target_pipe_rpc);
 
       auto run_one_reload_pass = [&](const std::string& toml_text) -> bool {
         muon::v1::ValidateTopologyRequest vreq;
@@ -3258,7 +3258,7 @@ int main(int argc, char** argv) {
     } else if (*sc_png_tap) {
       std::signal(SIGINT, OnSignal);
       std::signal(SIGTERM, OnSignal);
-      muon::bb::RpcClient rpc(ctx, target_pipe_rpc);
+      muon::backbone::ControlClient rpc(ctx, target_pipe_rpc);
       muon::v1::ConfigureTapRequest en_req;
       en_req.set_stage_id(png_tap_stage);
       en_req.set_enable(true);
@@ -3276,9 +3276,9 @@ int main(int argc, char** argv) {
         exit_code = 1;
       } else {
         struct PipeTapDisableGuard {
-          muon::bb::RpcClient& client;
+          muon::backbone::ControlClient& client;
           std::string stage;
-          muon::bb::RpcCallOptions opts;
+          muon::backbone::ControlCallOptions opts;
           ~PipeTapDisableGuard() {
             muon::v1::ConfigureTapRequest dis_req;
             dis_req.set_stage_id(stage);
@@ -3299,7 +3299,7 @@ int main(int argc, char** argv) {
 
         std::vector<std::string> tap_state_eps;
         if (!pipe_ng_state_endpoint.empty()) {
-          tap_state_eps.push_back(muon::ctl::ExpandRuntimeDirUri(pipe_ng_state_endpoint));
+          tap_state_eps.push_back(muon::instrument::cli::ExpandRuntimeDirUri(pipe_ng_state_endpoint));
         } else {
           tap_state_eps = topo.StateEndpointsForTap();
         }
@@ -3307,9 +3307,9 @@ int main(int argc, char** argv) {
         const std::string tap_topic = "tap/pipeline/" + png_tap_stage;
         std::mutex io_mu;
         std::atomic<int> received{0};
-        std::vector<std::unique_ptr<muon::bb::StateSubscriber>> subs;
+        std::vector<std::unique_ptr<muon::backbone::StateSubscriber>> subs;
         for (const auto& ep : tap_state_eps) {
-          auto sub = std::make_unique<muon::bb::StateSubscriber>(ctx, ep);
+          auto sub = std::make_unique<muon::backbone::StateSubscriber>(ctx, ep);
           sub->subscribe(tap_topic);
           sub->set_handler([&](std::string_view /*topic*/, std::string_view payload) {
             muon::v1::PipelineTapSample sample;
@@ -3321,7 +3321,7 @@ int main(int argc, char** argv) {
               g_stop_watch.store(true, std::memory_order_release);
               return;
             }
-            const std::string jline = muon::ctl::TapSampleToJson(sample).dump();
+            const std::string jline = muon::instrument::cli::TapSampleToJson(sample).dump();
             {
               std::lock_guard<std::mutex> lk(io_mu);
               if (out_ofs.is_open()) {
@@ -3353,7 +3353,7 @@ int main(int argc, char** argv) {
         }
       }
     } else if (*sc_png_rec) {
-      muon::bb::RpcClient rpc(ctx, target_pipe_rpc);
+      muon::backbone::ControlClient rpc(ctx, target_pipe_rpc);
       if (png_rec_list) {
         muon::v1::GetStatusRequest req;
         req.set_request_id("muonctl-pipe-record-list");
@@ -3420,7 +3420,7 @@ int main(int argc, char** argv) {
       }
       rpc.stop();
     } else if (*sc_png_rqc) {
-      muon::bb::RpcClient rpc(ctx, target_pipe_rpc);
+      muon::backbone::ControlClient rpc(ctx, target_pipe_rpc);
       muon::v1::ResetQcRequest req;
       req.set_reason(png_rqc_reason);
       req.set_issued_by(CurrentLocalUsername());
@@ -3432,7 +3432,7 @@ int main(int argc, char** argv) {
     }
   } else if (*sc_tui) {
     tui_opts.timeout_ms = timeout_ms;
-    exit_code = muon::ctl::RunMuonctlTui(ctx, topo, tui_opts);
+    exit_code = muon::instrument::cli::RunMuonctlTui(ctx, topo, tui_opts);
   }
 
   ctx.shutdown();

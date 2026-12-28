@@ -120,8 +120,8 @@ int main() {
   child.pid = pid;
 
   // Mock DAQ ReplayService & RegimeService endpoints to verify synchronized control & TBM push.
-  muon::bb::BackboneContext ctx(1);
-  muon::bb::NodeHost host(ctx);
+  muon::backbone::BackboneContext ctx(1);
+  muon::backbone::ControlNodeHost host(ctx);
   auto& mock_daq_ep = host.add_endpoint("mock_daq", daq_ep_str);
   auto& mock_regime_ep = host.add_endpoint("mock_regime", regime_ep_str);
 
@@ -135,40 +135,40 @@ int main() {
 
   mock_daq_ep.register_handler<muon::v1::GetStatusRequest, muon::v1::ReplayStatus>(
       "replay", "GetReplayStatus",
-      [](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+      [](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
          muon::v1::ReplayStatus& rep) {
         rep.set_frames_published(77ULL);
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   mock_daq_ep.register_handler<muon::v1::ReplaySimpleRequest, muon::v1::CommandResponse>(
       "replay", "Pause",
-      [&](const muon::bb::RpcContext&, const muon::v1::ReplaySimpleRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::ReplaySimpleRequest&,
           muon::v1::CommandResponse& rep) {
         daq_pause.fetch_add(1, std::memory_order_relaxed);
         rep.set_accepted(true);
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   mock_daq_ep.register_handler<muon::v1::ReplaySimpleRequest, muon::v1::CommandResponse>(
       "replay", "Resume",
-      [&](const muon::bb::RpcContext&, const muon::v1::ReplaySimpleRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::ReplaySimpleRequest&,
           muon::v1::CommandResponse& rep) {
         daq_resume.fetch_add(1, std::memory_order_relaxed);
         rep.set_accepted(true);
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   mock_daq_ep.register_handler<muon::v1::ReplaySpeedupRequest, muon::v1::CommandResponse>(
       "replay", "SetSpeedup",
-      [&](const muon::bb::RpcContext&, const muon::v1::ReplaySpeedupRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::ReplaySpeedupRequest&,
           muon::v1::CommandResponse& rep) {
         daq_speedup.fetch_add(1, std::memory_order_relaxed);
         rep.set_accepted(true);
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
 
   mock_regime_ep.register_handler<muon::v1::IngestObservationsRequest,
                                   muon::v1::IngestObservationsResponse>(
       "regime", "IngestObservations",
-      [&](const muon::bb::RpcContext&, const muon::v1::IngestObservationsRequest& req,
+      [&](const muon::backbone::ControlContext&, const muon::v1::IngestObservationsRequest& req,
           muon::v1::IngestObservationsResponse& rep) {
         std::lock_guard<std::mutex> lk(tbm_mu);
         for (const auto& o : req.observations()) {
@@ -180,7 +180,7 @@ int main() {
         }
         rep.set_accepted(true);
         rep.set_ingested_count(static_cast<std::uint32_t>(req.observations_size()));
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
 
   host.start_all();
@@ -271,8 +271,8 @@ int main() {
   const std::string usrio_uri = "tcp://127.0.0.1:" + std::to_string(ready["port_usrio"].get<int>());
   const std::string replay_rpc_uri = ready["rpc_endpoint"].get<std::string>();
 
-  muon::bb::RpcClient rpc(ctx, replay_rpc_uri);
-  muon::bb::RpcCallOptions ropts{};
+  muon::backbone::ControlClient rpc(ctx, replay_rpc_uri);
+  muon::backbone::ControlCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(1500);
 
   // Wait for both streamed frames and TBM forward to land.

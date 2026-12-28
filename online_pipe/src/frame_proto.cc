@@ -14,7 +14,7 @@
 #include "muon/edm/planar_edm.hh"
 #include "muon/edm/reflection.hh"
 
-namespace muon::online {
+namespace muon::online_pipe {
 
 namespace {
 
@@ -386,4 +386,4 @@ void FilterTapSampleTracksByWorkingPoint(const muon::v1::PipelineTapSample& src,
   out.set_total_rows_in_batch(static_cast<std::uint32_t>(out.tracks_size()));
 }
 
-}  // namespace muon::online
+}  // namespace muon::online_pipe

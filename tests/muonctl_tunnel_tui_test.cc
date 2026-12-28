@@ -173,12 +173,12 @@ void TestTopologyParsingAndAutoDiscovery() {
 
   // 1. Verify ipc://%t expansion with XDG_RUNTIME_DIR and fallback /run/user/<uid>.
   ::setenv("XDG_RUNTIME_DIR", (base + "/xdg/").c_str(), 1);
-  EXPECT_TRUE(muon::ctl::ExpandRuntimeDirUri("ipc://%t/muon/station_rpc.ipc") ==
+  EXPECT_TRUE(muon::instrument::cli::ExpandRuntimeDirUri("ipc://%t/muon/station_rpc.ipc") ==
               "ipc://" + base + "/xdg/muon/station_rpc.ipc");
   ::unsetenv("XDG_RUNTIME_DIR");
   const std::string expected_uid_rt =
       "/run/user/" + std::to_string(static_cast<unsigned long>(::geteuid()));
-  EXPECT_TRUE(muon::ctl::ExpandRuntimeDirUri("ipc://%t/muon/state.ipc") ==
+  EXPECT_TRUE(muon::instrument::cli::ExpandRuntimeDirUri("ipc://%t/muon/state.ipc") ==
               "ipc://" + expected_uid_rt + "/muon/state.ipc");
 
   // 2. Write a station_topology.toml using ipc://%t specifiers and per-service endpoints.
@@ -212,11 +212,11 @@ void TestTopologyParsingAndAutoDiscovery() {
 
   // Explicit --topology load
   {
-    muon::ctl::MuonctlEndpointOverrides ov{};
+    muon::instrument::cli::MuonctlEndpointOverrides ov{};
     ov.explicit_topology_path = topo_file;
-    muon::ctl::MuonctlResolvedTopology resolved{};
+    muon::instrument::cli::MuonctlResolvedTopology resolved{};
     std::string err;
-    EXPECT_TRUE(muon::ctl::ResolveMuonctlEndpoints(ov, resolved, err));
+    EXPECT_TRUE(muon::instrument::cli::ResolveMuonctlEndpoints(ov, resolved, err));
     EXPECT_TRUE(resolved.topology_loaded);
     EXPECT_TRUE(resolved.topology.machine_id == "ok3568-tunnel-03");
     EXPECT_TRUE(resolved.station_rpc == "ipc://" + base + "/xdg/station_rpc.ipc");
@@ -232,15 +232,15 @@ void TestTopologyParsingAndAutoDiscovery() {
 
   // Explicit --state-sub and --rpc CLI flags must override station_topology.toml!
   {
-    muon::ctl::MuonctlEndpointOverrides ov{};
+    muon::instrument::cli::MuonctlEndpointOverrides ov{};
     ov.explicit_topology_path = topo_file;
     ov.has_rpc_override = true;
     ov.rpc_override = "ipc://%t/override_rpc.ipc";
     ov.has_state_sub_override = true;
     ov.state_sub_override = "ipc://%t/override_state.ipc";
-    muon::ctl::MuonctlResolvedTopology resolved{};
+    muon::instrument::cli::MuonctlResolvedTopology resolved{};
     std::string err;
-    EXPECT_TRUE(muon::ctl::ResolveMuonctlEndpoints(ov, resolved, err));
+    EXPECT_TRUE(muon::instrument::cli::ResolveMuonctlEndpoints(ov, resolved, err));
     EXPECT_TRUE(resolved.RpcForService("hv") == "ipc://" + base + "/xdg/override_rpc.ipc");
     EXPECT_TRUE(resolved.station_state == "ipc://" + base + "/xdg/override_state.ipc");
     const auto watch_eps = resolved.StateEndpointsForWatch();
@@ -251,11 +251,11 @@ void TestTopologyParsingAndAutoDiscovery() {
   // Auto-discovery via MUON_STATION_TOPOLOGY env var
   {
     ::setenv("MUON_STATION_TOPOLOGY", topo_file.c_str(), 1);
-    EXPECT_TRUE(muon::ctl::DiscoverDefaultTopologyPath() == topo_file);
-    muon::ctl::MuonctlEndpointOverrides ov{};
-    muon::ctl::MuonctlResolvedTopology resolved{};
+    EXPECT_TRUE(muon::instrument::cli::DiscoverDefaultTopologyPath() == topo_file);
+    muon::instrument::cli::MuonctlEndpointOverrides ov{};
+    muon::instrument::cli::MuonctlResolvedTopology resolved{};
     std::string err;
-    EXPECT_TRUE(muon::ctl::ResolveMuonctlEndpoints(ov, resolved, err));
+    EXPECT_TRUE(muon::instrument::cli::ResolveMuonctlEndpoints(ov, resolved, err));
     EXPECT_TRUE(resolved.topology_loaded && resolved.topology.machine_id == "ok3568-tunnel-03");
     ::unsetenv("MUON_STATION_TOPOLOGY");
   }
@@ -278,11 +278,11 @@ void TestTopologyParsingAndAutoDiscovery() {
         std::string(MUON_INSTRUMENT_SOURCE_DIR) +
         "/config/ok3568_replay_bench/station_topology.toml";
     if (fs::is_regular_file(ok3568_topo)) {
-      muon::ctl::MuonctlEndpointOverrides ov{};
+      muon::instrument::cli::MuonctlEndpointOverrides ov{};
       ov.explicit_topology_path = ok3568_topo;
-      muon::ctl::MuonctlResolvedTopology resolved{};
+      muon::instrument::cli::MuonctlResolvedTopology resolved{};
       std::string err;
-      EXPECT_TRUE(muon::ctl::ResolveMuonctlEndpoints(ov, resolved, err));
+      EXPECT_TRUE(muon::instrument::cli::ResolveMuonctlEndpoints(ov, resolved, err));
       EXPECT_TRUE(resolved.station_rpc == "tcp://127.0.0.1:5570");
       EXPECT_TRUE(resolved.station_state == "tcp://127.0.0.1:5571");
     }
@@ -294,33 +294,33 @@ void TestTopologyParsingAndAutoDiscovery() {
 }
 
 void TestInprocDynamicRpcAndQcHelpers() {
-  muon::bb::BackboneContext ctx(0);
-  muon::bb::NodeHost host(ctx);
+  muon::backbone::BackboneContext ctx(0);
+  muon::backbone::ControlNodeHost host(ctx);
   auto& ep = host.add_endpoint("inproc_all", "inproc://muonctl_unit_rpc");
   ep.register_handler<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
       "instrument", "GetStatus",
-      [](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest& req,
+      [](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest& req,
          muon::v1::InstrumentStatus& rep) {
         rep.mutable_identity()->set_instance_id("inproc-station-1");
         rep.set_health(muon::v1::HEALTH_OK);
         rep.set_safety(muon::v1::SAFETY_STATE_NORMAL);
         rep.set_lifecycle(muon::v1::LIFECYCLE_STATE_ACQUIRING);
         rep.set_current_run_id("run-" + req.request_id());
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   host.start_all();
 
-  muon::ctl::MuonctlResolvedTopology topo{};
+  muon::instrument::cli::MuonctlResolvedTopology topo{};
   topo.station_rpc = "inproc://muonctl_unit_rpc";
   topo.service_rpc_map["instrument"] = "inproc://muonctl_unit_rpc";
 
-  muon::ctl::DynamicRpcCatalog catalog;
+  muon::instrument::cli::DynamicRpcCatalog catalog;
   std::string derr;
   EXPECT_TRUE(catalog.LoadDefaultOrPath("", derr));
   EXPECT_TRUE(catalog.services().size() >= 10U);
 
   std::string reply_json;
-  muon::bb::RpcStatus st{};
+  muon::backbone::ControlStatus st{};
   EXPECT_TRUE(catalog.InvokeRpc(ctx, topo, "muon.v1.InstrumentControlService", "GetStatus",
                                 "{\"request_id\":\"inproc42\"}", "", 1000, reply_json, st));
   EXPECT_TRUE(st.ok);
@@ -378,10 +378,10 @@ void TestLiveIpcSubcommandsAndTuiDumpFrames() {
         << "presence = \"disabled\"\n";
   }
 
-  muon::bb::BackboneContext ctx(1);
-  muon::bb::NodeHost host(ctx);
-  muon::bb::StatePublisher station_pub(ctx, station_state);
-  muon::bb::StatePublisher pipe_pub(ctx, pipe_state);
+  muon::backbone::BackboneContext ctx(1);
+  muon::backbone::ControlNodeHost host(ctx);
+  muon::backbone::StatePublisher station_pub(ctx, station_state);
+  muon::backbone::StatePublisher pipe_pub(ctx, pipe_state);
 
   std::atomic<int> daq_state_code{static_cast<int>(muon::v1::DAQ_STATE_RUNNING)};
   std::atomic<int> replay_start_calls{0};
@@ -481,7 +481,7 @@ void TestLiveIpcSubcommandsAndTuiDumpFrames() {
   auto& st_ep = host.add_endpoint("station_ep", station_rpc);
   st_ep.register_handler<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
       "instrument", "GetStatus",
-      [](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+      [](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
          muon::v1::InstrumentStatus& rep) {
         rep.mutable_identity()->set_instance_id("tunnel-station-e2e");
         rep.set_health(muon::v1::HEALTH_OK);
@@ -490,7 +490,7 @@ void TestLiveIpcSubcommandsAndTuiDumpFrames() {
         rep.set_current_run_id("run-tunnel-007");
         rep.set_threshold_epoch_id(5);
         rep.set_geometry_epoch_id(3);
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   auto build_ov = [&](muon::v1::StationOverview& ov) {
     ov.mutable_instrument()->mutable_identity()->set_instance_id("tunnel-station-e2e");
@@ -529,14 +529,14 @@ void TestLiveIpcSubcommandsAndTuiDumpFrames() {
   };
   st_ep.register_handler<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
       "instrument", "GetOverview",
-      [&](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
           muon::v1::StationOverview& ov) {
         build_ov(ov);
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   st_ep.register_handler<muon::v1::HvSetChannelRequest, muon::v1::CommandResponse>(
       "hv", "SetChannel",
-      [&](const muon::bb::RpcContext&, const muon::v1::HvSetChannelRequest& req,
+      [&](const muon::backbone::ControlContext&, const muon::v1::HvSetChannelRequest& req,
           muon::v1::CommandResponse& rep) {
         if (req.has_setpoint_v()) {
           last_hv_setpoint_v.store(req.setpoint_v(), std::memory_order_relaxed);
@@ -544,14 +544,14 @@ void TestLiveIpcSubcommandsAndTuiDumpFrames() {
         rep.set_accepted(true);
         rep.set_state("HV_STATE_ON");
         rep.set_message("updated " + req.channel_id());
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
 
   // 2. DAQ service endpoint
   auto& daq_ep = host.add_endpoint("daq_ep", daq_rpc);
   daq_ep.register_handler<muon::v1::GetStatusRequest, muon::v1::DaqStatus>(
       "daq", "GetStatus",
-      [&](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
           muon::v1::DaqStatus& rep) {
         rep.mutable_identity()->set_domain("daq");
         rep.mutable_identity()->set_instance_id("muon_daqd_0");
@@ -562,14 +562,14 @@ void TestLiveIpcSubcommandsAndTuiDumpFrames() {
         rep.set_valid_frames(4200);
         rep.set_slab_free(56);
         rep.set_slab_total(64);
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
 
   // 3. Replay service endpoint
   auto& rep_ep = host.add_endpoint("replay_ep", replay_rpc);
   rep_ep.register_handler<muon::v1::GetStatusRequest, muon::v1::ReplayStatus>(
       "replay", "GetReplayStatus",
-      [&](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
           muon::v1::ReplayStatus& rep) {
         rep.mutable_identity()->set_domain("replay");
         rep.mutable_identity()->set_instance_id("muon_replay_0");
@@ -581,58 +581,58 @@ void TestLiveIpcSubcommandsAndTuiDumpFrames() {
         rep.set_speedup(2.0);
         rep.set_progress_ratio(0.42);
         rep.set_frames_published(840);
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   rep_ep.register_handler<muon::v1::ReplayStartRequest, muon::v1::CommandResponse>(
       "replay", "Start",
-      [&](const muon::bb::RpcContext&, const muon::v1::ReplayStartRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::ReplayStartRequest&,
           muon::v1::CommandResponse& rep) {
         replay_start_calls.fetch_add(1, std::memory_order_relaxed);
         rep.set_accepted(true);
         rep.set_state("RUNNING");
         rep.set_message("replay started");
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   rep_ep.register_handler<muon::v1::ReplaySimpleRequest, muon::v1::CommandResponse>(
       "replay", "Pause",
-      [&](const muon::bb::RpcContext&, const muon::v1::ReplaySimpleRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::ReplaySimpleRequest&,
           muon::v1::CommandResponse& rep) {
         replay_pause_calls.fetch_add(1, std::memory_order_relaxed);
         rep.set_accepted(true);
         rep.set_state("PAUSED");
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   rep_ep.register_handler<muon::v1::ReplaySimpleRequest, muon::v1::CommandResponse>(
       "replay", "Resume",
-      [&](const muon::bb::RpcContext&, const muon::v1::ReplaySimpleRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::ReplaySimpleRequest&,
           muon::v1::CommandResponse& rep) {
         replay_resume_calls.fetch_add(1, std::memory_order_relaxed);
         rep.set_accepted(true);
         rep.set_state("RUNNING");
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   rep_ep.register_handler<muon::v1::ReplaySimpleRequest, muon::v1::CommandResponse>(
       "replay", "Stop",
-      [&](const muon::bb::RpcContext&, const muon::v1::ReplaySimpleRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::ReplaySimpleRequest&,
           muon::v1::CommandResponse& rep) {
         replay_stop_calls.fetch_add(1, std::memory_order_relaxed);
         rep.set_accepted(true);
         rep.set_state("IDLE");
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
 
   // 4. Pipeline service endpoint
   auto& pipe_ep = host.add_endpoint("pipe_ep", pipe_rpc);
   pipe_ep.register_handler<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
       "pipeline", "GetStatus",
-      [&](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
           muon::v1::PipelineMetricsSnapshot& rep) {
         rep = make_pipe_metrics();
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   pipe_ep.register_handler<muon::v1::ConfigureTapRequest, muon::v1::CommandResponse>(
       "pipeline", "ConfigureTap",
-      [&](const muon::bb::RpcContext&, const muon::v1::ConfigureTapRequest& req,
+      [&](const muon::backbone::ControlContext&, const muon::v1::ConfigureTapRequest& req,
           muon::v1::CommandResponse& rep) {
         if (req.enable()) {
           tap_enable_calls.fetch_add(1, std::memory_order_relaxed);
@@ -643,7 +643,7 @@ void TestLiveIpcSubcommandsAndTuiDumpFrames() {
         }
         rep.set_accepted(true);
         rep.set_state(req.enable() ? "TAP_ENABLED" : "TAP_DISABLED");
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
 
   station_pub.start();
@@ -870,21 +870,21 @@ void TestLiveIpcSubcommandsAndTuiDumpFrames() {
   // Verify 2-mode ShouldUseAsciiTui matrix: Rich default for SSH/tmux/screen/UTF-8 TERM=linux;
   // Serial-ASCII fallback ONLY on --ascii, serial UART (/dev/ttyS*, ttyAMA*, ttyFIQ*, ttyUSB*, ttyACM*),
   // TERM=vt100|vt102|vt220|dumb, or non-UTF-8 C/POSIX locales!
-  EXPECT_TRUE(!muon::ctl::ShouldUseAsciiTui(false, false, "xterm-256color", "en_US.UTF-8", "/dev/pts/0"));
-  EXPECT_TRUE(!muon::ctl::ShouldUseAsciiTui(false, false, "tmux-256color", "C.UTF-8", "/dev/pts/1"));
-  EXPECT_TRUE(!muon::ctl::ShouldUseAsciiTui(false, false, "screen-256color", "C.UTF-8", "/dev/pts/2"));
-  EXPECT_TRUE(!muon::ctl::ShouldUseAsciiTui(false, false, "linux", "en_US.UTF-8", "/dev/tty1"));
-  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "xterm-256color", "en_US.UTF-8", "/dev/ttyS0"));
-  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "xterm-256color", "en_US.UTF-8", "/dev/ttyAMA0"));
-  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "xterm-256color", "en_US.UTF-8", "/dev/ttyFIQ0"));
-  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "xterm-256color", "en_US.UTF-8", "/dev/ttyUSB0"));
-  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "xterm-256color", "en_US.UTF-8", "/dev/ttyACM0"));
-  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "vt100", "en_US.UTF-8", "/dev/pts/0"));
-  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "vt102", "en_US.UTF-8", "/dev/pts/0"));
-  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "vt220", "en_US.UTF-8", "/dev/pts/0"));
-  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "dumb", "en_US.UTF-8", "/dev/pts/0"));
-  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "xterm-256color", "C", "/dev/pts/0"));
-  EXPECT_TRUE(muon::ctl::ShouldUseAsciiTui(false, false, "xterm-256color", "POSIX", "/dev/pts/0"));
+  EXPECT_TRUE(!muon::instrument::cli::ShouldUseAsciiTui(false, false, "xterm-256color", "en_US.UTF-8", "/dev/pts/0"));
+  EXPECT_TRUE(!muon::instrument::cli::ShouldUseAsciiTui(false, false, "tmux-256color", "C.UTF-8", "/dev/pts/1"));
+  EXPECT_TRUE(!muon::instrument::cli::ShouldUseAsciiTui(false, false, "screen-256color", "C.UTF-8", "/dev/pts/2"));
+  EXPECT_TRUE(!muon::instrument::cli::ShouldUseAsciiTui(false, false, "linux", "en_US.UTF-8", "/dev/tty1"));
+  EXPECT_TRUE(muon::instrument::cli::ShouldUseAsciiTui(false, false, "xterm-256color", "en_US.UTF-8", "/dev/ttyS0"));
+  EXPECT_TRUE(muon::instrument::cli::ShouldUseAsciiTui(false, false, "xterm-256color", "en_US.UTF-8", "/dev/ttyAMA0"));
+  EXPECT_TRUE(muon::instrument::cli::ShouldUseAsciiTui(false, false, "xterm-256color", "en_US.UTF-8", "/dev/ttyFIQ0"));
+  EXPECT_TRUE(muon::instrument::cli::ShouldUseAsciiTui(false, false, "xterm-256color", "en_US.UTF-8", "/dev/ttyUSB0"));
+  EXPECT_TRUE(muon::instrument::cli::ShouldUseAsciiTui(false, false, "xterm-256color", "en_US.UTF-8", "/dev/ttyACM0"));
+  EXPECT_TRUE(muon::instrument::cli::ShouldUseAsciiTui(false, false, "vt100", "en_US.UTF-8", "/dev/pts/0"));
+  EXPECT_TRUE(muon::instrument::cli::ShouldUseAsciiTui(false, false, "vt102", "en_US.UTF-8", "/dev/pts/0"));
+  EXPECT_TRUE(muon::instrument::cli::ShouldUseAsciiTui(false, false, "vt220", "en_US.UTF-8", "/dev/pts/0"));
+  EXPECT_TRUE(muon::instrument::cli::ShouldUseAsciiTui(false, false, "dumb", "en_US.UTF-8", "/dev/pts/0"));
+  EXPECT_TRUE(muon::instrument::cli::ShouldUseAsciiTui(false, false, "xterm-256color", "C", "/dev/pts/0"));
+  EXPECT_TRUE(muon::instrument::cli::ShouldUseAsciiTui(false, false, "xterm-256color", "POSIX", "/dev/pts/0"));
 
   // Verify [ Cancel ] is strictly default-focused across Safe Standby, Abort, and Setpoint modals!
   for (const char* modal_name : {"safe_standby", "abort", "slowctrl_edit"}) {
@@ -957,8 +957,8 @@ void TestStandaloneDomainEndpointsWithoutStationd() {
         << "rpc_endpoint = \"" << lv_rpc << "\"\n";
   }
 
-  muon::bb::BackboneContext ctx(1);
-  muon::bb::NodeHost host(ctx);
+  muon::backbone::BackboneContext ctx(1);
+  muon::backbone::ControlNodeHost host(ctx);
 
   std::atomic<double> hv_last_sp{-490.0};
   std::atomic<int> hv_clear_calls{0};
@@ -972,7 +972,7 @@ void TestStandaloneDomainEndpointsWithoutStationd() {
   auto& hv_ep = host.add_endpoint("hv_only", hv_rpc);
   hv_ep.register_handler<muon::v1::GetStatusRequest, muon::v1::HvStatus>(
       "hv", "GetStatus",
-      [&](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&, muon::v1::HvStatus& rep) {
+      [&](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&, muon::v1::HvStatus& rep) {
         rep.set_health(muon::v1::HEALTH_OK);
         auto* ch = rep.add_channels();
         ch->set_channel_id("mesh_bot");
@@ -980,138 +980,138 @@ void TestStandaloneDomainEndpointsWithoutStationd() {
         ch->set_setpoint_v(hv_last_sp.load());
         ch->set_voltage_v(hv_last_sp.load());
         ch->set_current_na(6.2);
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   hv_ep.register_handler<muon::v1::HvSetChannelRequest, muon::v1::CommandResponse>(
       "hv", "SetChannel",
-      [&](const muon::bb::RpcContext&, const muon::v1::HvSetChannelRequest& req,
+      [&](const muon::backbone::ControlContext&, const muon::v1::HvSetChannelRequest& req,
           muon::v1::CommandResponse& rep) {
         if (req.has_setpoint_v()) hv_last_sp.store(req.setpoint_v());
         rep.set_accepted(true);
         rep.set_state("HV_STATE_ON");
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   hv_ep.register_handler<muon::v1::HvClearTripRequest, muon::v1::CommandResponse>(
       "hv", "ClearTrip",
-      [&](const muon::bb::RpcContext&, const muon::v1::HvClearTripRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::HvClearTripRequest&,
           muon::v1::CommandResponse& rep) {
         hv_clear_calls.fetch_add(1);
         rep.set_accepted(true);
         rep.set_state("CLEARED");
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   hv_ep.register_handler<muon::v1::HvRampAllOffRequest, muon::v1::CommandResponse>(
       "hv", "RampAllOff",
-      [&](const muon::bb::RpcContext&, const muon::v1::HvRampAllOffRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::HvRampAllOffRequest&,
           muon::v1::CommandResponse& rep) {
         hv_off_calls.fetch_add(1);
         rep.set_accepted(true);
         rep.set_state("RAMPING_OFF");
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
 
   auto& gas_ep = host.add_endpoint("gas_only", gas_rpc);
   gas_ep.register_handler<muon::v1::GetStatusRequest, muon::v1::GasStatus>(
       "gas", "GetStatus",
-      [&](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
           muon::v1::GasStatus& rep) {
         rep.set_health(muon::v1::HEALTH_OK);
         rep.set_mfc_open(true);
         rep.set_flow_in_sccm(gas_last_flow.load());
         rep.set_flow_set_sccm(gas_last_flow.load());
         rep.set_box_pressure_kpa(9.81);
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   gas_ep.register_handler<muon::v1::GasCommandRequest, muon::v1::CommandResponse>(
       "gas", "Command",
-      [&](const muon::bb::RpcContext&, const muon::v1::GasCommandRequest& req,
+      [&](const muon::backbone::ControlContext&, const muon::v1::GasCommandRequest& req,
           muon::v1::CommandResponse& rep) {
         if (req.has_flow_set_sccm()) gas_last_flow.store(req.flow_set_sccm());
         rep.set_accepted(true);
         rep.set_state("CONTINUOUS");
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   gas_ep.register_handler<muon::v1::GasSetFlowRequest, muon::v1::CommandResponse>(
       "gas", "SetFlow",
-      [&](const muon::bb::RpcContext&, const muon::v1::GasSetFlowRequest& req,
+      [&](const muon::backbone::ControlContext&, const muon::v1::GasSetFlowRequest& req,
           muon::v1::CommandResponse& rep) {
         gas_last_flow.store(req.flow_set_sccm());
         rep.set_accepted(true);
         rep.set_state("FLOWING");
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   gas_ep.register_handler<muon::v1::GasStopFlowRequest, muon::v1::CommandResponse>(
       "gas", "StopFlow",
-      [&](const muon::bb::RpcContext&, const muon::v1::GasStopFlowRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::GasStopFlowRequest&,
           muon::v1::CommandResponse& rep) {
         gas_stop_calls.fetch_add(1);
         rep.set_accepted(true);
         rep.set_state("CLOSED");
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
 
   auto& env_ep = host.add_endpoint("env_only", env_rpc);
   env_ep.register_handler<muon::v1::GetStatusRequest, muon::v1::EnvStatus>(
       "env/internal", "GetStatus",
-      [](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&, muon::v1::EnvStatus& rep) {
+      [](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&, muon::v1::EnvStatus& rep) {
         rep.set_health(muon::v1::HEALTH_OK);
         rep.set_zone("internal");
         rep.set_temperature_c(23.4);
         rep.set_humidity_rh(47.2);
         rep.set_dewpoint_c(11.4);
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
 
   auto& pose_ep = host.add_endpoint("pose_only", pose_rpc);
   pose_ep.register_handler<muon::v1::GetStatusRequest, muon::v1::PoseStatus>(
       "pose", "GetStatus",
-      [](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&, muon::v1::PoseStatus& rep) {
+      [](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&, muon::v1::PoseStatus& rep) {
         rep.set_health(muon::v1::HEALTH_OK);
         rep.mutable_attitude()->set_roll_deg(-0.45);
         rep.mutable_attitude()->set_pitch_deg(28.5);
         rep.mutable_attitude()->set_yaw_deg(112.0);
         rep.mutable_attitude()->set_tare_locked(true);
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   pose_ep.register_handler<muon::v1::PoseTareRequest, muon::v1::CommandResponse>(
       "pose", "Tare",
-      [&](const muon::bb::RpcContext&, const muon::v1::PoseTareRequest& req,
+      [&](const muon::backbone::ControlContext&, const muon::v1::PoseTareRequest& req,
           muon::v1::CommandResponse& rep) {
         if (req.has_ref_pitch_deg()) pose_last_ref_pitch.store(req.ref_pitch_deg());
         rep.set_accepted(true);
         rep.set_state("TARED");
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
 
   auto& lv_ep = host.add_endpoint("lv_only", lv_rpc);
   lv_ep.register_handler<muon::v1::GetStatusRequest, muon::v1::LvStatus>(
       "lv", "GetStatus",
-      [&](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&, muon::v1::LvStatus& rep) {
+      [&](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&, muon::v1::LvStatus& rep) {
         rep.set_health(muon::v1::HEALTH_OK);
         auto* r = rep.add_rails();
         r->set_rail_id("fe_12v");
         r->set_enabled(lv_last_en.load());
         r->set_voltage_v(12.05);
         r->set_current_a(1.85);
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   lv_ep.register_handler<muon::v1::LvSetRailRequest, muon::v1::CommandResponse>(
       "lv", "SetRail",
-      [&](const muon::bb::RpcContext&, const muon::v1::LvSetRailRequest& req,
+      [&](const muon::backbone::ControlContext&, const muon::v1::LvSetRailRequest& req,
           muon::v1::CommandResponse& rep) {
         lv_last_en.store(req.enable());
         rep.set_accepted(true);
         rep.set_state(req.enable() ? "ON" : "OFF");
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   lv_ep.register_handler<muon::v1::LvAllOffRequest, muon::v1::CommandResponse>(
       "lv", "AllOff",
-      [&](const muon::bb::RpcContext&, const muon::v1::LvAllOffRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::LvAllOffRequest&,
           muon::v1::CommandResponse& rep) {
         lv_off_calls.fetch_add(1);
         rep.set_accepted(true);
         rep.set_state("ALL_OFF");
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
 
   host.start_all();
@@ -1381,15 +1381,15 @@ void TestDualPlaneHwAndConfigCli() {
   cs_opts.config_dir = base + "/cfg";
   muon::config_service::StationConfigService cfg_svc(std::move(cs_opts));
 
-  muon::bb::BackboneContext ctx(1);
-  muon::bb::NodeHost host(ctx);
+  muon::backbone::BackboneContext ctx(1);
+  muon::backbone::ControlNodeHost host(ctx);
   auto& ep = host.add_endpoint("station_cfg_ep", cfg_rpc);
   ep.register_handler<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
       "instrument", "GetStatus",
-      [](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+      [](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
          muon::v1::InstrumentStatus& rep) {
         rep.set_health(muon::v1::HEALTH_OK);
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   muon::config_service::RegisterConfigServiceRpcHandlers(ep, cfg_svc);
   host.start_all();
@@ -1433,8 +1433,8 @@ void TestM4FiveTierMuonctlCli() {
 
   const std::string st_ep = "ipc://" + base + "/station_rpc.ipc";
   const std::string hv_ep = "ipc://" + base + "/hv_rpc.ipc";
-  muon::bb::BackboneContext ctx(1);
-  muon::bb::NodeHost host(ctx);
+  muon::backbone::BackboneContext ctx(1);
+  muon::backbone::ControlNodeHost host(ctx);
   auto& ep = host.add_endpoint("m4_station", st_ep);
   auto& hep = host.add_endpoint("m4_hv", hv_ep);
 
@@ -1444,54 +1444,54 @@ void TestM4FiveTierMuonctlCli() {
 
   ep.register_handler<muon::v1::RequestAuthorityRequest, muon::v1::RequestAuthorityResponse>(
       "instrument", "RequestAuthority",
-      [&](const muon::bb::RpcContext& rctx, const muon::v1::RequestAuthorityRequest& req,
+      [&](const muon::backbone::ControlContext& rctx, const muon::v1::RequestAuthorityRequest& req,
           muon::v1::RequestAuthorityResponse& rep) {
         if (req.kind() == muon::v1::AUTHORITY_KIND_BREAK_GLASS) {
-          saw_bg_auth.store(muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx),
+          saw_bg_auth.store(muon::backbone::IsAuthorizedLocalBreakGlassPeer(rctx),
                             std::memory_order_release);
         }
         rep.set_granted(true);
         rep.set_authority_token("tok-m4-cli");
         rep.mutable_authority()->set_kind(req.kind());
         rep.mutable_authority()->set_principal(req.principal());
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   ep.register_handler<muon::v1::DomainCommandRequest, muon::v1::CommandResponse>(
       "instrument", "DomainCommand",
-      [&](const muon::bb::RpcContext&, const muon::v1::DomainCommandRequest& req,
+      [&](const muon::backbone::ControlContext&, const muon::v1::DomainCommandRequest& req,
           muon::v1::CommandResponse& rep) {
         rep.set_accepted(req.authority_token() == "tok-m4-cli");
         rep.set_state("executed");
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   ep.register_handler<muon::v1::ReleaseAuthorityRequest, muon::v1::ReleaseAuthorityResponse>(
       "instrument", "ReleaseAuthority",
-      [&](const muon::bb::RpcContext&, const muon::v1::ReleaseAuthorityRequest& req,
+      [&](const muon::backbone::ControlContext&, const muon::v1::ReleaseAuthorityRequest& req,
           muon::v1::ReleaseAuthorityResponse& rep) {
         if (saw_bg_auth.load(std::memory_order_acquire)) {
           saw_bg_rel.store(true, std::memory_order_release);
         }
         rep.set_released(req.authority_token() == "tok-m4-cli");
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   ep.register_handler<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
       "instrument", "SafetyPreempt",
-      [&](const muon::bb::RpcContext&, const muon::v1::SafetyCommandRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::SafetyCommandRequest&,
           muon::v1::CommandResponse& rep) {
         rep.set_accepted(true);
         rep.set_state("interlocked");
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   hep.register_handler<muon::v1::HvRampAllOffRequest, muon::v1::CommandResponse>(
       "hv", "RampAllOff",
-      [&](const muon::bb::RpcContext& rctx, const muon::v1::HvRampAllOffRequest&,
+      [&](const muon::backbone::ControlContext& rctx, const muon::v1::HvRampAllOffRequest&,
           muon::v1::CommandResponse& rep) {
         const bool ok = (rctx.auth_source == "local_break_glass") &&
-                        muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx);
+                        muon::backbone::IsAuthorizedLocalBreakGlassPeer(rctx);
         saw_local_bg_hv.store(ok, std::memory_order_release);
         rep.set_accepted(ok);
         rep.set_state("HV_STATE_OFF");
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
 
   host.start_all();
@@ -1559,27 +1559,27 @@ void TestIpcDirAndSockDiscovery() {
     std::ofstream(base / name).close();
   }
   ::setenv("MUON_IPC_DIR", base.c_str(), 1);
-  muon::ctl::MuonctlEndpointOverrides ov{};
-  muon::ctl::MuonctlResolvedTopology topo{};
+  muon::instrument::cli::MuonctlEndpointOverrides ov{};
+  muon::instrument::cli::MuonctlResolvedTopology topo{};
   std::string err;
-  EXPECT_TRUE(muon::ctl::ResolveMuonctlEndpoints(ov, topo, err));
+  EXPECT_TRUE(muon::instrument::cli::ResolveMuonctlEndpoints(ov, topo, err));
   EXPECT_TRUE(topo.station_rpc == "ipc://" + (base / "station_rpc.sock").string());
   EXPECT_TRUE(topo.daq_rpc == "ipc://" + (base / "daq_rpc.sock").string());
   ::unsetenv("MUON_IPC_DIR");
 
   // Verify `muonctl safety abort --direct-ipc-dir <dir>` probes `<dir>/daq_rpc.sock`.
-  muon::bb::BackboneContext ctx(1);
+  muon::backbone::BackboneContext ctx(1);
   const std::string daq_ep = "ipc://" + (base / "daq_rpc.sock").string();
   std::atomic<bool> daq_aborted{false};
-  muon::bb::ServiceEndpoint daq_svc(ctx, daq_ep);
+  muon::backbone::ControlServer daq_svc(ctx, daq_ep);
   daq_svc.register_handler<muon::v1::DaqLifecycleRequest, muon::v1::CommandResponse>(
       "daq", "Abort",
-      [&](const muon::bb::RpcContext&, const muon::v1::DaqLifecycleRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::DaqLifecycleRequest&,
           muon::v1::CommandResponse& rep) {
         daq_aborted.store(true);
         rep.set_accepted(true);
         rep.set_state("IDLE");
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   daq_svc.start();
   const auto res = RunMuonctlProcess(
@@ -1644,12 +1644,12 @@ void TestActionsCatalogReflectionAndBenchSlices() {
   fs::remove_all(base, ec);
   fs::create_directories(base, ec);
 
-  muon::bb::BackboneContext ctx(1);
+  muon::backbone::BackboneContext ctx(1);
   const std::string hv_ep = "ipc://" + (base / "muon_domain_hv_rpc.ipc").string();
-  muon::bb::ServiceEndpoint hv_svc(ctx, hv_ep);
+  muon::backbone::ControlServer hv_svc(ctx, hv_ep);
   hv_svc.register_handler<muon::v1::GetStatusRequest, muon::v1::HvStatus>(
       "hv", "GetStatus",
-      [](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&, muon::v1::HvStatus& rep) {
+      [](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&, muon::v1::HvStatus& rep) {
         rep.mutable_identity()->set_instance_id("hv-slice-01");
         rep.set_health(muon::v1::HEALTH_OK);
         auto* ch = rep.add_channels();
@@ -1658,17 +1658,17 @@ void TestActionsCatalogReflectionAndBenchSlices() {
         ch->set_setpoint_v(840.0);
         ch->set_voltage_v(839.8);
         ch->set_current_na(12.5);
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   hv_svc.start();
 
   // Check endpoint resolution under MUON_IPC_DIR with stationd offline
   ::setenv("MUON_IPC_DIR", base.c_str(), 1);
   {
-    muon::ctl::MuonctlEndpointOverrides ov{};
-    muon::ctl::MuonctlResolvedTopology resolved{};
+    muon::instrument::cli::MuonctlEndpointOverrides ov{};
+    muon::instrument::cli::MuonctlResolvedTopology resolved{};
     std::string err;
-    EXPECT_TRUE(muon::ctl::ResolveMuonctlEndpoints(ov, resolved, err));
+    EXPECT_TRUE(muon::instrument::cli::ResolveMuonctlEndpoints(ov, resolved, err));
     EXPECT_TRUE(resolved.pipe_rpc == "ipc://" + (base / "muon_pipe_rpc.ipc").string());
     EXPECT_TRUE(resolved.pipe_state == "ipc://" + (base / "muon_pipe_state.ipc").string());
     EXPECT_TRUE(resolved.RpcForService("hv") == hv_ep);
@@ -1699,11 +1699,11 @@ void TestActionsCatalogReflectionAndBenchSlices() {
   const std::string pipe_rpc_ep = "ipc://" + (base / "muon_pipe_rpc.ipc").string();
   const std::string pipe_state_ep = "ipc://" + (base / "muon_pipe_state.ipc").string();
 
-  muon::bb::SlabStore slab_store(8U, 4096U);
-  muon::bb::SlabPublisher slab_pub(ctx, slab_store, slab_ep);
+  muon::backbone::SlabPool slab_store(8U, 4096U);
+  muon::backbone::DataPublisher slab_pub(ctx, slab_store, slab_ep);
   slab_pub.start();
 
-  muon::online::OnlinePipeConfig pcfg{};
+  muon::online_pipe::OnlinePipeConfig pcfg{};
   pcfg.config_path = "T1_standard_muon.toml";
   pcfg.detector = "shentie";
   pcfg.slab_endpoint = slab_ep;
@@ -1712,7 +1712,7 @@ void TestActionsCatalogReflectionAndBenchSlices() {
   pcfg.workers = 1U;
   pcfg.quiet = true;
 
-  muon::online::OnlinePipeApp pipe_app(pcfg);
+  muon::online_pipe::OnlinePipeApp pipe_app(pcfg);
   std::string perr;
   if (!pipe_app.Start(perr)) {
     std::cerr << "OnlinePipeApp::Start failed in muonctl_tunnel_tui_test: " << perr << "\n";

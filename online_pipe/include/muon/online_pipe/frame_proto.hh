@@ -11,7 +11,7 @@
 #include "muon/v1/common.pb.h"
 #include "muon/v1/telemetry.pb.h"
 
-namespace muon::online {
+namespace muon::online_pipe {
 
 /// Slab protocol constants shared with muon::daq publishers (daq:slab_protocol.hh).
 inline constexpr std::uint32_t kSlabFlagNone = 0U;
@@ -48,4 +48,4 @@ void FilterTapSampleTracksByWorkingPoint(const muon::v1::PipelineTapSample& src,
                                          bool tier2_mva_category,
                                          muon::v1::PipelineTapSample& out);
 
-}  // namespace muon::online
+}  // namespace muon::online_pipe

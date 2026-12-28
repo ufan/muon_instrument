@@ -12,7 +12,7 @@
 #include "muon/pipeline/pipeline_compiler.hh"
 #include "muon/v1/telemetry.pb.h"
 
-namespace muon::online {
+namespace muon::online_pipe {
 
 struct OnlinePipeConfig {
   std::string config_path{};
@@ -41,12 +41,12 @@ struct OnlinePipeConfig {
   /// Optional external BackboneContext for single-process `inproc://` embedding (e.g. muon-desktop).
   /// When non-null, OnlinePipeApp attaches all endpoints/subscribers to `*shared_context` and
   /// never shuts it down on Stop().
-  muon::bb::BackboneContext* shared_context{nullptr};
+  muon::backbone::BackboneContext* shared_context{nullptr};
   /// ZMQ I/O thread count used only when `shared_context == nullptr`.
   int backbone_io_threads{2};
 
   std::string slab_endpoint{"ipc:///tmp/muon_daq_raw.ipc"};
-  muon::bb::SlabTransportPattern pattern{muon::bb::SlabTransportPattern::PubSub};
+  muon::backbone::DataTransportPattern pattern{muon::backbone::DataTransportPattern::PubSub};
   int rcvhwm{2048};
   std::size_t max_slab_queue_mb{64U};
   bool stop_on_eos{false};
@@ -159,4 +159,4 @@ class OnlinePipeApp {
                                    const std::atomic<std::sig_atomic_t>* external_stop_flag,
                                    std::string& error_out);
 
-}  // namespace muon::online
+}  // namespace muon::online_pipe

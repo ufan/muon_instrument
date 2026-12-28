@@ -10,7 +10,7 @@
 #include "muon/pipeline/data_endpoint.hh"
 #include "muon/qc/qc_engine.hh"
 
-namespace muon::online {
+namespace muon::online_pipe {
 
 /// Instantiates a core file sink (.edm / .mcap / .jsonl) using explicit format or extension.
 [[nodiscard]] std::shared_ptr<muon::pipeline::IDataSink> MakePipelineFileSink(
@@ -29,7 +29,7 @@ struct TrackRotationPolicy {
 /// and optionally delegating to a deterministic offline sink (.jsonl / .edm / .mcap) for parity.
 class BackboneTrackSink final : public muon::pipeline::IDataSink {
  public:
-  BackboneTrackSink(muon::bb::StatePublisher* state_pub,
+  BackboneTrackSink(muon::backbone::StatePublisher* state_pub,
                     std::string stage_id,
                     std::string run_id,
                     std::string tracks_out_path = {},
@@ -74,4 +74,4 @@ class BackboneTrackSink final : public muon::pipeline::IDataSink {
   std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace muon::online
+}  // namespace muon::online_pipe

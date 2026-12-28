@@ -17,7 +17,12 @@ else()
 endif()
 
 option(MUON_INSTRUMENT_BUILD_ONLINE_PIPE "Build integrated online_pipe targets when MuonCore is available" ON)
-option(MUON_INSTRUMENT_BUILD_PYTHON "Build nanobind Python SDK (_muon_sdk) when Python3 Development.Module is available" ON)
+set(_muon_default_build_python OFF)
+if(NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+  set(_muon_default_build_python ON)
+endif()
+option(MUON_INSTRUMENT_BUILD_PYTHON "Build x86_64-only nanobind Python SDK (_muon_sdk) when Python3 Development.Module is available" ${_muon_default_build_python})
+unset(_muon_default_build_python)
 option(MUON_INSTRUMENT_BUILD_TESTS "Build instrument unit and integration tests" ${BUILD_TESTING})
 muon_provide_quill()
 
@@ -573,27 +578,26 @@ if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND TARGET Muon::Core)
     muon_apply_compile_options(muon_instrument_sdk_fx3 PEDANTIC)
   endif()
 
-  # 6b-py. Optional nanobind Python 3.12+ abi3 bindings (`_muon_sdk` + `muon_sdk` package, ADR-023 §4).
-  set(_muon_py_pkg_files
-    "${CMAKE_CURRENT_SOURCE_DIR}/sdk/python/muon_sdk/__init__.py"
-    "${CMAKE_CURRENT_SOURCE_DIR}/sdk/python/muon_sdk/__init__.pyi"
-    "${CMAKE_CURRENT_SOURCE_DIR}/sdk/python/muon_sdk/gateway_client.py"
-    "${CMAKE_CURRENT_SOURCE_DIR}/sdk/python/muon_sdk/py.typed"
-  )
-  foreach(_pyf IN LISTS _muon_py_pkg_files)
-    get_filename_component(_pyf_name "${_pyf}" NAME)
-    configure_file(
-      "${_pyf}"
-      "${CMAKE_CURRENT_BINARY_DIR}/python/muon_sdk/${_pyf_name}"
-      COPYONLY
-    )
-  endforeach()
-  install(FILES ${_muon_py_pkg_files}
-    DESTINATION "${CMAKE_INSTALL_LIBDIR}/python/muon_sdk"
-  )
-
+  # 6b-py. Optional x86_64-only nanobind Python 3.12+ abi3 bindings (`_muon_sdk` + `muon_sdk` package, ADR-023 §4, ADR-032 §4).
   set(_muon_has_nanobind FALSE)
-  if(MUON_INSTRUMENT_BUILD_PYTHON)
+  if(MUON_INSTRUMENT_BUILD_PYTHON AND NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+    set(_muon_py_pkg_files
+      "${CMAKE_CURRENT_SOURCE_DIR}/sdk/python/muon_sdk/__init__.py"
+      "${CMAKE_CURRENT_SOURCE_DIR}/sdk/python/muon_sdk/__init__.pyi"
+      "${CMAKE_CURRENT_SOURCE_DIR}/sdk/python/muon_sdk/gateway_client.py"
+      "${CMAKE_CURRENT_SOURCE_DIR}/sdk/python/muon_sdk/py.typed"
+    )
+    foreach(_pyf IN LISTS _muon_py_pkg_files)
+      get_filename_component(_pyf_name "${_pyf}" NAME)
+      configure_file(
+        "${_pyf}"
+        "${CMAKE_CURRENT_BINARY_DIR}/python/muon_sdk/${_pyf_name}"
+        COPYONLY
+      )
+    endforeach()
+    install(FILES ${_muon_py_pkg_files}
+      DESTINATION "${CMAKE_INSTALL_LIBDIR}/python/muon_sdk"
+    )
     muon_provide_nanobind(_muon_has_nanobind)
   endif()
   if(_muon_has_nanobind)
@@ -1094,14 +1098,16 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
       set_tests_properties(instrument.sdk_fx3_test PROPERTIES LABELS "instrument:FR-009;ADR-023")
     endif()
 
-    add_test(
-      NAME instrument.sdk_python_test
-      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/sdk/tests/test_python_sdk.py
-    )
-    set_tests_properties(instrument.sdk_python_test PROPERTIES
-      ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}/python"
-      LABELS "instrument:FR-009;ADR-023"
-    )
+    if(MUON_INSTRUMENT_BUILD_PYTHON AND NOT CMAKE_CROSSCOMPILING AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+      add_test(
+        NAME instrument.sdk_python_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/sdk/tests/test_python_sdk.py
+      )
+      set_tests_properties(instrument.sdk_python_test PROPERTIES
+        ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}/python"
+        LABELS "instrument:FR-009;ADR-023"
+      )
+    endif()
 
     add_executable(instrument_sdk_c_abi_test
       sdk/tests/instrument_sdk_c_abi_test.c

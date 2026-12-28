@@ -15,12 +15,12 @@
 #include "muon/wire/fx3/common.hh"
 #include "muon/wire/fx3/stream_demuxer.hh"
 
-namespace muon::online {
+namespace muon::online_pipe {
 
 namespace {
 
 struct PendingSlab {
-  muon::bb::SlabHandle inproc_slab{};
+  muon::backbone::SlabHandle inproc_slab{};
   std::vector<std::byte> copy_bytes{};
   std::size_t byte_len{0};
   std::uint64_t mono_ns{0};
@@ -56,9 +56,9 @@ inline constexpr std::uint64_t kMinAuthoritativeEpochUtcNs = 946'684'800'000'000
 }  // namespace
 
 struct BackboneSlabSource::Impl {
-  muon::bb::BackboneContext& ctx;
+  muon::backbone::BackboneContext& ctx;
   SlabSourceConfig cfg;
-  std::unique_ptr<muon::bb::SlabSubscriber> sub;
+  std::unique_ptr<muon::backbone::DataSubscriber> sub;
 
   std::mutex mu;
   std::condition_variable cv;
@@ -98,7 +98,7 @@ struct BackboneSlabSource::Impl {
   std::uint64_t byte_cursor{0};
   bool eos_flushed{false};
 
-  Impl(muon::bb::BackboneContext& c, SlabSourceConfig sc)
+  Impl(muon::backbone::BackboneContext& c, SlabSourceConfig sc)
       : ctx(c), cfg(std::move(sc)) {
     if (cfg.frames_per_batch == 0U) {
       cfg.frames_per_batch = 64U;
@@ -109,7 +109,7 @@ struct BackboneSlabSource::Impl {
     active_run_id = cfg.run_id;
   }
 
-  void OnSlab(const muon::bb::SlabView& view) {
+  void OnSlab(const muon::backbone::DataChunkView& view) {
     if (stop_requested_atomic.load(std::memory_order_acquire)) {
       return;
     }
@@ -204,7 +204,7 @@ struct BackboneSlabSource::Impl {
   }
 };
 
-BackboneSlabSource::BackboneSlabSource(muon::bb::BackboneContext& ctx, SlabSourceConfig config)
+BackboneSlabSource::BackboneSlabSource(muon::backbone::BackboneContext& ctx, SlabSourceConfig config)
     : impl_(std::make_unique<Impl>(ctx, std::move(config))) {}
 
 BackboneSlabSource::~BackboneSlabSource() { Close(); }
@@ -230,13 +230,13 @@ bool BackboneSlabSource::Open(const muon::edm::BatchSchema& schema, std::string&
     return false;
   }
 
-  muon::bb::SlabSubscriberOptions sopts{};
+  muon::backbone::DataSubscriberOptions sopts{};
   sopts.pattern = impl_->cfg.pattern;
   sopts.rcvhwm = impl_->cfg.rcvhwm;
   sopts.reconnect_ivl_ms = impl_->cfg.reconnect_ivl_ms;
   sopts.reconnect_ivl_max_ms = impl_->cfg.reconnect_ivl_max_ms;
 
-  impl_->sub = std::make_unique<muon::bb::SlabSubscriber>(
+  impl_->sub = std::make_unique<muon::backbone::DataSubscriber>(
       impl_->ctx, impl_->cfg.endpoint, sopts);
 
   {
@@ -257,7 +257,7 @@ bool BackboneSlabSource::Open(const muon::edm::BatchSchema& schema, std::string&
   impl_->byte_cursor = 0U;
   impl_->eos_flushed = false;
 
-  impl_->sub->set_handler([this](const muon::bb::SlabView& view) { impl_->OnSlab(view); });
+  impl_->sub->set_handler([this](const muon::backbone::DataChunkView& view) { impl_->OnSlab(view); });
   impl_->sub->start();
   std::function<void()> open_cb;
   {
@@ -507,4 +507,4 @@ SlabSourceStats BackboneSlabSource::Stats() const noexcept {
   return s;
 }
 
-}  // namespace muon::online
+}  // namespace muon::online_pipe

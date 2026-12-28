@@ -70,13 +70,13 @@ int main(int argc, char** argv) {
       (state_pub_endpoint.empty() || state_pub_endpoint == "none" ||
        state_pub_endpoint.rfind("inproc://", 0U) == 0U);
 
-  muon::bb::BackboneContext ctx(all_inproc ? 0 : 1);
-  muon::bb::NodeHost host(ctx);
+  muon::backbone::BackboneContext ctx(all_inproc ? 0 : 1);
+  muon::backbone::ControlNodeHost host(ctx);
   auto& ep = host.add_endpoint("workbench_replay", rpc_endpoint);
 
-  std::unique_ptr<muon::bb::StatePublisher> state_pub;
+  std::unique_ptr<muon::backbone::StatePublisher> state_pub;
   if (!state_pub_endpoint.empty() && state_pub_endpoint != "none") {
-    state_pub = std::make_unique<muon::bb::StatePublisher>(ctx, state_pub_endpoint);
+    state_pub = std::make_unique<muon::backbone::StatePublisher>(ctx, state_pub_endpoint);
   }
 
   const std::string archive_root_copy = cfg.archive_root;

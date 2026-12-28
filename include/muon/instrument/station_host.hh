@@ -106,7 +106,7 @@ struct StationHostConfig {
 
 /// Consolidated v3 Station Host running in-process domains (`lv`, `hv`, `gas`, `env/*`,
 /// `vibration/*`, `pose`) + `RegimeEngine` + `StationCoreHost` (`Muon::InstrumentCore`) over ONE
-/// shared `muon::bb::BackboneContext` (`io_threads=0` in pure `inproc://` mode).
+/// shared `muon::backbone::BackboneContext` (`io_threads=0` in pure `inproc://` mode).
 class StationHost {
  public:
   explicit StationHost(StationHostConfig config);
@@ -121,7 +121,7 @@ class StationHost {
   // Deterministic tick helper (steps all domains + feeds RegimeEngine) for testing/runtime.
   void TickDomainsOnce(double dt_s = 0.05);
 
-  [[nodiscard]] muon::bb::BackboneContext* backbone_context() noexcept;
+  [[nodiscard]] muon::backbone::BackboneContext* backbone_context() noexcept;
   [[nodiscard]] int backbone_io_threads() const noexcept;
   [[nodiscard]] const std::string& rpc_endpoint() const noexcept;
   [[nodiscard]] const std::string& sync2_rpc_endpoint() const noexcept;
@@ -131,7 +131,7 @@ class StationHost {
   [[nodiscard]] muon::instrument_core::InstrumentCore* instrument_core() noexcept;
   [[nodiscard]] domains::IDomainServer* domain_server(std::string_view domain) const;
   [[nodiscard]] regime::RegimeEngine* regime_engine() noexcept;
-  [[nodiscard]] telem_tap::TelemTap* telem_tap() noexcept;
+  [[nodiscard]] telem_historian::TelemTap* telem_tap() noexcept;
   [[nodiscard]] config_service::StationConfigService* config_service() noexcept;
 
  private:

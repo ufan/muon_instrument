@@ -113,8 +113,8 @@ class StationConfigService {
 };
 
 /// Registers `muon.v1.ConfigService` RPC handlers under both `"config"` and
-/// `"muon.v1.ConfigService"` onto a `muon::bb::ServiceEndpoint`.
-void RegisterConfigServiceRpcHandlers(muon::bb::ServiceEndpoint& endpoint,
+/// `"muon.v1.ConfigService"` onto a `muon::backbone::ControlServer`.
+void RegisterConfigServiceRpcHandlers(muon::backbone::ControlServer& endpoint,
                                       StationConfigService& service);
 
 }  // namespace muon::config_service

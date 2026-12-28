@@ -44,7 +44,7 @@
 #include "muon/v1/telemetry.pb.h"
 #include "muon/v1/vibration.pb.h"
 
-namespace muon::ctl {
+namespace muon::instrument::cli {
 
 namespace {
 
@@ -668,12 +668,12 @@ std::vector<SlowCtrlRow> BuildSlowCtrlRows(const MuonctlResolvedTopology& topo,
   return rows;
 }
 
-void PollSnapshotOnce(muon::bb::BackboneContext& ctx,
+void PollSnapshotOnce(muon::backbone::BackboneContext& ctx,
                       const MuonctlResolvedTopology& topo,
                       const DynamicRpcCatalog& catalog,
                       int timeout_ms,
                       TuiRuntimeState& state) {
-  muon::bb::RpcCallOptions ropts{};
+  muon::backbone::ControlCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(std::clamp(timeout_ms, 100, 1000));
   muon::v1::GetStatusRequest greq;
   greq.set_request_id("muonctl-tui-poll");
@@ -702,7 +702,7 @@ void PollSnapshotOnce(muon::bb::BackboneContext& ctx,
   bool lv_populated = false;
 
   if (IsEndpointLikelyReachable(topo.station_rpc)) {
-    muon::bb::RpcClient cli(ctx, topo.station_rpc);
+    muon::backbone::ControlClient cli(ctx, topo.station_rpc);
     const auto ov = cli.call<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
         "instrument", "GetOverview", greq, ropts);
     if (ov.status.ok) {
@@ -762,12 +762,12 @@ void PollSnapshotOnce(muon::bb::BackboneContext& ctx,
   // without muon_stationd, or domains hosted on separate endpoints not aggregated in GetOverview).
   if (!got_station_overview || !hv_populated || !gas_populated || !env_populated ||
       !pose_populated || !lv_populated) {
-    std::map<std::string, std::unique_ptr<muon::bb::RpcClient>> dom_clients;
-    auto get_dom_cli = [&](const std::string& ep) -> muon::bb::RpcClient* {
+    std::map<std::string, std::unique_ptr<muon::backbone::ControlClient>> dom_clients;
+    auto get_dom_cli = [&](const std::string& ep) -> muon::backbone::ControlClient* {
       if (!IsEndpointLikelyReachable(ep)) return nullptr;
       auto it = dom_clients.find(ep);
       if (it != dom_clients.end()) return it->second.get();
-      auto created = std::make_unique<muon::bb::RpcClient>(ctx, ep);
+      auto created = std::make_unique<muon::backbone::ControlClient>(ctx, ep);
       auto* raw = created.get();
       dom_clients.emplace(ep, std::move(created));
       return raw;
@@ -866,7 +866,7 @@ void PollSnapshotOnce(muon::bb::BackboneContext& ctx,
   }
 
   if (IsEndpointLikelyReachable(topo.daq_rpc)) {
-    muon::bb::RpcClient cli(ctx, topo.daq_rpc);
+    muon::backbone::ControlClient cli(ctx, topo.daq_rpc);
     const auto dr = cli.call<muon::v1::GetStatusRequest, muon::v1::DaqStatus>(
         "daq", "GetStatus", greq, ropts);
     cli.stop();
@@ -884,7 +884,7 @@ void PollSnapshotOnce(muon::bb::BackboneContext& ctx,
   bool got_replay = false;
   if (!topo.replay_rpc.empty() && topo.replay_rpc != "none" &&
       IsEndpointLikelyReachable(topo.replay_rpc)) {
-    muon::bb::RpcClient cli(ctx, topo.replay_rpc);
+    muon::backbone::ControlClient cli(ctx, topo.replay_rpc);
     const auto rr = cli.call<muon::v1::GetStatusRequest, muon::v1::ReplayStatus>(
         "replay", "GetReplayStatus", greq, ropts);
     cli.stop();
@@ -904,7 +904,7 @@ void PollSnapshotOnce(muon::bb::BackboneContext& ctx,
   }
 
   if (IsEndpointLikelyReachable(topo.pipe_rpc)) {
-    muon::bb::RpcClient cli(ctx, topo.pipe_rpc);
+    muon::backbone::ControlClient cli(ctx, topo.pipe_rpc);
     const auto pr = cli.call<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
         "pipeline", "GetStatus", greq, ropts);
     cli.stop();
@@ -1201,7 +1201,7 @@ std::string ScrubHighBytesToAscii(std::string_view s) {
   return out;
 }
 
-int RunMuonctlTui(muon::bb::BackboneContext& ctx,
+int RunMuonctlTui(muon::backbone::BackboneContext& ctx,
                   const MuonctlResolvedTopology& topo,
                   const MuonctlTuiOptions& opts) {
   const bool ascii_mode = ShouldUseAsciiTui(opts.force_ascii, opts.force_unicode);
@@ -1263,7 +1263,7 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
     }
   }
 
-  std::unique_ptr<muon::bb::StateSubscriber> tap_sub;
+  std::unique_ptr<muon::backbone::StateSubscriber> tap_sub;
   auto disable_active_tap = [&]() {
     std::string prev_stage;
     {
@@ -1279,8 +1279,8 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
       tap_sub.reset();
     }
     if (!prev_stage.empty() && IsEndpointLikelyReachable(topo.pipe_rpc)) {
-      muon::bb::RpcClient cli(ctx, topo.pipe_rpc);
-      muon::bb::RpcCallOptions ropts{};
+      muon::backbone::ControlClient cli(ctx, topo.pipe_rpc);
+      muon::backbone::ControlCallOptions ropts{};
       ropts.timeout = std::chrono::milliseconds(500);
       muon::v1::ConfigureTapRequest req;
       req.set_stage_id(prev_stage);
@@ -1320,8 +1320,8 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
       return;
     }
 
-    muon::bb::RpcClient cli(ctx, topo.pipe_rpc);
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::ControlClient cli(ctx, topo.pipe_rpc);
+    muon::backbone::ControlCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(std::max(200, opts.timeout_ms));
     muon::v1::ConfigureTapRequest req;
     req.set_stage_id(target_stage);
@@ -1342,7 +1342,7 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
     const auto eps = topo.StateEndpointsForTap();
     for (const auto& ep : eps) {
       if (IsEndpointLikelyReachable(ep)) {
-        tap_sub = std::make_unique<muon::bb::StateSubscriber>(ctx, ep);
+        tap_sub = std::make_unique<muon::backbone::StateSubscriber>(ctx, ep);
         tap_sub->subscribe("tap/pipeline/" + target_stage);
         tap_sub->set_handler([&](std::string_view topic, std::string_view payload) {
           muon::v1::PipelineTapSample sample;
@@ -1371,7 +1371,7 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
   auto execute_confirmed_modal_action = [&]() {
     const ActiveModalKind kind = modal_kind;
     modal_kind = ActiveModalKind::kNone;
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::ControlCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(std::max(250, opts.timeout_ms));
 
     if (kind == ActiveModalKind::kSafeStandby || kind == ActiveModalKind::kAbort) {
@@ -1380,7 +1380,7 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
         state.status_banner = "SafetyPreempt failed: station RPC offline (" + topo.station_rpc + ")";
         return;
       }
-      muon::bb::RpcClient cli(ctx, topo.station_rpc);
+      muon::backbone::ControlClient cli(ctx, topo.station_rpc);
       muon::v1::SafetyCommandRequest req;
       req.set_verb(kind == ActiveModalKind::kAbort ? muon::v1::SAFETY_PREEMPTION_ABORT
                                                    : muon::v1::SAFETY_PREEMPTION_SAFE_STANDBY);
@@ -1414,7 +1414,7 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
         state.status_banner = "DAQ RPC unreachable (" + topo.daq_rpc + ")";
         return;
       }
-      muon::bb::RpcClient cli(ctx, topo.daq_rpc);
+      muon::backbone::ControlClient cli(ctx, topo.daq_rpc);
       if (daq_running) {
         muon::v1::DaqStopRunRequest req;
         req.set_reason("muonctl_tui_stop");
@@ -1454,7 +1454,7 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
         state.status_banner = "Replay RPC unreachable (" + topo.replay_rpc + ")";
         return;
       }
-      muon::bb::RpcClient cli(ctx, topo.replay_rpc);
+      muon::backbone::ControlClient cli(ctx, topo.replay_rpc);
       if (replay_running) {
         muon::v1::ReplaySimpleRequest req;
         req.set_reason("muonctl_tui_stop_replay");
@@ -1487,7 +1487,7 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
         state.status_banner = "Domain RPC unreachable (" + ep + ")";
         return;
       }
-      muon::bb::RpcClient cli(ctx, ep);
+      muon::backbone::ControlClient cli(ctx, ep);
       if (editing_row.domain_key == "hv") {
         muon::v1::HvSetChannelRequest req;
         req.set_channel_id(editing_row.target_id);
@@ -2474,10 +2474,10 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
   auto screen = ftxui::ScreenInteractive::Fullscreen();
   screen.TrackMouse(false);
 
-  std::vector<std::unique_ptr<muon::bb::StateSubscriber>> lvc_subs;
+  std::vector<std::unique_ptr<muon::backbone::StateSubscriber>> lvc_subs;
   for (const auto& ep : topo.StateEndpointsForWatch()) {
     if (!IsEndpointLikelyReachable(ep)) continue;
-    auto sub = std::make_unique<muon::bb::StateSubscriber>(ctx, ep);
+    auto sub = std::make_unique<muon::backbone::StateSubscriber>(ctx, ep);
     for (const char* pfx : {"instrument/", "station/", "domains/", "regime/", "daq/",
                             "replay/", "pipeline/", "state/pipeline/", "scenario_replay/"}) {
       sub->subscribe(pfx);
@@ -2791,4 +2791,4 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
   return 0;
 }
 
-}  // namespace muon::ctl
+}  // namespace muon::instrument::cli

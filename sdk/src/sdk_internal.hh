@@ -47,7 +47,7 @@ class IAttachedInprocSession {
 struct RuntimeSessionBridge {
   mutable std::mutex mu;
   InstrumentRuntime* runtime{nullptr};
-  muon::bb::BackboneContext* bb_ctx{nullptr};
+  muon::backbone::BackboneContext* bb_ctx{nullptr};
   std::string rpc_ep;
   std::string pipe_rpc_ep;
   std::string state_ep;

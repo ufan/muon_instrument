@@ -321,19 +321,19 @@ void TestZeroIoThreadInprocStationd() {
   // Subscribe on inproc:// StateBus for station/overview + domains/hv/status!
   std::atomic<int> overview_msgs{0};
   std::atomic<int> hv_msgs{0};
-  muon::bb::StateSubscriber sub(*ctx, host.state_endpoint());
+  muon::backbone::StateSubscriber sub(*ctx, host.state_endpoint());
   sub.subscribe("station/overview");
   sub.subscribe("domains/hv/status");
   sub.set_handler([&](std::string_view topic, std::string_view payload) {
     if (topic == "station/overview") {
       muon::v1::StationOverview ov;
-      if (muon::bb::StateSubscriber::parse_proto(payload, ov) &&
+      if (muon::backbone::StateSubscriber::parse_proto(payload, ov) &&
           ov.instrument().identity().instance_id() == "station-inproc-0") {
         overview_msgs.fetch_add(1, std::memory_order_relaxed);
       }
     } else if (topic == "domains/hv/status") {
       muon::v1::HvStatus hv;
-      if (muon::bb::StateSubscriber::parse_proto(payload, hv) && hv.channels_size() == 4) {
+      if (muon::backbone::StateSubscriber::parse_proto(payload, hv) && hv.channels_size() == 4) {
         hv_msgs.fetch_add(1, std::memory_order_relaxed);
       }
     }
@@ -341,9 +341,9 @@ void TestZeroIoThreadInprocStationd() {
   sub.start();
   EXPECT_TRUE(WaitUntil([&]() { return overview_msgs.load() >= 1 && hv_msgs.load() >= 1; }, 3000));
 
-  // Talk to inproc:// station via RpcClient!
-  muon::bb::RpcClient rpc(*ctx, host.rpc_endpoint());
-  muon::bb::RpcCallOptions ropts{};
+  // Talk to inproc:// station via ControlClient!
+  muon::backbone::ControlClient rpc(*ctx, host.rpc_endpoint());
+  muon::backbone::ControlCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(1500);
 
   // Wait until poller marks required domains online (Safety == Normal).
@@ -659,8 +659,8 @@ void TestStationHostEmbeddedTelemetryHistoryRpc() {
       },
       3000));
 
-  muon::bb::RpcClient rpc(*host.backbone_context(), host.rpc_endpoint());
-  muon::bb::RpcCallOptions ropts{};
+  muon::backbone::ControlClient rpc(*host.backbone_context(), host.rpc_endpoint());
+  muon::backbone::ControlCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(1500);
 
   muon::v1::QueryRollupsRequest qreq;

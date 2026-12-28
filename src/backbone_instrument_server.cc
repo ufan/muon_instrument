@@ -30,7 +30,7 @@ bool IsInprocEndpoint(std::string_view ep) noexcept {
   return ep.rfind("inproc://", 0U) == 0U;
 }
 
-std::string ResolveRpcCallerRole(const muon::bb::RpcContext& rctx,
+std::string ResolveRpcCallerRole(const muon::backbone::ControlContext& rctx,
                                  std::string_view server_endpoint) {
   if (!rctx.role.empty()) {
     return rctx.role;
@@ -38,17 +38,17 @@ std::string ResolveRpcCallerRole(const muon::bb::RpcContext& rctx,
   if (rctx.auth_source.rfind("gateway", 0U) == 0U) {
     return "monitor_ro";
   }
-  if (IsInprocEndpoint(server_endpoint) || muon::bb::IsLocalKernelPeer(rctx)) {
+  if (IsInprocEndpoint(server_endpoint) || muon::backbone::IsLocalKernelPeer(rctx)) {
     return "engineer";
   }
   return "monitor_ro";
 }
 
-bool BuildConditionsRpcAuth(const muon::bb::RpcContext& rctx,
+bool BuildConditionsRpcAuth(const muon::backbone::ControlContext& rctx,
                             std::string_view server_endpoint,
                             std::string_view req_lease_token,
                             ConditionsRpcAuth& auth_out,
-                            muon::bb::RpcStatus& err_out) {
+                            muon::backbone::ControlStatus& err_out) {
   auth_out = ConditionsRpcAuth{};
   auto is_bg_role = [](std::string_view r) noexcept {
     std::string low;
@@ -63,10 +63,10 @@ bool BuildConditionsRpcAuth(const muon::bb::RpcContext& rctx,
     std::string bg_deny;
     const bool local_ok =
         (rctx.auth_source == "local_break_glass") &&
-        (IsInprocEndpoint(server_endpoint) ? muon::bb::IsLocalKernelPeer(rctx)
-                                           : muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx, &bg_deny));
+        (IsInprocEndpoint(server_endpoint) ? muon::backbone::IsLocalKernelPeer(rctx)
+                                           : muon::backbone::IsAuthorizedLocalBreakGlassPeer(rctx, &bg_deny));
     if (!local_ok) {
-      err_out = muon::bb::RpcStatus::FromErrorCode(
+      err_out = muon::backbone::ControlStatus::FromErrorCode(
           muon::v1::ERROR_CODE_BREAK_GLASS_LOCAL_ONLY,
           !bg_deny.empty() ? bg_deny
                            : "BREAK_GLASS is restricted to local ipc:// kernel peers");
@@ -77,8 +77,8 @@ bool BuildConditionsRpcAuth(const muon::bb::RpcContext& rctx,
   }
   auth_out.caller_role = ResolveRpcCallerRole(rctx, server_endpoint);
   if (!req_lease_token.empty() && !rctx.lease_token.empty() &&
-      !muon::bb::ConstantTimeTokenEquals(req_lease_token, rctx.lease_token)) {
-    err_out = muon::bb::RpcStatus::FromErrorCode(
+      !muon::backbone::ConstantTimeTokenEquals(req_lease_token, rctx.lease_token)) {
+    err_out = muon::backbone::ControlStatus::FromErrorCode(
         muon::v1::ERROR_CODE_AUTHORITY_REQUIRED,
         "Conflicting lease_token between request payload and RPC envelope");
     err_out.request_id = rctx.request_id;
@@ -110,11 +110,11 @@ muon::v1::Health ToProtoHealth(std::string_view h) noexcept {
   return muon::v1::HEALTH_UNSPECIFIED;
 }
 
-muon::bb::RpcStatus MakeRpcError(int status,
+muon::backbone::ControlStatus MakeRpcError(int status,
                                   const std::string& code,
                                   const std::string& detail,
                                   const std::string& req_id = {}) {
-  muon::bb::RpcStatus st = muon::bb::RpcStatus::Error(status, code, detail, code);
+  muon::backbone::ControlStatus st = muon::backbone::ControlStatus::Error(status, code, detail, code);
   st.request_id = req_id;
   return st;
 }
@@ -374,13 +374,13 @@ void FillControlReply(const std::string& req_id,
   rep.set_action_summary(summary.dump());
 }
 
-muon::bb::RpcStatus StatusFromControlAction(const ControlActionResult& r,
+muon::backbone::ControlStatus StatusFromControlAction(const ControlActionResult& r,
                                            const std::string& req_id) {
   if (r.ok) {
-    return muon::bb::RpcStatus::Ok();
+    return muon::backbone::ControlStatus::Ok();
   }
   if (r.code != muon::v1::ERROR_CODE_UNSPECIFIED) {
-    auto st = muon::bb::RpcStatus::FromErrorCode(r.code, r.detail);
+    auto st = muon::backbone::ControlStatus::FromErrorCode(r.code, r.detail);
     if (r.status_code >= 400 && r.status_code < 600) {
       st.status = r.status_code;
     }
@@ -418,15 +418,15 @@ void FillCommandReplyFromOutcome(const std::string& req_id,
   rep.set_action_summary(summary.dump());
 }
 
-muon::bb::RpcStatus RpcStatusFromOutcome(const muon::instrument_core::ControlActionOutcome& o,
+muon::backbone::ControlStatus RpcStatusFromOutcome(const muon::instrument_core::ControlActionOutcome& o,
                                         const std::string& req_id) {
   if (o.ok) {
-    return muon::bb::RpcStatus::Ok();
+    return muon::backbone::ControlStatus::Ok();
   }
   const auto ec = (o.code != muon::v1::ERROR_CODE_UNSPECIFIED)
                       ? o.code
                       : muon::v1::ERROR_CODE_GUARD_REJECTED;
-  auto st = muon::bb::RpcStatus::FromErrorCode(ec, o.message);
+  auto st = muon::backbone::ControlStatus::FromErrorCode(ec, o.message);
   st.status = (o.status_code >= 400 && o.status_code < 600) ? o.status_code : 409;
   if (!o.error_code.empty()) st.error_code = o.error_code;
   st.request_id = req_id;
@@ -485,27 +485,27 @@ class BackboneInstrumentServer final : public IInstrumentServer {
     }
     try {
       if (cfg_.shared_context != nullptr) {
-        ctx_ = static_cast<muon::bb::BackboneContext*>(cfg_.shared_context);
+        ctx_ = static_cast<muon::backbone::BackboneContext*>(cfg_.shared_context);
       } else {
         const bool inproc = IsInprocEndpoint(cfg_.rpc_endpoint) &&
                             (cfg_.state_endpoint.empty() || cfg_.state_endpoint == "none" ||
                              IsInprocEndpoint(cfg_.state_endpoint));
-        owned_ctx_ = std::make_unique<muon::bb::BackboneContext>(inproc ? 0 : 1);
+        owned_ctx_ = std::make_unique<muon::backbone::BackboneContext>(inproc ? 0 : 1);
         ctx_ = owned_ctx_.get();
       }
 
       if (cfg_.shared_state_pub != nullptr) {
-        state_pub_ = static_cast<muon::bb::StatePublisher*>(cfg_.shared_state_pub);
+        state_pub_ = static_cast<muon::backbone::StatePublisher*>(cfg_.shared_state_pub);
       } else if (!cfg_.state_endpoint.empty() && cfg_.state_endpoint != "none") {
         owned_state_pub_ =
-            std::make_unique<muon::bb::StatePublisher>(*ctx_, cfg_.state_endpoint);
+            std::make_unique<muon::backbone::StatePublisher>(*ctx_, cfg_.state_endpoint);
         state_pub_ = owned_state_pub_.get();
       }
 
-      muon::bb::ServiceEndpoint* ep =
-          static_cast<muon::bb::ServiceEndpoint*>(cfg_.shared_rpc_endpoint);
+      muon::backbone::ControlServer* ep =
+          static_cast<muon::backbone::ControlServer*>(cfg_.shared_rpc_endpoint);
       if (ep == nullptr) {
-        owned_host_ = std::make_unique<muon::bb::NodeHost>(*ctx_);
+        owned_host_ = std::make_unique<muon::backbone::ControlNodeHost>(*ctx_);
         ep = &owned_host_->add_endpoint("station", cfg_.rpc_endpoint);
       }
 
@@ -645,13 +645,13 @@ class BackboneInstrumentServer final : public IInstrumentServer {
     ctx_ = nullptr;
   }
 
-  void RegisterHandlers(muon::bb::ServiceEndpoint& ep) {
+  void RegisterHandlers(muon::backbone::ControlServer& ep) {
     // Canonical v2 InstrumentControlService (exclusive owner of `"instrument"` service key).
     for (const char* isvc :
          {"instrument", "InstrumentControlService", "muon.v1.InstrumentControlService"}) {
       ep.register_handler<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
           isvc, "GetStatus",
-          [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+          [this](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
                  muon::v1::InstrumentStatus& rep) {
             if (auto* core = core_.load(std::memory_order_acquire)) {
               rep = core->GetStatus();
@@ -659,18 +659,18 @@ class BackboneInstrumentServer final : public IInstrumentServer {
                 const auto csnap = SnapshotToInstrumentStatusProto(cb_.get_status());
                 *rep.mutable_conditions_status() = csnap.conditions_status();
               }
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             }
             if (!cb_.get_status) {
               return MakeRpcError(500, "NO_CALLBACK", "get_status missing");
             }
             rep = SnapshotToInstrumentStatusProto(cb_.get_status());
-            return muon::bb::RpcStatus::Ok();
+            return muon::backbone::ControlStatus::Ok();
           });
 
       ep.register_handler<muon::v1::GetStatusRequest, muon::v1::StationOverview>(
           isvc, "GetOverview",
-          [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+          [this](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
                  muon::v1::StationOverview& rep) {
             auto* core = core_.load(std::memory_order_acquire);
             if (cb_.fill_overview_proto_bytes) {
@@ -683,43 +683,43 @@ class BackboneInstrumentServer final : public IInstrumentServer {
                       prev_ov_inst.conditions_status();
                   MergeLowGainDegradedFromOverview(prev_ov_inst, *rep.mutable_instrument());
                 }
-                return muon::bb::RpcStatus::Ok();
+                return muon::backbone::ControlStatus::Ok();
               }
             }
             if (core != nullptr) {
               rep = core->GetOverview();
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             }
             if (!cb_.get_status) {
               return MakeRpcError(500, "NO_CALLBACK", "get_status missing");
             }
             rep = BuildDefaultOverview(cb_.get_status());
-            return muon::bb::RpcStatus::Ok();
+            return muon::backbone::ControlStatus::Ok();
           });
 
       ep.register_handler<muon::v1::GetStatusRequest, muon::v1::CapabilityDescriptor>(
           isvc, "GetCapabilities",
-          [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+          [this](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
                  muon::v1::CapabilityDescriptor& rep) {
             if (auto* core = core_.load(std::memory_order_acquire)) {
               rep = core->GetCapabilities();
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             }
             const auto snap = cb_.get_status ? cb_.get_status() : InstrumentStatusSnapshot{};
             rep.set_station_id(snap.instance_id.empty() ? cfg_.instance_id : snap.instance_id);
             rep.set_station_label(rep.station_id());
             rep.set_product(muon::v1::PRODUCT_PROFILE_FIELD);
             rep.add_equipped_services("muon.v1.InstrumentControlService");
-            return muon::bb::RpcStatus::Ok();
+            return muon::backbone::ControlStatus::Ok();
           });
 
       ep.register_handler<muon::v1::ListActionsRequest, muon::v1::ListActionsResponse>(
           isvc, "ListActions",
-          [this](const muon::bb::RpcContext&, const muon::v1::ListActionsRequest&,
+          [this](const muon::backbone::ControlContext&, const muon::v1::ListActionsRequest&,
                  muon::v1::ListActionsResponse& rep) {
             if (auto* core = core_.load(std::memory_order_acquire)) {
               rep = core->ListActions();
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             }
             if (cb_.get_status) {
               const auto inst = SnapshotToInstrumentStatusProto(cb_.get_status());
@@ -727,19 +727,19 @@ class BackboneInstrumentServer final : public IInstrumentServer {
             } else {
               rep = BuildActionCatalogFromDescriptor(nullptr);
             }
-            return muon::bb::RpcStatus::Ok();
+            return muon::backbone::ControlStatus::Ok();
           });
 
       ep.register_handler<muon::v1::RequestAuthorityRequest, muon::v1::RequestAuthorityResponse>(
           isvc, "RequestAuthority",
-          [this](const muon::bb::RpcContext& rctx,
+          [this](const muon::backbone::ControlContext& rctx,
                  const muon::v1::RequestAuthorityRequest& req,
                  muon::v1::RequestAuthorityResponse& rep) {
             if (auto* core = core_.load(std::memory_order_acquire)) {
               const bool inproc_ep = IsInprocEndpoint(cfg_.rpc_endpoint);
-              const bool local_ipc = inproc_ep || muon::bb::IsLocalKernelPeer(rctx);
+              const bool local_ipc = inproc_ep || muon::backbone::IsLocalKernelPeer(rctx);
               if (req.kind() == muon::v1::AUTHORITY_KIND_BREAK_GLASS && !inproc_ep &&
-                  !muon::bb::IsAuthorizedLocalBreakGlassPeer(rctx)) {
+                  !muon::backbone::IsAuthorizedLocalBreakGlassPeer(rctx)) {
                 return MakeRpcError(
                     403, "BREAK_GLASS_LOCAL_ONLY",
                     "BREAK_GLASS authority requires an authorized local ipc:// peer",
@@ -790,7 +790,7 @@ class BackboneInstrumentServer final : public IInstrumentServer {
 
       ep.register_handler<muon::v1::ReleaseAuthorityRequest, muon::v1::ReleaseAuthorityResponse>(
           isvc, "ReleaseAuthority",
-          [this](const muon::bb::RpcContext& rctx,
+          [this](const muon::backbone::ControlContext& rctx,
                  const muon::v1::ReleaseAuthorityRequest& req,
                  muon::v1::ReleaseAuthorityResponse& rep) {
             if (auto* core = core_.load(std::memory_order_acquire)) {
@@ -823,7 +823,7 @@ class BackboneInstrumentServer final : public IInstrumentServer {
 
       ep.register_handler<muon::v1::StartRecipeRequest, muon::v1::CommandResponse>(
           isvc, "StartRecipe",
-          [this](const muon::bb::RpcContext& rctx,
+          [this](const muon::backbone::ControlContext& rctx,
                  const muon::v1::StartRecipeRequest& req,
                  muon::v1::CommandResponse& rep) {
             const std::string rid = rctx.request_id;
@@ -849,7 +849,7 @@ class BackboneInstrumentServer final : public IInstrumentServer {
               FillControlReply(rid, r, rep);
               return StatusFromControlAction(r, rid);
             }
-            auto st = muon::bb::RpcStatus::FromErrorCode(
+            auto st = muon::backbone::ControlStatus::FromErrorCode(
                 muon::v1::ERROR_CODE_NOT_FOUND, "Unknown recipe_id '" + recipe + "'");
             st.request_id = rid;
             return st;
@@ -857,7 +857,7 @@ class BackboneInstrumentServer final : public IInstrumentServer {
 
       ep.register_handler<muon::v1::StopRecipeRequest, muon::v1::CommandResponse>(
           isvc, "StopRecipe",
-          [this](const muon::bb::RpcContext& rctx,
+          [this](const muon::backbone::ControlContext& rctx,
                  const muon::v1::StopRecipeRequest& req,
                  muon::v1::CommandResponse& rep) {
             const std::string rid = rctx.request_id;
@@ -880,7 +880,7 @@ class BackboneInstrumentServer final : public IInstrumentServer {
 
       ep.register_handler<muon::v1::PauseRecipeRequest, muon::v1::CommandResponse>(
           isvc, "PauseRecipe",
-          [this](const muon::bb::RpcContext& rctx,
+          [this](const muon::backbone::ControlContext& rctx,
                  const muon::v1::PauseRecipeRequest& req,
                  muon::v1::CommandResponse& rep) {
             const std::string rid = rctx.request_id;
@@ -898,7 +898,7 @@ class BackboneInstrumentServer final : public IInstrumentServer {
 
       ep.register_handler<muon::v1::ResumeRecipeRequest, muon::v1::CommandResponse>(
           isvc, "ResumeRecipe",
-          [this](const muon::bb::RpcContext& rctx,
+          [this](const muon::backbone::ControlContext& rctx,
                  const muon::v1::ResumeRecipeRequest& req,
                  muon::v1::CommandResponse& rep) {
             const std::string rid = rctx.request_id;
@@ -916,35 +916,35 @@ class BackboneInstrumentServer final : public IInstrumentServer {
 
       ep.register_handler<muon::v1::ListRecipesRequest, muon::v1::ListRecipesResponse>(
           isvc, "ListRecipes",
-          [this](const muon::bb::RpcContext&, const muon::v1::ListRecipesRequest& req,
+          [this](const muon::backbone::ControlContext&, const muon::v1::ListRecipesRequest& req,
                  muon::v1::ListRecipesResponse& rep) {
             if (auto* core = core_.load(std::memory_order_acquire)) {
               rep = core->ListRecipes(req);
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             }
             auto* camp = rep.add_recipes();
             camp->set_recipe_id("continuous_campaign");
             camp->set_label("Continuous Campaign");
             camp->add_supported_products(muon::v1::PRODUCT_PROFILE_FIELD);
-            return muon::bb::RpcStatus::Ok();
+            return muon::backbone::ControlStatus::Ok();
           });
 
       ep.register_handler<muon::v1::ValidateRecipeRequest, muon::v1::ValidateRecipeResponse>(
           isvc, "ValidateRecipe",
-          [this](const muon::bb::RpcContext&, const muon::v1::ValidateRecipeRequest& req,
+          [this](const muon::backbone::ControlContext&, const muon::v1::ValidateRecipeRequest& req,
                  muon::v1::ValidateRecipeResponse& rep) {
             if (auto* core = core_.load(std::memory_order_acquire)) {
               rep = core->ValidateRecipe(req);
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             }
             (void)muon::instrument_core::ValidateRecipeToml(
                 req.definition_toml(), req.target_product(), nullptr, rep);
-            return muon::bb::RpcStatus::Ok();
+            return muon::backbone::ControlStatus::Ok();
           });
 
       ep.register_handler<muon::v1::SafetyCommandRequest, muon::v1::CommandResponse>(
           isvc, "SafetyPreempt",
-          [this](const muon::bb::RpcContext& rctx,
+          [this](const muon::backbone::ControlContext& rctx,
                  const muon::v1::SafetyCommandRequest& req,
                  muon::v1::CommandResponse& rep) {
             if (auto* core = core_.load(std::memory_order_acquire)) {
@@ -969,7 +969,7 @@ class BackboneInstrumentServer final : public IInstrumentServer {
 
       ep.register_handler<muon::v1::SafetyAckRequest, muon::v1::CommandResponse>(
           isvc, "SafetyAck",
-          [this](const muon::bb::RpcContext& rctx,
+          [this](const muon::backbone::ControlContext& rctx,
                  const muon::v1::SafetyAckRequest& req,
                  muon::v1::CommandResponse& rep) {
             if (auto* core = core_.load(std::memory_order_acquire)) {
@@ -994,7 +994,7 @@ class BackboneInstrumentServer final : public IInstrumentServer {
 
       ep.register_handler<muon::v1::FaultResetRequest, muon::v1::CommandResponse>(
           isvc, "FaultReset",
-          [this](const muon::bb::RpcContext& rctx,
+          [this](const muon::backbone::ControlContext& rctx,
                  const muon::v1::FaultResetRequest& req,
                  muon::v1::CommandResponse& rep) {
             auto* core = core_.load(std::memory_order_acquire);
@@ -1011,7 +1011,7 @@ class BackboneInstrumentServer final : public IInstrumentServer {
 
       ep.register_handler<muon::v1::SetBypassRequest, muon::v1::SetBypassResponse>(
           isvc, "SetBypass",
-          [this](const muon::bb::RpcContext& rctx,
+          [this](const muon::backbone::ControlContext& rctx,
                  const muon::v1::SetBypassRequest& req,
                  muon::v1::SetBypassResponse& rep) {
             if (auto* core = core_.load(std::memory_order_acquire)) {
@@ -1022,12 +1022,12 @@ class BackboneInstrumentServer final : public IInstrumentServer {
               rep = core->SetBypass(req, actor, &ec, &http_st, role);
               PublishCurrentState();
               if (!rep.ok()) {
-                auto st = muon::bb::RpcStatus::FromErrorCode(ec, rep.message());
+                auto st = muon::backbone::ControlStatus::FromErrorCode(ec, rep.message());
                 st.status = http_st;
                 st.request_id = rctx.request_id;
                 return st;
               }
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             }
             if (!cb_.safety_bypass) {
               return MakeRpcError(500, "NO_CALLBACK", "safety_bypass missing", rctx.request_id);
@@ -1049,7 +1049,7 @@ class BackboneInstrumentServer final : public IInstrumentServer {
 
       ep.register_handler<muon::v1::DomainCommandRequest, muon::v1::CommandResponse>(
           isvc, "DomainCommand",
-          [this](const muon::bb::RpcContext& rctx,
+          [this](const muon::backbone::ControlContext& rctx,
                  const muon::v1::DomainCommandRequest& req,
                  muon::v1::CommandResponse& rep) {
             auto* core = core_.load(std::memory_order_acquire);
@@ -1066,7 +1066,7 @@ class BackboneInstrumentServer final : public IInstrumentServer {
 
       ep.register_handler<muon::v1::AckAlarmRequest, muon::v1::AckAlarmResponse>(
           isvc, "AckAlarm",
-          [this](const muon::bb::RpcContext& rctx,
+          [this](const muon::backbone::ControlContext& rctx,
                  const muon::v1::AckAlarmRequest& req,
                  muon::v1::AckAlarmResponse& rep) {
             auto* core = core_.load(std::memory_order_acquire);
@@ -1078,26 +1078,26 @@ class BackboneInstrumentServer final : public IInstrumentServer {
             rep = core->AckAlarm(req, actor, role);
             PublishCurrentState();
             if (!rep.ok()) {
-              auto st = muon::bb::RpcStatus::FromErrorCode(rep.code(), rep.message());
+              auto st = muon::backbone::ControlStatus::FromErrorCode(rep.code(), rep.message());
               st.request_id = rctx.request_id;
               return st;
             }
-            return muon::bb::RpcStatus::Ok();
+            return muon::backbone::ControlStatus::Ok();
           });
 
       ep.register_handler<muon::v1::QueryJournalRequest, muon::v1::QueryJournalResponse>(
           isvc, "QueryJournal",
-          [this](const muon::bb::RpcContext&, const muon::v1::QueryJournalRequest& req,
+          [this](const muon::backbone::ControlContext&, const muon::v1::QueryJournalRequest& req,
                  muon::v1::QueryJournalResponse& rep) {
             if (auto* core = core_.load(std::memory_order_acquire)) {
               rep = core->QueryJournal(req);
             }
-            return muon::bb::RpcStatus::Ok();
+            return muon::backbone::ControlStatus::Ok();
           });
 
       ep.register_handler<muon::v1::SignOffQcRequest, muon::v1::SignOffQcResponse>(
           isvc, "SignOffQc",
-          [this](const muon::bb::RpcContext& rctx,
+          [this](const muon::backbone::ControlContext& rctx,
                  const muon::v1::SignOffQcRequest& req,
                  muon::v1::SignOffQcResponse& rep) {
             auto* core = core_.load(std::memory_order_acquire);
@@ -1109,16 +1109,16 @@ class BackboneInstrumentServer final : public IInstrumentServer {
             rep = core->SignOffQc(req, actor, role);
             PublishCurrentState();
             if (!rep.ok()) {
-              auto st = muon::bb::RpcStatus::FromErrorCode(rep.code(), rep.message());
+              auto st = muon::backbone::ControlStatus::FromErrorCode(rep.code(), rep.message());
               st.request_id = rctx.request_id;
               return st;
             }
-            return muon::bb::RpcStatus::Ok();
+            return muon::backbone::ControlStatus::Ok();
           });
 
       ep.register_handler<muon::v1::ApplyConditionsBundleRequest, muon::v1::CommandResponse>(
           isvc, "ApplyConditionsBundle",
-          [this](const muon::bb::RpcContext& rctx,
+          [this](const muon::backbone::ControlContext& rctx,
                  const muon::v1::ApplyConditionsBundleRequest& req,
                  muon::v1::CommandResponse& rep) {
             if (!cb_.apply_conditions_bundle) {
@@ -1126,7 +1126,7 @@ class BackboneInstrumentServer final : public IInstrumentServer {
                                   rctx.request_id);
             }
             ConditionsRpcAuth auth{};
-            muon::bb::RpcStatus auth_err;
+            muon::backbone::ControlStatus auth_err;
             if (!BuildConditionsRpcAuth(rctx, cfg_.rpc_endpoint, req.lease_token(), auth,
                                         auth_err)) {
               rep.set_request_id(rctx.request_id);
@@ -1142,7 +1142,7 @@ class BackboneInstrumentServer final : public IInstrumentServer {
             const std::vector<std::uint8_t> bytes(req.inline_zstd_bytes().begin(),
                                                   req.inline_zstd_bytes().end());
             // Enqueue asynchronously onto dedicated Sync-2 worker thread so SafetyPreempt on
-            // the station ServiceEndpoint is NEVER blocked (< 25 ms SLA even for 16 MiB imports!).
+            // the station ControlServer is NEVER blocked (< 25 ms SLA even for 16 MiB imports!).
             const auto r = cb_.apply_conditions_bundle(
                 req.staged_bundle_path(), bytes, req.expected_sha256(),
                 static_cast<int>(req.upgrade_mode()), actor, /*async_queue=*/true, auth);
@@ -1152,7 +1152,7 @@ class BackboneInstrumentServer final : public IInstrumentServer {
 
       ep.register_handler<muon::v1::RollbackConditionsEpochRequest, muon::v1::CommandResponse>(
           isvc, "RollbackConditionsEpoch",
-          [this](const muon::bb::RpcContext& rctx,
+          [this](const muon::backbone::ControlContext& rctx,
                  const muon::v1::RollbackConditionsEpochRequest& req,
                  muon::v1::CommandResponse& rep) {
             if (!cb_.rollback_conditions_epoch) {
@@ -1160,7 +1160,7 @@ class BackboneInstrumentServer final : public IInstrumentServer {
                                   "rollback_conditions_epoch callback missing", rctx.request_id);
             }
             ConditionsRpcAuth auth{};
-            muon::bb::RpcStatus auth_err;
+            muon::backbone::ControlStatus auth_err;
             if (!BuildConditionsRpcAuth(rctx, cfg_.rpc_endpoint, req.lease_token(), auth,
                                         auth_err)) {
               rep.set_request_id(rctx.request_id);
@@ -1184,18 +1184,18 @@ class BackboneInstrumentServer final : public IInstrumentServer {
          {"scenario_replay", "ScenarioReplayService", "muon.v1.ScenarioReplayService"}) {
       ep.register_handler<muon::v1::GetStatusRequest, muon::v1::ScenarioReplayStatus>(
           sr_svc, "GetStatus",
-          [this](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+          [this](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
                  muon::v1::ScenarioReplayStatus& rep) {
             if (cb_.get_scenario_replay_status) {
               rep = ToScenarioReplayProto(cb_.get_scenario_replay_status());
             } else {
               rep.set_state("idle");
             }
-            return muon::bb::RpcStatus::Ok();
+            return muon::backbone::ControlStatus::Ok();
           });
       ep.register_handler<muon::v1::ScenarioReplayControlRequest, muon::v1::ScenarioReplayStatus>(
           sr_svc, "Control",
-          [this](const muon::bb::RpcContext& rctx,
+          [this](const muon::backbone::ControlContext& rctx,
                  const muon::v1::ScenarioReplayControlRequest& req,
                  muon::v1::ScenarioReplayStatus& rep) {
             if (!cb_.control_scenario_replay) {
@@ -1228,7 +1228,7 @@ class BackboneInstrumentServer final : public IInstrumentServer {
             if (state_pub_ && running_.load(std::memory_order_acquire)) {
               state_pub_->publish_proto("scenario_replay/status", rep);
             }
-            return muon::bb::RpcStatus::Ok();
+            return muon::backbone::ControlStatus::Ok();
           });
     }
   }
@@ -1238,11 +1238,11 @@ class BackboneInstrumentServer final : public IInstrumentServer {
   std::atomic<muon::instrument_core::InstrumentCore*> core_{nullptr};
   std::mutex life_mu_;
   std::atomic<bool> running_{false};
-  std::unique_ptr<muon::bb::BackboneContext> owned_ctx_;
-  std::unique_ptr<muon::bb::NodeHost> owned_host_;
-  std::unique_ptr<muon::bb::StatePublisher> owned_state_pub_;
-  muon::bb::BackboneContext* ctx_{nullptr};
-  muon::bb::StatePublisher* state_pub_{nullptr};
+  std::unique_ptr<muon::backbone::BackboneContext> owned_ctx_;
+  std::unique_ptr<muon::backbone::ControlNodeHost> owned_host_;
+  std::unique_ptr<muon::backbone::StatePublisher> owned_state_pub_;
+  muon::backbone::BackboneContext* ctx_{nullptr};
+  muon::backbone::StatePublisher* state_pub_{nullptr};
 };
 
 std::unique_ptr<IInstrumentServer> MakeBackboneInstrumentServer(

@@ -49,8 +49,8 @@ int main(int argc, char** argv) {
   app.add_option("--timeout-ms", timeout_ms, "Overall verification timeout ms");
   CLI11_PARSE(app, argc, argv);
 
-  muon::bb::BackboneContext ctx(1);
-  muon::bb::StateSubscriber sub(ctx, state_ep);
+  muon::backbone::BackboneContext ctx(1);
+  muon::backbone::StateSubscriber sub(ctx, state_ep);
   sub.subscribe("pipeline/metrics");
   for (const auto& s : tap_stages) {
     sub.subscribe("tap/pipeline/" + s);
@@ -70,14 +70,14 @@ int main(int argc, char** argv) {
   sub.set_handler([&](std::string_view topic, std::string_view payload) {
     if (topic == "pipeline/metrics") {
       muon::v1::PipelineMetricsSnapshot m;
-      if (muon::bb::StateSubscriber::parse_proto(payload, m)) {
+      if (muon::backbone::StateSubscriber::parse_proto(payload, m)) {
         metrics_seen.fetch_add(1, std::memory_order_relaxed);
       }
       return;
     }
     if (topic.rfind("tap/pipeline/", 0) == 0) {
       muon::v1::PipelineTapSample sample;
-      if (!muon::bb::StateSubscriber::parse_proto(payload, sample) ||
+      if (!muon::backbone::StateSubscriber::parse_proto(payload, sample) ||
           sample.stage_id().empty() || sample.seq_id() == 0U ||
           sample.observed_at().utc_ns() == 0U) {
         return;
@@ -118,9 +118,9 @@ int main(int argc, char** argv) {
 
   bool saw_all_enabled_via_rpc = !tap_stages.empty();
   if (!rpc_ep.empty() && rpc_ep != "none") {
-    muon::bb::RpcClient rpc(ctx, rpc_ep);
+    muon::backbone::ControlClient rpc(ctx, rpc_ep);
     muon::v1::GetStatusRequest req;
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::ControlCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(1500);
     const auto res = rpc.call<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
         "pipeline", "GetStatus", req, ropts);
@@ -158,9 +158,9 @@ int main(int argc, char** argv) {
 
   bool saw_all_disabled_via_rpc = false;
   if (!rpc_ep.empty() && rpc_ep != "none") {
-    muon::bb::RpcClient rpc(ctx, rpc_ep);
+    muon::backbone::ControlClient rpc(ctx, rpc_ep);
     muon::v1::GetStatusRequest req;
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::ControlCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(1500);
     const auto res = rpc.call<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
         "pipeline", "GetStatus", req, ropts);

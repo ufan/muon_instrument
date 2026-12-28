@@ -3827,14 +3827,14 @@ void StationConfigService::ExportConditionsBundle(
   resp.set_byte_size(static_cast<std::uint64_t>(zbytes.size()));
 }
 
-void RegisterConfigServiceRpcHandlers(muon::bb::ServiceEndpoint& endpoint,
+void RegisterConfigServiceRpcHandlers(muon::backbone::ControlServer& endpoint,
                                       StationConfigService& service) {
   StationConfigService* svc_ptr = &service;
-  auto require_engineer_if_gateway = [](const muon::bb::RpcContext& rctx,
-                                        muon::bb::RpcStatus& err_out) -> bool {
+  auto require_engineer_if_gateway = [](const muon::backbone::ControlContext& rctx,
+                                        muon::backbone::ControlStatus& err_out) -> bool {
     if (rctx.auth_source.rfind("gateway", 0U) == 0U &&
         rctx.role != "engineer" && rctx.role != "service") {
-      err_out = muon::bb::RpcStatus::FromErrorCode(
+      err_out = muon::backbone::ControlStatus::FromErrorCode(
           muon::v1::ERROR_CODE_PERMISSION_DENIED,
           "ConfigService mutation via gateway requires ENGINEER role");
       err_out.request_id = rctx.request_id;
@@ -3845,26 +3845,26 @@ void RegisterConfigServiceRpcHandlers(muon::bb::ServiceEndpoint& endpoint,
   for (const char* svc_name : {"config", "muon.v1.ConfigService"}) {
     endpoint.register_handler<muon::v1::GetStationConfigRequest, muon::v1::StationConfigSnapshot>(
         svc_name, "GetStationConfig",
-        [svc_ptr](const muon::bb::RpcContext&, const muon::v1::GetStationConfigRequest& req,
+        [svc_ptr](const muon::backbone::ControlContext&, const muon::v1::GetStationConfigRequest& req,
                   muon::v1::StationConfigSnapshot& rep) {
           svc_ptr->GetStationConfig(req, rep);
-          return muon::bb::RpcStatus::Ok();
+          return muon::backbone::ControlStatus::Ok();
         });
     endpoint.register_handler<muon::v1::ValidateStationConfigRequest,
                               muon::v1::ValidateStationConfigResponse>(
         svc_name, "ValidateStationConfig",
-        [svc_ptr](const muon::bb::RpcContext&, const muon::v1::ValidateStationConfigRequest& req,
+        [svc_ptr](const muon::backbone::ControlContext&, const muon::v1::ValidateStationConfigRequest& req,
                   muon::v1::ValidateStationConfigResponse& rep) {
           svc_ptr->ValidateStationConfig(req, rep);
-          return muon::bb::RpcStatus::Ok();
+          return muon::backbone::ControlStatus::Ok();
         });
     endpoint
         .register_handler<muon::v1::ApplyStationConfigRequest, muon::v1::ApplyStationConfigResponse>(
             svc_name, "ApplyStationConfig",
-            [svc_ptr, require_engineer_if_gateway](const muon::bb::RpcContext& rctx,
+            [svc_ptr, require_engineer_if_gateway](const muon::backbone::ControlContext& rctx,
                                                   const muon::v1::ApplyStationConfigRequest& req,
                                                   muon::v1::ApplyStationConfigResponse& rep) {
-              muon::bb::RpcStatus auth_err = muon::bb::RpcStatus::Ok();
+              muon::backbone::ControlStatus auth_err = muon::backbone::ControlStatus::Ok();
               if (!require_engineer_if_gateway(rctx, auth_err)) return auth_err;
               muon::v1::ApplyStationConfigRequest eff = req;
               if (!rctx.principal.empty() &&
@@ -3872,15 +3872,15 @@ void RegisterConfigServiceRpcHandlers(muon::bb::ServiceEndpoint& endpoint,
                 eff.set_author(rctx.principal);
               }
               svc_ptr->ApplyStationConfig(eff, rep);
-              return muon::bb::RpcStatus::Ok();
+              return muon::backbone::ControlStatus::Ok();
             });
     endpoint.register_handler<muon::v1::RollbackStationConfigRequest,
                               muon::v1::ApplyStationConfigResponse>(
         svc_name, "RollbackStationConfig",
-        [svc_ptr, require_engineer_if_gateway](const muon::bb::RpcContext& rctx,
+        [svc_ptr, require_engineer_if_gateway](const muon::backbone::ControlContext& rctx,
                                               const muon::v1::RollbackStationConfigRequest& req,
                                               muon::v1::ApplyStationConfigResponse& rep) {
-          muon::bb::RpcStatus auth_err = muon::bb::RpcStatus::Ok();
+          muon::backbone::ControlStatus auth_err = muon::backbone::ControlStatus::Ok();
           if (!require_engineer_if_gateway(rctx, auth_err)) return auth_err;
           muon::v1::RollbackStationConfigRequest eff = req;
           if (!rctx.principal.empty() &&
@@ -3888,15 +3888,15 @@ void RegisterConfigServiceRpcHandlers(muon::bb::ServiceEndpoint& endpoint,
             eff.set_author(rctx.principal);
           }
           svc_ptr->RollbackStationConfig(eff, rep);
-          return muon::bb::RpcStatus::Ok();
+          return muon::backbone::ControlStatus::Ok();
         });
     endpoint.register_handler<muon::v1::PublishApprovedProfileRequest,
                               muon::v1::PublishApprovedProfileResponse>(
         svc_name, "PublishApprovedProfile",
-        [svc_ptr, require_engineer_if_gateway](const muon::bb::RpcContext& rctx,
+        [svc_ptr, require_engineer_if_gateway](const muon::backbone::ControlContext& rctx,
                                               const muon::v1::PublishApprovedProfileRequest& req,
                                               muon::v1::PublishApprovedProfileResponse& rep) {
-          muon::bb::RpcStatus auth_err = muon::bb::RpcStatus::Ok();
+          muon::backbone::ControlStatus auth_err = muon::backbone::ControlStatus::Ok();
           if (!require_engineer_if_gateway(rctx, auth_err)) return auth_err;
           muon::v1::PublishApprovedProfileRequest eff = req;
           if (!rctx.principal.empty() &&
@@ -3905,15 +3905,15 @@ void RegisterConfigServiceRpcHandlers(muon::bb::ServiceEndpoint& endpoint,
             eff.mutable_profile()->set_published_by(rctx.principal);
           }
           svc_ptr->PublishApprovedProfile(eff, rep);
-          return muon::bb::RpcStatus::Ok();
+          return muon::backbone::ControlStatus::Ok();
         });
     endpoint.register_handler<muon::v1::InitConditionsGenesisRequest,
                               muon::v1::InitConditionsGenesisResponse>(
         svc_name, "InitConditionsGenesis",
-        [svc_ptr, require_engineer_if_gateway](const muon::bb::RpcContext& rctx,
+        [svc_ptr, require_engineer_if_gateway](const muon::backbone::ControlContext& rctx,
                                               const muon::v1::InitConditionsGenesisRequest& req,
                                               muon::v1::InitConditionsGenesisResponse& rep) {
-          muon::bb::RpcStatus auth_err = muon::bb::RpcStatus::Ok();
+          muon::backbone::ControlStatus auth_err = muon::backbone::ControlStatus::Ok();
           if (!require_engineer_if_gateway(rctx, auth_err)) return auth_err;
           muon::v1::InitConditionsGenesisRequest eff = req;
           if (!rctx.principal.empty() &&
@@ -3921,43 +3921,43 @@ void RegisterConfigServiceRpcHandlers(muon::bb::ServiceEndpoint& endpoint,
             eff.set_author(rctx.principal);
           }
           svc_ptr->InitConditionsGenesis(eff, rep);
-          return muon::bb::RpcStatus::Ok();
+          return muon::backbone::ControlStatus::Ok();
         });
     endpoint.register_handler<muon::v1::QueryConditionsSwimlanesRequest,
                               muon::v1::QueryConditionsSwimlanesResponse>(
         svc_name, "QueryConditionsSwimlanes",
-        [svc_ptr](const muon::bb::RpcContext&,
+        [svc_ptr](const muon::backbone::ControlContext&,
                   const muon::v1::QueryConditionsSwimlanesRequest& req,
                   muon::v1::QueryConditionsSwimlanesResponse& rep) {
           svc_ptr->QueryConditionsSwimlanes(req, rep);
-          return muon::bb::RpcStatus::Ok();
+          return muon::backbone::ControlStatus::Ok();
         });
     endpoint.register_handler<muon::v1::GetConditionPayloadRequest,
                               muon::v1::GetConditionPayloadResponse>(
         svc_name, "GetConditionPayload",
-        [svc_ptr](const muon::bb::RpcContext&,
+        [svc_ptr](const muon::backbone::ControlContext&,
                   const muon::v1::GetConditionPayloadRequest& req,
                   muon::v1::GetConditionPayloadResponse& rep) {
           svc_ptr->GetConditionPayload(req, rep);
-          return muon::bb::RpcStatus::Ok();
+          return muon::backbone::ControlStatus::Ok();
         });
     endpoint.register_handler<muon::v1::DiffConditionPayloadsRequest,
                               muon::v1::DiffConditionPayloadsResponse>(
         svc_name, "DiffConditionPayloads",
-        [svc_ptr](const muon::bb::RpcContext&,
+        [svc_ptr](const muon::backbone::ControlContext&,
                   const muon::v1::DiffConditionPayloadsRequest& req,
                   muon::v1::DiffConditionPayloadsResponse& rep) {
           svc_ptr->DiffConditionPayloads(req, rep);
-          return muon::bb::RpcStatus::Ok();
+          return muon::backbone::ControlStatus::Ok();
         });
     endpoint.register_handler<muon::v1::ExportConditionsBundleRequest,
                               muon::v1::ExportConditionsBundleResponse>(
         svc_name, "ExportConditionsBundle",
-        [svc_ptr](const muon::bb::RpcContext&,
+        [svc_ptr](const muon::backbone::ControlContext&,
                   const muon::v1::ExportConditionsBundleRequest& req,
                   muon::v1::ExportConditionsBundleResponse& rep) {
           svc_ptr->ExportConditionsBundle(req, rep);
-          return muon::bb::RpcStatus::Ok();
+          return muon::backbone::ControlStatus::Ok();
         });
   }
 }

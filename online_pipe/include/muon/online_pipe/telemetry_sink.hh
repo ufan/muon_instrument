@@ -15,13 +15,13 @@
 #include "muon/qc/qc_engine.hh"
 #include "muon/v1/telemetry.pb.h"
 
-namespace muon::online {
+namespace muon::online_pipe {
 
 /// Bridges MuonCore pipeline NodeMetrics & DepotStats into Backbone StatePublisher
 /// ("pipeline/metrics" as muon::v1::PipelineMetricsSnapshot) and optional CSV/JSON export.
 class BackboneTelemetrySink final : public muon::pipeline::ITelemetrySink {
  public:
-  BackboneTelemetrySink(muon::bb::StatePublisher* state_pub,
+  BackboneTelemetrySink(muon::backbone::StatePublisher* state_pub,
                         std::string pipeline_name,
                         std::string run_id,
                         std::string metrics_out_path = {});
@@ -67,4 +67,4 @@ class BackboneTelemetrySink final : public muon::pipeline::ITelemetrySink {
   std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace muon::online
+}  // namespace muon::online_pipe

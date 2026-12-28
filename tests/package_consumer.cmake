@@ -79,7 +79,7 @@ file(WRITE "${area}/consumer/main.cc" [=[
 
 int main() {
   // Shared single-process BackboneContext (`inproc://`) modeling muon-desktop hosting.
-  muon::bb::BackboneContext shared_ctx(1);
+  muon::backbone::BackboneContext shared_ctx(1);
 
   // 1. Muon::Hal + Muon::Domains in-process Bench HV domain server on shared_ctx.
   auto sim_bus = std::make_shared<muon::hal::SimModbusBus>(0);
@@ -109,7 +109,7 @@ int main() {
   }
 
   // 2. Muon::OnlinePipe in-process OnlinePipeApp on shared_ctx (`inproc://`) using 100% installed share/ resources!
-  muon::online::OnlinePipeConfig pcfg{};
+  muon::online_pipe::OnlinePipeConfig pcfg{};
   pcfg.shared_context = &shared_ctx;
   pcfg.config_path = std::string(INSTALLED_SHARE_CORE_DIR) + "/topologies/T1_standard_muon.toml";
   pcfg.detector = "shentie";
@@ -119,12 +119,12 @@ int main() {
   pcfg.workers = 1U;
   pcfg.quiet = true;
 
-  // Start a dummy SlabPublisher on shared_ctx so inproc:// slab endpoint is bound cleanly.
-  muon::bb::SlabStore slab_store(8U, 4096U);
-  muon::bb::SlabPublisher slab_pub(shared_ctx, slab_store, pcfg.slab_endpoint);
+  // Start a dummy DataPublisher on shared_ctx so inproc:// slab endpoint is bound cleanly.
+  muon::backbone::SlabPool slab_store(8U, 4096U);
+  muon::backbone::DataPublisher slab_pub(shared_ctx, slab_store, pcfg.slab_endpoint);
   slab_pub.start();
 
-  muon::online::OnlinePipeApp pipe_app(pcfg);
+  muon::online_pipe::OnlinePipeApp pipe_app(pcfg);
   if (!pipe_app.Start(err)) {
     std::cerr << "OnlinePipeApp Start failed: " << err << "\n";
     return 3;
@@ -141,7 +141,7 @@ int main() {
     return 5;
   }
 
-  muon::bb::RpcClient pipe_cli(shared_ctx, pcfg.rpc_endpoint);
+  muon::backbone::ControlClient pipe_cli(shared_ctx, pcfg.rpc_endpoint);
   muon::v1::GetStatusRequest sreq;
   const auto rpc_rc =
       pipe_cli.call<muon::v1::GetStatusRequest, muon::v1::PipelineTopologySnapshot>(
@@ -153,11 +153,11 @@ int main() {
   }
 
   // 3. Muon::TelemTap subscribing to both HV and OnlinePipe state buses on shared_ctx.
-  muon::telem_tap::TelemTapConfig tcfg{};
+  muon::telem_historian::TelemTapConfig tcfg{};
   tcfg.station_id = "desktop-bench";
   tcfg.shared_context = &shared_ctx;
   tcfg.state_endpoints = {dcfg.state_endpoint, pcfg.state_pub_endpoint};
-  muon::telem_tap::TelemTap tap(tcfg);
+  muon::telem_historian::TelemTap tap(tcfg);
   if (!tap.Start(err)) {
     std::cerr << "TelemTap Start failed: " << err << "\n";
     return 7;

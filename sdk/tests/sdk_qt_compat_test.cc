@@ -256,21 +256,21 @@ void TestCase1RemoteBackboneClientSessionIpc() {
   const std::string rpc_ep = "ipc://" + sock_dir + "/station_rpc.ipc";
   const std::string state_ep = "ipc://" + sock_dir + "/pipe_state.ipc";
 
-  muon::bb::BackboneContext server_ctx(1);
-  muon::bb::ServiceEndpoint srv(server_ctx, rpc_ep);
+  muon::backbone::BackboneContext server_ctx(1);
+  muon::backbone::ControlServer srv(server_ctx, rpc_ep);
   srv.register_handler<muon::v1::ListArchiveCatalogRequest, muon::v1::ListArchiveCatalogResponse>(
       "workbench_replay", "ListArchiveCatalog",
-      [](const muon::bb::RpcContext&, const muon::v1::ListArchiveCatalogRequest&,
+      [](const muon::backbone::ControlContext&, const muon::v1::ListArchiveCatalogRequest&,
          muon::v1::ListArchiveCatalogResponse& rep) {
         rep.set_archive_root("/data/muon/shentie");
         auto* e = rep.add_entries();
         e->set_entry_id("shentie-dev3-run42");
         e->set_device_id("device_3");
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   srv.start();
 
-  muon::bb::StatePublisher pub(server_ctx, state_ep);
+  muon::backbone::StatePublisher pub(server_ctx, state_ep);
   muon::v1::PipelineMetricsSnapshot pre_lvc;
   pre_lvc.set_pipeline_name("T1_remote_ipc_station");
   pre_lvc.set_run_id("remote-run-99");

@@ -61,10 +61,10 @@ int main() {
   ::setenv("MUON_BENCH_MONGO_URI", "mongodb://127.0.0.1:27017", 1);
   ::unsetenv("MUON_BENCH_PORTAL_URL");
 
-  muon::bb::BackboneContext ctx(0);
-  muon::bb::NodeHost host(ctx);
+  muon::backbone::BackboneContext ctx(0);
+  muon::backbone::ControlNodeHost host(ctx);
   auto& ep = host.add_endpoint("wb_replay_ep", "inproc://wb_replay_test/rpc");
-  muon::bb::StatePublisher state_pub(ctx, "inproc://wb_replay_test/state");
+  muon::backbone::StatePublisher state_pub(ctx, "inproc://wb_replay_test/state");
 
   muon::workbench_replay::WorkbenchReplayServiceConfig cfg{};
   cfg.archive_root = archive_root.string();
@@ -92,7 +92,7 @@ int main() {
   state_pub.start();
   host.start_all();
 
-  muon::bb::RpcClient cli(ctx, "inproc://wb_replay_test/rpc");
+  muon::backbone::ControlClient cli(ctx, "inproc://wb_replay_test/rpc");
 
   // 1. ListArchiveCatalog via Backbone RPC
   std::string target_entry_id;

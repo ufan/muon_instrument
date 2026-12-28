@@ -123,10 +123,10 @@ void TestStationHostSynchronizedScenarioReplay(const fs::path& tmp_dir) {
   }
 
   // Mock external muon_replay ReplayService endpoint + external pipeline StatePublisher.
-  muon::bb::BackboneContext mock_ctx(1);
+  muon::backbone::BackboneContext mock_ctx(1);
   const std::string mock_replay_rpc = "ipc://" + (tmp_dir / "mock_replay_rpc.ipc").string();
   const std::string mock_pipe_state = "ipc://" + (tmp_dir / "mock_pipe_state.ipc").string();
-  muon::bb::NodeHost mock_host(mock_ctx);
+  muon::backbone::ControlNodeHost mock_host(mock_ctx);
   auto& rep_ep = mock_host.add_endpoint("mock_replay", mock_replay_rpc);
   std::atomic<int> daq_pause_calls{0};
   std::atomic<int> daq_resume_calls{0};
@@ -136,48 +136,48 @@ void TestStationHostSynchronizedScenarioReplay(const fs::path& tmp_dir) {
 
   rep_ep.register_handler<muon::v1::GetStatusRequest, muon::v1::ReplayStatus>(
       "replay", "GetReplayStatus",
-      [&](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
           muon::v1::ReplayStatus& rep) {
         rep.set_frames_published(daq_frames_published.load(std::memory_order_relaxed));
         rep.set_pacing_mode("max_speed");
         rep.set_speedup(5.0);
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   rep_ep.register_handler<muon::v1::ReplaySimpleRequest, muon::v1::CommandResponse>(
       "replay", "Pause",
-      [&](const muon::bb::RpcContext&, const muon::v1::ReplaySimpleRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::ReplaySimpleRequest&,
           muon::v1::CommandResponse& rep) {
         daq_pause_calls.fetch_add(1, std::memory_order_relaxed);
         rep.set_accepted(true);
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   rep_ep.register_handler<muon::v1::ReplaySimpleRequest, muon::v1::CommandResponse>(
       "replay", "Resume",
-      [&](const muon::bb::RpcContext&, const muon::v1::ReplaySimpleRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::ReplaySimpleRequest&,
           muon::v1::CommandResponse& rep) {
         daq_resume_calls.fetch_add(1, std::memory_order_relaxed);
         rep.set_accepted(true);
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   rep_ep.register_handler<muon::v1::ReplaySeekRequest, muon::v1::CommandResponse>(
       "replay", "Seek",
-      [&](const muon::bb::RpcContext&, const muon::v1::ReplaySeekRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::ReplaySeekRequest&,
           muon::v1::CommandResponse& rep) {
         daq_seek_calls.fetch_add(1, std::memory_order_relaxed);
         rep.set_accepted(true);
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   rep_ep.register_handler<muon::v1::ReplaySpeedupRequest, muon::v1::CommandResponse>(
       "replay", "SetSpeedup",
-      [&](const muon::bb::RpcContext&, const muon::v1::ReplaySpeedupRequest&,
+      [&](const muon::backbone::ControlContext&, const muon::v1::ReplaySpeedupRequest&,
           muon::v1::CommandResponse& rep) {
         daq_speedup_calls.fetch_add(1, std::memory_order_relaxed);
         rep.set_accepted(true);
-        return muon::bb::RpcStatus::Ok();
+        return muon::backbone::ControlStatus::Ok();
       });
   mock_host.start_all();
 
-  muon::bb::StatePublisher mock_pipe_pub(mock_ctx, mock_pipe_state);
+  muon::backbone::StatePublisher mock_pipe_pub(mock_ctx, mock_pipe_state);
   mock_pipe_pub.start();
 
   // Short-timeout replay topology to verify StationPoller does NOT raise frozen_value while paused!
@@ -232,8 +232,8 @@ presence = "optional"
   std::string err;
   MUON_TEST_ASSERT(host.Start(err));
 
-  muon::bb::RpcClient rpc(mock_ctx, host.rpc_endpoint());
-  muon::bb::RpcCallOptions ropts{};
+  muon::backbone::ControlClient rpc(mock_ctx, host.rpc_endpoint());
+  muon::backbone::ControlCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(1500);
 
   // 1. Verify initial frame 0 emitted ONLY ONCE (not 8x across domains!) and HVAC fields mapped.
@@ -379,8 +379,8 @@ void TestStationHostRebasedClockMode(const fs::path& tmp_dir) {
   std::string err;
   MUON_TEST_ASSERT(host.Start(err));
 
-  muon::bb::RpcClient rpc(*host.backbone_context(), host.rpc_endpoint());
-  muon::bb::RpcCallOptions ropts{};
+  muon::backbone::ControlClient rpc(*host.backbone_context(), host.rpc_endpoint());
+  muon::backbone::ControlCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(1500);
 
   muon::v1::GetStatusRequest greq;

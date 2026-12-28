@@ -11,7 +11,7 @@
 
 #include "muon/online_pipe/frame_proto.hh"
 
-namespace muon::online {
+namespace muon::online_pipe {
 
 namespace {
 
@@ -81,7 +81,7 @@ std::string ResolveStageId(const muon::pipeline::CompiledPipeline& pipe,
 }  // namespace
 
 struct BackboneTapBridge::Impl : public std::enable_shared_from_this<BackboneTapBridge::Impl> {
-  muon::bb::StatePublisher& state_pub;
+  muon::backbone::StatePublisher& state_pub;
   std::string run_id;
   double default_max_hz{30.0};
   double default_max_mbps{0.0};
@@ -97,7 +97,7 @@ struct BackboneTapBridge::Impl : public std::enable_shared_from_this<BackboneTap
   std::atomic<std::uint64_t> samples_published{0};
   std::atomic<std::uint64_t> samples_throttled{0};
 
-  Impl(muon::bb::StatePublisher& pub, std::string rid, double hz, double mbps)
+  Impl(muon::backbone::StatePublisher& pub, std::string rid, double hz, double mbps)
       : state_pub(pub),
         run_id(std::move(rid)),
         default_max_hz(hz > 0.0 ? hz : 0.0),
@@ -313,7 +313,7 @@ struct BackboneTapBridge::Impl : public std::enable_shared_from_this<BackboneTap
   }
 };
 
-BackboneTapBridge::BackboneTapBridge(muon::bb::StatePublisher& state_pub,
+BackboneTapBridge::BackboneTapBridge(muon::backbone::StatePublisher& state_pub,
                                      std::string run_id,
                                      double default_max_hz,
                                      double default_max_mbps)
@@ -493,4 +493,4 @@ TapBridgeStats BackboneTapBridge::Stats() const {
   return out;
 }
 
-}  // namespace muon::online
+}  // namespace muon::online_pipe

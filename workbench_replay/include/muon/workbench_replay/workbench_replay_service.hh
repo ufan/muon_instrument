@@ -31,8 +31,8 @@ struct WorkbenchReplayServiceConfig {
 
   /// Optional external BackboneContext & StatePublisher for publishing live `pipeline/metrics`
   /// and `workbench_replay/session` updates during replay.
-  muon::bb::BackboneContext* shared_context{nullptr};
-  muon::bb::StatePublisher* shared_state_pub{nullptr};
+  muon::backbone::BackboneContext* shared_context{nullptr};
+  muon::backbone::StatePublisher* shared_state_pub{nullptr};
 };
 
 /// Workstation/server analyst replay service (`muon.v1.WorkbenchReplayService`, `ADR-022` §3).
@@ -66,7 +66,7 @@ class WorkbenchReplayService {
 
 /// Registers `muon.v1.WorkbenchReplayService` handlers under both `"workbench_replay"` and
 /// `"muon.v1.WorkbenchReplayService"` onto `endpoint`.
-void RegisterWorkbenchReplayRpcHandlers(muon::bb::ServiceEndpoint& endpoint,
+void RegisterWorkbenchReplayRpcHandlers(muon::backbone::ControlServer& endpoint,
                                         WorkbenchReplayService& service);
 
 }  // namespace muon::workbench_replay

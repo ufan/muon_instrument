@@ -47,8 +47,8 @@ namespace {
 
 using Json = nlohmann::json;
 
-muon::bb::RpcCallOptions DefaultRpcOpts() {
-  muon::bb::RpcCallOptions opts;
+muon::backbone::ControlCallOptions DefaultRpcOpts() {
+  muon::backbone::ControlCallOptions opts;
   opts.timeout = std::chrono::milliseconds(1500);
   return opts;
 }
@@ -408,7 +408,7 @@ void TestFrDom007BackboneServerAndModbusE2e() {
   MUON_TEST_ASSERT(mbusd.Start(err));
   const std::string mux_uri = "tcp://127.0.0.1:" + std::to_string(mbusd.bound_port());
 
-  muon::bb::BackboneContext cli_ctx(1);
+  muon::backbone::BackboneContext cli_ctx(1);
 
   // 1. HV Domain Server over MbusdServer + Gen1HvModbusAdapter
   muon::domains::DomainAdaptersBinding hv_bind{};
@@ -424,7 +424,7 @@ void TestFrDom007BackboneServerAndModbusE2e() {
   MUON_TEST_ASSERT(hv_srv->Start(err));
   MUON_TEST_ASSERT(hv_srv->TickOnce(0.1, err));
 
-  muon::bb::RpcClient hv_rpc(cli_ctx, hv_srv->rpc_endpoint());
+  muon::backbone::ControlClient hv_rpc(cli_ctx, hv_srv->rpc_endpoint());
   {
     muon::v1::GetStatusRequest req;
     req.set_request_id("hv-get");
@@ -525,7 +525,7 @@ void TestFrDom007BackboneServerAndModbusE2e() {
   MUON_TEST_ASSERT(pose_srv->Start(err));
   MUON_TEST_ASSERT(pose_srv->TickOnce(0.1, err));
 
-  muon::bb::RpcClient pose_rpc(cli_ctx, pose_srv->rpc_endpoint());
+  muon::backbone::ControlClient pose_rpc(cli_ctx, pose_srv->rpc_endpoint());
 
   // Tare rejected without active maintenance bypass!
   {
@@ -559,12 +559,12 @@ void TestFrDom007BackboneServerAndModbusE2e() {
   // Verify StateBus XPUB LVC replays PoseStatus immediately on subscription!
   {
     std::atomic<bool> got_pose_lvc{false};
-    muon::bb::StateSubscriber sub(cli_ctx, pose_srv->state_endpoint());
+    muon::backbone::StateSubscriber sub(cli_ctx, pose_srv->state_endpoint());
     sub.subscribe("domains/pose/status");
     sub.set_handler([&](std::string_view topic, std::string_view payload) {
       if (topic == "domains/pose/status") {
         muon::v1::PoseStatus ps;
-        if (muon::bb::StateSubscriber::parse_proto(payload, ps) && ps.identity().domain() == "pose") {
+        if (muon::backbone::StateSubscriber::parse_proto(payload, ps) && ps.identity().domain() == "pose") {
           got_pose_lvc.store(true, std::memory_order_release);
         }
       }
@@ -599,7 +599,7 @@ void TestFrDom007BackboneServerAndModbusE2e() {
     MUON_TEST_ASSERT(rp_srv->Start(err));
     MUON_TEST_ASSERT(rp_srv->TickOnce(0.1, err));
 
-    muon::bb::RpcClient rp_rpc(cli_ctx, rp_srv->rpc_endpoint());
+    muon::backbone::ControlClient rp_rpc(cli_ctx, rp_srv->rpc_endpoint());
     muon::v1::GetStatusRequest qreq;
     qreq.set_request_id("pose-rp-get");
     const auto r1 = rp_rpc.call<muon::v1::GetStatusRequest, muon::v1::PoseStatus>(
@@ -689,7 +689,7 @@ void TestFrDom007BackboneServerAndModbusE2e() {
       MUON_TEST_ASSERT(ro_srv->Start(err));
       MUON_TEST_ASSERT(ro_srv->TickOnce(0.1, err));
 
-      muon::bb::RpcClient ro_rpc(cli_ctx, ro_srv->rpc_endpoint());
+      muon::backbone::ControlClient ro_rpc(cli_ctx, ro_srv->rpc_endpoint());
       muon::v1::GetStatusRequest qreq;
       qreq.set_request_id("hv-ro-get");
       const auto ro_st = ro_rpc.call<muon::v1::GetStatusRequest, muon::v1::HvStatus>(
@@ -768,7 +768,7 @@ void TestFrDom007BackboneServerAndModbusE2e() {
       MUON_TEST_ASSERT(hv_env_srv->Start(err));
       MUON_TEST_ASSERT(hv_env_srv->TickOnce(0.1, err));
 
-      muon::bb::RpcClient hv_env_rpc(cli_ctx, hv_env_srv->rpc_endpoint());
+      muon::backbone::ControlClient hv_env_rpc(cli_ctx, hv_env_srv->rpc_endpoint());
       muon::v1::GetStatusRequest qreq;
       qreq.set_request_id("hv-env-get");
       const auto hst = hv_env_rpc.call<muon::v1::GetStatusRequest, muon::v1::HvStatus>(
@@ -788,13 +788,13 @@ void TestFrDom007BackboneServerAndModbusE2e() {
 
   // Consolidated StationDomainBundle over pure inproc:// BackboneContext(0)!
   {
-    muon::bb::BackboneContext inproc_ctx(0);
+    muon::backbone::BackboneContext inproc_ctx(0);
     muon::domains::StationDomainBundle bundle(&inproc_ctx);
     MUON_TEST_ASSERT(bundle.StartAll("shentie-device-3", false, nullptr, nullptr, nullptr, &err,
                            "inproc://test/domains/rpc", "inproc://test/domains/state", false,
                            true));
     MUON_TEST_ASSERT(bundle.DomainInstances().size() == 8U);
-    muon::bb::RpcClient bundle_rpc(inproc_ctx, bundle.rpc_endpoint());
+    muon::backbone::ControlClient bundle_rpc(inproc_ctx, bundle.rpc_endpoint());
     muon::v1::GetStatusRequest qreq;
     qreq.set_request_id("bundle-get");
     const auto gas_st = bundle_rpc.call<muon::v1::GetStatusRequest, muon::v1::GasStatus>(
@@ -884,8 +884,8 @@ void TestM4LeaseForceReclaimAndBreakGlassSecurity() {
   MUON_TEST_ASSERT(hv_srv->Start(err));
   MUON_TEST_ASSERT(hv_srv->TickOnce(0.1, err));
 
-  muon::bb::BackboneContext ctx(1);
-  muon::bb::RpcClient ipc_rpc(ctx, hv_cfg.rpc_endpoint);
+  muon::backbone::BackboneContext ctx(1);
+  muon::backbone::ControlClient ipc_rpc(ctx, hv_cfg.rpc_endpoint);
 
   // Core service acquires lease.
   std::string core_tok;
@@ -894,7 +894,7 @@ void TestM4LeaseForceReclaimAndBreakGlassSecurity() {
     lreq.set_action(muon::v1::LEASE_ACTION_ACQUIRE);
     lreq.set_holder("instrument_core");
     lreq.set_ttl_seconds(60U);
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::ControlCallOptions ropts{};
     ropts.role = "service";
     ropts.principal = "instrument_core";
     const auto r = ipc_rpc.call<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>(
@@ -909,7 +909,7 @@ void TestM4LeaseForceReclaimAndBreakGlassSecurity() {
     lreq.set_action(muon::v1::LEASE_ACTION_FORCE_RECLAIM);
     lreq.set_holder("rogue-op");
     lreq.set_ttl_seconds(60U);
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::ControlCallOptions ropts{};
     ropts.role = "operator";
     ropts.principal = "alice";
     ropts.auth_source = "gateway";
@@ -927,11 +927,11 @@ void TestM4LeaseForceReclaimAndBreakGlassSecurity() {
   tcp_cfg.require_lease_for_commands = true;
   auto lv_srv = muon::domains::MakeBackboneDomainServer(tcp_cfg);
   MUON_TEST_ASSERT(lv_srv->Start(err));
-  muon::bb::RpcClient tcp_rpc(ctx, tcp_cfg.rpc_endpoint);
+  muon::backbone::ControlClient tcp_rpc(ctx, tcp_cfg.rpc_endpoint);
   {
     muon::v1::LvAllOffRequest req;
     req.set_reason("spoof_tcp");
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::ControlCallOptions ropts{};
     ropts.auth_source = "local_break_glass";
     ropts.role = "break_glass";
     const auto r = tcp_rpc.call<muon::v1::LvAllOffRequest, muon::v1::CommandResponse>(
@@ -943,7 +943,7 @@ void TestM4LeaseForceReclaimAndBreakGlassSecurity() {
   {
     muon::v1::HvRampAllOffRequest req;
     req.set_reason("local_emergency");
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::ControlCallOptions ropts{};
     ropts.auth_source = "local_break_glass";
     ropts.role = "break_glass";
     const auto r = ipc_rpc.call<muon::v1::HvRampAllOffRequest, muon::v1::CommandResponse>(

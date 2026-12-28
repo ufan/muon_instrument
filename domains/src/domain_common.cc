@@ -1,5 +1,5 @@
 #include "muon/domains/domain_common.hh"
-#include "muon/backbone/rpc.hh"
+#include "muon/backbone/control_bus.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -107,7 +107,7 @@ LeaseResult LeaseManager::Acquire(const std::string& owner,
   if (active_) {
     const bool same_lease =
         (!existing_lease_id.empty() && !lease_id_.empty() &&
-         muon::bb::ConstantTimeTokenEquals(existing_lease_id, lease_id_));
+         muon::backbone::ConstantTimeTokenEquals(existing_lease_id, lease_id_));
     if (!same_lease) {
       res.locked_by_other = true;
       res.error_code = "LEASE_LOCKED_BY_OTHER";
@@ -116,7 +116,7 @@ LeaseResult LeaseManager::Acquire(const std::string& owner,
       return res;
     }
   } else {
-    lease_id_ = muon::bb::GenerateCsprngToken("lease-");
+    lease_id_ = muon::backbone::GenerateCsprngToken("lease-");
   }
 
   active_ = true;
@@ -142,7 +142,7 @@ LeaseResult LeaseManager::ForceReclaim(const std::string& owner,
     res.snapshot = BuildSnapshotLocked(now);
     return res;
   }
-  lease_id_ = muon::bb::GenerateCsprngToken("lease-");
+  lease_id_ = muon::backbone::GenerateCsprngToken("lease-");
   active_ = true;
   owner_ = eff_owner;
   const auto ttl_ns = std::chrono::duration_cast<Clock::duration>(
@@ -173,7 +173,7 @@ LeaseResult LeaseManager::Renew(const std::string& lease_id,
     return res;
   }
   if (lease_id.empty() || lease_id_.empty() ||
-      !muon::bb::ConstantTimeTokenEquals(lease_id, lease_id_)) {
+      !muon::backbone::ConstantTimeTokenEquals(lease_id, lease_id_)) {
     res.locked_by_other = true;
     res.error_code = "LEASE_LOCKED_BY_OTHER";
     res.message = "lease_id mismatch; held by '" + owner_ + "'";
@@ -199,7 +199,7 @@ LeaseResult LeaseManager::Release(const std::string& lease_id, Clock::time_point
     return res;
   }
   if (lease_id.empty() || lease_id_.empty() ||
-      !muon::bb::ConstantTimeTokenEquals(lease_id, lease_id_)) {
+      !muon::backbone::ConstantTimeTokenEquals(lease_id, lease_id_)) {
     res.locked_by_other = true;
     res.error_code = "LEASE_LOCKED_BY_OTHER";
     res.message = "cannot release lease held by '" + owner_ + "'";
@@ -227,7 +227,7 @@ bool LeaseManager::CheckCommandAccess(std::string_view provided_lease_id,
 
   if (active_) {
     if (provided_lease_id.empty() || lease_id_.empty() ||
-        !muon::bb::ConstantTimeTokenEquals(provided_lease_id, lease_id_)) {
+        !muon::backbone::ConstantTimeTokenEquals(provided_lease_id, lease_id_)) {
       locked_by_other_out = true;
       error_code_out = "LEASE_LOCKED_BY_OTHER";
       detail_out = "domain control lease is held by '" + owner_ + "'";

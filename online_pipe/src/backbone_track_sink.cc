@@ -19,7 +19,7 @@
 #include "muon/io/mcap_io.hh"
 #include "muon/online_pipe/frame_proto.hh"
 
-namespace muon::online {
+namespace muon::online_pipe {
 
 namespace {
 
@@ -68,7 +68,7 @@ std::shared_ptr<muon::pipeline::IDataSink> MakePipelineFileSink(
 }
 
 struct BackboneTrackSink::Impl {
-  muon::bb::StatePublisher* state_pub{nullptr};
+  muon::backbone::StatePublisher* state_pub{nullptr};
   std::string stage_id;
   mutable std::mutex run_mu;
   std::string run_id;
@@ -105,7 +105,7 @@ struct BackboneTrackSink::Impl {
   std::chrono::steady_clock::time_point last_pub_tp{
       std::chrono::steady_clock::time_point::min()};
 
-  Impl(muon::bb::StatePublisher* pub,
+  Impl(muon::backbone::StatePublisher* pub,
        std::string sid,
        std::string rid,
        std::string out_path,
@@ -260,7 +260,7 @@ struct BackboneTrackSink::Impl {
   }
 };
 
-BackboneTrackSink::BackboneTrackSink(muon::bb::StatePublisher* state_pub,
+BackboneTrackSink::BackboneTrackSink(muon::backbone::StatePublisher* state_pub,
                                      std::string stage_id,
                                      std::string run_id,
                                      std::string tracks_out_path,
@@ -525,4 +525,4 @@ std::uint64_t BackboneTrackSink::published_mva_count() const noexcept {
   return impl_->published_mva_count.load(std::memory_order_relaxed);
 }
 
-}  // namespace muon::online
+}  // namespace muon::online_pipe

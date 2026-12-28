@@ -175,40 +175,40 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  muon::bb::BackboneContext cli_ctx(1);
-  std::unique_ptr<muon::bb::RpcClient> vib_ext_cli;
-  std::unique_ptr<muon::bb::RpcClient> vib_int_cli;
-  std::unique_ptr<muon::bb::RpcClient> pipe_cli;
+  muon::backbone::BackboneContext cli_ctx(1);
+  std::unique_ptr<muon::backbone::ControlClient> vib_ext_cli;
+  std::unique_ptr<muon::backbone::ControlClient> vib_int_cli;
+  std::unique_ptr<muon::backbone::ControlClient> pipe_cli;
   if (!vib_ext_rpc_ep.empty()) {
-    vib_ext_cli = std::make_unique<muon::bb::RpcClient>(cli_ctx, vib_ext_rpc_ep);
+    vib_ext_cli = std::make_unique<muon::backbone::ControlClient>(cli_ctx, vib_ext_rpc_ep);
   }
   if (!vib_int_rpc_ep.empty()) {
-    vib_int_cli = std::make_unique<muon::bb::RpcClient>(cli_ctx, vib_int_rpc_ep);
+    vib_int_cli = std::make_unique<muon::backbone::ControlClient>(cli_ctx, vib_int_rpc_ep);
   }
   if (!pipe_rpc_ep.empty()) {
-    pipe_cli = std::make_unique<muon::bb::RpcClient>(cli_ctx, pipe_rpc_ep);
+    pipe_cli = std::make_unique<muon::backbone::ControlClient>(cli_ctx, pipe_rpc_ep);
   }
 
   std::mutex sub_buf_mu;
   std::vector<muon::regime::SignalObservation> sub_buffer;
-  std::vector<std::unique_ptr<muon::bb::StateSubscriber>> subs;
+  std::vector<std::unique_ptr<muon::backbone::StateSubscriber>> subs;
   for (const auto& sep : state_sub_eps) {
     if (sep.empty()) continue;
-    auto sub = std::make_unique<muon::bb::StateSubscriber>(cli_ctx, sep);
+    auto sub = std::make_unique<muon::backbone::StateSubscriber>(cli_ctx, sep);
     sub->subscribe("domains/vibration/");
     sub->subscribe("pipeline/metrics");
     sub->set_handler([&](std::string_view topic, std::string_view payload) {
       const std::uint64_t now_utc = muon::regime::RegimeEngine::NowUtcNs();
       if (topic.rfind("domains/vibration/", 0U) == 0U) {
         muon::v1::VibrationStatus vs;
-        if (muon::bb::StateSubscriber::parse_proto(payload, vs)) {
+        if (muon::backbone::StateSubscriber::parse_proto(payload, vs)) {
           auto obs = VibProtoToObservation(vs, std::string(topic), now_utc);
           std::lock_guard<std::mutex> lk(sub_buf_mu);
           sub_buffer.push_back(std::move(obs));
         }
       } else if (topic == "pipeline/metrics") {
         muon::v1::PipelineMetricsSnapshot snap;
-        if (muon::bb::StateSubscriber::parse_proto(payload, snap)) {
+        if (muon::backbone::StateSubscriber::parse_proto(payload, snap)) {
           auto obs = PipeProtoToObservation(snap, now_utc);
           std::lock_guard<std::mutex> lk(sub_buf_mu);
           sub_buffer.push_back(std::move(obs));
@@ -244,7 +244,7 @@ int main(int argc, char** argv) {
 
       muon::v1::GetStatusRequest req;
       req.set_request_id("regimed-poll");
-      muon::bb::RpcCallOptions ropts{};
+      muon::backbone::ControlCallOptions ropts{};
       ropts.timeout = std::chrono::milliseconds(250);
 
       if (vib_ext_cli) {

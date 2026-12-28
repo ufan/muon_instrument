@@ -5,7 +5,7 @@
 
 #include "muonctl_support.hh"
 
-namespace muon::ctl {
+namespace muon::instrument::cli {
 
 struct MuonctlTuiOptions {
   bool force_ascii{false};
@@ -41,8 +41,8 @@ struct MuonctlTuiOptions {
 
 /// Runs the 6-tab FTXUI tunnel console (or renders one 120x36 off-screen frame to stdout
 /// and returns 0 when opts.dump_frame == true).
-[[nodiscard]] int RunMuonctlTui(muon::bb::BackboneContext& ctx,
+[[nodiscard]] int RunMuonctlTui(muon::backbone::BackboneContext& ctx,
                                 const MuonctlResolvedTopology& topo,
                                 const MuonctlTuiOptions& opts);
 
-}  // namespace muon::ctl
+}  // namespace muon::instrument::cli

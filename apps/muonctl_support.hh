@@ -16,7 +16,7 @@
 #include "muon/v1/instrument.pb.h"
 #include "muon/v1/telemetry.pb.h"
 
-namespace muon::ctl {
+namespace muon::instrument::cli {
 
 /// Expands leading "ipc://%t" ("ipc://%t/..." or "ipc://%t") with $XDG_RUNTIME_DIR
 /// or "/run/user/<geteuid()>". Leaves all other URIs untouched.
@@ -129,7 +129,7 @@ class DynamicRpcCatalog {
   [[nodiscard]] nlohmann::json ServicesToJson() const;
   [[nodiscard]] std::string FormatServicesTable() const;
 
-  [[nodiscard]] bool InvokeRpc(muon::bb::BackboneContext& ctx,
+  [[nodiscard]] bool InvokeRpc(muon::backbone::BackboneContext& ctx,
                                const MuonctlResolvedTopology& topo,
                                std::string_view service_name,
                                std::string_view method_name,
@@ -137,7 +137,7 @@ class DynamicRpcCatalog {
                                std::string_view rpc_endpoint_override,
                                int timeout_ms,
                                std::string& reply_json_out,
-                               muon::bb::RpcStatus& rpc_status_out) const;
+                               muon::backbone::ControlStatus& rpc_status_out) const;
 
   [[nodiscard]] bool DecodeStateTopicToJson(std::string_view topic,
                                             std::string_view payload,
@@ -188,7 +188,7 @@ struct ReflectedActionEntry {
 
 /// Queries PipelineService/GetStatus over RPC, falling back to StateBus LVC
 /// ("pipeline/metrics" or "state/pipeline/metrics") when RPC is unavailable.
-[[nodiscard]] bool QueryPipelineMetricsOrLvc(muon::bb::BackboneContext& ctx,
+[[nodiscard]] bool QueryPipelineMetricsOrLvc(muon::backbone::BackboneContext& ctx,
                                              const MuonctlResolvedTopology& topo,
                                              int timeout_ms,
                                              muon::v1::PipelineMetricsSnapshot& snapshot_out,
@@ -210,16 +210,16 @@ struct ReflectedActionEntry {
 
 /// Mutual-exclusion pre-check: returns false with conflict_reason_out if Live DAQ is currently
 /// active (DAQ_STATE_RUNNING on muon_daqd) so Replay cannot contend with live hardware readout.
-[[nodiscard]] bool CheckLiveDaqInactiveForReplay(muon::bb::BackboneContext& ctx,
+[[nodiscard]] bool CheckLiveDaqInactiveForReplay(muon::backbone::BackboneContext& ctx,
                                                  const MuonctlResolvedTopology& topo,
                                                  int timeout_ms,
                                                  std::string& conflict_reason_out);
 
 /// Reverse mutual-exclusion check: returns false with conflict_reason_out if ReplayService or
 /// ScenarioReplayService is currently playing/running.
-[[nodiscard]] bool CheckReplayInactiveForLiveDaq(muon::bb::BackboneContext& ctx,
+[[nodiscard]] bool CheckReplayInactiveForLiveDaq(muon::backbone::BackboneContext& ctx,
                                                  const MuonctlResolvedTopology& topo,
                                                  int timeout_ms,
                                                  std::string& conflict_reason_out);
 
-}  // namespace muon::ctl
+}  // namespace muon::instrument::cli

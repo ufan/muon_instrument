@@ -1150,7 +1150,7 @@ void RunLiveWorkspaceProcessE2E() {
     std::filesystem::remove_all(base, ec);
   };
 
-  muon::bb::BackboneContext bb_ctx(1);
+  muon::backbone::BackboneContext bb_ctx(1);
   auto daq_client_probe = MakeBackboneDaqServiceClient(bb_ctx, daq_rpc_ep, 3000, daq_state_ep);
   auto dqm_client_probe = MakeBackboneDqmServiceClient(bb_ctx, pipe_rpc_ep, 2000, pipe_state_ep);
   if (!WaitUntil([&]() { return daq_client_probe->GetStatus().ok && dqm_client_probe->GetStatus().ok; },
@@ -1249,13 +1249,13 @@ void RunLiveWorkspaceProcessE2E() {
   // Switch to Operator authority via instrument/RequestAuthority (with 1s TTL auto-revert):
   // under v2 ADR-025, Operator authority retains coordinator-held DAQ/domain leases!
   {
-    muon::bb::RpcClient inst_rpc(bb_ctx, inst_rpc_ep);
+    muon::backbone::ControlClient inst_rpc(bb_ctx, inst_rpc_ep);
     muon::v1::RequestAuthorityRequest mcmd;
     mcmd.set_kind(muon::v1::AUTHORITY_KIND_OPERATOR);
     mcmd.set_principal("live_e2e_handoff");
     mcmd.set_ttl_seconds(1U);
     mcmd.set_reason("live_e2e_handoff");
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::ControlCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(3000);
     const auto mres =
         inst_rpc.call<muon::v1::RequestAuthorityRequest, muon::v1::RequestAuthorityResponse>(
@@ -1449,22 +1449,22 @@ void RunBackboneInstrumentServerTest() {
   std::string err;
   EXPECT_TRUE(srv->Start(err));
 
-  muon::bb::BackboneContext cli_ctx(1);
+  muon::backbone::BackboneContext cli_ctx(1);
   std::atomic<int> inst_msgs{0};
   std::atomic<int> ov_msgs{0};
-  muon::bb::StateSubscriber sub(cli_ctx, cfg.state_endpoint);
+  muon::backbone::StateSubscriber sub(cli_ctx, cfg.state_endpoint);
   sub.subscribe("instrument/status");
   sub.subscribe("station/overview");
   sub.set_handler([&](std::string_view topic, std::string_view payload) {
     if (topic == "instrument/status") {
       muon::v1::InstrumentStatus is;
-      if (muon::bb::StateSubscriber::parse_proto(payload, is) &&
+      if (muon::backbone::StateSubscriber::parse_proto(payload, is) &&
           is.identity().instance_id() == "inst-bb-01") {
         inst_msgs.fetch_add(1, std::memory_order_relaxed);
       }
     } else if (topic == "station/overview") {
       muon::v1::StationOverview ov;
-      if (muon::bb::StateSubscriber::parse_proto(payload, ov) &&
+      if (muon::backbone::StateSubscriber::parse_proto(payload, ov) &&
           ov.instrument().identity().instance_id() == "inst-bb-01") {
         ov_msgs.fetch_add(1, std::memory_order_relaxed);
       }
@@ -1473,8 +1473,8 @@ void RunBackboneInstrumentServerTest() {
   sub.start();
   EXPECT_TRUE(WaitUntil([&]() { return inst_msgs.load() >= 1 && ov_msgs.load() >= 1; }, 2000));
 
-  muon::bb::RpcClient rpc(cli_ctx, cfg.rpc_endpoint);
-  muon::bb::RpcCallOptions ropts{};
+  muon::backbone::ControlClient rpc(cli_ctx, cfg.rpc_endpoint);
+  muon::backbone::ControlCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(1500);
   {
     muon::v1::GetStatusRequest qreq;
@@ -1663,9 +1663,9 @@ void RunM0SafetyPreemptAndLeaseRedactionTest() {
     auto usrv = MakeBackboneInstrumentServer(ucfg, std::move(ucb));
     std::string uerr;
     EXPECT_TRUE(usrv->Start(uerr));
-    muon::bb::BackboneContext bb(1);
-    muon::bb::RpcClient rpc(bb, ucfg.rpc_endpoint);
-    muon::bb::RpcCallOptions ropts{};
+    muon::backbone::BackboneContext bb(1);
+    muon::backbone::ControlClient rpc(bb, ucfg.rpc_endpoint);
+    muon::backbone::ControlCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(1500);
 
     muon::v1::SafetyCommandRequest sreq;
@@ -1742,9 +1742,9 @@ void RunM0SafetyPreemptAndLeaseRedactionTest() {
   std::string err;
   EXPECT_TRUE(srv->Start(err));
 
-  muon::bb::BackboneContext bb(1);
-  muon::bb::RpcClient rpc(bb, srv_cfg.rpc_endpoint);
-  muon::bb::RpcCallOptions ropts{};
+  muon::backbone::BackboneContext bb(1);
+  muon::backbone::ControlClient rpc(bb, srv_cfg.rpc_endpoint);
+  muon::backbone::ControlCallOptions ropts{};
   ropts.timeout = std::chrono::milliseconds(1500);
 
   // Idle check: authority is AUTONOMOUS, principal "autonomous".
@@ -2225,23 +2225,23 @@ void RunPhase1SubWave1BRegressionsTest() {
 
   // 3. TD-P0-05: BackboneDaqServiceClient::Connect calls "Prepare" and Configure forwards 6 fields.
   {
-    muon::bb::BackboneContext ctx(1);
+    muon::backbone::BackboneContext ctx(1);
     const std::string ep = "inproc://p1_1b_daq_" + std::to_string(::getpid());
     std::atomic<bool> saw_prepare{false};
     std::atomic<bool> saw_cfg{false};
-    muon::bb::ServiceEndpoint svc(ctx, ep);
+    muon::backbone::ControlServer svc(ctx, ep);
     svc.register_handler<muon::v1::DaqPrepareRequest, muon::v1::CommandResponse>(
         "daq", "Prepare",
-        [&](const muon::bb::RpcContext&, const muon::v1::DaqPrepareRequest&,
+        [&](const muon::backbone::ControlContext&, const muon::v1::DaqPrepareRequest&,
             muon::v1::CommandResponse& rep) {
           saw_prepare.store(true);
           rep.set_accepted(true);
           rep.set_state("IDLE");
-          return muon::bb::RpcStatus::Ok();
+          return muon::backbone::ControlStatus::Ok();
         });
     svc.register_handler<muon::v1::DaqConfigureRequest, muon::v1::CommandResponse>(
         "daq", "Configure",
-        [&](const muon::bb::RpcContext&, const muon::v1::DaqConfigureRequest& req,
+        [&](const muon::backbone::ControlContext&, const muon::v1::DaqConfigureRequest& req,
             muon::v1::CommandResponse& rep) {
           saw_cfg.store(req.adm_enable_mask() == 0x7U &&
                         req.chips_per_adm_list_size() == 2 &&
@@ -2253,7 +2253,7 @@ void RunPhase1SubWave1BRegressionsTest() {
                         req.extra_params().count("device_id") == 0U);
           rep.set_accepted(true);
           rep.set_state("CONFIGURED");
-          return muon::bb::RpcStatus::Ok();
+          return muon::backbone::ControlStatus::Ok();
         });
     svc.start();
     auto cli = MakeBackboneDaqServiceClient(ctx, ep, 2000, "");
