@@ -58,7 +58,7 @@ muon::regime::SignalObservation VibProtoToObservation(const muon::v1::VibrationS
 muon::regime::SignalObservation PipeProtoToObservation(const muon::v1::PipelineMetricsSnapshot& snap,
                                                        std::uint64_t now_utc_ns) {
   muon::regime::SignalObservation obs{};
-  obs.source_id = snap.pipeline_name().empty() ? std::string{"muon_online_pipe"}
+  obs.source_id = snap.pipeline_name().empty() ? std::string{"muon-piped"}
                                                : snap.pipeline_name();
   obs.origin_tier = muon::regime::OriginTier::kMuonIntrinsic;
   obs.event_time_utc_ns =
@@ -92,9 +92,9 @@ muon::regime::SignalObservation PipeProtoToObservation(const muon::v1::PipelineM
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string db_dir = "/tmp/muon_regimed";
-  std::string rpc_ep = "ipc:///tmp/muon_regime_rpc.ipc";
-  std::string state_ep = "ipc:///tmp/muon_regime_state.ipc";
+  std::string db_dir = "/tmp/muon-regimed";
+  std::string rpc_ep = "ipc:///tmp/muon-regime.control.ipc";
+  std::string state_ep = "ipc:///tmp/muon-regime.state.ipc";
   std::string pipe_rpc_ep;
   std::string vib_ext_rpc_ep;
   std::string vib_int_rpc_ep;
@@ -104,22 +104,28 @@ int main(int argc, char** argv) {
   muon::regime::RegimeEngineConfig eng_cfg{};
   muon::regime::RegimeServerConfig srv_cfg{};
 
-  CLI::App app{"muon_regimed - Operational Context & TBM Ring Backfill Service (Backbone)"};
+  CLI::App app{"muon-regimed - Operational Context & TBM Ring Backfill Service (Backbone)"};
   muon::instrument::ConfigureCliConfigFile(
       app, "--config", "MUON_REGIMED_CONFIG", "Read CLI options from INI/TOML config file", argc,
       argv);
   app.add_option("--db-dir", db_dir, "SQLite WAL directory for regime.db")
       ->envname("MUON_REGIME_DB_DIR");
-  app.add_option("--rpc-endpoint", rpc_ep, "Backbone RPC bind endpoint")
-      ->envname("MUON_REGIME_RPC");
-  app.add_option("--state-endpoint", state_ep, "Backbone StateBus XPUB endpoint")
-      ->envname("MUON_REGIME_STATE");
-  app.add_option("--pipe-rpc", pipe_rpc_ep, "Optional muon_online_pipe RPC endpoint to poll")
-      ->envname("MUON_PIPE_RPC");
-  app.add_option("--vib-ext-rpc", vib_ext_rpc_ep, "Optional external vibration domain RPC endpoint")
-      ->envname("MUON_VIB_EXT_RPC");
-  app.add_option("--vib-int-rpc", vib_int_rpc_ep, "Optional internal vibration domain RPC endpoint")
-      ->envname("MUON_VIB_INT_RPC");
+  auto* opt_control =
+      app.add_option("--control-endpoint,--rpc-endpoint", rpc_ep,
+                     "Backbone ControlBus bind endpoint")
+          ->envname("MUON_REGIME_CONTROL");
+  auto* opt_state =
+      app.add_option("--state-endpoint", state_ep, "Backbone StateBus XPUB endpoint")
+          ->envname("MUON_REGIME_STATE");
+  app.add_option("--pipe-control,--pipe-rpc,--dqm-rpc", pipe_rpc_ep,
+                 "Optional muon-piped ControlBus endpoint to poll")
+      ->envname("MUON_PIPE_CONTROL");
+  app.add_option("--vib-ext-control,--vib-ext-rpc", vib_ext_rpc_ep,
+                 "Optional external vibration domain ControlBus endpoint")
+      ->envname("MUON_VIB_EXT_CONTROL");
+  app.add_option("--vib-int-control,--vib-int-rpc", vib_int_rpc_ep,
+                 "Optional internal vibration domain ControlBus endpoint")
+      ->envname("MUON_VIB_INT_CONTROL");
   app.add_option("--state-sub", state_sub_eps,
                  "Optional StateBus XPUB endpoint(s) to subscribe (repeatable)")
       ->envname("MUON_REGIME_STATE_SUB");
@@ -131,6 +137,20 @@ int main(int argc, char** argv) {
       ->envname("MUON_REGIME_POLL_MS");
 
   CLI11_PARSE(app, argc, argv);
+
+  if (const char* env_ipc_dir = std::getenv("MUON_IPC_DIR");
+      env_ipc_dir != nullptr && env_ipc_dir[0] != '\0') {
+    std::string dir(env_ipc_dir);
+    while (dir.size() > 1U && dir.back() == '/') {
+      dir.pop_back();
+    }
+    if (opt_control->count() == 0U) {
+      rpc_ep = "ipc://" + dir + "/muon-regime.control.ipc";
+    }
+    if (opt_state->count() == 0U) {
+      state_ep = "ipc://" + dir + "/muon-regime.state.ipc";
+    }
+  }
 
   poll_ms = std::max<std::uint32_t>(50U, poll_ms);
   srv_cfg.rpc_endpoint = rpc_ep;
@@ -195,18 +215,18 @@ int main(int argc, char** argv) {
   for (const auto& sep : state_sub_eps) {
     if (sep.empty()) continue;
     auto sub = std::make_unique<muon::backbone::StateSubscriber>(cli_ctx, sep);
-    sub->subscribe("domains/vibration/");
-    sub->subscribe("pipeline/metrics");
+    sub->subscribe("state/domain/vibration/");
+    sub->subscribe("state/pipeline/metrics");
     sub->set_handler([&](std::string_view topic, std::string_view payload) {
       const std::uint64_t now_utc = muon::regime::RegimeEngine::NowUtcNs();
-      if (topic.rfind("domains/vibration/", 0U) == 0U) {
+      if (topic.rfind("state/domain/vibration/", 0U) == 0U) {
         muon::v1::VibrationStatus vs;
         if (muon::backbone::StateSubscriber::parse_proto(payload, vs)) {
           auto obs = VibProtoToObservation(vs, std::string(topic), now_utc);
           std::lock_guard<std::mutex> lk(sub_buf_mu);
           sub_buffer.push_back(std::move(obs));
         }
-      } else if (topic == "pipeline/metrics") {
+      } else if (topic == "state/pipeline/metrics") {
         muon::v1::PipelineMetricsSnapshot snap;
         if (muon::backbone::StateSubscriber::parse_proto(payload, snap)) {
           auto obs = PipeProtoToObservation(snap, now_utc);
@@ -219,7 +239,7 @@ int main(int argc, char** argv) {
     subs.push_back(std::move(sub));
   }
 
-  std::cout << "muon_regimed rpc=" << server->rpc_endpoint()
+  std::cout << "muon-regimed control=" << server->rpc_endpoint()
             << " state=" << server->state_endpoint()
             << " db=" << store.db_path()
             << " campaign=" << eng_cfg.campaign_id << std::endl;

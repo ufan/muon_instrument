@@ -1883,7 +1883,7 @@ struct StationCoreHost::Impl {
       muon::v1::DomainSnapshot ds;
       ds.set_kind("daq");
       ds.set_instance_id("daq");
-      ds.set_state_topic("daq/status");
+      ds.set_state_topic("state/daq/status");
       auto* daq_st = ds.mutable_daq();
       daq_st->set_state(ParseDaqFsmState(snap.daq.value.state));
       daq_st->set_health(ParseProtoHealth(snap.daq.value.health));

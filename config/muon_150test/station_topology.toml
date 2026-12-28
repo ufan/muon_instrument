@@ -1,6 +1,6 @@
 # Per-machine station domain service topology for jw-muon-150test (lab DAQ/DUT bench).
 # Only `daq` is "required"; slow-control domains (`hv`, `lv`, etc.) are "optional" so
-# `muon_stationd --mode gen1 --device-map instrument/config/muon_150test/device_map.toml`
+# `muon-stationd --mode gen1 --device-map instrument/config/muon_150test/device_map.toml`
 # seamlessly integrates HV1 (/dev/ttyS0 uid=12) and LV (192.168.0.7:1330 uid=1) when online
 # while still running cleanly on standalone DAQ-only benches without tripping SafetySupervisor.
 
@@ -17,55 +17,55 @@ domain_read_timeout_ms = 1500
 
 [domains.daq]
 presence = "required"
-rpc_endpoint = "ipc:///tmp/muon_daq_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_daq_state.ipc"
+control_endpoint = "ipc:///tmp/muon-daq.control.ipc"
+state_endpoint = "ipc:///tmp/muon-daq.state.ipc"
 
 [domains.dqm]
 presence = "optional"
-rpc_endpoint = "ipc:///tmp/muon_pipe_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_pipe_state.ipc"
+control_endpoint = "ipc:///tmp/muon-pipe.control.ipc"
+state_endpoint = "ipc:///tmp/muon-pipe.state.ipc"
 
 [domains.regimed]
 presence = "optional"
-rpc_endpoint = "ipc:///tmp/muon_regime_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_regime_state.ipc"
+control_endpoint = "ipc:///tmp/muon-regime.control.ipc"
+state_endpoint = "ipc:///tmp/muon-regime.state.ipc"
 
 [domains.lv]
 presence = "optional"
-rpc_endpoint = "ipc:///tmp/muon_station_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_station_state.ipc"
+control_endpoint = "ipc:///tmp/muon-station.control.ipc"
+state_endpoint = "ipc:///tmp/muon-station.state.ipc"
 
 [domains.hv]
 presence = "optional"
-rpc_endpoint = "ipc:///tmp/muon_station_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_station_state.ipc"
+control_endpoint = "ipc:///tmp/muon-station.control.ipc"
+state_endpoint = "ipc:///tmp/muon-station.state.ipc"
 
 [domains.gas]
 presence = "optional"
-rpc_endpoint = "ipc:///tmp/muon_domain_gas_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_domain_gas_state.ipc"
+control_endpoint = "ipc:///tmp/muon-gas.control.ipc"
+state_endpoint = "ipc:///tmp/muon-gas.state.ipc"
 
 [domains."env/internal"]
 presence = "optional"
-rpc_endpoint = "ipc:///tmp/muon_domain_env_internal_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_domain_env_internal_state.ipc"
+control_endpoint = "ipc:///tmp/muon-env-internal.control.ipc"
+state_endpoint = "ipc:///tmp/muon-env-internal.state.ipc"
 
 [domains."env/external"]
 presence = "optional"
-rpc_endpoint = "ipc:///tmp/muon_domain_env_external_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_domain_env_external_state.ipc"
+control_endpoint = "ipc:///tmp/muon-env-external.control.ipc"
+state_endpoint = "ipc:///tmp/muon-env-external.state.ipc"
 
 [domains."vibration/internal"]
 presence = "optional"
-rpc_endpoint = "ipc:///tmp/muon_domain_vibration_internal_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_domain_vibration_internal_state.ipc"
+control_endpoint = "ipc:///tmp/muon-vibration-internal.control.ipc"
+state_endpoint = "ipc:///tmp/muon-vibration-internal.state.ipc"
 
 [domains."vibration/external"]
 presence = "optional"
-rpc_endpoint = "ipc:///tmp/muon_domain_vibration_external_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_domain_vibration_external_state.ipc"
+control_endpoint = "ipc:///tmp/muon-vibration-external.control.ipc"
+state_endpoint = "ipc:///tmp/muon-vibration-external.state.ipc"
 
 [domains.pose]
 presence = "optional"
-rpc_endpoint = "ipc:///tmp/muon_domain_pose_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_domain_pose_state.ipc"
+control_endpoint = "ipc:///tmp/muon-pose.control.ipc"
+state_endpoint = "ipc:///tmp/muon-pose.state.ipc"

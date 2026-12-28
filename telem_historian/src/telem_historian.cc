@@ -1,4 +1,4 @@
-#include "muon/telem_tap/telem_tap.hh"
+#include "muon/telem_historian/telem_historian.hh"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -27,6 +27,7 @@
 #include "muon/v1/gas.pb.h"
 #include "muon/v1/hv.pb.h"
 #include "muon/v1/instrument.pb.h"
+#include "muon/v1/instrument_control.pb.h"
 #include "muon/v1/lv.pb.h"
 #include "muon/v1/pose.pb.h"
 #include "muon/v1/regime.pb.h"
@@ -41,6 +42,11 @@ using Json = nlohmann::json;
 
 bool IsInprocEndpoint(std::string_view ep) noexcept {
   return ep.rfind("inproc://", 0U) == 0U;
+}
+
+bool EndsWith(std::string_view str, std::string_view suffix) noexcept {
+  return str.size() >= suffix.size() &&
+         str.compare(str.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
 std::string SanitizeName(std::string_view s) {
@@ -202,14 +208,14 @@ TelemetryPoint MakeBasePoint(const std::string& station_id,
 
 }  // namespace
 
-std::uint64_t TelemTap::NowUtcNs() noexcept {
+std::uint64_t TelemHistorian::NowUtcNs() noexcept {
   return static_cast<std::uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::system_clock::now().time_since_epoch())
           .count());
 }
 
-std::uint64_t TelemTap::NowMonoNs() noexcept {
+std::uint64_t TelemHistorian::NowMonoNs() noexcept {
   return static_cast<std::uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(
           std::chrono::steady_clock::now().time_since_epoch())
@@ -270,7 +276,7 @@ bool ProjectStateBusMessage(const std::string& station_id,
     return ok;
   };
 
-  if (t == "daq/status") {
+  if (t == "state/daq/status" || (t.rfind("state/daq/", 0U) == 0U && EndsWith(t, "/status"))) {
     muon::v1::DaqStatus st;
     if (!check_parse(st.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
                      "DaqStatus")) {
@@ -292,7 +298,27 @@ bool ProjectStateBusMessage(const std::string& station_id,
     return true;
   }
 
-  if (t == "pipeline/metrics") {
+  if (t == "state/daq_replay/status") {
+    muon::v1::ReplayStatus rep;
+    if (!check_parse(rep.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
+                     "ReplayStatus")) {
+      return false;
+    }
+    TelemetryPoint pt = MakeBasePoint(station_id, "daq_replay", rep.identity().instance_id(),
+                                      "muon_daq_replay", ingested_at_utc_ns);
+    ApplyProtoTimestamp(rep.observed_at(), ingested_at_utc_ns, pt);
+    pt.fields["state"] = static_cast<std::int64_t>(rep.state());
+    pt.fields["paused"] = rep.paused();
+    pt.fields["frames_published"] = static_cast<std::int64_t>(rep.frames_published());
+    pt.fields["bytes_published"] = static_cast<std::int64_t>(rep.bytes_published());
+    pt.fields["speedup"] = rep.speedup();
+    pt.fields["progress_ratio"] = rep.progress_ratio();
+    if (!rep.source_path().empty()) pt.fields["source_path"] = rep.source_path();
+    out_points.push_back(std::move(pt));
+    return true;
+  }
+
+  if (t == "state/pipeline/metrics") {
     muon::v1::PipelineMetricsSnapshot snap;
     if (!check_parse(snap.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
                      "PipelineMetricsSnapshot")) {
@@ -325,7 +351,7 @@ bool ProjectStateBusMessage(const std::string& station_id,
     return true;
   }
 
-  if (t == "pipeline/recordings") {
+  if (t == "state/pipeline/recordings") {
     muon::v1::GetRecordingsResponse recs;
     if (!check_parse(recs.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
                      "GetRecordingsResponse")) {
@@ -349,21 +375,21 @@ bool ProjectStateBusMessage(const std::string& station_id,
     return true;
   }
 
-  const bool is_tracks_sub = (t.rfind("pipeline/tracks/", 0U) == 0U);
-  if (t == "pipeline/tracks" || is_tracks_sub || t.rfind("tap/pipeline/", 0U) == 0U ||
+  const bool is_tracks_sub = (t.rfind("state/pipeline/tracks/", 0U) == 0U);
+  if (t == "state/pipeline/tracks" || is_tracks_sub || t.rfind("tap/pipeline/", 0U) == 0U ||
       t == "tap") {
     muon::v1::PipelineTapSample sample;
     if (!check_parse(sample.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
                      "PipelineTapSample")) {
       return false;
     }
-    const bool is_tracks = (t == "pipeline/tracks" || is_tracks_sub);
+    const bool is_tracks = (t == "state/pipeline/tracks" || is_tracks_sub);
     TelemetryPoint pt = MakeBasePoint(
         station_id, is_tracks ? "pipeline" : "tap", sample.stage_id(),
         is_tracks ? "muon_pipeline_tracks" : "muon_tap", ingested_at_utc_ns);
     if (is_tracks) {
       pt.tags["track_category"] =
-          is_tracks_sub ? std::string(t.substr(std::string_view("pipeline/tracks/").size()))
+          is_tracks_sub ? std::string(t.substr(std::string_view("state/pipeline/tracks/").size()))
                         : std::string("all");
     }
     ApplyProtoTimestamp(sample.observed_at(), ingested_at_utc_ns, pt);
@@ -385,14 +411,14 @@ bool ProjectStateBusMessage(const std::string& station_id,
     return true;
   }
 
-  if (t == "scenario_replay/status") {
+  if (t == "state/hil_sim/status") {
     muon::v1::ScenarioReplayStatus rep;
     if (!check_parse(rep.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
                      "ScenarioReplayStatus")) {
       return false;
     }
-    TelemetryPoint pt = MakeBasePoint(station_id, "scenario_replay", "scenario_replay",
-                                      "muon_scenario_replay", ingested_at_utc_ns);
+    TelemetryPoint pt = MakeBasePoint(station_id, "hil_sim", "hil_sim",
+                                      "muon_hil_sim", ingested_at_utc_ns);
     pt.fields["state"] = rep.state();
     pt.fields["clock_policy"] = rep.clock_policy();
     pt.fields["speedup"] = rep.speedup();
@@ -408,7 +434,25 @@ bool ProjectStateBusMessage(const std::string& station_id,
     return true;
   }
 
-  if (t == "domains/hv/status") {
+  if (t == "state/workbench_replay/session") {
+    muon::v1::ReplaySessionSnapshot sess;
+    if (!check_parse(sess.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
+                     "ReplaySessionSnapshot")) {
+      return false;
+    }
+    TelemetryPoint pt = MakeBasePoint(station_id, "workbench_replay",
+                                      sess.session_id().empty() ? "workbench_replay"
+                                                                : sess.session_id(),
+                                      "muon_workbench_replay", ingested_at_utc_ns);
+    pt.fields["state"] = sess.state();
+    pt.fields["progress_pct"] = sess.progress_pct();
+    pt.fields["speedup"] = sess.speedup();
+    out_points.push_back(std::move(pt));
+    return true;
+  }
+
+  if ((t == "state/domain/hv/status" ||
+       (t.rfind("state/domain/hv/", 0U) == 0U && EndsWith(t, "/status")))) {
     muon::v1::HvStatus hv;
     if (!check_parse(hv.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
                      "HvStatus")) {
@@ -429,7 +473,8 @@ bool ProjectStateBusMessage(const std::string& station_id,
     return true;
   }
 
-  if (t == "domains/lv/status") {
+  if ((t == "state/domain/lv/status" ||
+       (t.rfind("state/domain/lv/", 0U) == 0U && EndsWith(t, "/status")))) {
     muon::v1::LvStatus lv;
     if (!check_parse(lv.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
                      "LvStatus")) {
@@ -449,7 +494,8 @@ bool ProjectStateBusMessage(const std::string& station_id,
     return true;
   }
 
-  if (t == "domains/gas/status") {
+  if ((t == "state/domain/gas/status" ||
+       (t.rfind("state/domain/gas/", 0U) == 0U && EndsWith(t, "/status")))) {
     muon::v1::GasStatus gas;
     if (!check_parse(gas.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
                      "GasStatus")) {
@@ -469,7 +515,8 @@ bool ProjectStateBusMessage(const std::string& station_id,
     return true;
   }
 
-  if (t.rfind("domains/env/", 0U) == 0U) {
+  if ((t == "state/domain/env/status" ||
+       (t.rfind("state/domain/env/", 0U) == 0U && EndsWith(t, "/status")))) {
     muon::v1::EnvStatus env;
     if (!check_parse(env.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
                      "EnvStatus")) {
@@ -488,7 +535,8 @@ bool ProjectStateBusMessage(const std::string& station_id,
     return true;
   }
 
-  if (t.rfind("domains/vibration/", 0U) == 0U) {
+  if ((t == "state/domain/vibration/status" ||
+       (t.rfind("state/domain/vibration/", 0U) == 0U && EndsWith(t, "/status")))) {
     muon::v1::VibrationStatus vib;
     if (!check_parse(vib.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
                      "VibrationStatus")) {
@@ -509,7 +557,8 @@ bool ProjectStateBusMessage(const std::string& station_id,
     return true;
   }
 
-  if (t == "domains/pose/status") {
+  if ((t == "state/domain/pose/status" ||
+       (t.rfind("state/domain/pose/", 0U) == 0U && EndsWith(t, "/status")))) {
     muon::v1::PoseStatus pose;
     if (!check_parse(pose.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
                      "PoseStatus")) {
@@ -529,7 +578,7 @@ bool ProjectStateBusMessage(const std::string& station_id,
     return true;
   }
 
-  if (t == "regime/status") {
+  if (t == "state/regime/status") {
     muon::v1::RegimeStatus reg;
     if (!check_parse(reg.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
                      "RegimeStatus")) {
@@ -549,7 +598,7 @@ bool ProjectStateBusMessage(const std::string& station_id,
     return true;
   }
 
-  if (t == "instrument/status") {
+  if (t == "state/instrument/status") {
     muon::v1::InstrumentStatus inst;
     if (!check_parse(inst.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
                      "InstrumentStatus")) {
@@ -569,7 +618,31 @@ bool ProjectStateBusMessage(const std::string& station_id,
     return true;
   }
 
-  if (t == "telemetry/metrics") {
+  if (t == "state/instrument/overview" || t == "state/instrument/capabilities") {
+    return true;
+  }
+
+  if (t == "event/instrument/journal") {
+    muon::v1::JournalEntry je;
+    if (!check_parse(je.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
+                     "JournalEntry")) {
+      return false;
+    }
+    TelemetryPoint pt = MakeBasePoint(station_id, "journal", station_id,
+                                      "muon_journal", ingested_at_utc_ns);
+    ApplyProtoTimestamp(je.occurred_at(), ingested_at_utc_ns, pt);
+    pt.fields["seq"] = static_cast<std::int64_t>(je.seq());
+    pt.fields["kind"] = muon::v1::JournalEntryKind_Name(je.kind());
+    pt.fields["principal"] = je.principal();
+    pt.fields["verb"] = je.verb();
+    pt.fields["target"] = je.target();
+    pt.fields["accepted"] = je.accepted();
+    if (!je.summary().empty()) pt.fields["summary"] = je.summary();
+    out_points.push_back(std::move(pt));
+    return true;
+  }
+
+  if (t == "state/telemetry/metrics" || t == "event/telemetry/metrics") {
     muon::v1::MetricBatch mb;
     if (!check_parse(mb.ParseFromArray(payload.data(), static_cast<int>(payload.size())),
                      "MetricBatch")) {
@@ -662,11 +735,11 @@ std::string FormatJsonlRecord(const TelemetryPoint& pt) {
   return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
-TelemTap::TelemTap(TelemTapConfig config) : cfg_(std::move(config)) {}
+TelemHistorian::TelemHistorian(TelemHistorianConfig config) : cfg_(std::move(config)) {}
 
-TelemTap::~TelemTap() { Stop(); }
+TelemHistorian::~TelemHistorian() { Stop(); }
 
-bool TelemTap::Start(std::string& error_out) {
+bool TelemHistorian::Start(std::string& error_out) {
   if (running_.load(std::memory_order_acquire)) {
     return true;
   }
@@ -822,7 +895,7 @@ bool TelemTap::Start(std::string& error_out) {
     RegisterTelemetryHistoryRpcHandlers(*cfg_.shared_rpc_endpoint, *this);
   } else if (has_own_rpc_ep && ctx_ != nullptr) {
     rpc_host_ = std::make_unique<muon::backbone::ControlNodeHost>(*ctx_);
-    auto& ep = rpc_host_->add_endpoint("telem_tap_history_rpc", cfg_.history_rpc_endpoint);
+    auto& ep = rpc_host_->add_endpoint("telem_historian_rpc", cfg_.history_rpc_endpoint);
     RegisterTelemetryHistoryRpcHandlers(ep, *this);
     rpc_host_->start_all();
   }
@@ -830,8 +903,7 @@ bool TelemTap::Start(std::string& error_out) {
   if (has_state_eps && ctx_ != nullptr) {
     std::vector<std::string> prefixes = cfg_.state_prefixes;
     if (prefixes.empty()) {
-      prefixes = {"daq/", "pipeline/metrics", "pipeline/recordings", "domains/",
-                  "regime/", "coordinator/", "station/", "telemetry/"};
+      prefixes = {"state/", "event/"};
     }
 
     for (const auto& ep : cfg_.state_endpoints) {
@@ -859,7 +931,7 @@ bool TelemTap::Start(std::string& error_out) {
   return true;
 }
 
-void TelemTap::Stop() {
+void TelemHistorian::Stop() {
   running_.store(false, std::memory_order_release);
   if (rpc_host_) {
     rpc_host_->stop_all();
@@ -878,7 +950,7 @@ void TelemTap::Stop() {
   CloseSinksLocked();
 }
 
-void TelemTap::CloseSinksLocked() noexcept {
+void TelemHistorian::CloseSinksLocked() noexcept {
   try {
     (void)FlushSqliteLocked(true);
   } catch (...) {
@@ -914,7 +986,7 @@ void TelemTap::CloseSinksLocked() noexcept {
   }
 }
 
-void TelemTap::OnStateMessage(std::string_view topic, std::string_view payload) {
+void TelemHistorian::OnStateMessage(std::string_view topic, std::string_view payload) {
   state_messages_received_.fetch_add(1U, std::memory_order_relaxed);
   state_bytes_received_.fetch_add(payload.size(), std::memory_order_relaxed);
 
@@ -947,7 +1019,7 @@ void TelemTap::OnStateMessage(std::string_view topic, std::string_view payload) 
   }
 }
 
-void TelemTap::PollOnce() {
+void TelemHistorian::PollOnce() {
   std::lock_guard<std::mutex> lk(sink_mu_);
   if (sqlite_db_ != nullptr && !pending_sqlite_.empty()) {
     (void)FlushSqliteLocked();
@@ -957,7 +1029,7 @@ void TelemTap::PollOnce() {
   }
 }
 
-bool TelemTap::EmitPoint(const TelemetryPoint& pt) {
+bool TelemHistorian::EmitPoint(const TelemetryPoint& pt) {
   bool ok = true;
   if (cfg_.format == OutputFormat::kInfluxLineProtocol || cfg_.format == OutputFormat::kBoth) {
     ok = WriteRawLineNonBlocking(FormatInfluxLineProtocol(pt) + "\n") && ok;
@@ -978,7 +1050,7 @@ bool TelemTap::EmitPoint(const TelemetryPoint& pt) {
   return ok;
 }
 
-bool TelemTap::WriteRawLineNonBlocking(const std::string& line_with_nl) {
+bool TelemHistorian::WriteRawLineNonBlocking(const std::string& line_with_nl) {
   std::lock_guard<std::mutex> lk(sink_mu_);
   bool any_written = false;
   bool any_dropped = false;
@@ -1007,7 +1079,7 @@ bool TelemTap::WriteRawLineNonBlocking(const std::string& line_with_nl) {
   return true;
 }
 
-bool TelemTap::WriteToSpoolLocked(const std::string& line_with_nl) {
+bool TelemHistorian::WriteToSpoolLocked(const std::string& line_with_nl) {
   if (spool_fd_ < 0) {
     std::error_code fs_ec;
     const auto parent = std::filesystem::path(cfg_.spool_path).parent_path();
@@ -1040,8 +1112,8 @@ bool TelemTap::WriteToSpoolLocked(const std::string& line_with_nl) {
   return false;
 }
 
-bool TelemTap::WriteSingleToSqliteLocked(const TelemetryPoint& pt,
-                                         const std::string& json_line) {
+bool TelemHistorian::WriteSingleToSqliteLocked(const TelemetryPoint& pt,
+                                               const std::string& json_line) {
   if (sqlite_db_ == nullptr || stmt_insert_spool_ == nullptr) return false;
   ::sqlite3_reset(stmt_insert_spool_);
   ::sqlite3_clear_bindings(stmt_insert_spool_);
@@ -1107,7 +1179,7 @@ bool TelemTap::WriteSingleToSqliteLocked(const TelemetryPoint& pt,
   return true;
 }
 
-bool TelemTap::FlushSqliteLocked(bool force_exact_cap) {
+bool TelemHistorian::FlushSqliteLocked(bool force_exact_cap) {
   if (sqlite_db_ == nullptr || (pending_sqlite_.empty() && !force_exact_cap)) {
     return true;
   }
@@ -1196,7 +1268,7 @@ bool TelemTap::FlushSqliteLocked(bool force_exact_cap) {
   return true;
 }
 
-bool TelemTap::EnsureUnixSocketConnectedLocked() {
+bool TelemHistorian::EnsureUnixSocketConnectedLocked() {
   if (unix_fd_ >= 0) return true;
   if (cfg_.unix_socket_path.empty() ||
       cfg_.unix_socket_path.size() >= sizeof(sockaddr_un::sun_path)) {
@@ -1220,7 +1292,7 @@ bool TelemTap::EnsureUnixSocketConnectedLocked() {
   return true;
 }
 
-bool TelemTap::WriteToUnixSocketLocked(const std::string& line_with_nl) {
+bool TelemHistorian::WriteToUnixSocketLocked(const std::string& line_with_nl) {
   if (!EnsureUnixSocketConnectedLocked()) {
     return false;
   }
@@ -1237,15 +1309,15 @@ bool TelemTap::WriteToUnixSocketLocked(const std::string& line_with_nl) {
   return false;
 }
 
-TelemTapCounters TelemTap::SnapshotCounters() const noexcept {
+TelemHistorianCounters TelemHistorian::SnapshotCounters() const noexcept {
   try {
     std::lock_guard<std::mutex> lk(sink_mu_);
     if (sqlite_db_ != nullptr && !pending_sqlite_.empty()) {
-      (void)const_cast<TelemTap*>(this)->FlushSqliteLocked();
+      (void)const_cast<TelemHistorian*>(this)->FlushSqliteLocked();
     }
   } catch (...) {
   }
-  TelemTapCounters c{};
+  TelemHistorianCounters c{};
   c.records_emitted = records_emitted_.load(std::memory_order_relaxed);
   c.records_dropped_backpressure = records_dropped_backpressure_.load(std::memory_order_relaxed);
   c.state_messages_received = state_messages_received_.load(std::memory_order_relaxed);
@@ -1258,11 +1330,6 @@ TelemTapCounters TelemTap::SnapshotCounters() const noexcept {
 }
 
 namespace {
-
-bool EndsWith(std::string_view str, std::string_view suffix) noexcept {
-  return str.size() >= suffix.size() &&
-         str.compare(str.size() - suffix.size(), suffix.size(), suffix) == 0;
-}
 
 std::string InferRollupUnit(std::string_view field_key) {
   if (EndsWith(field_key, "_hz")) return "Hz";
@@ -1536,11 +1603,11 @@ bool ExecuteQueryRollupsOnSqlite(::sqlite3* db,
 
 }  // namespace
 
-bool TelemTap::QueryRollups(const muon::v1::QueryRollupsRequest& req,
-                            muon::v1::QueryRollupsResponse& resp,
-                            std::string* error_out) const {
+bool TelemHistorian::QueryRollups(const muon::v1::QueryRollupsRequest& req,
+                                  muon::v1::QueryRollupsResponse& resp,
+                                  std::string* error_out) const {
   resp.Clear();
-  resp.set_source("telem_tap_sqlite");
+  resp.set_source("telem_historian_sqlite");
 
   if (req.since_utc_ms() > 0 && req.until_utc_ms() > 0 &&
       req.since_utc_ms() > req.until_utc_ms()) {
@@ -1634,7 +1701,7 @@ bool TelemTap::QueryRollups(const muon::v1::QueryRollupsRequest& req,
   {
     std::lock_guard<std::mutex> lk(sink_mu_);
     if (sqlite_db_ != nullptr && !pending_sqlite_.empty()) {
-      (void)const_cast<TelemTap*>(this)->FlushSqliteLocked();
+      (void)const_cast<TelemHistorian*>(this)->FlushSqliteLocked();
     }
     if (is_mem_db) {
       return run_query(sqlite_db_);
@@ -1666,12 +1733,13 @@ bool TelemTap::QueryRollups(const muon::v1::QueryRollupsRequest& req,
   return ok;
 }
 
-void RegisterTelemetryHistoryRpcHandlers(muon::backbone::ControlServer& endpoint, TelemTap& tap) {
-  auto handler = [&tap](const muon::backbone::ControlContext&,
-                        const muon::v1::QueryRollupsRequest& req,
-                        muon::v1::QueryRollupsResponse& rep) -> muon::backbone::ControlStatus {
+void RegisterTelemetryHistoryRpcHandlers(muon::backbone::ControlServer& endpoint,
+                                         TelemHistorian& historian) {
+  auto handler = [&historian](const muon::backbone::ControlContext&,
+                              const muon::v1::QueryRollupsRequest& req,
+                              muon::v1::QueryRollupsResponse& rep) -> muon::backbone::ControlStatus {
     std::string err;
-    if (!tap.QueryRollups(req, rep, &err)) {
+    if (!historian.QueryRollups(req, rep, &err)) {
       const bool bad_arg = err.find("unsupported rollup resolution") != std::string::npos;
       return muon::backbone::ControlStatus::Error(
           bad_arg ? 400 : 500,

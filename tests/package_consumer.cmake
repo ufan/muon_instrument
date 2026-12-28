@@ -1,5 +1,5 @@
 # WS-004: verify relocated DESTDIR install supports external find_package(MuonInstrument CONFIG REQUIRED)
-# consumers linking Muon::Hal, Muon::Domains, Muon::TelemTap, and Muon::OnlinePipe over a shared
+# consumers linking Muon::Hal, Muon::Domains, Muon::TelemHistorian, and Muon::OnlinePipe over a shared
 # in-process BackboneContext (`inproc://`) without leaking internal ZMQ/Asio/libmodbus/nlohmann_json/Quill
 # headers or linking forbidden libhv / libusb libraries (ADR-019).
 function(run)
@@ -62,7 +62,7 @@ file(WRITE "${area}/consumer/main.cc" [=[
 #include "muon/instrument_core/ports.hh"
 #include "muon/instrument_core/recipe_components.hh"
 #include "muon/instrument_core/types.hh"
-#include "muon/telem_tap/telem_tap.hh"
+#include "muon/telem_historian/telem_historian.hh"
 #include "muon/workbench_replay/workbench_replay_service.hh"
 
 #if defined(ZMQ_VERSION) || defined(ASIO_VERSION) || defined(LIBUSB_API_VERSION) || \
@@ -152,14 +152,14 @@ int main() {
     return 6;
   }
 
-  // 3. Muon::TelemTap subscribing to both HV and OnlinePipe state buses on shared_ctx.
-  muon::telem_historian::TelemTapConfig tcfg{};
+  // 3. Muon::TelemHistorian subscribing to both HV and OnlinePipe state buses on shared_ctx.
+  muon::telem_historian::TelemHistorianConfig tcfg{};
   tcfg.station_id = "desktop-bench";
   tcfg.shared_context = &shared_ctx;
   tcfg.state_endpoints = {dcfg.state_endpoint, pcfg.state_pub_endpoint};
-  muon::telem_historian::TelemTap tap(tcfg);
+  muon::telem_historian::TelemHistorian tap(tcfg);
   if (!tap.Start(err)) {
-    std::cerr << "TelemTap Start failed: " << err << "\n";
+    std::cerr << "TelemHistorian Start failed: " << err << "\n";
     return 7;
   }
 
@@ -191,7 +191,7 @@ int main() {
   auto sdk_sess = sdk_rt.CreateClientSession();
   std::atomic<bool> woke{false};
   sdk_sess->SetWakeupNotifier([&woke]() { woke.store(true, std::memory_order_relaxed); });
-  const auto sub_id = sdk_sess->Subscribe("daq/", [](const muon::sdk::RawTopicSample&) {});
+  const auto sub_id = sdk_sess->Subscribe("state/", [](const muon::sdk::RawTopicSample&) {});
   if (!sdk_sess->Start(err) || sub_id == 0ULL || !sdk_sess->CanCloseSafely(nullptr)) {
     std::cerr << "Muon::InstrumentSdk IClientSession Start failed: " << err << "\n";
     return 11;
@@ -284,7 +284,7 @@ int main(void) {
     muon_sdk_destroy(rt);
     return 1;
   }
-  uint64_t sid = muon_sdk_subscribe_push(rt, "daq/", dummy_push, &push_cnt);
+  uint64_t sid = muon_sdk_subscribe_push(rt, "state/", dummy_push, &push_cnt);
   if (sid == 0ULL || muon_sdk_start(rt) != 0 || muon_sdk_can_close_safely(rt) != 1) {
     fprintf(stderr, "C11 ABI consumer failed: %s\n", muon_sdk_last_error(rt));
     muon_sdk_destroy(rt);
@@ -315,7 +315,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(MuonInstrument CONFIG REQUIRED)
 find_package(MuonInstrument CONFIG REQUIRED COMPONENTS
-  InstrumentSdk InstrumentCore ConfigService WorkbenchReplay OnlinePipe Domains Hal TelemTap)
+  InstrumentSdk InstrumentCore ConfigService WorkbenchReplay OnlinePipe Domains Hal TelemHistorian)
 
 foreach(_tgt IN ITEMS
   Threads::Threads
@@ -323,7 +323,7 @@ foreach(_tgt IN ITEMS
   Muon::Core
   Muon::Hal
   Muon::Domains
-  Muon::TelemTap
+  Muon::TelemHistorian
   Muon::InstrumentCore
   Muon::ConfigService
   Muon::OnlinePipe
@@ -355,7 +355,7 @@ target_link_libraries(instrument_consumer PRIVATE
   Muon::OnlinePipe
   Muon::Domains
   Muon::Hal
-  Muon::TelemTap
+  Muon::TelemHistorian
 )
 
 add_executable(instrument_c_abi_consumer c_abi_consumer.c)

@@ -19,11 +19,11 @@ inline constexpr std::uint32_t kSlabFlagRunStart = 1U << 0U;
 inline constexpr std::uint32_t kSlabFlagEndOfStream = 1U << 1U;
 inline constexpr std::uint32_t kSlabFlagSync = 1U << 2U;
 
-/// Canonical StateBus topics published by muon_online_pipe.
-inline constexpr const char* kTopicPipelineMetrics = "pipeline/metrics";
-inline constexpr const char* kTopicPipelineTracks = "pipeline/tracks";
-inline constexpr const char* kTopicPipelineTracksTight = "pipeline/tracks/tight";
-inline constexpr const char* kTopicPipelineTracksMva = "pipeline/tracks/mva";
+/// Canonical StateBus topics published by muon-piped.
+inline constexpr const char* kTopicPipelineMetrics = "state/pipeline/metrics";
+inline constexpr const char* kTopicPipelineTracks = "state/pipeline/tracks";
+inline constexpr const char* kTopicPipelineTracksTight = "state/pipeline/tracks/tight";
+inline constexpr const char* kTopicPipelineTracksMva = "state/pipeline/tracks/mva";
 inline constexpr const char* kTopicPipelineTapPrefix = "tap/pipeline/";
 
 /// Populates a protobuf Timestamp from host clocks with explicit sync state.

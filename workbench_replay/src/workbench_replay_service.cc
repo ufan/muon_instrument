@@ -1356,9 +1356,9 @@ void WorkbenchReplayService::StartReplaySession(
 
   std::weak_ptr<ActiveReplaySession> sess_weak = sess;
   sess->sub_a = std::make_unique<muon::backbone::StateSubscriber>(*sess->inproc_ctx, pfx + "/state_a");
-  sess->sub_a->subscribe("pipeline/metrics");
+  sess->sub_a->subscribe("state/pipeline/metrics");
   sess->sub_a->set_handler([sess_weak](std::string_view topic, std::string_view payload) {
-    if (topic != "pipeline/metrics") return;
+    if (topic != "state/pipeline/metrics") return;
     auto sp = sess_weak.lock();
     if (!sp) return;
     muon::v1::PipelineMetricsSnapshot snap;
@@ -1414,9 +1414,9 @@ void WorkbenchReplayService::StartReplaySession(
     }
 
     sess->sub_b = std::make_unique<muon::backbone::StateSubscriber>(*sess->inproc_ctx, pfx + "/state_b");
-    sess->sub_b->subscribe("pipeline/metrics");
+    sess->sub_b->subscribe("state/pipeline/metrics");
     sess->sub_b->set_handler([sess_weak](std::string_view topic, std::string_view payload) {
-      if (topic != "pipeline/metrics") return;
+      if (topic != "state/pipeline/metrics") return;
       auto sp = sess_weak.lock();
       if (!sp) return;
       muon::v1::PipelineMetricsSnapshot snap;
@@ -1582,8 +1582,8 @@ void WorkbenchReplayService::StartReplaySession(
       if (ext_pub != nullptr && ext_pub->is_running() && (slab_no % 4ULL == 0ULL)) {
         muon::v1::ReplaySessionSnapshot ssnap;
         sess->FillSnapshot(ssnap);
-        (void)ext_pub->publish_proto("workbench_replay/session", ssnap);
-        (void)ext_pub->publish_proto("pipeline/metrics", ssnap.primary_metrics());
+        (void)ext_pub->publish_proto("state/workbench_replay/session", ssnap);
+        (void)ext_pub->publish_proto("state/pipeline/metrics", ssnap.primary_metrics());
       }
 
       if (cur_spd > 0.0 && cur_spd < 50.0) {
@@ -1690,8 +1690,8 @@ void WorkbenchReplayService::StartReplaySession(
     if (ext_pub != nullptr && ext_pub->is_running()) {
       muon::v1::ReplaySessionSnapshot ssnap;
       sess->FillSnapshot(ssnap);
-      (void)ext_pub->publish_proto("workbench_replay/session", ssnap);
-      (void)ext_pub->publish_proto("pipeline/metrics", ssnap.primary_metrics());
+      (void)ext_pub->publish_proto("state/workbench_replay/session", ssnap);
+      (void)ext_pub->publish_proto("state/pipeline/metrics", ssnap.primary_metrics());
     }
   });
 

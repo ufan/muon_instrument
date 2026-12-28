@@ -1,4 +1,4 @@
-#include "muon/telem_tap/telem_tap.hh"
+#include "muon/telem_historian/telem_historian.hh"
 
 #include <poll.h>
 #include <sqlite3.h>
@@ -152,7 +152,7 @@ void TestHistoricalEventTimePreservation() {
 
     std::vector<TelemetryPoint> pts;
     EXPECT_TRUE(ProjectStateBusMessage(
-        "shentie-st3", "pipeline/metrics", raw, kScrapeWallUtcNs, pts, err));
+        "shentie-st3", "state/pipeline/metrics", raw, kScrapeWallUtcNs, pts, err));
     EXPECT_TRUE(pts.size() == 1U);
     const auto& f = pts[0].fields;
     EXPECT_TRUE(f.count("window_event_rate_hz") == 1U);
@@ -184,7 +184,7 @@ void TestBackboneStateBusAndBoundedSqliteSpool() {
   const std::uint64_t kDaqHistNs = 1700555666777888999ULL;
   const std::uint64_t kHvHistNs = 1700555666000111222ULL;
 
-  // Populate LVC BEFORE starting TelemTap!
+  // Populate LVC BEFORE starting TelemHistorian!
   {
     muon::v1::DaqStatus daq;
     daq.mutable_identity()->set_domain("daq");
@@ -194,7 +194,7 @@ void TestBackboneStateBusAndBoundedSqliteSpool() {
     daq.mutable_observed_at()->set_utc_ns(kDaqHistNs);
     daq.set_valid_frames(4242U);
     daq.set_run_id("run-hist-1");
-    daq_pub.publish_proto("daq/status", daq);
+    daq_pub.publish_proto("state/daq/status", daq);
 
     muon::v1::HvStatus hv;
     hv.mutable_identity()->set_domain("hv");
@@ -204,12 +204,12 @@ void TestBackboneStateBusAndBoundedSqliteSpool() {
     auto* ch = hv.add_channels();
     ch->set_channel_id("mesh_top");
     ch->set_voltage_v(880.5);
-    dom_pub.publish_proto("domains/hv/status", hv);
+    dom_pub.publish_proto("state/domain/hv/status", hv);
   }
   daq_pub.start();
   dom_pub.start();
 
-  TelemTapConfig cfg{};
+  TelemHistorianConfig cfg{};
   cfg.station_id = "st-test";
   cfg.state_endpoints = {daq_state_ep, dom_state_ep};
   cfg.spool_path = spool_file;
@@ -217,7 +217,7 @@ void TestBackboneStateBusAndBoundedSqliteSpool() {
   cfg.max_sqlite_spool_rows = 5U;
   cfg.format = OutputFormat::kBoth;
 
-  TelemTap tap(cfg);
+  TelemHistorian tap(cfg);
   std::string err;
   EXPECT_TRUE(tap.Start(err));
 
@@ -305,13 +305,13 @@ void TestUnixSocketWedgedPeerZeroStallBackpressure() {
   EXPECT_TRUE(::bind(srv_fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
   EXPECT_TRUE(::listen(srv_fd, 4) == 0);
 
-  TelemTapConfig cfg{};
+  TelemHistorianConfig cfg{};
   cfg.station_id = "st-bp";
   cfg.unix_socket_path = sock_path;
   cfg.unix_sndbuf_bytes = 4096;  // Tight kernel send buffer so backpressure triggers rapidly
   cfg.format = OutputFormat::kJsonl;
 
-  TelemTap tap(cfg);
+  TelemHistorian tap(cfg);
   std::string err;
   EXPECT_TRUE(tap.Start(err));
 
@@ -366,13 +366,13 @@ void TestQueryRollupsAndTelemetryHistoryRpc() {
   const std::string sqlite_file = base + "/rollups.db";
   const std::string hist_rpc_ep = "ipc://" + base + "/telem_history_rpc.ipc";
 
-  TelemTapConfig cfg{};
+  TelemHistorianConfig cfg{};
   cfg.station_id = "st-rollup";
   cfg.sqlite_spool_path = sqlite_file;
   cfg.history_rpc_endpoint = hist_rpc_ep;
   cfg.max_sqlite_spool_rows = 1000U;
 
-  TelemTap tap(cfg);
+  TelemHistorian tap(cfg);
   std::string err;
   EXPECT_TRUE(tap.Start(err));
 
@@ -422,7 +422,7 @@ void TestQueryRollupsAndTelemetryHistoryRpc() {
 
     muon::v1::QueryRollupsResponse resp;
     EXPECT_TRUE(tap.QueryRollups(req, resp, &err));
-    EXPECT_TRUE(resp.source() == "telem_tap_sqlite");
+    EXPECT_TRUE(resp.source() == "telem_historian_sqlite");
     EXPECT_TRUE(resp.series_size() == 1);
     const auto& s = resp.series(0);
     EXPECT_TRUE(s.metric_key() == "pipeline.track_rate_hz");
@@ -484,7 +484,7 @@ void TestQueryRollupsAndTelemetryHistoryRpc() {
         cli.call<muon::v1::QueryRollupsRequest, muon::v1::QueryRollupsResponse>(
             "muon.v1.TelemetryHistoryService", "QueryRollups", req, ropts);
     EXPECT_TRUE(res.status.ok);
-    EXPECT_TRUE(res.reply.source() == "telem_tap_sqlite");
+    EXPECT_TRUE(res.reply.source() == "telem_historian_sqlite");
     EXPECT_TRUE(res.reply.series_size() == 2);
     // max_buckets_per_series=2 keeps the two most recent 1m buckets in ascending time order
     const auto& s0 = res.reply.series(0);
@@ -627,6 +627,6 @@ int main() {
   TestBackboneStateBusAndBoundedSqliteSpool();
   TestUnixSocketWedgedPeerZeroStallBackpressure();
   TestQueryRollupsAndTelemetryHistoryRpc();
-  std::cout << "telem_tap_test PASS\n";
+  std::cout << "telem_historian_test PASS\n";
   return 0;
 }

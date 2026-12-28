@@ -36,8 +36,9 @@ bool IsServiceOrCoreCaller(const muon::backbone::ControlContext& rctx) noexcept 
     return false;
   }
   return rctx.role == "service" || rctx.caller == "muon_instrument_core" ||
-         rctx.caller == "muon_stationd" || rctx.principal == "instrument_core" ||
-         rctx.principal == "coordinator" || rctx.principal == "service";
+         rctx.caller == "muon-stationd" || rctx.caller == "muon_stationd" ||
+         rctx.principal == "instrument_core" || rctx.principal == "coordinator" ||
+         rctx.principal == "service";
 }
 
 bool IsLocalBreakGlassRequest(const muon::backbone::ControlContext& rctx) noexcept {
@@ -162,7 +163,7 @@ bool ProtoObservationToNative(const muon::v1::SignalObservation& src,
       break;
     case muon::v1::SIGNAL_SOURCE_MUON_INTRINSIC:
       out.origin_tier = OriginTier::kMuonIntrinsic;
-      out.source_id = "muon_online_pipe";
+      out.source_id = "muon-piped";
       break;
     default:
       err_out = "unsupported SignalSourceKind in SignalObservation";
@@ -330,7 +331,7 @@ class BackboneRegimeServer final : public IRegimeServer {
       auto parsed = Json::parse(event.data_json, nullptr, false);
       ev["data"] = parsed.is_discarded() ? Json(event.data_json) : std::move(parsed);
     }
-    state_pub_->publish("telemetry/regime_events", ev.dump());
+    state_pub_->publish("event/regime/transitions", ev.dump());
   }
 
   void PublishCurrentStatus() override {
@@ -343,8 +344,7 @@ class BackboneRegimeServer final : public IRegimeServer {
     if (!state_pub_ || !running_.load(std::memory_order_acquire)) {
       return;
     }
-    state_pub_->publish_proto("regime/status", proto);
-    state_pub_->publish_proto("station/context", proto.state());
+    state_pub_->publish_proto("state/regime/status", proto);
   }
 
  private:

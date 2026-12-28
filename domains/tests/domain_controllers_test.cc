@@ -560,9 +560,9 @@ void TestFrDom007BackboneServerAndModbusE2e() {
   {
     std::atomic<bool> got_pose_lvc{false};
     muon::backbone::StateSubscriber sub(cli_ctx, pose_srv->state_endpoint());
-    sub.subscribe("domains/pose/status");
+    sub.subscribe("state/domain/pose/status");
     sub.set_handler([&](std::string_view topic, std::string_view payload) {
-      if (topic == "domains/pose/status") {
+      if (topic == "state/domain/pose/status") {
         muon::v1::PoseStatus ps;
         if (muon::backbone::StateSubscriber::parse_proto(payload, ps) && ps.identity().domain() == "pose") {
           got_pose_lvc.store(true, std::memory_order_release);

@@ -92,15 +92,20 @@ if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   )
 endif()
 
-add_executable(muon_online_pipe apps/muon_online_pipe_main.cc)
-target_include_directories(muon_online_pipe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-target_link_libraries(muon_online_pipe
+add_executable(muon-piped apps/muon_online_pipe_main.cc)
+target_include_directories(muon-piped PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(muon-piped
   PRIVATE
     Muon::OnlinePipe
     Muon::Quill
     CLI11::CLI11
 )
-muon_apply_compile_options(muon_online_pipe PEDANTIC)
+muon_apply_compile_options(muon-piped PEDANTIC)
+muon_assert_targets_forbid_links(
+  TARGETS muon-piped
+  FORBIDDEN PkgConfig::LIBUSB usb-1.0 Muon::Libhv Muon::LibHv muon_hv_static hv_static hv
+  MESSAGE "DAG purity violation: muon-piped must not link libhv or libusb"
+)
 
 if(BUILD_TESTING AND MUON_ONLINE_PIPE_BUILD_TESTS)
   if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)

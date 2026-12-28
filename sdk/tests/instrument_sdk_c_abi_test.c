@@ -36,7 +36,7 @@ static void on_c_push(const char* topic,
                       uint64_t received_utc_ms,
                       void* user_data) {
   c_push_state_t* st = (c_push_state_t*)user_data;
-  if (topic != NULL && strcmp(topic, "daq/status") == 0 && proto_type != NULL &&
+  if (topic != NULL && strcmp(topic, "state/daq/status") == 0 && proto_type != NULL &&
       strcmp(proto_type, "muon.v1.DaqStatus") == 0 && proto_bytes != NULL && proto_size > 0U &&
       received_utc_ms > 0ULL) {
     st->daq_samples += 1;
@@ -65,7 +65,7 @@ int main(void) {
   CHECK_C(rt != NULL);
   c_push_state_t push_st = {0, 0};
   CHECK_C(muon_sdk_set_wakeup_hook(rt, on_c_wakeup, &push_st) == 0);
-  uint64_t sub_id = muon_sdk_subscribe_push(rt, "daq/", on_c_push, &push_st);
+  uint64_t sub_id = muon_sdk_subscribe_push(rt, "state/daq/", on_c_push, &push_st);
   CHECK_C(sub_id > 0ULL);
   CHECK_C(muon_sdk_start(rt) == 0);
   CHECK_C(muon_sdk_can_close_safely(rt) == 1);

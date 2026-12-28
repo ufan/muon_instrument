@@ -15,55 +15,55 @@ domain_read_timeout_ms = 1500
 
 [domains.daq]
 presence = "required"
-rpc_endpoint = "ipc:///tmp/muon_daq_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_daq_state.ipc"
+control_endpoint = "ipc:///tmp/muon-daq.control.ipc"
+state_endpoint = "ipc:///tmp/muon-daq.state.ipc"
 
 [domains.dqm]
 presence = "optional"
-rpc_endpoint = "ipc:///tmp/muon_pipe_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_pipe_state.ipc"
+control_endpoint = "ipc:///tmp/muon-pipe.control.ipc"
+state_endpoint = "ipc:///tmp/muon-pipe.state.ipc"
 
 [domains.regimed]
 presence = "optional"
-rpc_endpoint = "ipc:///tmp/muon_regime_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_regime_state.ipc"
+control_endpoint = "ipc:///tmp/muon-regime.control.ipc"
+state_endpoint = "ipc:///tmp/muon-regime.state.ipc"
 
 [domains.lv]
 presence = "optional"
-rpc_endpoint = "ipc:///tmp/muon_domain_lv_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_domain_lv_state.ipc"
+control_endpoint = "ipc:///tmp/muon-lv.control.ipc"
+state_endpoint = "ipc:///tmp/muon-lv.state.ipc"
 
 [domains.hv]
 presence = "required"
-rpc_endpoint = "ipc:///tmp/muon_domain_hv_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_domain_hv_state.ipc"
+control_endpoint = "ipc:///tmp/muon-hv.control.ipc"
+state_endpoint = "ipc:///tmp/muon-hv.state.ipc"
 
 [domains.gas]
 presence = "required"
-rpc_endpoint = "ipc:///tmp/muon_domain_gas_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_domain_gas_state.ipc"
+control_endpoint = "ipc:///tmp/muon-gas.control.ipc"
+state_endpoint = "ipc:///tmp/muon-gas.state.ipc"
 
 [domains."env/internal"]
 presence = "required"
-rpc_endpoint = "ipc:///tmp/muon_domain_env_internal_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_domain_env_internal_state.ipc"
+control_endpoint = "ipc:///tmp/muon-env-internal.control.ipc"
+state_endpoint = "ipc:///tmp/muon-env-internal.state.ipc"
 
 [domains."env/external"]
 presence = "optional"
-rpc_endpoint = "ipc:///tmp/muon_domain_env_external_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_domain_env_external_state.ipc"
+control_endpoint = "ipc:///tmp/muon-env-external.control.ipc"
+state_endpoint = "ipc:///tmp/muon-env-external.state.ipc"
 
 [domains."vibration/internal"]
 presence = "optional"
-rpc_endpoint = "ipc:///tmp/muon_domain_vibration_internal_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_domain_vibration_internal_state.ipc"
+control_endpoint = "ipc:///tmp/muon-vibration-internal.control.ipc"
+state_endpoint = "ipc:///tmp/muon-vibration-internal.state.ipc"
 
 [domains."vibration/external"]
 presence = "optional"
-rpc_endpoint = "ipc:///tmp/muon_domain_vibration_external_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_domain_vibration_external_state.ipc"
+control_endpoint = "ipc:///tmp/muon-vibration-external.control.ipc"
+state_endpoint = "ipc:///tmp/muon-vibration-external.state.ipc"
 
 [domains.pose]
 presence = "optional"
-rpc_endpoint = "ipc:///tmp/muon_domain_pose_rpc.ipc"
-state_endpoint = "ipc:///tmp/muon_domain_pose_state.ipc"
+control_endpoint = "ipc:///tmp/muon-pose.control.ipc"
+state_endpoint = "ipc:///tmp/muon-pose.state.ipc"

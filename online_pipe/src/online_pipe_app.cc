@@ -641,7 +641,7 @@ class StageRecordingManager {
     if (state_pub_ == nullptr || !state_pub_->is_running()) {
       return;
     }
-    (void)state_pub_->publish_proto("pipeline/recordings", SnapshotRecordings());
+    (void)state_pub_->publish_proto("state/pipeline/recordings", SnapshotRecordings());
   }
 
   muon::pipeline::CompiledPipeline& pipe_;
@@ -1719,7 +1719,9 @@ struct OnlinePipeApp::Impl {
   void HandleStateBusMsg(bool from_replay_ep,
                          std::string_view topic,
                          std::string_view payload) {
-    if (topic == "daq/status") {
+    if (topic == "state/daq/status" ||
+        (topic.rfind("state/daq/", 0U) == 0U && topic.size() > 17U &&
+         topic.substr(topic.size() - 7U) == "/status")) {
       muon::v1::DaqStatus ds;
       if (!muon::backbone::StateSubscriber::parse_proto(payload, ds)) return;
       const bool is_running = (ds.state() == muon::v1::DAQ_STATE_RUNNING ||
@@ -1755,7 +1757,7 @@ struct OnlinePipeApp::Impl {
       } else if (active_gen_ != nullptr && active_gen_->slab_source) {
         active_gen_->slab_source->SetActiveRunContext(ds.run_id(), is_baseline);
       }
-    } else if (topic == "replay/status") {
+    } else if (topic == "state/daq_replay/status") {
       muon::v1::ReplayStatus rs;
       if (!muon::backbone::StateSubscriber::parse_proto(payload, rs)) return;
       std::lock_guard<std::mutex> lk(pipe_mu_);
@@ -2403,7 +2405,7 @@ struct OnlinePipeApp::Impl {
         }
 
         if (logger_ != nullptr) {
-          LOG_INFO(logger_, "muon_online_pipe reloaded topology={}", gen_->pipe->config().name);
+          LOG_INFO(logger_, "muon-piped reloaded topology={}", gen_->pipe->config().name);
         }
         continue;
       }
@@ -2416,7 +2418,7 @@ struct OnlinePipeApp::Impl {
     }
 
     if (logger_ != nullptr) {
-      LOG_INFO(logger_, "muon_online_pipe stopping run_ok={}", run_ok);
+      LOG_INFO(logger_, "muon-piped stopping run_ok={}", run_ok);
     }
     (void)muon::backbone::SdNotifyStopping("stopping");
 
@@ -2629,12 +2631,12 @@ struct OnlinePipeApp::Impl {
       rpc_host_->start_all();
     }
 
-    // Optional replay handshake (for --pattern pubsub + muon_replay --wait-subscribers).
+    // Optional replay handshake (for --pattern pubsub + muon-daq-replayd --wait-subscribers).
     if (!cfg_.replay_state_endpoint.empty() && cfg_.replay_state_endpoint != "none") {
       replay_state_sub_ =
           std::make_unique<muon::backbone::StateSubscriber>(*ctx_, cfg_.replay_state_endpoint);
-      replay_state_sub_->subscribe("daq/status");
-      replay_state_sub_->subscribe("replay/status");
+      replay_state_sub_->subscribe("state/daq/");
+      replay_state_sub_->subscribe("state/daq_replay/status");
       replay_state_sub_->set_handler([this](std::string_view topic, std::string_view payload) {
         HandleStateBusMsg(/*from_replay_ep=*/true, topic, payload);
       });
@@ -2643,13 +2645,13 @@ struct OnlinePipeApp::Impl {
     }
 
     std::string daq_state_ep = cfg_.daq_state_endpoint;
-    if (daq_state_ep.empty() && cfg_.slab_endpoint == "ipc:///tmp/muon_daq_raw.ipc") {
-      daq_state_ep = "ipc:///tmp/muon_daq_state.ipc";
+    if (daq_state_ep.empty() && cfg_.slab_endpoint == "ipc:///tmp/muon-daq.data.ipc") {
+      daq_state_ep = "ipc:///tmp/muon-daq.state.ipc";
     }
     if (!daq_state_ep.empty() && daq_state_ep != "none") {
       daq_state_sub_ = std::make_unique<muon::backbone::StateSubscriber>(*ctx_, daq_state_ep);
-      daq_state_sub_->subscribe("daq/status");
-      daq_state_sub_->subscribe("replay/status");
+      daq_state_sub_->subscribe("state/daq/");
+      daq_state_sub_->subscribe("state/daq_replay/status");
       daq_state_sub_->set_handler([this](std::string_view topic, std::string_view payload) {
         HandleStateBusMsg(/*from_replay_ep=*/false, topic, payload);
       });
@@ -2659,7 +2661,7 @@ struct OnlinePipeApp::Impl {
     if (!cfg_.replay_rpc_endpoint.empty()) {
       muon::backbone::ControlClient cli(*ctx_, cfg_.replay_rpc_endpoint);
       muon::v1::ReplaySimpleRequest req;
-      req.set_reason("muon_online_pipe");
+      req.set_reason("muon-piped");
       muon::backbone::ControlCallOptions ropts{};
       ropts.timeout = std::chrono::milliseconds(1000);
       (void)cli.call<muon::v1::ReplaySimpleRequest, muon::v1::CommandResponse>(
@@ -2670,16 +2672,16 @@ struct OnlinePipeApp::Impl {
     log_opts.log_file = cfg_.log_file;
     log_opts.level = cfg_.log_level;
     log_opts.quiet = cfg_.quiet;
-    logger_ = muon::backbone::InitDaemonLogging("muon_online_pipe", log_opts);
-    LOG_INFO(logger_, "muon_online_pipe running topology={} slab={} run_id={}",
+    logger_ = muon::backbone::InitDaemonLogging("muon-piped", log_opts);
+    LOG_INFO(logger_, "muon-piped running topology={} data={} run_id={}",
              gen_->pipe->config().name, cfg_.slab_endpoint, initial_run_id);
     (void)muon::backbone::SdNotifyReady("running");
     const long wd_ms = muon::backbone::SdWatchdogIntervalMs();
     const long ping_every_ms = (wd_ms > 0L) ? std::max(500L, wd_ms / 2L) : 0L;
 
     if (!cfg_.quiet) {
-      std::cerr << "muon_online_pipe running topology=" << gen_->pipe->config().name
-                << " slab=" << cfg_.slab_endpoint
+      std::cerr << "muon-piped running topology=" << gen_->pipe->config().name
+                << " data=" << cfg_.slab_endpoint
                 << " batch_frames=" << gen_->frames_per_batch
                 << " stop_on_eos=" << (cfg_.stop_on_eos ? "true" : "false")
                 << std::endl;

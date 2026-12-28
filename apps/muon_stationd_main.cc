@@ -31,7 +31,7 @@ int main(int argc, char** argv) {
   bool no_require_lease = false;
   bool no_startup_baseline = false;
 
-  CLI::App app{"muon_stationd - Consolidated v3 Muon Station Host (Domains + Regime + Coordinator)"};
+  CLI::App app{"muon-stationd - Consolidated v3 Muon Station Host (Domains + Regime + Coordinator)"};
   muon::instrument::ConfigureCliConfigFile(
       app, "--cli-config", "MUON_STATIOND_CLI_CONFIG",
       "Read CLI options from INI/TOML config file", argc, argv);
@@ -59,39 +59,36 @@ int main(int argc, char** argv) {
   app.add_option("--replay-tbm", cfg.replay_tbm_path,
                  "Optional TBM replay JSON/JSONL/CSV file (detector_api, shield_ring, csv)")
       ->envname("MUON_REPLAY_TBM");
-  app.add_option("--replay-daq-rpc", cfg.replay_daq_rpc_endpoint,
-                 "Optional muon_replay ReplayService RPC endpoint synchronized by ScenarioReplayService")
-      ->envname("MUON_REPLAY_DAQ_RPC");
+  app.add_option("--replay-daq-control,--replay-daq-rpc", cfg.replay_daq_rpc_endpoint,
+                 "Optional muon-daq-replayd ReplayService ControlBus endpoint synchronized by ScenarioReplayService")
+      ->envname("MUON_REPLAY_CONTROL");
   app.add_option("--speedup", cfg.replay_speedup, "Replay speedup multiplier")
       ->envname("MUON_REPLAY_SPEEDUP");
   app.add_option("--ipc-dir", cfg.ipc_dir,
-                 "Bind external IPC endpoints under <dir>/station_{rpc,state}.ipc (empty = pure inproc:// io_threads=0)")
+                 "Bind external IPC endpoints under <dir>/muon-station.{control,state}.ipc (empty = pure inproc:// io_threads=0)")
       ->envname("MUON_IPC_DIR");
-  app.add_option("--rpc-endpoint", cfg.rpc_endpoint, "Explicit Backbone RPC bind endpoint")
-      ->envname("MUON_STATION_RPC");
+  app.add_option("--control-endpoint,--rpc-endpoint", cfg.rpc_endpoint,
+                 "Explicit Backbone ControlBus bind endpoint")
+      ->envname("MUON_STATION_CONTROL");
   app.add_option("--state-endpoint", cfg.state_endpoint, "Explicit Backbone StateBus XPUB endpoint")
       ->envname("MUON_STATION_STATE");
-  app.add_option("--daq-rpc", cfg.daq_rpc_endpoint, "Optional external muon_daqd RPC endpoint (or 'none')")
-      ->envname("MUON_DAQ_RPC");
-  app.add_option("--daq-state", cfg.daq_state_endpoint, "Optional external muon_daqd StateBus endpoint")
+  app.add_option("--daq-control,--daq-rpc", cfg.daq_rpc_endpoint,
+                 "Optional external muon-daqd ControlBus endpoint (or 'none')")
+      ->envname("MUON_DAQ_CONTROL");
+  app.add_option("--daq-state", cfg.daq_state_endpoint,
+                 "Optional external muon-daqd StateBus endpoint")
       ->envname("MUON_DAQ_STATE");
-  app.add_option("--pipe-rpc", cfg.pipe_rpc_endpoint,
-                 "Optional external muon_online_pipe RPC endpoint (or 'none')")
-      ->envname("MUON_PIPE_RPC");
-  app.add_option("--pipe-state", cfg.pipe_state_endpoint,
-                 "Optional external muon_online_pipe StateBus endpoint")
+  app.add_option("--pipe-control,--pipe-rpc,--dqm-rpc", cfg.pipe_rpc_endpoint,
+                 "Optional external muon-piped ControlBus endpoint (or 'none')")
+      ->envname("MUON_PIPE_CONTROL");
+  app.add_option("--pipe-state,--dqm-state", cfg.pipe_state_endpoint,
+                 "Optional external muon-piped StateBus endpoint")
       ->envname("MUON_PIPE_STATE");
-  app.add_option("--dqm-rpc", cfg.pipe_rpc_endpoint,
-                 "Alias for --pipe-rpc (external muon_online_pipe/DQM RPC endpoint)")
-      ->envname("MUON_DQM_RPC");
-  app.add_option("--dqm-state", cfg.pipe_state_endpoint,
-                 "Alias for --pipe-state (external muon_online_pipe/DQM StateBus endpoint)")
-      ->envname("MUON_DQM_STATE");
-  app.add_option("--regime-rpc", cfg.regime_rpc_endpoint,
-                 "Optional external muon_regimed RPC endpoint (used with --role coordinator)")
-      ->envname("MUON_REGIME_RPC");
+  app.add_option("--regime-control,--regime-rpc", cfg.regime_rpc_endpoint,
+                 "Optional external muon-regimed ControlBus endpoint (used with --role coordinator)")
+      ->envname("MUON_REGIME_CONTROL");
   app.add_option("--regime-state", cfg.regime_state_endpoint,
-                 "Optional external muon_regimed StateBus endpoint (used with --role coordinator)")
+                 "Optional external muon-regimed StateBus endpoint (used with --role coordinator)")
       ->envname("MUON_REGIME_STATE");
   app.add_option("--conditions-db", cfg.conditions_db_dir,
                  "Conditions SQLite WAL directory (default <db-dir>/conditions)")
@@ -102,18 +99,18 @@ int main(int argc, char** argv) {
   app.add_option("--journal-db", cfg.journal_db_path,
                  "Instrument Journal SQLite WAL path (default <db-dir>/instrument_journal.db)")
       ->envname("MUON_JOURNAL_DB");
-  app.add_option("--history-rpc", cfg.history_rpc_endpoint,
-                 "Optional Backbone RPC bind URI (or 'shared') for muon.v1.TelemetryHistoryService")
-      ->envname("MUON_HISTORY_RPC");
+  app.add_option("--telem-control,--history-rpc", cfg.history_rpc_endpoint,
+                 "Optional Backbone ControlBus bind URI (or 'shared') for muon.v1.TelemetryHistoryService")
+      ->envname("MUON_TELEM_CONTROL");
   app.add_option("--telem-sqlite", cfg.telem_sqlite_path,
-                 "Optional embedded TelemTap SQLite WAL spool path")
-      ->envname("MUON_TELEM_TAP_SQLITE_SPOOL");
+                 "Optional embedded TelemHistorian SQLite WAL spool path")
+      ->envname("MUON_TELEM_SQLITE_SPOOL");
   app.add_option("--config-dir", cfg.config_dir,
                  "Optional station configuration directory served by muon.v1.ConfigService")
       ->envname("MUON_CONFIG_DIR");
-  app.add_option("--config-rpc", cfg.config_rpc_endpoint,
-                 "Optional Backbone RPC bind URI (or 'shared'/'none') for muon.v1.ConfigService")
-      ->envname("MUON_CONFIG_RPC");
+  app.add_option("--config-control,--config-rpc", cfg.config_rpc_endpoint,
+                 "Optional Backbone ControlBus bind URI (or 'shared'/'none') for muon.v1.ConfigService")
+      ->envname("MUON_CONFIG_CONTROL");
   app.add_option("--db-dir", cfg.db_dir, "Root directory for regime.db + conditions.db")
       ->envname("MUON_DB_DIR");
   app.add_option("--work-dir", cfg.work_dir, "Calibration cycle working directory")
@@ -195,7 +192,7 @@ int main(int argc, char** argv) {
   muon::instrument::StationHost host(cfg);
   std::string err;
   if (!host.Start(err)) {
-    std::cerr << "muon_stationd failed to start: " << err << "\n";
+    std::cerr << "muon-stationd failed to start: " << err << "\n";
     return 1;
   }
 
@@ -203,8 +200,8 @@ int main(int argc, char** argv) {
   log_opts.log_file = log_file;
   log_opts.level = log_level;
   log_opts.quiet = quiet;
-  auto* logger = muon::backbone::InitDaemonLogging("muon_stationd", log_opts);
-  LOG_INFO(logger, "muon_stationd started mode={} io_threads={} rpc={} state={}", mode_str,
+  auto* logger = muon::backbone::InitDaemonLogging("muon-stationd", log_opts);
+  LOG_INFO(logger, "muon-stationd started mode={} io_threads={} control={} state={}", mode_str,
            host.backbone_io_threads(), host.rpc_endpoint(), host.state_endpoint());
   (void)muon::backbone::SdNotifyReady("running");
   const long wd_ms = muon::backbone::SdWatchdogIntervalMs();
@@ -212,9 +209,9 @@ int main(int argc, char** argv) {
   auto last_wd_ping = std::chrono::steady_clock::now();
 
   if (!quiet) {
-    std::cout << "muon_stationd started (mode=" << mode_str
+    std::cout << "muon-stationd started (mode=" << mode_str
               << ", io_threads=" << host.backbone_io_threads()
-              << ", rpc=" << host.rpc_endpoint()
+              << ", control=" << host.rpc_endpoint()
               << ", state=" << host.state_endpoint() << ")" << std::endl;
   }
 
@@ -230,7 +227,7 @@ int main(int argc, char** argv) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
 
-  LOG_INFO(logger, "muon_stationd shutting down");
+  LOG_INFO(logger, "muon-stationd shutting down");
   (void)muon::backbone::SdNotifyStopping("stopping");
   host.Stop();
   return 0;

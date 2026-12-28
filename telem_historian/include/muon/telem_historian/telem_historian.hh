@@ -1,5 +1,5 @@
-#ifndef MUON_TELEM_TAP_TELEM_TAP_HH_
-#define MUON_TELEM_TAP_TELEM_TAP_HH_
+#ifndef MUON_TELEM_HISTORIAN_TELEM_HISTORIAN_HH_
+#define MUON_TELEM_HISTORIAN_TELEM_HISTORIAN_HH_
 
 #include <atomic>
 #include <chrono>
@@ -41,12 +41,12 @@ struct TelemetryPoint {
   std::map<std::string, FieldValue> fields;
 };
 
-struct TelemTapConfig {
+struct TelemHistorianConfig {
   std::string station_id{"station-01"};
 
   // Multiple Backbone XPUB StatePublisher endpoints (DAQ, pipeline, domains, regime, coordinator).
   std::vector<std::string> state_endpoints;
-  // Topic prefixes to subscribe (empty = default v3 set: daq/, pipeline/, domains/, regime/, etc.).
+  // Topic prefixes to subscribe (empty = canonical ADR-033 default set: {"state/", "event/"}).
   std::vector<std::string> state_prefixes;
   int subscriber_rcvhwm{512};
   // Optional shared BackboneContext (for inproc:// embedding).
@@ -61,12 +61,12 @@ struct TelemTapConfig {
   std::string unix_socket_path;
   int unix_sndbuf_bytes{0};
 
-  // Optional Backbone RPC endpoint serving muon.v1.TelemetryHistoryService (QueryRollups).
+  // Optional Backbone ControlBus endpoint serving muon.v1.TelemetryHistoryService (QueryRollups).
   std::string history_rpc_endpoint;
   muon::backbone::ControlServer* shared_rpc_endpoint{nullptr};
 };
 
-struct TelemTapCounters {
+struct TelemHistorianCounters {
   std::uint64_t records_emitted{0};
   std::uint64_t records_dropped_backpressure{0};
   std::uint64_t state_messages_received{0};
@@ -96,13 +96,13 @@ bool ProjectStateBusMessage(const std::string& station_id,
 std::string FormatInfluxLineProtocol(const TelemetryPoint& pt);
 std::string FormatJsonlRecord(const TelemetryPoint& pt);
 
-class TelemTap {
+class TelemHistorian {
  public:
-  explicit TelemTap(TelemTapConfig config);
-  ~TelemTap();
+  explicit TelemHistorian(TelemHistorianConfig config);
+  ~TelemHistorian();
 
-  TelemTap(const TelemTap&) = delete;
-  TelemTap& operator=(const TelemTap&) = delete;
+  TelemHistorian(const TelemHistorian&) = delete;
+  TelemHistorian& operator=(const TelemHistorian&) = delete;
 
   bool Start(std::string& error_out);
   void Stop();
@@ -118,7 +118,7 @@ class TelemTap {
                     muon::v1::QueryRollupsResponse& resp,
                     std::string* error_out = nullptr) const;
 
-  TelemTapCounters SnapshotCounters() const noexcept;
+  TelemHistorianCounters SnapshotCounters() const noexcept;
 
   static std::uint64_t NowUtcNs() noexcept;
   static std::uint64_t NowMonoNs() noexcept;
@@ -138,7 +138,7 @@ class TelemTap {
     std::string json_line;
   };
 
-  TelemTapConfig cfg_;
+  TelemHistorianConfig cfg_;
   std::unique_ptr<muon::backbone::BackboneContext> owned_ctx_;
   muon::backbone::BackboneContext* ctx_{nullptr};
   std::unique_ptr<muon::backbone::ControlNodeHost> rpc_host_;
@@ -171,8 +171,9 @@ class TelemTap {
 };
 
 // Registers muon.v1.TelemetryHistoryService (QueryRollups) handlers onto a Backbone ControlServer.
-void RegisterTelemetryHistoryRpcHandlers(muon::backbone::ControlServer& endpoint, TelemTap& tap);
+void RegisterTelemetryHistoryRpcHandlers(muon::backbone::ControlServer& endpoint,
+                                         TelemHistorian& historian);
 
 }  // namespace muon::telem_historian
 
-#endif  // MUON_TELEM_TAP_TELEM_TAP_HH_
+#endif  // MUON_TELEM_HISTORIAN_TELEM_HISTORIAN_HH_

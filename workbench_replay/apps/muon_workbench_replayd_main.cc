@@ -23,25 +23,28 @@ void OnSignal(int /*sig*/) { g_stop_requested.store(true, std::memory_order_rele
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string rpc_endpoint = "ipc:///tmp/muon_workbench_replay_rpc.ipc";
-  std::string state_pub_endpoint = "ipc:///tmp/muon_workbench_replay_state.ipc";
+  std::string rpc_endpoint = "ipc:///tmp/muon-workbench-replay.control.ipc";
+  std::string state_pub_endpoint = "ipc:///tmp/muon-workbench-replay.state.ipc";
   muon::workbench_replay::WorkbenchReplayServiceConfig cfg{};
   std::string log_file;
   std::string log_level = "INFO";
   bool quiet = false;
 
   CLI::App app{
-      "muon_workbench_replayd - Workstation/Server Archive/DB/Portal Analyst Replay Service "
+      "muon-workbench-replayd - Workstation/Server Archive/DB/Portal Analyst Replay Service "
       "(MuonCore native; distinct from muon-sim HIL target board simulator)"};
   muon::instrument::ConfigureCliConfigFile(
       app, "--cli-config", "MUON_WORKBENCH_REPLAYD_CLI_CONFIG",
       "Read CLI options from INI/TOML config file", argc, argv);
 
-  app.add_option("--rpc", rpc_endpoint, "Backbone RPC bind endpoint")
-      ->envname("MUON_WORKBENCH_REPLAY_RPC");
-  app.add_option("--state-pub", state_pub_endpoint,
-                 "Backbone StateBus XPUB endpoint (or 'none' to disable)")
-      ->envname("MUON_WORKBENCH_REPLAY_STATE");
+  auto* opt_control =
+      app.add_option("--control-endpoint,--rpc-endpoint,--rpc", rpc_endpoint,
+                     "Backbone ControlBus bind endpoint")
+          ->envname("MUON_WORKBENCH_REPLAY_CONTROL");
+  auto* opt_state =
+      app.add_option("--state-endpoint,--state-pub", state_pub_endpoint,
+                     "Backbone StateBus XPUB endpoint (or 'none' to disable)")
+          ->envname("MUON_WORKBENCH_REPLAY_STATE");
   app.add_option("--archive-root", cfg.archive_root,
                  "Read-only fleet raw archive root (e.g. /data/muon/shentie)")
       ->envname("MUON_ARCHIVE_ROOT");
@@ -61,6 +64,20 @@ int main(int argc, char** argv) {
   app.add_flag("--quiet", quiet, "Suppress stderr/stdout startup log");
 
   CLI11_PARSE(app, argc, argv);
+
+  if (const char* env_ipc_dir = std::getenv("MUON_IPC_DIR");
+      env_ipc_dir != nullptr && env_ipc_dir[0] != '\0') {
+    std::string dir(env_ipc_dir);
+    while (dir.size() > 1U && dir.back() == '/') {
+      dir.pop_back();
+    }
+    if (opt_control->count() == 0U) {
+      rpc_endpoint = "ipc://" + dir + "/muon-workbench-replay.control.ipc";
+    }
+    if (opt_state->count() == 0U) {
+      state_pub_endpoint = "ipc://" + dir + "/muon-workbench-replay.state.ipc";
+    }
+  }
 
   std::signal(SIGINT, OnSignal);
   std::signal(SIGTERM, OnSignal);
@@ -95,14 +112,14 @@ int main(int argc, char** argv) {
   log_opts.log_file = log_file;
   log_opts.level = log_level;
   log_opts.quiet = quiet;
-  auto* logger = muon::backbone::InitDaemonLogging("muon_workbench_replayd", log_opts);
-  LOG_INFO(logger, "muon_workbench_replayd started rpc={} state_pub={} archive_root={}",
+  auto* logger = muon::backbone::InitDaemonLogging("muon-workbench-replayd", log_opts);
+  LOG_INFO(logger, "muon-workbench-replayd started control={} state={} archive_root={}",
            rpc_endpoint, state_pub_endpoint, archive_root_copy);
   (void)muon::backbone::SdNotifyReady("running");
 
   if (!quiet) {
-    std::cout << "muon_workbench_replayd started (rpc=" << rpc_endpoint
-              << ", state_pub=" << state_pub_endpoint << ")" << std::endl;
+    std::cout << "muon-workbench-replayd started (control=" << rpc_endpoint
+              << ", state=" << state_pub_endpoint << ")" << std::endl;
   }
 
   while (!g_stop_requested.load(std::memory_order_acquire)) {

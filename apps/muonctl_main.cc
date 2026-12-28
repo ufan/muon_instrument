@@ -26,6 +26,7 @@
 #include <nlohmann/json.hpp>
 
 #include "muon/backbone/backbone.hh"
+#include "muon/daq/hmi/daq_hmi.hh"
 #include "muon/instrument/cli_config_env.hh"
 #include "muon/instrument/overview_helpers.hh"
 #include "muon/v1/common.pb.h"
@@ -40,6 +41,7 @@
 #include "muon/v1/regime.pb.h"
 #include "muon/v1/telemetry.pb.h"
 #include "muon/v1/vibration.pb.h"
+#include "muonctl_gateway.hh"
 #include "muonctl_hw.hh"
 #include "muonctl_support.hh"
 #include "muonctl_tui.hh"
@@ -110,65 +112,68 @@ std::string DecodeStatePayloadSummary(std::string_view topic, std::string_view p
     return "[" + std::string(topic) + "] " + ProtoToJson(msg).dump();
   };
 
-  if (topic == "instrument/status") {
+  if (topic == "state/instrument/status") {
     muon::v1::InstrumentStatus m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
-  } else if (topic == "instrument/journal") {
+  } else if (topic == "event/instrument/journal") {
     muon::v1::JournalEntry m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
-  } else if (topic == "instrument/actions") {
+  } else if (topic == "state/instrument/actions") {
     muon::v1::ListActionsResponse m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
-  } else if (topic == "station/capabilities") {
+  } else if (topic == "state/instrument/capabilities") {
     muon::v1::CapabilityDescriptor m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
-  } else if (topic == "station/overview" || topic == "instrument/overview") {
+  } else if (topic == "state/instrument/overview") {
     muon::v1::StationOverview m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
-  } else if (topic == "station/alarms" || topic == "instrument/alarms") {
+  } else if (topic == "state/instrument/alarms") {
     muon::v1::AlarmRecord m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
-  } else if (topic == "station/context") {
-    muon::v1::ContextState m;
-    if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
-  } else if (topic == "regime/status") {
+  } else if (topic == "state/regime/status") {
     muon::v1::RegimeStatus m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
-  } else if (topic == "daq/status") {
+  } else if (topic == "state/daq/status" ||
+             (topic.rfind("state/daq/", 0U) == 0U && topic.size() > 17U &&
+              topic.substr(topic.size() - 7U) == "/status")) {
     muon::v1::DaqStatus m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
-  } else if (topic == "replay/status") {
+  } else if (topic == "state/daq_replay/status") {
     muon::v1::ReplayStatus m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
-  } else if (topic == "pipeline/metrics" || topic == "state/pipeline/metrics") {
+  } else if (topic == "state/pipeline/metrics") {
     muon::v1::PipelineMetricsSnapshot m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
-  } else if (topic == "pipeline/recordings") {
+  } else if (topic == "state/pipeline/recordings") {
     muon::v1::GetRecordingsResponse m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
-  } else if (topic.rfind("tap/pipeline/", 0U) == 0U || topic == "pipeline/tracks") {
+  } else if (topic.rfind("tap/pipeline/", 0U) == 0U ||
+             topic.rfind("state/pipeline/tracks", 0U) == 0U) {
     muon::v1::PipelineTapSample m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
-  } else if (topic == "scenario_replay/status") {
+  } else if (topic == "state/hil_sim/status") {
     muon::v1::ScenarioReplayStatus m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
-  } else if (topic == "domains/hv/status") {
+  } else if (topic == "state/domain/hv/status") {
     muon::v1::HvStatus m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
-  } else if (topic == "domains/lv/status") {
+  } else if (topic == "state/domain/lv/status") {
     muon::v1::LvStatus m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
-  } else if (topic == "domains/gas/status") {
+  } else if (topic == "state/domain/gas/status") {
     muon::v1::GasStatus m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
-  } else if (topic.rfind("domains/env/", 0U) == 0U || topic == "domains/env/status") {
+  } else if (topic.rfind("state/domain/env/", 0U) == 0U) {
     muon::v1::EnvStatus m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
-  } else if (topic.rfind("domains/vibration/", 0U) == 0U || topic == "domains/vibration/status") {
+  } else if (topic.rfind("state/domain/vibration/", 0U) == 0U) {
     muon::v1::VibrationStatus m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
-  } else if (topic == "domains/pose/status") {
+  } else if (topic == "state/domain/pose/status") {
     muon::v1::PoseStatus m;
+    if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
+  } else if (topic == "state/workbench_replay/session") {
+    muon::v1::ReplaySessionSnapshot m;
     if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) return fmt_proto(m);
   }
   const bool printable_ascii = std::all_of(payload.begin(), payload.end(), [](unsigned char c) {
@@ -302,19 +307,21 @@ void NotifyStationBreakGlassIfReachable(muon::backbone::BackboneContext& ctx,
 
 int main(int argc, char** argv) {
   std::string topology_path;
-  std::string station_rpc = "ipc:///tmp/muon_station_rpc.ipc";
+  std::string station_rpc = "ipc:///tmp/muon-station.control.ipc";
   std::string global_rpc;
-  std::string station_state = "ipc:///tmp/muon_station_state.ipc";
+  std::string station_state = "ipc:///tmp/muon-station.state.ipc";
   std::string global_state_sub;
-  std::string daq_rpc = "ipc:///tmp/muon_daq_rpc.ipc";
-  std::string pipe_rpc = "ipc:///tmp/muon_pipe_rpc.ipc";
-  std::string pipe_state = "ipc:///tmp/muon_pipe_state.ipc";
+  std::string daq_rpc = "ipc:///tmp/muon-daq.control.ipc";
+  std::string pipe_rpc = "ipc:///tmp/muon-pipe.control.ipc";
+  std::string pipe_state = "ipc:///tmp/muon-pipe.state.ipc";
   std::string regime_rpc;
-  std::string replay_rpc = "ipc:///tmp/muon_replay_rpc.ipc";
+  std::string replay_rpc = "ipc:///tmp/muon-daq-replay.control.ipc";
+  std::string gateway_url;
+  std::string gateway_token;
   int timeout_ms = 2000;
   bool as_json = false;
 
-  CLI::App app{"muonctl - Unified Muon v3 Backbone Operator CLI & Tunnel TUI (Zero HTTP)"};
+  CLI::App app{"muonctl - Unified Muon v3 Operator CLI & Tunnel TUI (Zero libhv / Zero libusb)"};
   muon::instrument::ConfigureCliConfigFile(
       app, "--config", "MUONCTL_CONFIG", "Read CLI options from INI/TOML config file", argc, argv);
   app.fallthrough();
@@ -325,10 +332,12 @@ int main(int argc, char** argv) {
                      "StationTopology TOML path (auto-discovers MUON_STATION_TOPOLOGY -> "
                      "./station_topology.toml -> /etc/muon/station_topology.toml)");
   auto* opt_station_rpc =
-      app.add_option("--station-rpc", station_rpc, "Station / coordinator Backbone RPC endpoint")
-          ->envname("MUON_STATION_RPC");
+      app.add_option("--station-control,--station-rpc", station_rpc,
+                     "Station / coordinator Backbone ControlBus endpoint")
+          ->envname("MUON_STATION_CONTROL");
   auto* opt_global_rpc =
-      app.add_option("--rpc", global_rpc, "Explicit Backbone RPC endpoint override");
+      app.add_option("--control-endpoint,--rpc", global_rpc,
+                     "Explicit Backbone ControlBus endpoint override");
   auto* opt_station_state =
       app.add_option("--station-state", station_state, "Station Backbone StateBus XPUB endpoint")
           ->envname("MUON_STATION_STATE");
@@ -336,21 +345,32 @@ int main(int argc, char** argv) {
       app.add_option("--state-sub", global_state_sub,
                      "Explicit Backbone StateBus subscriber endpoint override");
   auto* opt_daq_rpc =
-      app.add_option("--daq-rpc", daq_rpc, "DAQ Backbone RPC endpoint")->envname("MUON_DAQ_RPC");
-  auto* opt_pipe_rpc = app.add_option("--pipe-rpc", pipe_rpc, "Online pipeline Backbone RPC endpoint")
-                           ->envname("MUON_PIPE_RPC");
+      app.add_option("--daq-control,--daq-rpc", daq_rpc, "DAQ Backbone ControlBus endpoint")
+          ->envname("MUON_DAQ_CONTROL");
+  auto* opt_pipe_rpc =
+      app.add_option("--pipe-control,--pipe-rpc", pipe_rpc,
+                     "Online pipeline Backbone ControlBus endpoint")
+          ->envname("MUON_PIPE_CONTROL");
   auto* opt_pipe_state =
       app.add_option("--pipe-state", pipe_state, "Online pipeline StateBus XPUB endpoint")
           ->envname("MUON_PIPE_STATE");
   auto* opt_regime_rpc =
-      app.add_option("--regime-rpc", regime_rpc,
-                     "Regime Backbone RPC endpoint (defaults to topology or --station-rpc)")
-          ->envname("MUON_REGIME_RPC");
+      app.add_option("--regime-control,--regime-rpc", regime_rpc,
+                     "Regime Backbone ControlBus endpoint (defaults to topology or --station-control)")
+          ->envname("MUON_REGIME_CONTROL");
   auto* opt_replay_rpc =
-      app.add_option("--replay-rpc", replay_rpc, "ReplayService Backbone RPC endpoint")
-          ->envname("MUON_REPLAY_RPC");
-  app.add_option("--timeout-ms", timeout_ms, "RPC call timeout in ms")
-      ->envname("MUONCTL_TIMEOUT_MS");
+      app.add_option("--replay-control,--replay-rpc", replay_rpc,
+                     "ReplayService Backbone ControlBus endpoint")
+          ->envname("MUON_REPLAY_CONTROL");
+  auto* opt_gateway_url =
+      app.add_option("--url,-u", gateway_url,
+                     "Remote muon-gatewayd base URL (for `muonctl gateway` or remote `muonctl --url ... daq`)")
+          ->envname("MUON_GATEWAY_URL");
+  app.add_option("--token,--gateway-token,--control-token", gateway_token,
+                 "Control Bearer token for remote muon-gatewayd HTTP/WS operations")
+      ->envname("MUON_CONTROL_TOKEN");
+  auto* opt_timeout_ms = app.add_option("--timeout-ms", timeout_ms, "ControlBus/HTTP call timeout in ms")
+                             ->envname("MUONCTL_TIMEOUT_MS");
   app.add_flag("--json", as_json, "Output structured JSON")
       ->envname("MUONCTL_JSON");
   bool break_glass = false;
@@ -748,17 +768,11 @@ int main(int argc, char** argv) {
   sc_regime->add_option("--end-utc-ns", reg_end_ns, "Backfill end UTC ns (0 = open)");
   sc_regime->add_option("--limit", reg_limit, "Max intervals");
 
-  std::string daq_op = "status";
-  std::string daq_lease;
-  std::string daq_work_mode;
-  std::string daq_th_file;
-  std::uint32_t daq_dur_s = 0U;
-  auto* sc_daq = app.add_subcommand("daq", "Inspect or command muon_daqd");
-  sc_daq->add_option("op", daq_op, "status | prepare | connect | configure | set-thresholds | start-baseline | start | stop | disconnect | abort | recover | reset | reset-counters");
-  sc_daq->add_option("--work-mode", daq_work_mode, "baseline | cosmic (for configure/start)");
-  sc_daq->add_option("--thresholds-file", daq_th_file, "Threshold CSV file path");
-  auto* opt_daq_dur = sc_daq->add_option("--duration-s", daq_dur_s, "Run/baseline duration limit (s)");
-  sc_daq->add_option("--lease-token", daq_lease, "Lease token");
+  auto* sc_daq = app.add_subcommand(
+      "daq", "Inspect or command muon-daqd (Muon::DaqHmi local ControlBus/StateBus/DataBus or remote --url)");
+
+  auto* sc_gateway = app.add_subcommand(
+      "gateway", "Query or stream muon-gatewayd HTTP/REST/SSE/WebSocket endpoints");
 
   std::string pipe_op = "status";
   std::string pipe_stage;
@@ -1205,7 +1219,55 @@ int main(int argc, char** argv) {
   sc_tui->add_option("--modal", tui_opts.initial_modal,
                      "Optional initial modal for --dump-frame (safe_standby|abort|slowctrl_edit)");
 
-  CLI11_PARSE(app, argc, argv);
+  // Split passthrough tail for `muonctl daq <args...>` and `muonctl gateway <args...>` before
+  // CLI11_PARSE so `app.fallthrough()` never hijacks or rejects subcommand arguments or `--help`.
+  int parse_argc = argc;
+  std::vector<std::string> passthrough_sub_args;
+  {
+    auto top_opt_takes_val = [](std::string_view arg) noexcept {
+      return arg == "--config" || arg == "--topology" || arg == "--station-control" ||
+             arg == "--station-rpc" || arg == "--control-endpoint" || arg == "--rpc" ||
+             arg == "--station-state" || arg == "--state-sub" || arg == "--daq-control" ||
+             arg == "--daq-rpc" || arg == "--pipe-control" || arg == "--pipe-rpc" ||
+             arg == "--pipe-state" || arg == "--regime-control" || arg == "--regime-rpc" ||
+             arg == "--replay-control" || arg == "--replay-rpc" || arg == "--url" ||
+             arg == "-u" || arg == "--token" || arg == "--gateway-token" ||
+             arg == "--control-token" || arg == "--timeout-ms" ||
+             arg == "--break-glass-reason" || arg == "--break-glass-journal";
+    };
+    for (int i = 1; i < argc; ++i) {
+      const std::string_view tok(argv[i]);
+      if (tok == "--") {
+        break;
+      }
+      if (!tok.empty() && tok[0] == '-') {
+        if (top_opt_takes_val(tok) && (i + 1) < argc) {
+          ++i;
+        }
+        continue;
+      }
+      if (tok == "daq" || tok == "gateway") {
+        parse_argc = i + 1;
+        for (int j = i + 1; j < argc; ++j) {
+          passthrough_sub_args.emplace_back(argv[j]);
+        }
+      }
+      break;
+    }
+  }
+
+  CLI11_PARSE(app, parse_argc, argv);
+
+  // `muonctl gateway {health,overview,taps,metrics,state,rpc,sse,ws,tap-ws,control}` runs directly
+  // over Asio TCP without loading Backbone descriptors or topology files.
+  if (*sc_gateway) {
+    return muon::instrument::cli::RunGatewayCliArgs(
+        passthrough_sub_args,
+        opt_gateway_url->count() > 0 ? std::string_view(gateway_url) : std::string_view{},
+        gateway_token,
+        opt_timeout_ms->count() > 0 ? timeout_ms : 0,
+        as_json);
+  }
 
   // Offline `muonctl actions` reflects compiled (muon.v1.action) MethodOptions directly.
   if (*sc_actions) {
@@ -1748,21 +1810,21 @@ int main(int argc, char** argv) {
           std::vector<std::string> candidates;
           if (svc == "daq") {
             candidates = {
-                "ipc://" + safety_direct_dir + "/daq_rpc.sock",
-                "ipc://" + safety_direct_dir + "/muon_daq_rpc.ipc",
+                "ipc://" + safety_direct_dir + "/muon-daq.control.ipc",
             };
           } else {
-            const std::string s(svc);
+            std::string slug(svc);
+            for (char& ch : slug) {
+              if (ch == '/' || ch == '_') ch = '-';
+            }
             candidates = {
-                "ipc://" + safety_direct_dir + "/" + s + "_rpc.sock",
-                "ipc://" + safety_direct_dir + "/domain_" + s + "_rpc.sock",
-                "ipc://" + safety_direct_dir + "/muon_domain_" + s + "_rpc.ipc",
+                "ipc://" + safety_direct_dir + "/muon-" + slug + ".control.ipc",
             };
           }
           for (const auto& cand : candidates) {
             if (muon::instrument::cli::IsEndpointLikelyReachable(cand)) return cand;
           }
-          return candidates.back();
+          return candidates.front();
         }
         return topo.RpcForService(svc);
       };
@@ -2095,55 +2157,256 @@ int main(int argc, char** argv) {
       }
     }
   } else if (*sc_daq) {
-    if (break_glass && daq_op != "status" && RejectNonLocalBreakGlass(daq_rpc, as_json)) {
-      WriteBreakGlassJournalEntry(break_glass_journal_path, "daq", daq_op, eff_bg_reason, false,
-                                  "non_local_endpoint");
-      ctx.shutdown();
-      return 1;
-    }
-    muon::backbone::ControlClient rpc(ctx, daq_rpc);
-    if (daq_op == "status") {
-      muon::v1::GetStatusRequest req;
-      req.set_request_id("muonctl-daq");
-      const auto res = rpc.call<muon::v1::GetStatusRequest, muon::v1::DaqStatus>(
-          "daq", "GetStatus", req, make_opts());
-      if (!res.status.ok) {
-        PrintRpcFailure(res.status, as_json);
-        exit_code = 1;
-      } else if (as_json) {
-        std::cout << ProtoToJson(res.reply).dump(2) << "\n";
-      } else {
-        std::cout << "DAQ: state=" << static_cast<int>(res.reply.state())
-                  << " run_id=" << (res.reply.run_id().empty() ? "-" : res.reply.run_id())
-                  << " valid_frames=" << res.reply.valid_frames()
-                  << " dropped=" << res.reply.dropped_frames()
-                  << "\n";
+    std::vector<std::string> daq_raw_args = passthrough_sub_args;
+
+    bool has_inline_url = false;
+    bool has_inline_json = false;
+    bool has_inline_control_ep = false;
+    bool has_inline_state_ep = false;
+    bool has_inline_timeout = false;
+    bool wants_daq_help = daq_raw_args.empty();
+    for (const auto& tok : daq_raw_args) {
+      if (tok == "--help" || tok == "-h") {
+        wants_daq_help = true;
+      } else if (tok == "--url" || tok == "-u" || tok.rfind("--url=", 0U) == 0U) {
+        has_inline_url = true;
+      } else if (tok == "--json") {
+        has_inline_json = true;
+      } else if (tok == "--control-endpoint" || tok.rfind("--control-endpoint=", 0U) == 0U) {
+        has_inline_control_ep = true;
+      } else if (tok == "--state-endpoint" || tok.rfind("--state-endpoint=", 0U) == 0U) {
+        has_inline_state_ep = true;
+      } else if (tok == "--timeout-ms" || tok.rfind("--timeout-ms=", 0U) == 0U) {
+        has_inline_timeout = true;
       }
-    } else if (daq_op == "prepare" || daq_op == "connect") {
-      muon::v1::DaqPrepareRequest req;
-      req.set_issued_by("muonctl");
-      req.set_lease_token(daq_lease);
-      handle_cmd_res(rpc.call<muon::v1::DaqPrepareRequest, muon::v1::CommandResponse>(
-          "daq", (daq_op == "prepare") ? "Prepare" : "Connect", req, make_opts()));
-    } else if (daq_op == "configure") {
-      muon::v1::DaqConfigureRequest req;
-      req.set_issued_by("muonctl");
-      req.set_lease_token(daq_lease);
-      if (!daq_th_file.empty()) req.set_thresholds_file(daq_th_file);
-      if (!daq_work_mode.empty()) (*req.mutable_extra_params())["work_mode"] = daq_work_mode;
-      handle_cmd_res(rpc.call<muon::v1::DaqConfigureRequest, muon::v1::CommandResponse>(
-          "daq", "Configure", req, make_opts()));
-    } else if (daq_op == "set-thresholds") {
-      muon::v1::DaqSetThresholdsRequest req;
-      req.set_thresholds_file(daq_th_file);
-      req.set_issued_by("muonctl");
-      req.set_lease_token(daq_lease);
-      handle_cmd_res(rpc.call<muon::v1::DaqSetThresholdsRequest, muon::v1::CommandResponse>(
-          "daq", "SetThresholds", req, make_opts()));
-    } else if (daq_op == "start-baseline" || daq_op == "start") {
+    }
+
+    if (wants_daq_help) {
+      ctx.shutdown();
+      return muon::daq::hmi::RunDaqCliArgs(daq_raw_args);
+    }
+
+    const bool eff_daq_json = as_json || has_inline_json;
+    const bool use_remote_url = (opt_gateway_url->count() > 0) || has_inline_url;
+
+    if (use_remote_url) {
+      std::string rem_url = gateway_url;
+      std::string rem_tok = gateway_token;
+      std::string daq_op = "status";
+      std::string daq_lease;
+      std::string daq_work_mode;
+      std::string daq_th_file;
+      std::string daq_reason;
+      std::uint32_t daq_dur_s = 0U;
+      bool rem_json = eff_daq_json;
+
+      CLI::App rem_app{"muonctl --url <gateway> daq", "muonctl daq"};
+      rem_app.add_option("--url,-u", rem_url, "Remote muon-gatewayd base URL");
+      rem_app.add_option("--token,-t", rem_tok, "Control Bearer token");
+      rem_app.add_flag("--json", rem_json, "Output JSON");
+      rem_app.add_option("--timeout-ms", timeout_ms, "HTTP timeout ms");
+      rem_app.add_option("op", daq_op, "DAQ operation");
+      rem_app.add_option("--work-mode,--mode", daq_work_mode, "baseline | cosmic");
+      rem_app.add_option("--threshold-file,--thresholds-file", daq_th_file, "Threshold file");
+      auto* opt_rem_dur = rem_app.add_option("--duration-s", daq_dur_s, "Duration (s)");
+      rem_app.add_option("--lease-token,--lease-id", daq_lease, "Lease token");
+      rem_app.add_option("--reason", daq_reason, "Reason");
+
+      std::vector<const char*> ptrs;
+      ptrs.reserve(daq_raw_args.size() + 2U);
+      ptrs.push_back("muonctl daq");
+      for (const auto& a : daq_raw_args) ptrs.push_back(a.c_str());
+      ptrs.push_back(nullptr);
+      try {
+        rem_app.parse(static_cast<int>(ptrs.size() - 1U), ptrs.data());
+      } catch (const CLI::ParseError& e) {
+        ctx.shutdown();
+        return rem_app.exit(e);
+      }
+
+      std::string method = "GetStatus";
+      Json body = Json::object();
+      if (daq_op == "status") {
+        method = "GetStatus";
+        body["request_id"] = "muonctl-remote-daq";
+      } else if (daq_op == "prepare" || daq_op == "connect") {
+        method = (daq_op == "prepare") ? "Prepare" : "Connect";
+        body["issued_by"] = "muonctl";
+        if (!daq_lease.empty()) body["lease_token"] = daq_lease;
+      } else if (daq_op == "configure") {
+        method = "Configure";
+        body["issued_by"] = "muonctl";
+        if (!daq_lease.empty()) body["lease_token"] = daq_lease;
+        if (!daq_th_file.empty()) body["thresholds_file"] = daq_th_file;
+        if (!daq_work_mode.empty()) body["extra_params"] = {{"work_mode", daq_work_mode}};
+      } else if (daq_op == "set-thresholds") {
+        method = "SetThresholds";
+        body["issued_by"] = "muonctl";
+        body["thresholds_file"] = daq_th_file;
+        if (!daq_lease.empty()) body["lease_token"] = daq_lease;
+      } else if (daq_op == "baseline" || daq_op == "start-baseline") {
+        method = "StartBaseline";
+        body["issued_by"] = "muonctl";
+        if (!daq_lease.empty()) body["lease_token"] = daq_lease;
+        if (opt_rem_dur->count() > 0 && daq_dur_s > 0U) body["duration_s"] = daq_dur_s;
+      } else if (daq_op == "start" || daq_op == "start-run") {
+        method = "StartRun";
+        if (!daq_lease.empty()) body["lease_token"] = daq_lease;
+        if (daq_work_mode == "baseline") body["mode"] = "DAQ_MODE_BASELINE";
+        else if (daq_work_mode == "cosmic") body["mode"] = "DAQ_MODE_COSMIC";
+        if (opt_rem_dur->count() > 0 && daq_dur_s > 0U) body["duration_s"] = daq_dur_s;
+      } else if (daq_op == "stop" || daq_op == "stop-run") {
+        method = "StopRun";
+        body["reason"] = daq_reason.empty() ? "muonctl_stop" : daq_reason;
+        if (!daq_lease.empty()) body["lease_token"] = daq_lease;
+      } else {
+        method = "Reset";
+        if (daq_op == "disconnect") method = "Disconnect";
+        else if (daq_op == "abort") method = "Abort";
+        else if (daq_op == "recover") method = "Recover";
+        else if (daq_op == "reset-counters") method = "ResetCounters";
+        body["issued_by"] = "muonctl";
+        body["reason"] = daq_reason.empty() ? ("muonctl_" + daq_op) : daq_reason;
+        if (!daq_lease.empty()) body["lease_token"] = daq_lease;
+      }
+
+      int http_st = 0;
+      std::string resp_body;
+      std::string rem_err;
+      if (!muon::instrument::cli::InvokeGatewayRemoteRpcJson(
+              rem_url, rem_tok, "daq", method, body.dump(), timeout_ms, http_st, resp_body,
+              rem_err)) {
+        std::cerr << "error: " << rem_err << "\n";
+        ctx.shutdown();
+        return 2;
+      }
+      if (rem_json) {
+        auto parsed = Json::parse(resp_body, nullptr, false);
+        std::cout << (parsed.is_discarded() ? resp_body : parsed.dump(2)) << "\n";
+      } else {
+        std::cout << resp_body << "\n";
+      }
+      ctx.shutdown();
+      return (http_st >= 400) ? 1 : 0;
+    }
+
+    if (break_glass) {
+      std::string daq_op = "status";
+      std::string daq_lease;
+      std::string daq_work_mode;
+      std::string daq_th_file;
+      std::uint32_t daq_dur_s = 0U;
+      bool bg_json = eff_daq_json;
+      CLI::App bg_app{"muonctl --break-glass daq", "muonctl daq"};
+      bg_app.add_flag("--json", bg_json);
+      bg_app.add_option("op", daq_op);
+      bg_app.add_option("--work-mode,--mode", daq_work_mode);
+      bg_app.add_option("--threshold-file,--thresholds-file", daq_th_file);
+      auto* opt_daq_dur = bg_app.add_option("--duration-s", daq_dur_s);
+      bg_app.add_option("--lease-token,--lease-id", daq_lease);
+      std::vector<const char*> ptrs;
+      ptrs.reserve(daq_raw_args.size() + 2U);
+      ptrs.push_back("muonctl daq");
+      for (const auto& a : daq_raw_args) ptrs.push_back(a.c_str());
+      ptrs.push_back(nullptr);
+      try {
+        bg_app.parse(static_cast<int>(ptrs.size() - 1U), ptrs.data());
+      } catch (const CLI::ParseError& e) {
+        ctx.shutdown();
+        return bg_app.exit(e);
+      }
+      as_json = bg_json;
+      if (daq_op != "status" && RejectNonLocalBreakGlass(daq_rpc, as_json)) {
+        WriteBreakGlassJournalEntry(break_glass_journal_path, "daq", daq_op, eff_bg_reason, false,
+                                    "non_local_endpoint");
+        ctx.shutdown();
+        return 1;
+      }
+      muon::backbone::ControlClient rpc(ctx, daq_rpc);
+      if (daq_op == "stop" || daq_op == "stop-run") {
+        muon::v1::DaqStopRunRequest req;
+        req.set_reason(eff_bg_reason);
+        req.set_lease_token(daq_lease);
+        handle_cmd_res(rpc.call<muon::v1::DaqStopRunRequest, muon::v1::CommandResponse>(
+            "daq", "StopRun", req, make_opts()),
+            "daq", "StopRun");
+      } else {
+        std::string method = "Reset";
+        if (daq_op == "disconnect") method = "Disconnect";
+        else if (daq_op == "abort") method = "Abort";
+        else if (daq_op == "recover") method = "Recover";
+        else if (daq_op == "reset-counters") method = "ResetCounters";
+        (void)opt_daq_dur;
+        muon::v1::DaqLifecycleRequest req;
+        req.set_reason(eff_bg_reason);
+        req.set_issued_by("muonctl");
+        req.set_lease_token(daq_lease);
+        handle_cmd_res(rpc.call<muon::v1::DaqLifecycleRequest, muon::v1::CommandResponse>(
+            "daq", method, req, make_opts()),
+            "daq", method);
+      }
+      rpc.stop();
+      ctx.shutdown();
+      return exit_code;
+    }
+
+    // Direct local Muon::DaqHmi delegation (`board-params`, `status`, `watch`, `tap-raw`, `tui`,
+    // `prepare`, `connect`, `configure`, `set-thresholds`, `start-run`, `stop-run`, `baseline`,
+    // `recover`, `reset-counters`, `lease`, `bypass`, `safety`, `tail-state`, `replay`, ...).
+    auto takes_value_before_verb = [](std::string_view flag) noexcept {
+      return flag == "--control-endpoint" || flag == "--state-endpoint" ||
+             flag == "--data-endpoint" || flag == "--service" || flag == "--instance-id" ||
+             flag == "--timeout-ms" || flag == "--lease-token" || flag == "--lease-id" ||
+             flag == "--caller" || flag == "--actor" || flag == "--config";
+    };
+    std::size_t verb_idx = daq_raw_args.size();
+    for (std::size_t i = 0U; i < daq_raw_args.size(); ++i) {
+      const std::string& tok = daq_raw_args[i];
+      if (!tok.empty() && tok[0] == '-') {
+        if (takes_value_before_verb(tok) && (i + 1U) < daq_raw_args.size()) {
+          ++i;
+        }
+        continue;
+      }
+      verb_idx = i;
+      break;
+    }
+
+    for (auto& tok : daq_raw_args) {
+      if (tok == "--thresholds-file") {
+        tok = "--threshold-file";
+      } else if (tok.rfind("--thresholds-file=", 0U) == 0U) {
+        tok.replace(0U, std::string("--thresholds-file=").size(), "--threshold-file=");
+      }
+    }
+
+    std::string norm_verb;
+    if (verb_idx < daq_raw_args.size()) {
+      const std::string orig_verb = daq_raw_args[verb_idx];
+      if (orig_verb == "start") {
+        daq_raw_args[verb_idx] = "start-run";
+        for (std::size_t j = verb_idx + 1U; j < daq_raw_args.size(); ++j) {
+          if (daq_raw_args[j] == "--work-mode") {
+            daq_raw_args[j] = "--mode";
+          }
+        }
+      } else if (orig_verb == "start-baseline") {
+        daq_raw_args[verb_idx] = "baseline";
+      } else if (orig_verb == "stop") {
+        daq_raw_args[verb_idx] = "stop-run";
+      } else if (orig_verb == "abort" || orig_verb == "reset") {
+        daq_raw_args[verb_idx] = "recover";
+        daq_raw_args.insert(
+            daq_raw_args.begin() + static_cast<std::ptrdiff_t>(verb_idx + 1U),
+            {"--action", orig_verb});
+      }
+      norm_verb = daq_raw_args[verb_idx];
+    }
+
+    if (norm_verb == "start-run" || norm_verb == "baseline") {
       std::string conflict;
       if (!muon::instrument::cli::CheckReplayInactiveForLiveDaq(ctx, topo, timeout_ms, conflict)) {
-        if (as_json) {
+        if (eff_daq_json) {
           std::cout << Json{{"ok", false},
                             {"status", 409},
                             {"error_code", "REPLAY_ACTIVE"},
@@ -2153,47 +2416,34 @@ int main(int argc, char** argv) {
         } else {
           std::cerr << "REJECTED (REPLAY_ACTIVE): " << conflict << "\n";
         }
-        rpc.stop();
         ctx.shutdown();
         return 1;
       }
-      if (daq_op == "start-baseline") {
-        muon::v1::DaqStartBaselineRequest req;
-        if (opt_daq_dur->count() > 0 && daq_dur_s > 0U) req.set_duration_s(daq_dur_s);
-        req.set_issued_by("muonctl");
-        req.set_lease_token(daq_lease);
-        handle_cmd_res(rpc.call<muon::v1::DaqStartBaselineRequest, muon::v1::CommandResponse>(
-            "daq", "StartBaseline", req, make_opts()));
-      } else {
-        muon::v1::DaqStartRunRequest req;
-        req.set_lease_token(daq_lease);
-        if (daq_work_mode == "baseline") req.set_mode(muon::v1::DAQ_MODE_BASELINE);
-        else if (daq_work_mode == "cosmic") req.set_mode(muon::v1::DAQ_MODE_COSMIC);
-        if (opt_daq_dur->count() > 0 && daq_dur_s > 0U) req.set_duration_s(daq_dur_s);
-        handle_cmd_res(rpc.call<muon::v1::DaqStartRunRequest, muon::v1::CommandResponse>(
-            "daq", "StartRun", req, make_opts()));
-      }
-    } else if (daq_op == "stop") {
-      muon::v1::DaqStopRunRequest req;
-      req.set_reason("muonctl_stop");
-      req.set_lease_token(daq_lease);
-      handle_cmd_res(rpc.call<muon::v1::DaqStopRunRequest, muon::v1::CommandResponse>(
-          "daq", "StopRun", req, make_opts()),
-          "daq", "StopRun");
-    } else {
-      std::string method = "Reset";
-      if (daq_op == "disconnect") method = "Disconnect";
-      else if (daq_op == "abort") method = "Abort";
-      else if (daq_op == "recover") method = "Recover";
-      else if (daq_op == "reset-counters") method = "ResetCounters";
-      muon::v1::DaqLifecycleRequest req;
-      req.set_reason(break_glass ? eff_bg_reason : ("muonctl_" + daq_op));
-      req.set_issued_by("muonctl");
-      req.set_lease_token(daq_lease);
-      handle_cmd_res(rpc.call<muon::v1::DaqLifecycleRequest, muon::v1::CommandResponse>(
-          "daq", method, req, make_opts()),
-          "daq", method);
     }
+
+    std::vector<std::string> hmi_args;
+    if (!has_inline_control_ep &&
+        (ep_ov.has_daq_rpc || ep_ov.has_rpc_override || topo.topology_loaded)) {
+      hmi_args.push_back("--control-endpoint");
+      hmi_args.push_back(daq_rpc);
+    }
+    if (!has_inline_state_ep &&
+        (ep_ov.has_state_sub_override || topo.topology_loaded) &&
+        !topo.daq_state.empty()) {
+      hmi_args.push_back("--state-endpoint");
+      hmi_args.push_back(topo.daq_state);
+    }
+    if (as_json && !has_inline_json) {
+      hmi_args.push_back("--json");
+    }
+    if (opt_timeout_ms->count() > 0 && !has_inline_timeout) {
+      hmi_args.push_back("--timeout-ms");
+      hmi_args.push_back(std::to_string(timeout_ms));
+    }
+    hmi_args.insert(hmi_args.end(), daq_raw_args.begin(), daq_raw_args.end());
+
+    ctx.shutdown();
+    return muon::daq::hmi::RunDaqCliArgs(hmi_args);
   } else if (*sc_pipe || *sc_pipe_rec) {
     muon::backbone::ControlClient rpc(ctx, pipe_rpc);
     const std::string eff_op = *sc_pipe_rec ? std::string{"record"} : pipe_op;
@@ -2304,9 +2554,7 @@ int main(int argc, char** argv) {
       for (auto& ep : watch_eps) ep = muon::instrument::cli::ExpandRuntimeDirUri(std::move(ep));
     }
     if (watch_prefixes.empty()) {
-      watch_prefixes = {"instrument/", "station/", "domains/", "regime/",
-                        "daq/",         "replay/",  "pipeline/", "state/pipeline/",
-                        "scenario_replay/"};
+      watch_prefixes = {"state/", "event/"};
     }
 
     std::atomic<int> seen{0};
@@ -2442,7 +2690,7 @@ int main(int argc, char** argv) {
     }
   } else if (*sc_replay) {
     std::cerr << "[DEPRECATED] 'muonctl replay' targets HIL/legacy ReplayService; use "
-                 "WorkbenchReplayService (muon_workbench_replayd) for analyst replay or muon-sim "
+                 "WorkbenchReplayService (muon-workbench-replayd) for analyst replay or muon-hil-simd "
                  "for target board HIL verification.\n";
     const std::string target_rep_ep = topo.RpcForService("replay", rep_sub_rpc);
     if (rep_op == "start" || rep_op == "resume") {

@@ -291,7 +291,7 @@ presence = "optional"
     pms.set_event_rate_hz(120.0);
     pms.set_track_rate_hz(24.0);
     pms.set_clean_track_rate_hz(20.0);
-    MUON_TEST_ASSERT(mock_pipe_pub.publish_proto("pipeline/metrics", pms));
+    MUON_TEST_ASSERT(mock_pipe_pub.publish_proto("state/pipeline/metrics", pms));
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
 
     muon::v1::ScenarioReplayControlRequest creq;

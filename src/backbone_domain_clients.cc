@@ -831,7 +831,7 @@ class BackboneDqmServiceClient final : public IDqmServiceClient, public RpcEndpo
     out.trigger_rate_10s_hz = snap.window_event_rate_hz();
     out.regime = AcousticRegime::kQuiet;
     out.muon_intrinsic_noise_level = "quiet";
-    out.regime_source = "muon_online_pipe";
+    out.regime_source = "muon-piped";
     if (snap.has_live_qc()) {
       out.live_qc_usability_status = snap.live_qc().usability_status();
     }

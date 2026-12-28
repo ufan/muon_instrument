@@ -318,20 +318,20 @@ void TestZeroIoThreadInprocStationd() {
   auto* ctx = host.backbone_context();
   EXPECT_TRUE(ctx != nullptr);
 
-  // Subscribe on inproc:// StateBus for station/overview + domains/hv/status!
+  // Subscribe on inproc:// StateBus for state/instrument/overview + state/domain/hv/status!
   std::atomic<int> overview_msgs{0};
   std::atomic<int> hv_msgs{0};
   muon::backbone::StateSubscriber sub(*ctx, host.state_endpoint());
-  sub.subscribe("station/overview");
-  sub.subscribe("domains/hv/status");
+  sub.subscribe("state/instrument/overview");
+  sub.subscribe("state/domain/hv/status");
   sub.set_handler([&](std::string_view topic, std::string_view payload) {
-    if (topic == "station/overview") {
+    if (topic == "state/instrument/overview") {
       muon::v1::StationOverview ov;
       if (muon::backbone::StateSubscriber::parse_proto(payload, ov) &&
           ov.instrument().identity().instance_id() == "station-inproc-0") {
         overview_msgs.fetch_add(1, std::memory_order_relaxed);
       }
-    } else if (topic == "domains/hv/status") {
+    } else if (topic == "state/domain/hv/status") {
       muon::v1::HvStatus hv;
       if (muon::backbone::StateSubscriber::parse_proto(payload, hv) && hv.channels_size() == 4) {
         hv_msgs.fetch_add(1, std::memory_order_relaxed);
@@ -649,13 +649,13 @@ void TestStationHostEmbeddedTelemetryHistoryRpc() {
   std::string err;
   EXPECT_TRUE(host.Start(err));
   EXPECT_TRUE(host.backbone_io_threads() == 0);
-  EXPECT_TRUE(host.telem_tap() != nullptr);
+  EXPECT_TRUE(host.telem_historian() != nullptr);
 
-  // Wait for domain status LVC messages to flow into embedded TelemTap SQLite spool.
+  // Wait for domain status LVC messages to flow into embedded TelemHistorian SQLite spool.
   EXPECT_TRUE(WaitUntil(
       [&]() {
         host.TickDomainsOnce(0.05);
-        return host.telem_tap()->SnapshotCounters().sqlite_rows_written >= 3U;
+        return host.telem_historian()->SnapshotCounters().sqlite_rows_written >= 3U;
       },
       3000));
 
@@ -668,7 +668,7 @@ void TestStationHostEmbeddedTelemetryHistoryRpc() {
   const auto qres = rpc.call<muon::v1::QueryRollupsRequest, muon::v1::QueryRollupsResponse>(
       "muon.v1.TelemetryHistoryService", "QueryRollups", qreq, ropts);
   EXPECT_TRUE(qres.status.ok);
-  EXPECT_TRUE(qres.reply.source() == "telem_tap_sqlite");
+  EXPECT_TRUE(qres.reply.source() == "telem_historian_sqlite");
   EXPECT_TRUE(qres.reply.series_size() >= 1);
 
   rpc.stop();

@@ -60,8 +60,8 @@ if(NOT TARGET Muon::Component OR NOT TARGET Muon::Conditions OR
   find_package(MuonCore CONFIG REQUIRED COMPONENTS ${_core_req_comps})
 endif()
 
-if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND NOT TARGET Muon::DaqCore)
-  find_package(MuonDaq CONFIG REQUIRED COMPONENTS DaqCore OPTIONAL_COMPONENTS DaqFx3)
+if(NOT TARGET Muon::DaqCore OR NOT TARGET Muon::DaqHmi)
+  find_package(MuonDaq CONFIG REQUIRED COMPONENTS DaqCore DaqHmi OPTIONAL_COMPONENTS DaqFx3)
 endif()
 
 # ---------------- Vendored Third-Party Deps via MuonCMake ----------------
@@ -126,12 +126,12 @@ if(UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
 endif()
 muon_apply_compile_options(muon_hal PEDANTIC)
 
-add_executable(muon_mbusd
+add_executable(muon-mbusd
   hal/apps/muon_mbusd_main.cc
 )
-target_include_directories(muon_mbusd PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(muon_mbusd PRIVATE muon_hal CLI11::CLI11)
-muon_apply_compile_options(muon_mbusd PEDANTIC)
+target_include_directories(muon-mbusd PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(muon-mbusd PRIVATE muon_hal CLI11::CLI11)
+muon_apply_compile_options(muon-mbusd PEDANTIC)
 
 # ---------------- 2. muon_domains + muon_domaind ----------------
 add_library(muon_domains SHARED
@@ -175,12 +175,12 @@ target_compile_definitions(muon_domains PUBLIC
 )
 muon_apply_compile_options(muon_domains PEDANTIC)
 
-add_executable(muon_domaind
+add_executable(muon-domaind
   domains/apps/muon_domaind_main.cc
 )
-target_include_directories(muon_domaind PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(muon_domaind PRIVATE muon_domains CLI11::CLI11)
-muon_apply_compile_options(muon_domaind PEDANTIC)
+target_include_directories(muon-domaind PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(muon-domaind PRIVATE muon_domains CLI11::CLI11)
+muon_apply_compile_options(muon-domaind PEDANTIC)
 
 # ---------------- 3. muon_regime + muon_regimed ----------------
 add_library(muon_regime_core STATIC
@@ -222,11 +222,11 @@ target_compile_definitions(muon_regime_server PRIVATE
 )
 muon_apply_compile_options(muon_regime_server PEDANTIC)
 
-add_executable(muon_regimed
+add_executable(muon-regimed
   regime/apps/muon_regimed_main.cc
 )
-target_include_directories(muon_regimed PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(muon_regimed PRIVATE
+target_include_directories(muon-regimed PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(muon-regimed PRIVATE
   muon_regime_server
   Muon::ContractsProto
   Muon::Asio
@@ -234,25 +234,25 @@ target_link_libraries(muon_regimed PRIVATE
   nlohmann_json::nlohmann_json
   Threads::Threads
 )
-muon_apply_compile_options(muon_regimed PEDANTIC)
+muon_apply_compile_options(muon-regimed PEDANTIC)
 
-# ---------------- 4. muon_telem_tap ----------------
-add_library(muon_telem_tap_lib SHARED
-  telem_tap/src/telem_tap.cc
+# ---------------- 4. muon_telem_historian + muon-telemd ----------------
+add_library(muon_telem_historian_lib SHARED
+  telem_historian/src/telem_historian.cc
 )
-add_library(Muon::TelemTap ALIAS muon_telem_tap_lib)
-set_target_properties(muon_telem_tap_lib PROPERTIES
-  OUTPUT_NAME muon_telem_tap
-  EXPORT_NAME TelemTap
+add_library(Muon::TelemHistorian ALIAS muon_telem_historian_lib)
+set_target_properties(muon_telem_historian_lib PROPERTIES
+  OUTPUT_NAME muon_telem_historian
+  EXPORT_NAME TelemHistorian
   VERSION "${PROJECT_VERSION}"
   SOVERSION 0
 )
-target_include_directories(muon_telem_tap_lib
+target_include_directories(muon_telem_historian_lib
   PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/telem_tap/include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/telem_historian/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
-target_link_libraries(muon_telem_tap_lib
+target_link_libraries(muon_telem_historian_lib
   PUBLIC
     Muon::Backbone
     Muon::ContractsProto
@@ -261,20 +261,20 @@ target_link_libraries(muon_telem_tap_lib
     SQLite3::SQLite3
     $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>
 )
-muon_apply_compile_options(muon_telem_tap_lib PEDANTIC)
+muon_apply_compile_options(muon_telem_historian_lib PEDANTIC)
 
-add_executable(muon_telem_tap
-  telem_tap/apps/muon_telem_tap_main.cc
+add_executable(muon-telemd
+  telem_historian/apps/muon_telemd_main.cc
 )
-target_include_directories(muon_telem_tap PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(muon_telem_tap PRIVATE
-  muon_telem_tap_lib
+target_include_directories(muon-telemd PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(muon-telemd PRIVATE
+  muon_telem_historian_lib
   Muon::Asio
   Muon::Quill
   CLI11::CLI11
   Threads::Threads
 )
-muon_apply_compile_options(muon_telem_tap PEDANTIC)
+muon_apply_compile_options(muon-telemd PEDANTIC)
 
 # ---------------- 4a. muon_instrument_core (Muon::InstrumentCore shared pImpl control library) ----------------
 add_library(muon_instrument_core SHARED
@@ -402,7 +402,7 @@ target_link_libraries(muon_station_host
     muon_instrument_adapters
     muon_domains
     muon_regime_server
-    muon_telem_tap_lib
+    muon_telem_historian_lib
     muon_config_service_lib
     Threads::Threads
   PRIVATE
@@ -415,23 +415,23 @@ if(TARGET Muon::Core)
 endif()
 muon_apply_compile_options(muon_station_host PEDANTIC)
 
-add_executable(muon_stationd
+add_executable(muon-stationd
   apps/muon_stationd_main.cc
 )
-target_link_libraries(muon_stationd PRIVATE
+target_link_libraries(muon-stationd PRIVATE
   muon_station_host
   $<BUILD_INTERFACE:Muon::Asio>
   SQLite3::SQLite3
   Muon::Quill
   CLI11::CLI11
 )
-muon_apply_compile_options(muon_stationd PEDANTIC)
+muon_apply_compile_options(muon-stationd PEDANTIC)
 
-add_executable(muon_plant_replayd
+add_executable(muon-hil-simd
   apps/muon_plant_replayd_main.cc
 )
-target_include_directories(muon_plant_replayd PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(muon_plant_replayd PRIVATE
+target_include_directories(muon-hil-simd PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(muon-hil-simd PRIVATE
   muon_domains
   muon_hal
   muon_regime_core
@@ -442,9 +442,10 @@ target_link_libraries(muon_plant_replayd PRIVATE
   nlohmann_json::nlohmann_json
   Threads::Threads
 )
-muon_apply_compile_options(muon_plant_replayd PEDANTIC)
+muon_apply_compile_options(muon-hil-simd PEDANTIC)
 
 add_library(muonctl_lib STATIC
+  apps/muonctl_gateway.cc
   apps/muonctl_hw.cc
   apps/muonctl_support.cc
   apps/muonctl_tui.cc
@@ -457,6 +458,7 @@ target_link_libraries(muonctl_lib
   PUBLIC
     muon_instrument_core
     muon_hal
+    Muon::DaqHmi
     SQLite3::SQLite3
     Muon::Backbone
     Muon::ContractsProto
@@ -466,6 +468,7 @@ target_link_libraries(muonctl_lib
   PRIVATE
     $<BUILD_INTERFACE:Muon::Asio>
     Muon::TomlPlusPlus
+    CLI11::CLI11
 )
 if(DEFINED MUON_CONTRACTS_DESCRIPTOR_DIR)
   target_compile_definitions(muonctl_lib PUBLIC
@@ -647,32 +650,43 @@ if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND TARGET Muon::Core)
   )
   muon_apply_compile_options(muon_workbench_replay_lib PEDANTIC)
 
-  add_executable(muon_workbench_replayd
+  add_executable(muon-workbench-replayd
     workbench_replay/apps/muon_workbench_replayd_main.cc
   )
-  target_include_directories(muon_workbench_replayd PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(muon_workbench_replayd PRIVATE
+  target_include_directories(muon-workbench-replayd PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(muon-workbench-replayd PRIVATE
     muon_workbench_replay_lib
     Muon::Quill
     CLI11::CLI11
     Threads::Threads
   )
-  muon_apply_compile_options(muon_workbench_replayd PEDANTIC)
+  muon_apply_compile_options(muon-workbench-replayd PEDANTIC)
 endif()
 
 # ADR-019 DAG purity guard: zero libhv or libusb anywhere inside core instrument/ link graphs
 # (only the optional opt-in addon muon_instrument_sdk_fx3 may link Muon::DaqFx3 / libusb-1.0).
+set(_inst_base_forbid_targets
+  muon_hal
+  muon-mbusd
+  muon_domains
+  muon-domaind
+  muon-regimed
+  muon_telem_historian_lib
+  muon-telemd
+  muon_instrument_core
+  muon_config_service_lib
+  muon-stationd
+  muon-hil-simd
+  muonctl
+)
+if(TARGET muon_instrument_sdk)
+  list(APPEND _inst_base_forbid_targets muon_instrument_sdk)
+endif()
+if(TARGET muon_workbench_replay_lib)
+  list(APPEND _inst_base_forbid_targets muon_workbench_replay_lib muon-workbench-replayd)
+endif()
 muon_assert_targets_forbid_links(
-  TARGETS
-    muon_hal
-    muon_domains
-    muon_telem_tap_lib
-    muon_instrument_core
-    muon_config_service_lib
-    muon_stationd
-    muonctl
-    muon_instrument_sdk
-    muon_workbench_replay_lib
+  TARGETS ${_inst_base_forbid_targets}
   FORBIDDEN
     PkgConfig::LIBUSB
     usb-1.0
@@ -685,6 +699,7 @@ muon_assert_targets_forbid_links(
     hv
   MESSAGE "DAG purity violation: base instrument targets (including muon_instrument_sdk) must NEVER link libhv or libusb"
 )
+unset(_inst_base_forbid_targets)
 if(TARGET muon_instrument_sdk_fx3)
   muon_assert_targets_forbid_links(
     TARGETS muon_instrument_sdk_fx3
@@ -696,7 +711,7 @@ endif()
 install(DIRECTORY
   hal/include/
   domains/include/
-  telem_tap/include/
+  telem_historian/include/
   config_service/include/
   instrument_core/include/
   DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
@@ -714,20 +729,20 @@ elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/config")
 endif()
 
 install(TARGETS
-  muon_mbusd
-  muon_domaind
-  muon_regimed
-  muon_telem_tap
-  muon_stationd
-  muon_plant_replayd
+  muon-mbusd
+  muon-domaind
+  muon-regimed
+  muon-telemd
+  muon-stationd
+  muon-hil-simd
   muonctl
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
-if(TARGET muon_online_pipe)
-  install(TARGETS muon_online_pipe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(TARGET muon-piped)
+  install(TARGETS muon-piped RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
-if(TARGET muon_workbench_replayd)
-  install(TARGETS muon_workbench_replayd RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(TARGET muon-workbench-replayd)
+  install(TARGETS muon-workbench-replayd RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
 if(TARGET muon_online_pipe_lib)
@@ -739,7 +754,7 @@ endif()
 set(_muon_instrument_export_targets
   muon_hal
   muon_domains
-  muon_telem_tap_lib
+  muon_telem_historian_lib
   muon_instrument_core
   muon_config_service_lib
 )
@@ -797,7 +812,7 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
   )
   add_test(NAME instrument.instrument_core_m3_test COMMAND instrument_core_m3_test)
 
-  # Optional hints for sibling v3 binaries (muon_daqd, muon-pipe, muon_gatewayd) for live E2E.
+  # Optional hints for sibling v3 binaries (muon-daqd, muon-pipe, muon-gatewayd) for live E2E.
   get_filename_component(_active_preset_name "${CMAKE_CURRENT_BINARY_DIR}" NAME)
   set(_muon_bin_hints "")
   foreach(_pfx IN LISTS CMAKE_PREFIX_PATH)
@@ -820,13 +835,16 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     "${CMAKE_CURRENT_SOURCE_DIR}/../core/build/dev/cli"
     "${CMAKE_CURRENT_SOURCE_DIR}/../core/build/release/cli"
   )
-  if(TARGET muon_daqd)
-    set(_muon_daqd_hint "$<TARGET_FILE:muon_daqd>")
+  if(TARGET muon-daqd)
+    set(_muon_daqd_hint "$<TARGET_FILE:muon-daqd>")
   else()
+    if(DEFINED MUON_DAQD_BIN_HINT AND NOT MUON_DAQD_BIN_HINT MATCHES "muon-daqd$")
+      unset(MUON_DAQD_BIN_HINT CACHE)
+    endif()
     if(DEFINED MUON_DAQD_BIN_HINT AND MUON_DAQD_BIN_HINT AND NOT EXISTS "${MUON_DAQD_BIN_HINT}")
       unset(MUON_DAQD_BIN_HINT CACHE)
     endif()
-    find_program(MUON_DAQD_BIN_HINT NAMES muon_daqd PATHS ${_muon_bin_hints} NO_DEFAULT_PATH CMAKE_FIND_ROOT_PATH_BOTH)
+    find_program(MUON_DAQD_BIN_HINT NAMES muon-daqd PATHS ${_muon_bin_hints} NO_DEFAULT_PATH CMAKE_FIND_ROOT_PATH_BOTH)
     set(_muon_daqd_hint "$<IF:$<BOOL:${MUON_DAQD_BIN_HINT}>,${MUON_DAQD_BIN_HINT},>")
   endif()
   if(TARGET muon-pipe)
@@ -841,13 +859,16 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     find_program(MUON_CALIB_BIN_HINT NAMES muon-pipe PATHS ${_muon_bin_hints} NO_DEFAULT_PATH CMAKE_FIND_ROOT_PATH_BOTH)
     set(_muon_calib_hint "$<IF:$<BOOL:${MUON_CALIB_BIN_HINT}>,${MUON_CALIB_BIN_HINT},>")
   endif()
-  if(TARGET muon_gatewayd)
-    set(_muon_gatewayd_hint "$<TARGET_FILE:muon_gatewayd>")
+  if(TARGET muon-gatewayd)
+    set(_muon_gatewayd_hint "$<TARGET_FILE:muon-gatewayd>")
   else()
+    if(DEFINED MUON_GATEWAYD_BIN_HINT AND NOT MUON_GATEWAYD_BIN_HINT MATCHES "muon-gatewayd$")
+      unset(MUON_GATEWAYD_BIN_HINT CACHE)
+    endif()
     if(DEFINED MUON_GATEWAYD_BIN_HINT AND MUON_GATEWAYD_BIN_HINT AND NOT EXISTS "${MUON_GATEWAYD_BIN_HINT}")
       unset(MUON_GATEWAYD_BIN_HINT CACHE)
     endif()
-    find_program(MUON_GATEWAYD_BIN_HINT NAMES muon_gatewayd PATHS ${_muon_bin_hints} NO_DEFAULT_PATH CMAKE_FIND_ROOT_PATH_BOTH)
+    find_program(MUON_GATEWAYD_BIN_HINT NAMES muon-gatewayd PATHS ${_muon_bin_hints} NO_DEFAULT_PATH CMAKE_FIND_ROOT_PATH_BOTH)
     set(_muon_gatewayd_hint "$<IF:$<BOOL:${MUON_GATEWAYD_BIN_HINT}>,${MUON_GATEWAYD_BIN_HINT},>")
   endif()
 
@@ -866,9 +887,9 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     MUON_ACTIVE_BUILD_PRESET_DIR="${_active_preset_name}"
     MUON_DAQD_BIN_HINT="${_muon_daqd_hint}"
     MUON_CALIB_BIN_HINT="${_muon_calib_hint}"
-    MUON_ONLINE_PIPE_BIN_HINT="$<IF:$<TARGET_EXISTS:muon_online_pipe>,$<TARGET_FILE:muon_online_pipe>,>"
+    MUON_ONLINE_PIPE_BIN_HINT="$<IF:$<TARGET_EXISTS:muon-piped>,$<TARGET_FILE:muon-piped>,>"
   )
-  foreach(_e2e_dep IN ITEMS muon_daqd muon-pipe muon_online_pipe)
+  foreach(_e2e_dep IN ITEMS muon-daqd muon-pipe muon-piped)
     if(TARGET ${_e2e_dep})
       add_dependencies(instrument_e2e_test ${_e2e_dep})
     endif()
@@ -909,9 +930,9 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     MUON_DAQD_BIN_HINT="${_muon_daqd_hint}"
     MUON_CALIB_BIN_HINT="${_muon_calib_hint}"
     MUON_GATEWAYD_BIN_HINT="${_muon_gatewayd_hint}"
-    MUON_ONLINE_PIPE_BIN_HINT="$<IF:$<TARGET_EXISTS:muon_online_pipe>,$<TARGET_FILE:muon_online_pipe>,>"
+    MUON_ONLINE_PIPE_BIN_HINT="$<IF:$<TARGET_EXISTS:muon-piped>,$<TARGET_FILE:muon-piped>,>"
   )
-  foreach(_w9_dep IN ITEMS muonctl muon_daqd muon-pipe muon_gatewayd muon_online_pipe)
+  foreach(_w9_dep IN ITEMS muonctl muon-daqd muon-pipe muon-gatewayd muon-piped)
     if(TARGET ${_w9_dep})
       add_dependencies(instrument_conditions_v3_s3_w9_test ${_w9_dep})
     endif()
@@ -999,14 +1020,14 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
   muon_apply_compile_options(instrument_regime_engine_test PEDANTIC)
   add_test(NAME instrument.regime_engine_test COMMAND instrument_regime_engine_test)
 
-  add_executable(instrument_telem_tap_test
-    telem_tap/tests/telem_tap_test.cc
+  add_executable(instrument_telem_historian_test
+    telem_historian/tests/telem_historian_test.cc
   )
-  target_link_libraries(instrument_telem_tap_test PRIVATE
-    muon_telem_tap_lib SQLite3::SQLite3 nlohmann_json::nlohmann_json Threads::Threads
+  target_link_libraries(instrument_telem_historian_test PRIVATE
+    muon_telem_historian_lib SQLite3::SQLite3 nlohmann_json::nlohmann_json Threads::Threads
   )
-  muon_apply_compile_options(instrument_telem_tap_test PEDANTIC)
-  add_test(NAME instrument.telem_tap_test COMMAND instrument_telem_tap_test)
+  muon_apply_compile_options(instrument_telem_historian_test PEDANTIC)
+  add_test(NAME instrument.telem_historian_test COMMAND instrument_telem_historian_test)
 
   add_executable(plant_replayd_test
     tests/plant_replayd_test.cc
@@ -1021,9 +1042,9 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
   )
   muon_apply_compile_options(plant_replayd_test PEDANTIC)
   target_compile_definitions(plant_replayd_test PRIVATE
-    MUON_PLANT_REPLAYD_BIN="$<TARGET_FILE:muon_plant_replayd>"
+    MUON_PLANT_REPLAYD_BIN="$<TARGET_FILE:muon-hil-simd>"
   )
-  add_dependencies(plant_replayd_test muon_plant_replayd)
+  add_dependencies(plant_replayd_test muon-hil-simd)
   add_test(NAME instrument.plant_replayd_test COMMAND plant_replayd_test)
 
   add_executable(muonctl_tunnel_tui_test

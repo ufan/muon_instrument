@@ -50,15 +50,16 @@ rpc_services:
   workbench_replay:
     methods: [ListArchiveCatalog, StartReplaySession, ControlReplaySession, GetReplaySession]
 state_topics:
-  instrument/status: muon.v1.InstrumentStatus
-  instrument/journal: muon.v1.JournalEntry
-  station/capabilities: muon.v1.CapabilityDescriptor
-  station/overview: muon.v1.StationOverview
-  station/context: muon.v1.ContextState
-  regime/status: muon.v1.RegimeStatus
-  domains/hv/status: muon.v1.HvStatus
-  domains/lv/status: muon.v1.LvStatus
-  domains/gas/status: muon.v1.GasStatus
-  domains/env/status: muon.v1.EnvStatus
-  domains/vibration/status: muon.v1.VibrationStatus
-  domains/pose/status: muon.v1.PoseStatus
+  state/instrument/status: muon.v1.InstrumentStatus
+  state/instrument/capabilities: muon.v1.CapabilityDescriptor
+  state/instrument/overview: muon.v1.StationOverview
+  state/regime/status: muon.v1.RegimeStatus
+  state/domain/hv/status: muon.v1.HvStatus
+  state/domain/lv/status: muon.v1.LvStatus
+  state/domain/gas/status: muon.v1.GasStatus
+  state/domain/env/status: muon.v1.EnvStatus
+  state/domain/vibration/status: muon.v1.VibrationStatus
+  state/domain/pose/status: muon.v1.PoseStatus
+  state/hil_sim/status: muon.v1.ScenarioReplayStatus
+  state/workbench_replay/session: muon.v1.ReplaySessionSnapshot
+  event/instrument/journal: muon.v1.JournalEntry

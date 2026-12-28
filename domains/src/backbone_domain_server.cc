@@ -56,8 +56,9 @@ bool IsServiceOrCoreCaller(const muon::backbone::ControlContext* rctx) noexcept 
     return false;
   }
   return rctx->role == "service" || rctx->caller == "muon_instrument_core" ||
-         rctx->caller == "muon_stationd" || rctx->principal == "instrument_core" ||
-         rctx->principal == "coordinator" || rctx->principal == "service";
+         rctx->caller == "muon-stationd" || rctx->caller == "muon_stationd" ||
+         rctx->principal == "instrument_core" || rctx->principal == "coordinator" ||
+         rctx->principal == "service";
 }
 
 bool IsLocalBreakGlassRequest(const muon::backbone::ControlContext* rctx) noexcept {
@@ -124,7 +125,7 @@ Json BypassSnapshotToJson(const MaintenanceBypassSnapshot& s) {
 }
 
 std::string DefaultStateTopic(std::string_view domain_instance) {
-  return "domains/" + std::string(domain_instance) + "/status";
+  return "state/domain/" + std::string(domain_instance) + "/status";
 }
 
 }  // namespace
@@ -310,7 +311,7 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
             if (stop_bg_.load(std::memory_order_acquire)) break;
             std::string err;
             if (!TickOnce(static_cast<double>(tick_ms) / 1000.0, err)) {
-              std::cerr << "[muon_domaind:" << cfg_.domain_instance << "] poll warning: "
+              std::cerr << "[muon-domaind:" << cfg_.domain_instance << "] poll warning: "
                         << err << "\n";
             }
           }
@@ -617,12 +618,6 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
 
   void PublishCurrentStateLocked() {
     if (!state_pub_) return;
-    std::string alias;
-    if (cfg_.publish_base_topic_alias) {
-      if (cfg_.domain_instance == "env/internal") alias = "domains/env/status";
-      else if (cfg_.domain_instance == "vibration/internal") alias = "domains/vibration/status";
-    }
-
     if (lv_) {
       const auto msg = BuildLvStatusLocked();
       state_pub_->publish_proto(state_topic_, msg);
@@ -635,11 +630,9 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
     } else if (env_) {
       const auto msg = BuildEnvStatusLocked();
       state_pub_->publish_proto(state_topic_, msg);
-      if (!alias.empty()) state_pub_->publish_proto(alias, msg);
     } else if (vib_) {
       const auto msg = BuildVibStatusLocked();
       state_pub_->publish_proto(state_topic_, msg);
-      if (!alias.empty()) state_pub_->publish_proto(alias, msg);
     } else if (pose_) {
       const auto msg = BuildPoseStatusLocked();
       state_pub_->publish_proto(state_topic_, msg);
@@ -1807,7 +1800,6 @@ bool StationDomainBundle::StartAll(const std::string& target_id,
       cfg.shared_state_pub = state_pub_.get();
       cfg.require_lease_for_commands = require_lease_for_commands;
       cfg.enable_background_loop = enable_background_loop;
-      cfg.publish_base_topic_alias = (dom == "env/internal" || dom == "vibration/internal");
       cfg.advance_trace_cursor_on_tick = false;
       cfg.device_map = sim_only ? nullptr : device_map;
       cfg.board_sessions = board_sessions_;

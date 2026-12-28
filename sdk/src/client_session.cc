@@ -121,8 +121,9 @@ bool ResolveGeneratedProtoRpc(std::string_view service_in,
     out.proto_svc_full = "muon.v1.WorkbenchReplayService";
     out.wire_service = "workbench_replay";
     out.group_key = "workbench_replay";
-  } else if (low == "telemetry_history" || low == "telem_tap" || low == "history" ||
-             low == "telemetryhistoryservice" || low == "muon.v1.telemetryhistoryservice") {
+  } else if (low == "telemetry_history" || low == "telem_historian" || low == "telem" ||
+             low == "telem_tap" || low == "history" || low == "telemetryhistoryservice" ||
+             low == "muon.v1.telemetryhistoryservice") {
     out.proto_svc_full = "muon.v1.TelemetryHistoryService";
     out.wire_service = "telemetry_history";
     out.group_key = "history";
@@ -187,62 +188,76 @@ bool ResolveGeneratedProtoRpc(std::string_view service_in,
 }
 
 std::string InferProtoTypeForTopic(std::string_view topic, std::string_view payload) {
-  if (topic == "daq/status") {
+  static constexpr std::string_view kStatusSfx = "/status";
+  auto ends_with_status = [](std::string_view s) noexcept {
+    return s.size() >= kStatusSfx.size() &&
+           s.compare(s.size() - kStatusSfx.size(), kStatusSfx.size(), kStatusSfx) == 0;
+  };
+  if (topic == "state/daq/status" ||
+      (topic.rfind("state/daq/", 0U) == 0U && ends_with_status(topic))) {
     return "muon.v1.DaqStatus";
   }
-  if (topic == "pipeline/metrics") {
+  if (topic == "state/daq_replay/status") {
+    return "muon.v1.ReplayStatus";
+  }
+  if (topic == "state/pipeline/metrics") {
     return "muon.v1.PipelineMetricsSnapshot";
   }
-  if (topic == "pipeline/recordings") {
+  if (topic == "state/pipeline/recordings") {
     return "muon.v1.GetRecordingsResponse";
   }
-  if (topic == "pipeline/tracks" || topic.rfind("pipeline/tracks/", 0U) == 0U ||
+  if (topic == "state/pipeline/tracks" || topic.rfind("state/pipeline/tracks/", 0U) == 0U ||
       topic == "tap" || topic.rfind("tap/pipeline/", 0U) == 0U) {
     return "muon.v1.PipelineTapSample";
   }
-  if (topic == "workbench_replay/session" || topic.rfind("workbench_replay/", 0U) == 0U) {
+  if (topic == "state/workbench_replay/session" ||
+      topic.rfind("state/workbench_replay/", 0U) == 0U) {
     return "muon.v1.ReplaySessionSnapshot";
   }
-  if (topic == "scenario_replay/status") {
+  if (topic == "state/hil_sim/status") {
     return "muon.v1.ScenarioReplayStatus";
   }
-  if (topic == "instrument/status") {
+  if (topic == "state/instrument/status") {
     return "muon.v1.InstrumentStatus";
   }
-  if (topic == "instrument/journal") {
+  if (topic == "event/instrument/journal") {
     return "muon.v1.JournalEntry";
   }
-  if (topic == "station/capabilities") {
+  if (topic == "state/instrument/capabilities") {
     return "muon.v1.CapabilityDescriptor";
   }
-  if (topic == "station/overview") {
+  if (topic == "state/instrument/overview") {
     return "muon.v1.StationOverview";
   }
-  if (topic == "station/context") {
-    return "muon.v1.ContextState";
-  }
-  if (topic == "regime/status") {
+  if (topic == "state/regime/status") {
     return "muon.v1.RegimeStatus";
   }
-  if (topic == "domains/hv/status" || topic == "hv/status") {
+  if ((topic == "state/domain/hv/status" || topic.rfind("state/domain/hv/", 0U) == 0U) &&
+      ends_with_status(topic)) {
     return "muon.v1.HvStatus";
   }
-  if (topic == "domains/lv/status" || topic == "lv/status") {
+  if ((topic == "state/domain/lv/status" || topic.rfind("state/domain/lv/", 0U) == 0U) &&
+      ends_with_status(topic)) {
     return "muon.v1.LvStatus";
   }
-  if (topic == "domains/gas/status" || topic == "gas/status") {
+  if ((topic == "state/domain/gas/status" || topic.rfind("state/domain/gas/", 0U) == 0U) &&
+      ends_with_status(topic)) {
     return "muon.v1.GasStatus";
   }
-  if (topic.rfind("domains/env/", 0U) == 0U || topic.rfind("env/", 0U) == 0U) {
+  if ((topic == "state/domain/env/status" || topic.rfind("state/domain/env/", 0U) == 0U) &&
+      ends_with_status(topic)) {
     return "muon.v1.EnvStatus";
   }
-  if (topic.rfind("domains/vibration/", 0U) == 0U || topic.rfind("vibration/", 0U) == 0U) {
+  if ((topic == "state/domain/vibration/status" ||
+       topic.rfind("state/domain/vibration/", 0U) == 0U) &&
+      ends_with_status(topic)) {
     return "muon.v1.VibrationStatus";
   }
-  if (topic == "domains/pose/status" || topic == "pose/status") {
+  if ((topic == "state/domain/pose/status" || topic.rfind("state/domain/pose/", 0U) == 0U) &&
+      ends_with_status(topic)) {
     return "muon.v1.PoseStatus";
   }
-  if (topic == "telemetry/metrics") {
+  if (topic == "state/telemetry/metrics" || topic == "event/telemetry/metrics") {
     return "muon.v1.MetricBatch";
   }
   if (!payload.empty() && payload.front() == '{') {
@@ -741,14 +756,18 @@ class ClientSessionEngine {
   }
 
   void UpdateObservedSafetyTelemetry(std::string_view topic, std::string_view payload) {
-    if (topic == "daq/status") {
+    if (topic == "state/daq/status" ||
+        (topic.rfind("state/daq/", 0U) == 0U && topic.size() > 17U &&
+         topic.substr(topic.size() - 7U) == "/status")) {
       muon::v1::DaqStatus ds;
       if (ds.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
         observed_run_active_.store(ds.state() == muon::v1::DAQ_STATE_RUNNING ||
                                        ds.state() == muon::v1::DAQ_STATE_STARTING,
                                    std::memory_order_release);
       }
-    } else if (topic == "domains/hv/status" || topic == "hv/status") {
+    } else if (topic == "state/domain/hv/status" ||
+               (topic.rfind("state/domain/hv/", 0U) == 0U && topic.size() > 23U &&
+                topic.substr(topic.size() - 7U) == "/status")) {
       muon::v1::HvStatus hs;
       if (hs.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
         double vmax = 0.0;
@@ -761,7 +780,7 @@ class ClientSessionEngine {
         }
         observed_max_hv_abs_v_.store(vmax, std::memory_order_release);
       }
-    } else if (topic == "station/overview") {
+    } else if (topic == "state/instrument/overview") {
       muon::v1::StationOverview ov;
       if (ov.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
         if (const auto* ds = muon::instrument::FindSnapshotDaq(ov)) {

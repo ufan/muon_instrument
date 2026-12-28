@@ -135,7 +135,7 @@ class _LoopbackGatewayHandler(BaseHTTPRequestHandler):
                 200,
                 {
                     "status": "ok",
-                    "service": "muon_gatewayd",
+                    "service": "muon-gatewayd",
                     "rpc_targets": ["daq", "pipeline", "hv", "instrument"],
                 },
             )
@@ -159,9 +159,9 @@ class _LoopbackGatewayHandler(BaseHTTPRequestHandler):
             self._send_json(
                 200,
                 {
-                    "topic_list": ["daq/status"],
+                    "topic_list": ["state/daq/status"],
                     "topics": {
-                        "daq/status": {
+                        "state/daq/status": {
                             "seq": 7,
                             "filter_echo": topic_filter,
                             "data": {"state": "DAQ_STATE_IDLE"},
@@ -178,8 +178,8 @@ class _LoopbackGatewayHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/v1/events/state":
             topic_filter = q.get("topic", ["all"])[0]
             frames = [
-                {"topic": "daq/status", "seq": 1, "filter": topic_filter, "data": {"valid_frames": 10}},
-                {"topic": "pipeline/metrics", "seq": 2, "filter": topic_filter, "data": {"total_tracks": 4}},
+                {"topic": "state/daq/status", "seq": 1, "filter": topic_filter, "data": {"valid_frames": 10}},
+                {"topic": "state/pipeline/metrics", "seq": 2, "filter": topic_filter, "data": {"total_tracks": 4}},
             ]
             body_chunks = [b": heartbeat comment\r\n"]
             for idx, fr in enumerate(frames, start=1):
@@ -386,8 +386,8 @@ class TestMuonPythonSdk(unittest.TestCase):
                 caps = client.capabilities()
                 self.assertEqual(caps["slice_profile"], "daq-pipe")
 
-                snap = client.state_snapshot(topics=["daq/status"])
-                self.assertEqual(snap["topics"]["daq/status"]["filter_echo"], "daq/status")
+                snap = client.state_snapshot(topics=["state/daq/status"])
+                self.assertEqual(snap["topics"]["state/daq/status"]["filter_echo"], "state/daq/status")
                 self.assertEqual(len(client.taps()["taps"]), 1)
 
                 # Verify RFC 7807 application/problem+json -> GatewayRpcError
@@ -399,10 +399,12 @@ class TestMuonPythonSdk(unittest.TestCase):
 
                 # Verify SSE streaming (/api/v1/events/state)
                 sse_items = list(
-                    client.iter_sse_events(topics=["daq/status", "pipeline/metrics"], max_events=2)
+                    client.iter_sse_events(
+                        topics=["state/daq/status", "state/pipeline/metrics"], max_events=2
+                    )
                 )
                 self.assertEqual(len(sse_items), 2)
-                self.assertEqual(sse_items[0]["topic"], "daq/status")
+                self.assertEqual(sse_items[0]["topic"], "state/daq/status")
                 self.assertEqual(sse_items[1]["data"]["total_tracks"], 4)
 
                 # Verify stdlib RFC 6455 WebSocket tap (/ws/v1/tap/strip_cluster) + PING/PONG + CLOSE!
@@ -581,8 +583,8 @@ class TestMuonPythonSdk(unittest.TestCase):
                                     samples += 1
 
                         s.set_wakeup_notifier(on_wake)
-                        sid1 = s.subscribe("daq/", on_topic, True)
-                        sid2 = s.subscribe("instrument/", on_topic, False)
+                        sid1 = s.subscribe("state/daq/", on_topic, True)
+                        sid2 = s.subscribe("state/instrument/", on_topic, False)
                         s.start()
                         ev.wait(timeout=0.05)
                         s.drain_pending_callbacks(32)

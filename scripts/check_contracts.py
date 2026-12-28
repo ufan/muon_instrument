@@ -40,18 +40,17 @@ def main() -> int:
         return 1
 
     expected_topics = {
-        "instrument/status",
-        "instrument/journal",
-        "station/capabilities",
-        "station/overview",
-        "station/context",
-        "regime/status",
-        "domains/hv/status",
-        "domains/lv/status",
-        "domains/gas/status",
-        "domains/env/status",
-        "domains/vibration/status",
-        "domains/pose/status",
+        "state/instrument/status",
+        "state/instrument/capabilities",
+        "state/instrument/overview",
+        "state/regime/status",
+        "state/domain/hv/status",
+        "state/domain/lv/status",
+        "state/domain/gas/status",
+        "state/domain/env/status",
+        "state/domain/vibration/status",
+        "state/domain/pose/status",
+        "event/instrument/journal",
     }
     actual_topics = set(doc.get("state_topics", {}).keys())
     if not expected_topics.issubset(actual_topics):

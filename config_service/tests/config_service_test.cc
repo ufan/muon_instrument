@@ -452,9 +452,9 @@ void TestShippedGatewayTomlConfigs() {
     const char* expected_config_rpc;
   };
   const ExpectedBundle kBundles[] = {
-      {"shentie_device_3", "config = \"ipc:///tmp/muon_station_rpc.ipc\""},
-      {"shentie_device_4", "config = \"ipc:///tmp/muon_station_rpc.ipc\""},
-      {"muon_150test", "config = \"ipc:///tmp/muon_station_rpc.ipc\""},
+      {"shentie_device_3", "config = \"ipc:///tmp/muon-station.control.ipc\""},
+      {"shentie_device_4", "config = \"ipc:///tmp/muon-station.control.ipc\""},
+      {"muon_150test", "config = \"ipc:///tmp/muon-station.control.ipc\""},
       {"ok3568_replay_bench", "config = \"tcp://127.0.0.1:5570\""},
   };
 
@@ -496,7 +496,7 @@ void TestShippedGatewayTomlConfigs() {
         line = trim(line);
         if (line.empty()) continue;
         if (line.front() == '[') {
-          in_rpcs = (line == "[backbone.rpc_endpoints]");
+          in_rpcs = (line == "[backbone.control_endpoints]");
           continue;
         }
         if (in_rpcs) {

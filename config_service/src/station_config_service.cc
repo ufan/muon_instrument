@@ -1916,7 +1916,7 @@ struct StationConfigService::Impl {
           }
 
           if (const auto* st = root["station"].as_table()) {
-            for (const char* ek : {"rpc_endpoint", "state_endpoint"}) {
+            for (const char* ek : {"control_endpoint", "rpc_endpoint", "state_endpoint"}) {
               if (const auto* ep = (*st)[ek].as_string()) {
                 if (!ep->get().empty() && !HasValidBackboneEndpointScheme(ep->get())) {
                   AddDiag(resp, "ERROR", "station_topology", std::string("station.") + ek,
@@ -1962,7 +1962,7 @@ struct StationConfigService::Impl {
                 std::replace(canon.begin(), canon.end(), '_', '/');
                 required_slowctrl_domains.insert(canon);
               }
-              for (const char* ek : {"rpc_endpoint", "state_endpoint", "url"}) {
+              for (const char* ek : {"control_endpoint", "rpc_endpoint", "state_endpoint", "url"}) {
                 if (const auto* ep = (*dt)[ek].as_string()) {
                   if (!ep->get().empty() && !HasValidBackboneEndpointScheme(ep->get())) {
                     AddDiag(resp, "ERROR", "station_topology", fprefix + "." + ek,
@@ -2228,6 +2228,16 @@ struct StationConfigService::Impl {
                         "invalid Backbone StateBus endpoint URI");
               }
               ++i;
+            }
+          }
+          if (const auto* ctrls = (*bb)["control_endpoints"].as_table()) {
+            for (const auto& [rk, rv] : *ctrls) {
+              const auto* s = rv.as_string();
+              if (!s || !HasValidBackboneEndpointScheme(s->get())) {
+                AddDiag(resp, "ERROR", "gateway",
+                        "backbone.control_endpoints." + std::string(rk.str()),
+                        "invalid Backbone ControlBus endpoint URI");
+              }
             }
           }
           if (const auto* rpcs = (*bb)["rpc_endpoints"].as_table()) {

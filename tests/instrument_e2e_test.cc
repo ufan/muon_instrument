@@ -1065,10 +1065,11 @@ void RunLiveWorkspaceProcessE2E() {
 #endif
       {
 #ifdef MUON_ACTIVE_BUILD_PRESET_DIR
-       ws + "/daq/build/" + MUON_ACTIVE_BUILD_PRESET_DIR + "/muon_daqd",
+       ws + "/daq/build/" + MUON_ACTIVE_BUILD_PRESET_DIR + "/muon-daqd",
 #endif
-       ws + "/daq/build/dev/muon_daqd", ws + "/daq/build/release/muon_daqd",
-       ws_parent + "/sysroot/usr/bin/muon_daqd"});
+       ws + "/build/stage/dev/bin/muon-daqd",
+       ws + "/daq/build/dev/muon-daqd", ws + "/daq/build/release/muon-daqd",
+       ws_parent + "/sysroot/usr/bin/muon-daqd"});
   const std::string pipe_bin = ResolveSiblingBinary(
 #ifdef MUON_ONLINE_PIPE_BIN_HINT
       MUON_ONLINE_PIPE_BIN_HINT,
@@ -1123,9 +1124,9 @@ void RunLiveWorkspaceProcessE2E() {
       daqd_bin,
       "--mode=mock",
       "--mock-fixture=" + mock_file,
-      "--rpc-endpoint=" + daq_rpc_ep,
+      "--control-endpoint=" + daq_rpc_ep,
       "--state-endpoint=" + daq_state_ep,
-      "--slab-endpoint=" + daq_slab_ep,
+      "--data-endpoint=" + daq_slab_ep,
       "--pattern=pubsub",
       "--output-dir=" + daq_out,
       "--quiet",
@@ -1135,10 +1136,10 @@ void RunLiveWorkspaceProcessE2E() {
       pipe_bin,
       "--config=" + pipe_cfg,
       "--detector=shentie",
-      "--slab-endpoint=" + daq_slab_ep,
+      "--data-endpoint=" + daq_slab_ep,
       "--pattern=pubsub",
-      "--rpc-endpoint=" + pipe_rpc_ep,
-      "--state-pub=" + pipe_state_ep,
+      "--control-endpoint=" + pipe_rpc_ep,
+      "--state-endpoint=" + pipe_state_ep,
       "--telemetry-period-ms=100",
       "--quiet",
   });
@@ -1453,16 +1454,16 @@ void RunBackboneInstrumentServerTest() {
   std::atomic<int> inst_msgs{0};
   std::atomic<int> ov_msgs{0};
   muon::backbone::StateSubscriber sub(cli_ctx, cfg.state_endpoint);
-  sub.subscribe("instrument/status");
-  sub.subscribe("station/overview");
+  sub.subscribe("state/instrument/status");
+  sub.subscribe("state/instrument/overview");
   sub.set_handler([&](std::string_view topic, std::string_view payload) {
-    if (topic == "instrument/status") {
+    if (topic == "state/instrument/status") {
       muon::v1::InstrumentStatus is;
       if (muon::backbone::StateSubscriber::parse_proto(payload, is) &&
           is.identity().instance_id() == "inst-bb-01") {
         inst_msgs.fetch_add(1, std::memory_order_relaxed);
       }
-    } else if (topic == "station/overview") {
+    } else if (topic == "state/instrument/overview") {
       muon::v1::StationOverview ov;
       if (muon::backbone::StateSubscriber::parse_proto(payload, ov) &&
           ov.instrument().identity().instance_id() == "inst-bb-01") {

@@ -3,11 +3,11 @@ set -euo pipefail
 
 # Runs the full v3 Muon runtime stack on ok3568-device-1 against the Phase 3
 # live direct-DB feeder on jw-srv-dev (192.168.101.200):
-#   - muon_mbusd (3 shared bus multiplexers)
-#   - muon_stationd --mode gen1 --read-only (:5570 RPC, :5571 StateBus)
-#   - muon_online_pipe (oneTBB + Muon::Qc + Boost.Histogram)
-#   - muon_telem_tap (SQLite WAL telemetry spool)
-#   - muon_gatewayd (:18080 HTTP/REST/WS/SSE/OpenMetrics)
+#   - muon-mbusd (3 shared bus multiplexers)
+#   - muon-stationd --mode gen1 --read-only (:5570 ControlBus, :5571 StateBus)
+#   - muon-piped (oneTBB + Muon::Qc + Boost.Histogram)
+#   - muon-telemd (SQLite WAL telemetry historian)
+#   - muon-gatewayd (:18080 HTTP/REST/WS/SSE/OpenMetrics)
 
 ROOT="${MUON_V3_REPLAY_ROOT:-/tmp/muon-v3-replay}"
 SRV_IP="${MUON_REPLAY_FEEDER_IP:-192.168.101.200}"
@@ -50,7 +50,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 for bus in bus_pwr_rtu bus_box_tcp bus_ext_tcp; do
-  "${BIN}/muon_mbusd" --config "${DEV_MAP}" --bus "${bus}" \
+  "${BIN}/muon-mbusd" --config "${DEV_MAP}" --bus "${bus}" \
     > "${LOGS}/mbusd_${bus}.log" 2>&1 &
   PIDS+=($!)
 done
@@ -66,29 +66,29 @@ if [[ ! -d "${WEB_ROOT}" ]]; then
   WEB_ROOT="${ROOT}/gateway_web"
 fi
 
-"${BIN}/muon_stationd" \
+"${BIN}/muon-stationd" \
   --mode gen1 \
   --read-only \
   --device-map "${DEV_MAP}" \
   --topology "${TOPO}" \
   --ipc-dir "${IPC}" \
-  --rpc-endpoint tcp://0.0.0.0:5570 \
+  --control-endpoint tcp://0.0.0.0:5570 \
   --state-endpoint tcp://0.0.0.0:5571 \
-  --daq-rpc "tcp://${SRV_IP}:5562" \
+  --daq-control "tcp://${SRV_IP}:5562" \
   --daq-state "tcp://${SRV_IP}:5561" \
-  --pipe-rpc "ipc://${IPC}/pipe_rpc.ipc" \
-  --pipe-state "ipc://${IPC}/pipe_state.ipc" \
+  --pipe-control "ipc://${IPC}/muon-pipe.control.ipc" \
+  --pipe-state "ipc://${IPC}/muon-pipe.state.ipc" \
   --db-dir "${DB}" \
   --work-dir "${ROOT}/work" \
   --daq-output-dir "${OUT}/daq" \
   --channel-map "${ROOT}/shentie_config" \
   --contracts-dir "${CONTRACTS_DIR}" \
   --domain-tick-ms 500 \
-  > "${LOGS}/muon_stationd.log" 2>&1 &
+  > "${LOGS}/muon-stationd.log" 2>&1 &
 PIDS+=($!)
 sleep 0.8
 
-"${BIN}/muon_online_pipe" \
+"${BIN}/muon-piped" \
   --config "${SHARE}/muon_core/topologies/T1_standard_muon.toml" \
   --detector shentie \
   --site-config "${ROOT}/shentie_config" \
@@ -96,27 +96,27 @@ sleep 0.8
   --qc-profile "${SHARE}/muon_core/qc/tunnel_quiet.toml" \
   --metrics physics_hist \
   --workers 2 \
-  --slab-endpoint "tcp://${SRV_IP}:5560" \
+  --data-endpoint "tcp://${SRV_IP}:5560" \
   --pattern pubsub \
-  --rpc-endpoint "ipc://${IPC}/pipe_rpc.ipc" \
-  --state-pub "ipc://${IPC}/pipe_state.ipc" \
+  --control-endpoint "ipc://${IPC}/muon-pipe.control.ipc" \
+  --state-endpoint "ipc://${IPC}/muon-pipe.state.ipc" \
   --daq-state "tcp://${SRV_IP}:5561" \
   --telemetry-period-ms 500 \
   --tracks-out "${OUT}/tracks.mcap" \
-  > "${LOGS}/muon_online_pipe.log" 2>&1 &
+  > "${LOGS}/muon-piped.log" 2>&1 &
 PIDS+=($!)
 sleep 0.5
 
-"${BIN}/muon_telem_tap" \
+"${BIN}/muon-telemd" \
   --station-id shentie-device-3 \
-  --state "tcp://127.0.0.1:5571" \
-  --state "ipc://${IPC}/pipe_state.ipc" \
-  --state "tcp://${SRV_IP}:5561" \
-  --sqlite-spool "${DB}/telem_tap.db" \
-  --spool-path "${OUT}/telem_tap.jsonl" \
+  --state-endpoint "tcp://127.0.0.1:5571" \
+  --state-endpoint "ipc://${IPC}/muon-pipe.state.ipc" \
+  --state-endpoint "tcp://${SRV_IP}:5561" \
+  --sqlite-spool "${DB}/telem_historian.db" \
+  --spool-path "${OUT}/telem_historian.jsonl" \
   --format jsonl \
   --poll-ms 500 \
-  > "${LOGS}/muon_telem_tap.log" 2>&1 &
+  > "${LOGS}/muon-telemd.log" 2>&1 &
 PIDS+=($!)
 
 GW_ARGS=(
@@ -125,22 +125,22 @@ GW_ARGS=(
   --port "${GATEWAY_PORT}"
   --descriptor-file "${SHARE}/muon_contracts/contracts.pb.bin"
   --web-root "${WEB_ROOT}"
-  --rpc "sync2=ipc://${IPC}/station_sync2_rpc.ipc"
+  --control "sync2=ipc://${IPC}/muon-station-sync2.control.ipc"
 )
 if [[ "${ROOT}" != "/tmp/muon-v3-replay" || "${SRV_IP}" != "192.168.101.200" ]]; then
   GW_ARGS+=(
-    --rpc "pipeline=ipc://${IPC}/pipe_rpc.ipc"
-    --rpc "daq=tcp://${SRV_IP}:5562"
-    --rpc "replay=tcp://${SRV_IP}:5562"
-    --rpc "scenario_replay=tcp://${SRV_IP}:5563"
+    --control "pipeline=ipc://${IPC}/muon-pipe.control.ipc"
+    --control "daq=tcp://${SRV_IP}:5562"
+    --control "replay=tcp://${SRV_IP}:5562"
+    --control "scenario_replay=tcp://${SRV_IP}:5563"
     --state "tcp://127.0.0.1:5571"
-    --state "ipc://${IPC}/pipe_state.ipc"
+    --state "ipc://${IPC}/muon-pipe.state.ipc"
     --state "tcp://${SRV_IP}:5561"
   )
 fi
 
-"${BIN}/muon_gatewayd" "${GW_ARGS[@]}" \
-  > "${LOGS}/muon_gatewayd.log" 2>&1 &
+"${BIN}/muon-gatewayd" "${GW_ARGS[@]}" \
+  > "${LOGS}/muon-gatewayd.log" 2>&1 &
 PIDS+=($!)
 
 echo "OK3568_STACK_RUNNING gateway=http://0.0.0.0:${GATEWAY_PORT} srv_ip=${SRV_IP}"

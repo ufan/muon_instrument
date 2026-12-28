@@ -135,7 +135,7 @@ inline std::vector<const muon::v1::VibrationStatus*> CollectSnapshotVibrations(
 
 inline void UpsertSnapshotDaq(muon::v1::StationOverview& ov,
                               const muon::v1::DaqStatus& msg,
-                              std::string_view state_topic = "daq/status",
+                              std::string_view state_topic = "state/daq/status",
                               std::string_view instance_override = {}) {
   const std::string inst = !instance_override.empty()
                                ? std::string(instance_override)
@@ -152,7 +152,7 @@ inline void UpsertSnapshotDaq(muon::v1::StationOverview& ov,
 
 inline void UpsertSnapshotHv(muon::v1::StationOverview& ov,
                              const muon::v1::HvStatus& msg,
-                             std::string_view state_topic = "domains/hv/status",
+                             std::string_view state_topic = "state/domain/hv/status",
                              std::string_view instance_override = {}) {
   const std::string inst = !instance_override.empty()
                                ? std::string(instance_override)
@@ -167,7 +167,7 @@ inline void UpsertSnapshotHv(muon::v1::StationOverview& ov,
 
 inline void UpsertSnapshotLv(muon::v1::StationOverview& ov,
                              const muon::v1::LvStatus& msg,
-                             std::string_view state_topic = "domains/lv/status",
+                             std::string_view state_topic = "state/domain/lv/status",
                              std::string_view instance_override = {}) {
   const std::string inst = !instance_override.empty()
                                ? std::string(instance_override)
@@ -182,7 +182,7 @@ inline void UpsertSnapshotLv(muon::v1::StationOverview& ov,
 
 inline void UpsertSnapshotGas(muon::v1::StationOverview& ov,
                               const muon::v1::GasStatus& msg,
-                              std::string_view state_topic = "domains/gas/status",
+                              std::string_view state_topic = "state/domain/gas/status",
                               std::string_view instance_override = {}) {
   const std::string inst = !instance_override.empty()
                                ? std::string(instance_override)
@@ -211,7 +211,7 @@ inline void UpsertSnapshotEnv(muon::v1::StationOverview& ov,
     }
   }
   const std::string topic =
-      !state_topic.empty() ? std::string(state_topic) : ("domains/" + inst + "/status");
+      !state_topic.empty() ? std::string(state_topic) : ("state/domain/" + inst + "/status");
   auto* snap = MutableOrAddDomainSnapshot(ov, "env", inst, topic);
   snap->set_health(msg.health());
   *snap->mutable_observed_at() = msg.observed_at();
@@ -234,7 +234,7 @@ inline void UpsertSnapshotVibration(muon::v1::StationOverview& ov,
     }
   }
   const std::string topic =
-      !state_topic.empty() ? std::string(state_topic) : ("domains/" + inst + "/status");
+      !state_topic.empty() ? std::string(state_topic) : ("state/domain/" + inst + "/status");
   auto* snap = MutableOrAddDomainSnapshot(ov, "vibration", inst, topic);
   snap->set_health(msg.health());
   *snap->mutable_observed_at() = msg.sample().observed_at();
@@ -245,7 +245,7 @@ inline void UpsertSnapshotVibration(muon::v1::StationOverview& ov,
 
 inline void UpsertSnapshotPose(muon::v1::StationOverview& ov,
                                const muon::v1::PoseStatus& msg,
-                               std::string_view state_topic = "domains/pose/status",
+                               std::string_view state_topic = "state/domain/pose/status",
                                std::string_view instance_override = {}) {
   const std::string inst = !instance_override.empty()
                                ? std::string(instance_override)
@@ -261,7 +261,7 @@ inline void UpsertSnapshotPose(muon::v1::StationOverview& ov,
 
 inline void UpsertSnapshotRegime(muon::v1::StationOverview& ov,
                                  const muon::v1::RegimeStatus& msg,
-                                 std::string_view state_topic = "regime/status",
+                                 std::string_view state_topic = "state/regime/status",
                                  std::string_view instance_override = {}) {
   const std::string inst = !instance_override.empty()
                                ? std::string(instance_override)

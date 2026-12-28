@@ -1600,7 +1600,7 @@ void RunS3W9CoordinatorTests() {
       EXPECT_TRUE(bdet.value("error_code", "") == "SHA256_MISMATCH");
     }
 
-    // Real muon_gatewayd HTTP E2E verifying auto-derived station_sync2_rpc.ipc (suffix-less upload)
+    // Real muon-gatewayd HTTP E2E verifying auto-derived muon-station-sync2.control.ipc (suffix-less upload)
     // + 400 + 409 + 200 + conditions.db mutation!
     fs::path gw_exe;
 #ifdef MUON_GATEWAYD_BIN_HINT
@@ -1611,23 +1611,28 @@ void RunS3W9CoordinatorTests() {
 #ifdef MUON_ACTIVE_BUILD_PRESET_DIR
     if (gw_exe.empty()) {
       const fs::path preset_gw = fs::path(MUON_WORKSPACE_ROOT) / "gateway/build" /
-                                 MUON_ACTIVE_BUILD_PRESET_DIR / "muon_gatewayd";
+                                 MUON_ACTIVE_BUILD_PRESET_DIR / "muon-gatewayd";
       if (fs::is_regular_file(preset_gw)) {
         gw_exe = preset_gw;
       }
     }
 #endif
     if (gw_exe.empty()) {
-      gw_exe = fs::path(MUON_WORKSPACE_ROOT) / "gateway/build/dev/muon_gatewayd";
+      const fs::path stage_gw = fs::path(MUON_WORKSPACE_ROOT) / "build/stage/dev/bin/muon-gatewayd";
+      if (fs::is_regular_file(stage_gw)) {
+        gw_exe = stage_gw;
+      } else {
+        gw_exe = fs::path(MUON_WORKSPACE_ROOT) / "gateway/build/dev/muon-gatewayd";
+      }
     }
     if (!fs::is_regular_file(gw_exe)) {
       std::error_code wc_ec;
       const fs::path ws_parent =
           fs::weakly_canonical(fs::path(MUON_WORKSPACE_ROOT), wc_ec).parent_path();
-      if (fs::is_regular_file(ws_parent / "sysroot/usr/bin/muon_gatewayd")) {
-        gw_exe = ws_parent / "sysroot/usr/bin/muon_gatewayd";
-      } else if (fs::is_regular_file(ws_parent / "test-build/gateway/muon_gatewayd")) {
-        gw_exe = ws_parent / "test-build/gateway/muon_gatewayd";
+      if (fs::is_regular_file(ws_parent / "sysroot/usr/bin/muon-gatewayd")) {
+        gw_exe = ws_parent / "sysroot/usr/bin/muon-gatewayd";
+      } else if (fs::is_regular_file(ws_parent / "test-build/gateway/muon-gatewayd")) {
+        gw_exe = ws_parent / "test-build/gateway/muon-gatewayd";
       }
     }
     EXPECT_TRUE(fs::is_regular_file(gw_exe));
@@ -1650,7 +1655,7 @@ void RunS3W9CoordinatorTests() {
               const_cast<char*>("127.0.0.1"),
               const_cast<char*>("--port"),
               const_cast<char*>(port_s.c_str()),
-              const_cast<char*>("--rpc"),
+              const_cast<char*>("--control"),
               const_cast<char*>(rpc_arg.c_str()),
               const_cast<char*>("--insecure-dev"),
               const_cast<char*>("--quiet"),
@@ -2227,17 +2232,18 @@ void RunCrossModuleRealDaqWireThresholdTests() {
 #endif
   if (daqd_bin.empty() || ::access(daqd_bin.c_str(), X_OK) != 0) {
 #ifdef MUON_ACTIVE_BUILD_PRESET_DIR
-    const std::string p = ws + "/daq/build/" + MUON_ACTIVE_BUILD_PRESET_DIR + "/muon_daqd";
+    const std::string p = ws + "/daq/build/" + MUON_ACTIVE_BUILD_PRESET_DIR + "/muon-daqd";
     if (::access(p.c_str(), X_OK) == 0) daqd_bin = p;
 #endif
   }
   if (daqd_bin.empty() || ::access(daqd_bin.c_str(), X_OK) != 0) {
-    daqd_bin = ws + "/daq/build/dev/muon_daqd";
+    const std::string stage_p = ws + "/build/stage/dev/bin/muon-daqd";
+    daqd_bin = (::access(stage_p.c_str(), X_OK) == 0) ? stage_p : (ws + "/daq/build/dev/muon-daqd");
   }
   if (::access(daqd_bin.c_str(), X_OK) != 0) {
     std::error_code wc_ec;
     const std::string sysroot_daqd =
-        (fs::weakly_canonical(fs::path(ws), wc_ec).parent_path() / "sysroot/usr/bin/muon_daqd")
+        (fs::weakly_canonical(fs::path(ws), wc_ec).parent_path() / "sysroot/usr/bin/muon-daqd")
             .string();
     if (::access(sysroot_daqd.c_str(), X_OK) == 0) {
       daqd_bin = sysroot_daqd;
@@ -2338,9 +2344,9 @@ void RunCrossModuleRealDaqWireThresholdTests() {
         "--mode=mock",
         "--mock-fixture=" + fixture_dat.string(),
         "--threshold-convention=" + conv_flag,
-        "--rpc-endpoint=" + rpc_ep,
+        "--control-endpoint=" + rpc_ep,
         "--state-endpoint=" + state_ep,
-        "--slab-endpoint=" + slab_ep,
+        "--data-endpoint=" + slab_ep,
         "--pattern=pubsub",
         "--output-dir=" + out_dir.string(),
         "--no-require-lease",
@@ -2463,9 +2469,9 @@ void RunCrossModuleRealDaqWireThresholdTests() {
         "--mode=mock",
         "--mock-fixture=" + fixture_dat.string(),
         "--threshold-convention=field_relative",
-        "--rpc-endpoint=" + rpc_ep,
+        "--control-endpoint=" + rpc_ep,
         "--state-endpoint=" + state_ep,
-        "--slab-endpoint=" + slab_ep,
+        "--data-endpoint=" + slab_ep,
         "--pattern=pubsub",
         "--output-dir=" + daq_out.string(),
         "--quiet",
@@ -2474,10 +2480,10 @@ void RunCrossModuleRealDaqWireThresholdTests() {
         pipe_bin,
         "--config=" + pipe_cfg.string(),
         "--detector=shentie",
-        "--slab-endpoint=" + slab_ep,
+        "--data-endpoint=" + slab_ep,
         "--pattern=pubsub",
-        "--rpc-endpoint=" + pipe_rpc,
-        "--state-pub=" + pipe_state,
+        "--control-endpoint=" + pipe_rpc,
+        "--state-endpoint=" + pipe_state,
         "--telemetry-period-ms=100",
         "--quiet",
     })};
@@ -2605,17 +2611,18 @@ void RunSecS3Round3HardwareLifecycleTests() {
 #endif
   if (daqd_bin.empty() || ::access(daqd_bin.c_str(), X_OK) != 0) {
 #ifdef MUON_ACTIVE_BUILD_PRESET_DIR
-    const std::string p = ws + "/daq/build/" + MUON_ACTIVE_BUILD_PRESET_DIR + "/muon_daqd";
+    const std::string p = ws + "/daq/build/" + MUON_ACTIVE_BUILD_PRESET_DIR + "/muon-daqd";
     if (::access(p.c_str(), X_OK) == 0) daqd_bin = p;
 #endif
   }
   if (daqd_bin.empty() || ::access(daqd_bin.c_str(), X_OK) != 0) {
-    daqd_bin = ws + "/daq/build/dev/muon_daqd";
+    const std::string stage_p = ws + "/build/stage/dev/bin/muon-daqd";
+    daqd_bin = (::access(stage_p.c_str(), X_OK) == 0) ? stage_p : (ws + "/daq/build/dev/muon-daqd");
   }
   if (::access(daqd_bin.c_str(), X_OK) != 0) {
     std::error_code wc_ec;
     const std::string sysroot_daqd =
-        (fs::weakly_canonical(fs::path(ws), wc_ec).parent_path() / "sysroot/usr/bin/muon_daqd")
+        (fs::weakly_canonical(fs::path(ws), wc_ec).parent_path() / "sysroot/usr/bin/muon-daqd")
             .string();
     if (::access(sysroot_daqd.c_str(), X_OK) == 0) {
       daqd_bin = sysroot_daqd;
@@ -2660,9 +2667,9 @@ void RunSecS3Round3HardwareLifecycleTests() {
       "--mode=mock",
       "--mock-fixture=" + fixture_dat.string(),
       "--threshold-convention=field_relative",
-      "--rpc-endpoint=" + daq_rpc_ep,
+      "--control-endpoint=" + daq_rpc_ep,
       "--state-endpoint=" + daq_state_ep,
-      "--slab-endpoint=" + daq_slab_ep,
+      "--data-endpoint=" + daq_slab_ep,
       "--pattern=pubsub",
       "--output-dir=" + daq_out.string(),
       "--quiet",
@@ -3175,9 +3182,9 @@ void RunSecS3Round3HardwareLifecycleTests() {
 }
 
 void RunSys03BundleStageDirCliTest() {
-  std::cout << "  [TEST] [SYS-03] muon_stationd --bundle-stage-dir CLI parity...\n";
+  std::cout << "  [TEST] [SYS-03] muon-stationd --bundle-stage-dir CLI parity...\n";
   const fs::path ctl_hint(MUON_CTL_BIN_HINT);
-  const fs::path stationd_exe = ctl_hint.parent_path() / "muon_stationd";
+  const fs::path stationd_exe = ctl_hint.parent_path() / "muon-stationd";
   EXPECT_TRUE(fs::is_regular_file(stationd_exe));
 
   const fs::path base =
@@ -3284,9 +3291,9 @@ void RunSys03BundleStageDirCliTest() {
       daq_dir.string(),
       "--bundle-stage-dir",
       custom_stage_dir.string(),
-      "--daq-rpc",
+      "--daq-control",
       "none",
-      "--pipe-rpc",
+      "--pipe-control",
       "none",
       "--no-require-lease",
       "--no-startup-baseline",
@@ -3295,8 +3302,8 @@ void RunSys03BundleStageDirCliTest() {
   EXPECT_TRUE(spid > 0);
   ScopedChildProc sguard(spid);
 
-  const std::string station_ep = "ipc://" + (ipc_dir / "station_rpc.ipc").string();
-  const std::string sync2_ep = "ipc://" + (ipc_dir / "station_sync2_rpc.ipc").string();
+  const std::string station_ep = "ipc://" + (ipc_dir / "muon-station.control.ipc").string();
+  const std::string sync2_ep = "ipc://" + (ipc_dir / "muon-station-sync2.control.ipc").string();
   muon::backbone::BackboneContext cctx(1);
   muon::backbone::ControlClient station_cli(cctx, station_ep);
   muon::backbone::ControlClient sync2_cli(cctx, sync2_ep);
@@ -3308,7 +3315,7 @@ void RunSys03BundleStageDirCliTest() {
         int st = 0;
         const pid_t w = ::waitpid(spid, &st, WNOHANG);
         if (w == spid) return false;
-        if (!fs::exists(ipc_dir / "station_sync2_rpc.ipc")) return false;
+        if (!fs::exists(ipc_dir / "muon-station-sync2.control.ipc")) return false;
         muon::v1::GetStatusRequest q;
         const auto r = station_cli.call<muon::v1::GetStatusRequest, muon::v1::InstrumentStatus>(
             "instrument", "GetStatus", q, ropts);

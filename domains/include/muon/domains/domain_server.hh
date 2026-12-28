@@ -44,13 +44,10 @@ struct DomainServerConfig {
   const std::map<std::string, std::shared_ptr<hal::SimModbusBus>>* sim_buses_by_id{nullptr};
 
   // Backbone endpoints (used when standalone; ignored if external endpoint/publisher attached).
-  std::string rpc_endpoint{"ipc:///tmp/muon_domain_lv_rpc.ipc"};
-  std::string state_endpoint{"ipc:///tmp/muon_domain_lv_state.ipc"};
-  // Optional StateBus topic override (defaults to "domains/<domain_instance>/status").
+  std::string rpc_endpoint{"ipc:///tmp/muon-lv.control.ipc"};
+  std::string state_endpoint{"ipc:///tmp/muon-lv.state.ipc"};
+  // Optional StateBus topic override (defaults to "state/domain/<domain_instance>/status").
   std::string state_topic{};
-  // When true and domain_instance has a zone suffix (e.g. "env/internal"), also publish alias
-  // "domains/env/status" / "domains/vibration/status" for Gateway compatibility.
-  bool publish_base_topic_alias{false};
 
   // Shared Backbone objects for consolidated in-process hosting (inproc:// / shared IPC).
   // When non-null, server registers onto shared_endpoint / shared_state_pub without owning them.

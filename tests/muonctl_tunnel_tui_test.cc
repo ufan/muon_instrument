@@ -19,7 +19,10 @@
 #include "muon/online_pipe/online_pipe_app.hh"
 #endif
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sqlite3.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -649,7 +652,7 @@ void TestLiveIpcSubcommandsAndTuiDumpFrames() {
   station_pub.start();
   pipe_pub.start();
   host.start_all();
-  pipe_pub.publish_proto("pipeline/metrics", make_pipe_metrics());
+  pipe_pub.publish_proto("state/pipeline/metrics", make_pipe_metrics());
 
   // Background tap sample emitter while tap is enabled
   std::atomic<bool> stop_emitter{false};
@@ -1140,7 +1143,7 @@ void TestStandaloneDomainEndpointsWithoutStationd() {
       {"--topology", topo_path, "tui", "--dump-frame", "--ascii", "--tab", "6"});
   EXPECT_TRUE(tab6.exit_code == 0);
   EXPECT_TRUE(CountHighBytes(tab6.out) == 0U);
-  EXPECT_TRUE(tab6.out.find("domains/env/internal/status") != std::string::npos);
+  EXPECT_TRUE(tab6.out.find("state/domain/env/internal/status") != std::string::npos);
 
   // [P1-4] Field station without ReplayService (`topo.replay_rpc` offline or empty): Tab F2 hides
   // the legacy `VIRTUAL REPLAY` box completely!
@@ -1554,8 +1557,8 @@ void TestIpcDirAndSockDiscovery() {
   std::error_code ec;
   fs::remove_all(base, ec);
   fs::create_directories(base, ec);
-  // Create empty placeholder .sock files to verify discovery prefers MUON_IPC_DIR/*.sock.
-  for (const char* name : {"station_rpc.sock", "daq_rpc.sock"}) {
+  // Create empty placeholder canonical UDS files to verify MUON_IPC_DIR auto-discovery.
+  for (const char* name : {"muon-station.control.ipc", "muon-daq.control.ipc"}) {
     std::ofstream(base / name).close();
   }
   ::setenv("MUON_IPC_DIR", base.c_str(), 1);
@@ -1563,15 +1566,28 @@ void TestIpcDirAndSockDiscovery() {
   muon::instrument::cli::MuonctlResolvedTopology topo{};
   std::string err;
   EXPECT_TRUE(muon::instrument::cli::ResolveMuonctlEndpoints(ov, topo, err));
-  EXPECT_TRUE(topo.station_rpc == "ipc://" + (base / "station_rpc.sock").string());
-  EXPECT_TRUE(topo.daq_rpc == "ipc://" + (base / "daq_rpc.sock").string());
+  EXPECT_TRUE(topo.station_rpc == "ipc://" + (base / "muon-station.control.ipc").string());
+  EXPECT_TRUE(topo.daq_rpc == "ipc://" + (base / "muon-daq.control.ipc").string());
   ::unsetenv("MUON_IPC_DIR");
 
-  // Verify `muonctl safety abort --direct-ipc-dir <dir>` probes `<dir>/daq_rpc.sock`.
+  // Verify `muonctl safety abort --direct-ipc-dir <dir>` probes `<dir>/muon-daq.control.ipc`,
+  // and `muonctl daq status --json` auto-discovers `MUON_IPC_DIR/muon-daq.control.ipc` via Muon::DaqHmi!
   muon::backbone::BackboneContext ctx(1);
-  const std::string daq_ep = "ipc://" + (base / "daq_rpc.sock").string();
+  const std::string daq_ep = "ipc://" + (base / "muon-daq.control.ipc").string();
   std::atomic<bool> daq_aborted{false};
   muon::backbone::ControlServer daq_svc(ctx, daq_ep);
+  daq_svc.register_handler<muon::v1::GetStatusRequest, muon::v1::DaqStatus>(
+      "daq", "GetStatus",
+      [](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
+         muon::v1::DaqStatus& rep) {
+        rep.mutable_identity()->set_domain("daq");
+        rep.mutable_identity()->set_instance_id("daq-ipcdir-0");
+        rep.set_health(muon::v1::HEALTH_OK);
+        rep.set_state(muon::v1::DAQ_STATE_CONFIGURED);
+        rep.set_board_variant("fx3_adas1128");
+        rep.set_valid_frames(1234U);
+        return muon::backbone::ControlStatus::Ok();
+      });
   daq_svc.register_handler<muon::v1::DaqLifecycleRequest, muon::v1::CommandResponse>(
       "daq", "Abort",
       [&](const muon::backbone::ControlContext&, const muon::v1::DaqLifecycleRequest&,
@@ -1582,15 +1598,76 @@ void TestIpcDirAndSockDiscovery() {
         return muon::backbone::ControlStatus::Ok();
       });
   daq_svc.start();
+
+  // 1) `muonctl daq board-params --json` (offline Muon::DaqHmi schema reflection)
+  const auto bp_res = RunMuonctlProcess({"daq", "board-params", "--json"});
+  EXPECT_TRUE(bp_res.exit_code == 0);
+  const auto bp_j = Json::parse(bp_res.out);
+  EXPECT_TRUE(bp_j.is_object() || bp_j.is_array());
+  EXPECT_TRUE(bp_res.out.find("fx3") != std::string::npos);
+
+  // 2) `muonctl daq status --json` using ONLY MUON_IPC_DIR
+  const auto daq_st = RunMuonctlProcess(
+      {"daq", "status", "--json"},
+      {{"MUON_IPC_DIR", base.string()}, {"MUON_STATION_TOPOLOGY", "__UNSET__"}},
+      base.string());
+  EXPECT_TRUE(daq_st.exit_code == 0);
+  const auto daq_j = Json::parse(daq_st.out);
+  EXPECT_TRUE(daq_j["state"] == "configured");
+  EXPECT_TRUE(daq_j["valid_frames"] == 1234U);
+
+  // 3) `muonctl safety abort --direct-ipc-dir <dir>`
   const auto res = RunMuonctlProcess(
-      {"--station-rpc", "ipc://" + (base / "missing_station.sock").string(),
+      {"--station-control", "ipc://" + (base / "missing_station.control.ipc").string(),
        "--json", "safety", "abort", "--direct-ipc-dir", base.string()});
   EXPECT_TRUE(res.exit_code == 0);
   EXPECT_TRUE(daq_aborted.load());
+
+  // 4) `muonctl gateway health` against zero-libhv loopback HTTP server
+  {
+    const int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_TRUE(srv_fd >= 0);
+    int yes = 1;
+    (void)::setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    struct sockaddr_in sin {};
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = 0;
+    EXPECT_TRUE(::bind(srv_fd, reinterpret_cast<struct sockaddr*>(&sin), sizeof(sin)) == 0);
+    socklen_t slen = sizeof(sin);
+    EXPECT_TRUE(::getsockname(srv_fd, reinterpret_cast<struct sockaddr*>(&sin), &slen) == 0);
+    const int gw_port = ntohs(sin.sin_port);
+    EXPECT_TRUE(::listen(srv_fd, 4) == 0);
+
+    std::thread http_srv([srv_fd]() {
+      const int cfd = ::accept(srv_fd, nullptr, nullptr);
+      if (cfd >= 0) {
+        char rbuf[1024]{};
+        (void)::recv(cfd, rbuf, sizeof(rbuf), 0);
+        const std::string body = R"({"status":"ok","service":"muon-gatewayd"})";
+        const std::string resp =
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+        (void)::send(cfd, resp.data(), resp.size(), 0);
+        ::close(cfd);
+      }
+      ::close(srv_fd);
+    });
+
+    const std::string gw_url = "http://127.0.0.1:" + std::to_string(gw_port);
+    const auto gw_res =
+        RunMuonctlProcess({"gateway", "health", "--url", gw_url, "--json"});
+    http_srv.join();
+    EXPECT_TRUE(gw_res.exit_code == 0);
+    const auto gw_j = Json::parse(gw_res.out);
+    EXPECT_TRUE(gw_j["status"] == "ok");
+    EXPECT_TRUE(gw_j["service"] == "muon-gatewayd");
+  }
+
   daq_svc.stop();
   ctx.shutdown();
   fs::remove_all(base, ec);
-  std::cout << "  [PASS] MUON_IPC_DIR .sock auto-discovery + safety abort direct daq_rpc.sock\n";
+  std::cout << "  [PASS] MUON_IPC_DIR canonical UDS auto-discovery + muonctl daq/gateway/safety\n";
 }
 
 void TestActionsCatalogReflectionAndBenchSlices() {
@@ -1636,7 +1713,7 @@ void TestActionsCatalogReflectionAndBenchSlices() {
   EXPECT_TRUE(act_tbl.out.find("HvService") != std::string::npos);
   EXPECT_TRUE(act_tbl.out.find("SetChannel") != std::string::npos);
 
-  // 2. Verify MUON_IPC_DIR standalone slice discovery (`muon_pipe_rpc.ipc`, `muon_domain_hv_rpc.ipc`)
+  // 2. Verify MUON_IPC_DIR standalone slice discovery (`muon-pipe.control.ipc`, `muon-hv.control.ipc`)
   // and `muonctl tui --once` graceful degradation when stationd is offline!
   const fs::path base =
       fs::path("/tmp") / ("muon_ctl_m7_slice_" + std::to_string(static_cast<long>(::getpid())));
@@ -1645,7 +1722,7 @@ void TestActionsCatalogReflectionAndBenchSlices() {
   fs::create_directories(base, ec);
 
   muon::backbone::BackboneContext ctx(1);
-  const std::string hv_ep = "ipc://" + (base / "muon_domain_hv_rpc.ipc").string();
+  const std::string hv_ep = "ipc://" + (base / "muon-hv.control.ipc").string();
   muon::backbone::ControlServer hv_svc(ctx, hv_ep);
   hv_svc.register_handler<muon::v1::GetStatusRequest, muon::v1::HvStatus>(
       "hv", "GetStatus",
@@ -1669,8 +1746,8 @@ void TestActionsCatalogReflectionAndBenchSlices() {
     muon::instrument::cli::MuonctlResolvedTopology resolved{};
     std::string err;
     EXPECT_TRUE(muon::instrument::cli::ResolveMuonctlEndpoints(ov, resolved, err));
-    EXPECT_TRUE(resolved.pipe_rpc == "ipc://" + (base / "muon_pipe_rpc.ipc").string());
-    EXPECT_TRUE(resolved.pipe_state == "ipc://" + (base / "muon_pipe_state.ipc").string());
+    EXPECT_TRUE(resolved.pipe_rpc == "ipc://" + (base / "muon-pipe.control.ipc").string());
+    EXPECT_TRUE(resolved.pipe_state == "ipc://" + (base / "muon-pipe.state.ipc").string());
     EXPECT_TRUE(resolved.RpcForService("hv") == hv_ep);
   }
   ::unsetenv("MUON_IPC_DIR");
@@ -1695,9 +1772,9 @@ void TestActionsCatalogReflectionAndBenchSlices() {
 
 #if defined(MUON_TEST_HAS_ONLINE_PIPE)
   // 3. Live `muonctl pipe status|topology|set|watch --once|reset-qc` against a real OnlinePipeApp!
-  const std::string slab_ep = "ipc://" + (base / "muon_daq_raw.ipc").string();
-  const std::string pipe_rpc_ep = "ipc://" + (base / "muon_pipe_rpc.ipc").string();
-  const std::string pipe_state_ep = "ipc://" + (base / "muon_pipe_state.ipc").string();
+  const std::string slab_ep = "ipc://" + (base / "muon-daq.data.ipc").string();
+  const std::string pipe_rpc_ep = "ipc://" + (base / "muon-pipe.control.ipc").string();
+  const std::string pipe_state_ep = "ipc://" + (base / "muon-pipe.state.ipc").string();
 
   muon::backbone::SlabPool slab_store(8U, 4096U);
   muon::backbone::DataPublisher slab_pub(ctx, slab_store, slab_ep);

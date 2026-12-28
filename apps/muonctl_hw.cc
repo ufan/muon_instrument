@@ -424,7 +424,7 @@ Json InspectHwModbus(const HwModbusOptions& opts) {
         detail = (dev_exists ? ("UART node exists (" + tty_node + "); ")
                              : ("UART node absent (" + tty_node + "); ")) +
                  "direct open skipped to prevent collision on live serial bus "
-                 "(use muon_mbusd mux_listen_uri or pass --direct-maintenance when stopped)";
+                 "(use muon-mbusd mux_listen_uri or pass --direct-maintenance when stopped)";
       }
     } else {
       detail = "unprobed scheme: " + bc.uri;

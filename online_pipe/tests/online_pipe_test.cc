@@ -276,8 +276,8 @@ bool TestRunOnlinePipeAppEndToEnd(const fs::path& tmp_dir, const fs::path& dat_p
   // Now connect metrics & tracks subscriber once state_ep is already bound.
   muon::backbone::BackboneContext mon_ctx(1);
   muon::backbone::StateSubscriber mon_sub(mon_ctx, state_ep);
-  mon_sub.subscribe("pipeline/metrics");
-  mon_sub.subscribe("pipeline/tracks");
+  mon_sub.subscribe("state/pipeline/metrics");
+  mon_sub.subscribe("state/pipeline/tracks");
 
   std::atomic<int> metrics_msgs{0};
   std::atomic<int> track_msgs{0};
@@ -285,7 +285,7 @@ bool TestRunOnlinePipeAppEndToEnd(const fs::path& tmp_dir, const fs::path& dat_p
   std::mutex snap_mu;
   muon::v1::PipelineMetricsSnapshot last_metrics_snap;
   mon_sub.set_handler([&](std::string_view topic, std::string_view payload) {
-    if (topic == "pipeline/metrics") {
+    if (topic == "state/pipeline/metrics") {
       muon::v1::PipelineMetricsSnapshot snap;
       if (muon::backbone::StateSubscriber::parse_proto(payload, snap) && snap.stages_size() > 0) {
         metrics_msgs.fetch_add(1, std::memory_order_relaxed);
@@ -295,7 +295,7 @@ bool TestRunOnlinePipeAppEndToEnd(const fs::path& tmp_dir, const fs::path& dat_p
         std::lock_guard<std::mutex> lk(snap_mu);
         last_metrics_snap = std::move(snap);
       }
-    } else if (topic == "pipeline/tracks") {
+    } else if (topic == "state/pipeline/tracks") {
       muon::v1::PipelineTapSample sample;
       if (muon::backbone::StateSubscriber::parse_proto(payload, sample) &&
           !sample.stage_id().empty()) {
@@ -1297,7 +1297,7 @@ ports = { spacepoints = "digis.raw" }
     ds_run.mutable_identity()->set_instance_id("daq-01");
     ds_run.set_state(muon::v1::DAQ_STATE_RUNNING);
     ds_run.set_run_id("run-busy-01");
-    daq_state_pub.publish_proto("daq/status", ds_run);
+    daq_state_pub.publish_proto("state/daq/status", ds_run);
 
     bool saw_active = false;
     for (int i = 0; i < 100; ++i) {
@@ -1348,7 +1348,7 @@ ports = { spacepoints = "digis.raw" }
     ds_idle.mutable_identity()->set_domain("daq");
     ds_idle.mutable_identity()->set_instance_id("daq-01");
     ds_idle.set_state(muon::v1::DAQ_STATE_IDLE);
-    daq_state_pub.publish_proto("daq/status", ds_idle);
+    daq_state_pub.publish_proto("state/daq/status", ds_idle);
 
     bool saw_idle = false;
     for (int i = 0; i < 100; ++i) {

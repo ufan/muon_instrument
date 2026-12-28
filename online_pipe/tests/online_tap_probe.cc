@@ -35,15 +35,15 @@ bool MatchesStageId(std::string_view req_stage, std::string_view actual_id) noex
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string state_ep = "ipc:///tmp/muon_pipe_state.ipc";
-  std::string rpc_ep = "ipc:///tmp/muon_pipe_rpc.ipc";
+  std::string state_ep = "ipc:///tmp/muon-pipe.state.ipc";
+  std::string rpc_ep = "ipc:///tmp/muon-pipe.control.ipc";
   std::vector<std::string> tap_stages = {"cm_filter", "cluster_finder"};
   int min_samples_per_stage = 3;
   int timeout_ms = 15000;
 
   CLI::App app{"online_tap_probe - Dynamic StateSubscriber Intermediate NodeTap Verifier"};
-  app.add_option("--state-ep", state_ep, "muon_online_pipe StatePublisher endpoint");
-  app.add_option("--rpc-ep", rpc_ep, "muon_online_pipe RPC endpoint");
+  app.add_option("--state-ep", state_ep, "muon-piped StatePublisher endpoint");
+  app.add_option("--rpc-ep", rpc_ep, "muon-piped ControlBus endpoint");
   app.add_option("--stage", tap_stages, "Stage(s) to subscribe dynamically via tap/pipeline/<stage>");
   app.add_option("--min-samples", min_samples_per_stage, "Min PipelineTapSample msgs per stage");
   app.add_option("--timeout-ms", timeout_ms, "Overall verification timeout ms");
@@ -51,7 +51,7 @@ int main(int argc, char** argv) {
 
   muon::backbone::BackboneContext ctx(1);
   muon::backbone::StateSubscriber sub(ctx, state_ep);
-  sub.subscribe("pipeline/metrics");
+  sub.subscribe("state/pipeline/metrics");
   for (const auto& s : tap_stages) {
     sub.subscribe("tap/pipeline/" + s);
   }
@@ -68,7 +68,7 @@ int main(int argc, char** argv) {
   std::atomic<bool> unsubscribed{false};
 
   sub.set_handler([&](std::string_view topic, std::string_view payload) {
-    if (topic == "pipeline/metrics") {
+    if (topic == "state/pipeline/metrics") {
       muon::v1::PipelineMetricsSnapshot m;
       if (muon::backbone::StateSubscriber::parse_proto(payload, m)) {
         metrics_seen.fetch_add(1, std::memory_order_relaxed);

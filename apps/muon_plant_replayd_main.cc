@@ -689,9 +689,9 @@ int main(int argc, char** argv) {
   bool quiet = false;
 
   CLI::App app{
-      "muon_plant_replayd - Multi-Bus Gen-1 Modbus-TCP & DB Stream Plant Simulator"};
+      "muon-hil-simd - Multi-Bus Gen-1 Modbus-TCP & DB Stream HIL Plant Simulator"};
   muon::instrument::ConfigureCliConfigFile(
-      app, "--cli-config", "MUON_PLANT_REPLAYD_CONFIG",
+      app, "--cli-config", "MUON_HIL_SIMD_CONFIG",
       "Read CLI options from INI/TOML config file", argc, argv);
   app.add_option("--listen-host", listen_host, "Modbus-TCP bind host (default: 0.0.0.0)");
   app.add_option("--port-pwr", port_pwr, "bus_pwr_rtu Modbus-TCP port (LV uid=1, HV uid=8)");
@@ -699,9 +699,15 @@ int main(int argc, char** argv) {
   app.add_option("--port-mfc", port_mfc, "bus_mfc_rtu Modbus-TCP port (Gas MFC uid=4)");
   app.add_option("--port-ext", port_ext, "bus_ext_tcp Modbus-TCP port (Ext Env uid=6, Ext Vib uid=9)");
   app.add_option("--port-usrio", port_usrio, "bus_usrio_rtu Modbus-TCP port (Gas USR-IO uid=10)");
-  app.add_option("--rpc-endpoint", rpc_endpoint, "ScenarioReplayService Backbone RPC bind URI");
-  app.add_option("--daq-replay-rpc", daq_replay_rpc, "Optional muon_replay ReplayService RPC URI");
-  app.add_option("--regime-rpc", regime_rpc, "Optional muon_stationd RegimeService RPC URI for TBM feed");
+  app.add_option("--control-endpoint,--rpc-endpoint", rpc_endpoint,
+                 "ScenarioReplayService Backbone ControlBus bind URI")
+      ->envname("MUON_HIL_SIM_CONTROL");
+  app.add_option("--daq-replay-control,--daq-replay-rpc", daq_replay_rpc,
+                 "Optional muon-daq-replayd ReplayService ControlBus URI")
+      ->envname("MUON_REPLAY_CONTROL");
+  app.add_option("--regime-control,--regime-rpc", regime_rpc,
+                 "Optional muon-stationd/muon-regimed RegimeService ControlBus URI for TBM feed")
+      ->envname("MUON_REGIME_CONTROL");
   app.add_option("--stream-socket", stream_socket_path, "UNIX stream socket path for live DB JSONL chunks");
   app.add_flag("--stream-stdin", stream_stdin, "Read live DB JSONL chunks from stdin");
   app.add_option("--replay-csv", replay_csv_path, "Offline fallback 55-col Shentie CSV trace");
@@ -729,7 +735,7 @@ int main(int argc, char** argv) {
   log_opts.log_file = log_file;
   log_opts.level = log_level;
   log_opts.quiet = quiet;
-  auto* logger = muon::backbone::InitDaemonLogging("muon_plant_replayd", log_opts);
+  auto* logger = muon::backbone::InitDaemonLogging("muon-hil-simd", log_opts);
 
   ReplayEngineState engine;
   engine.max_buffer_frames = std::max<std::size_t>(128U, max_buffer_frames);

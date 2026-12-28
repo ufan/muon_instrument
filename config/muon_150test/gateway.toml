@@ -1,4 +1,4 @@
-# Standalone muon_gatewayd configuration for jw-muon-150test lab bench.
+# Standalone muon-gatewayd configuration for jw-muon-150test lab bench.
 
 schema_version = 1
 
@@ -16,18 +16,18 @@ default_app = "operator"
 enabled_apps = ["monitor", "operator", "workbench", "lab"]
 
 [backbone]
-rpc_timeout_ms = 5000
+control_timeout_ms = 5000
 io_threads = 1
 state_endpoints = [
-  "ipc:///tmp/muon_station_state.ipc",
-  "ipc:///tmp/muon_pipe_state.ipc",
-  "ipc:///tmp/muon_daq_state.ipc",
+  "ipc:///tmp/muon-station.state.ipc",
+  "ipc:///tmp/muon-pipe.state.ipc",
+  "ipc:///tmp/muon-daq.state.ipc",
 ]
 
-[backbone.rpc_endpoints]
-instrument = "ipc:///tmp/muon_station_rpc.ipc"
-config = "ipc:///tmp/muon_station_rpc.ipc"
-pipeline = "ipc:///tmp/muon_pipe_rpc.ipc"
+[backbone.control_endpoints]
+instrument = "ipc:///tmp/muon-station.control.ipc"
+config = "ipc:///tmp/muon-station.control.ipc"
+pipeline = "ipc:///tmp/muon-pipe.control.ipc"
 
 [logging]
 log_level = "INFO"

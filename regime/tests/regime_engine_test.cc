@@ -293,17 +293,16 @@ void TestDelayed24hBackfillAndHttpServerE2E() {
   std::atomic<bool> saw_backfill_event{false};
   std::atomic<bool> saw_transition_event{false};
   muon::backbone::StateSubscriber sub(cli_ctx, state_ep);
-  sub.subscribe("regime/status");
-  sub.subscribe("station/context");
-  sub.subscribe("telemetry/regime_events");
+  sub.subscribe("state/regime/status");
+  sub.subscribe("event/regime/transitions");
   sub.set_handler([&](std::string_view topic, std::string_view payload) {
-    if (topic == "regime/status") {
+    if (topic == "state/regime/status") {
       muon::v1::RegimeStatus rs;
       if (muon::backbone::StateSubscriber::parse_proto(payload, rs) &&
           rs.identity().domain() == "regime") {
         regime_status_msgs.fetch_add(1, std::memory_order_relaxed);
       }
-    } else if (topic == "telemetry/regime_events") {
+    } else if (topic == "event/regime/transitions") {
       regime_event_msgs.fetch_add(1, std::memory_order_relaxed);
       if (payload.find("muon.regime.backfill_reconciled") != std::string::npos) {
         saw_backfill_event.store(true, std::memory_order_relaxed);

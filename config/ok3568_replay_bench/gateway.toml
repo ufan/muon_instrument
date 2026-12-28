@@ -1,4 +1,4 @@
-# Standalone muon_gatewayd configuration for OK3568-C live replay bench (shentie-device-3).
+# Standalone muon-gatewayd configuration for OK3568-C live replay bench (shentie-device-3).
 # Matches instrument/config/ok3568_replay_bench/station_topology.toml.
 
 schema_version = 1
@@ -17,18 +17,18 @@ default_app = "operator"
 enabled_apps = ["monitor", "operator", "workbench", "lab"]
 
 [backbone]
-rpc_timeout_ms = 5000
+control_timeout_ms = 5000
 io_threads = 1
 state_endpoints = [
   "tcp://127.0.0.1:5571",
-  "ipc:///tmp/muon-v3-replay/ipc/pipe_state.ipc",
+  "ipc:///tmp/muon-v3-replay/ipc/muon-pipe.state.ipc",
   "tcp://192.168.101.200:5561",
 ]
 
-[backbone.rpc_endpoints]
+[backbone.control_endpoints]
 instrument = "tcp://127.0.0.1:5570"
 config = "tcp://127.0.0.1:5570"
-pipeline = "ipc:///tmp/muon-v3-replay/ipc/pipe_rpc.ipc"
+pipeline = "ipc:///tmp/muon-v3-replay/ipc/muon-pipe.control.ipc"
 
 [logging]
 log_level = "INFO"

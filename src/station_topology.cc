@@ -53,7 +53,12 @@ bool ParseSlotNode(const toml::node* node,
   if (const auto* u = (*tbl)["url"].as_string()) {
     slot.url = u->get();
   }
-  if (const auto* re = (*tbl)["rpc_endpoint"].as_string()) {
+  if (const auto* ce = (*tbl)["control_endpoint"].as_string()) {
+    slot.rpc_endpoint = ce->get();
+    if (slot.url.empty()) {
+      slot.url = ce->get();
+    }
+  } else if (const auto* re = (*tbl)["rpc_endpoint"].as_string()) {
     slot.rpc_endpoint = re->get();
     if (slot.url.empty()) {
       slot.url = re->get();
@@ -173,8 +178,13 @@ bool LoadStationTopologyFromTomlFile(const std::string& path,
     if (const auto* hre = root["history_rpc_endpoint"].as_string()) {
       topo.history_rpc_endpoint = hre->get();
     }
+    if (const auto* tce = root["telem_control_endpoint"].as_string()) {
+      topo.history_rpc_endpoint = tce->get();
+    }
     if (const auto* telem_tbl = root["telemetry"].as_table()) {
-      if (const auto* hre = (*telem_tbl)["history_rpc_endpoint"].as_string()) {
+      if (const auto* ce = (*telem_tbl)["control_endpoint"].as_string()) {
+        topo.history_rpc_endpoint = ce->get();
+      } else if (const auto* hre = (*telem_tbl)["history_rpc_endpoint"].as_string()) {
         topo.history_rpc_endpoint = hre->get();
       }
     }
@@ -271,6 +281,8 @@ bool LoadStationTopologyFromTomlFile(const std::string& path,
     if (!parse_key("pose", topo.pose)) return false;
 
     DomainEndpointSlot hist_slot{};
+    if (!parse_key("telem_historian", hist_slot)) return false;
+    if (!parse_key("telem", hist_slot)) return false;
     if (!parse_key("telem_tap", hist_slot)) return false;
     if (!parse_key("history", hist_slot)) return false;
     if (topo.history_rpc_endpoint.empty() && !hist_slot.effective_rpc_endpoint().empty()) {
@@ -346,11 +358,11 @@ bool LoadStationTopologyFromTomlFile(const std::string& path,
                k == "env/internal" || k == "env_external" || k == "env/external" ||
                k == "vibration" || k == "vibration_internal" || k == "vibration/internal" ||
                k == "vibration_external" || k == "vibration/external" || k == "pose" ||
-               k == "telem_tap" || k == "history";
+               k == "telem_historian" || k == "telem" || k == "telem_tap" || k == "history";
       };
       auto is_slot_field = [](std::string_view k) noexcept {
-        return k == "presence" || k == "enabled" || k == "url" || k == "rpc_endpoint" ||
-               k == "state_endpoint" || k == "max_age_s";
+        return k == "presence" || k == "enabled" || k == "url" || k == "control_endpoint" ||
+               k == "rpc_endpoint" || k == "state_endpoint" || k == "max_age_s";
       };
 
       for (const char* base_dom : {"hv", "lv", "gas", "pose"}) {

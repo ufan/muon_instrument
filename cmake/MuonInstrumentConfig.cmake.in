@@ -4,7 +4,7 @@ include(CMakeFindDependencyMacro)
 set(_muon_instrument_supported
   Hal
   Domains
-  TelemTap
+  TelemHistorian
   InstrumentCore
   ConfigService
   OnlinePipe
@@ -14,7 +14,7 @@ set(_muon_instrument_supported
 )
 
 set(_muon_inst_want_domains FALSE)
-set(_muon_inst_want_telem_tap FALSE)
+set(_muon_inst_want_telem_historian FALSE)
 set(_muon_inst_want_instrument_core FALSE)
 set(_muon_inst_want_config_service FALSE)
 set(_muon_inst_want_online_pipe FALSE)
@@ -24,7 +24,7 @@ set(_muon_inst_want_wb_replay FALSE)
 
 if(NOT MuonInstrument_FIND_COMPONENTS)
   set(_muon_inst_want_domains TRUE)
-  set(_muon_inst_want_telem_tap TRUE)
+  set(_muon_inst_want_telem_historian TRUE)
   set(_muon_inst_want_instrument_core TRUE)
   set(_muon_inst_want_config_service TRUE)
   if("@_muon_instrument_has_online_pipe@" STREQUAL "ON")
@@ -36,8 +36,8 @@ else()
   foreach(_c IN LISTS MuonInstrument_FIND_COMPONENTS)
     if(_c STREQUAL "Domains")
       set(_muon_inst_want_domains TRUE)
-    elseif(_c STREQUAL "TelemTap")
-      set(_muon_inst_want_telem_tap TRUE)
+    elseif(_c STREQUAL "TelemHistorian")
+      set(_muon_inst_want_telem_historian TRUE)
     elseif(_c STREQUAL "InstrumentCore")
       set(_muon_inst_want_instrument_core TRUE)
     elseif(_c STREQUAL "ConfigService")
@@ -68,7 +68,7 @@ if(NOT TARGET Threads::Threads)
   find_dependency(Threads)
 endif()
 
-if(_muon_inst_want_instrument_core OR _muon_inst_want_domains OR _muon_inst_want_telem_tap OR
+if(_muon_inst_want_instrument_core OR _muon_inst_want_domains OR _muon_inst_want_telem_historian OR
    _muon_inst_want_config_service OR _muon_inst_want_online_pipe OR _muon_inst_want_sdk OR
    _muon_inst_want_wb_replay)
   if(NOT TARGET Muon::ContractsProto OR NOT TARGET Muon::ContractsEnvelope OR
@@ -78,7 +78,7 @@ if(_muon_inst_want_instrument_core OR _muon_inst_want_domains OR _muon_inst_want
   endif()
 endif()
 
-if(_muon_inst_want_domains OR _muon_inst_want_telem_tap OR _muon_inst_want_config_service OR
+if(_muon_inst_want_domains OR _muon_inst_want_telem_historian OR _muon_inst_want_config_service OR
    _muon_inst_want_online_pipe OR _muon_inst_want_sdk OR _muon_inst_want_wb_replay)
   if(NOT TARGET Muon::Backbone)
     find_dependency(MuonBackbone CONFIG)
@@ -125,7 +125,7 @@ foreach(_comp IN LISTS _muon_instrument_supported)
 endforeach()
 
 unset(_muon_inst_want_domains)
-unset(_muon_inst_want_telem_tap)
+unset(_muon_inst_want_telem_historian)
 unset(_muon_inst_want_instrument_core)
 unset(_muon_inst_want_config_service)
 unset(_muon_inst_want_online_pipe)

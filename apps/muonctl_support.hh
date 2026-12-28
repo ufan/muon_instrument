@@ -62,15 +62,15 @@ struct MuonctlResolvedTopology {
   std::string topology_path{};
   muon::instrument::StationTopology topology{};
 
-  std::string station_rpc{"ipc:///tmp/muon_station_rpc.ipc"};
-  std::string station_state{"ipc:///tmp/muon_station_state.ipc"};
-  std::string daq_rpc{"ipc:///tmp/muon_daq_rpc.ipc"};
-  std::string daq_state{"ipc:///tmp/muon_daq_state.ipc"};
-  std::string pipe_rpc{"ipc:///tmp/muon_pipe_rpc.ipc"};
-  std::string pipe_state{"ipc:///tmp/muon_pipe_state.ipc"};
-  std::string regime_rpc{"ipc:///tmp/muon_station_rpc.ipc"};
-  std::string replay_rpc{"ipc:///tmp/muon_replay_rpc.ipc"};
-  std::string replay_state{"ipc:///tmp/muon_replay_state.ipc"};
+  std::string station_rpc{"ipc:///tmp/muon-station.control.ipc"};
+  std::string station_state{"ipc:///tmp/muon-station.state.ipc"};
+  std::string daq_rpc{"ipc:///tmp/muon-daq.control.ipc"};
+  std::string daq_state{"ipc:///tmp/muon-daq.state.ipc"};
+  std::string pipe_rpc{"ipc:///tmp/muon-pipe.control.ipc"};
+  std::string pipe_state{"ipc:///tmp/muon-pipe.state.ipc"};
+  std::string regime_rpc{"ipc:///tmp/muon-station.control.ipc"};
+  std::string replay_rpc{"ipc:///tmp/muon-daq-replay.control.ipc"};
+  std::string replay_state{"ipc:///tmp/muon-daq-replay.state.ipc"};
 
   bool global_rpc_override_active{false};
   std::string global_rpc_override{};
@@ -186,8 +186,8 @@ struct ReflectedActionEntry {
 [[nodiscard]] muon::v1::QcReportSnapshot SynthesizeDefaultNineCheckQcReport(
     std::string_view run_id = {});
 
-/// Queries PipelineService/GetStatus over RPC, falling back to StateBus LVC
-/// ("pipeline/metrics" or "state/pipeline/metrics") when RPC is unavailable.
+/// Queries PipelineService/GetStatus over ControlBus, falling back to StateBus LVC
+/// ("state/pipeline/metrics") when ControlBus is unavailable.
 [[nodiscard]] bool QueryPipelineMetricsOrLvc(muon::backbone::BackboneContext& ctx,
                                              const MuonctlResolvedTopology& topo,
                                              int timeout_ms,

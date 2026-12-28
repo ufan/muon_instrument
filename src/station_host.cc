@@ -181,7 +181,7 @@ struct StationHost::Impl {
   std::mutex coord_ready_mu;
   std::condition_variable coord_ready_cv;
   bool coord_ready{false};
-  std::unique_ptr<telem_historian::TelemTap> telem_tap;
+  std::unique_ptr<telem_historian::TelemHistorian> telem_historian;
   std::unique_ptr<config_service::StationConfigService> config_service;
 
   std::vector<std::unique_ptr<muon::backbone::StateSubscriber>> overview_subs;
@@ -200,7 +200,7 @@ struct StationHost::Impl {
   void CacheTopicBytes(std::string_view topic, std::string_view payload) {
     std::lock_guard<std::mutex> lk(cache_mu);
     cached_topic_bytes[std::string(topic)] = std::string(payload);
-    if (topic == "pipeline/metrics") {
+    if (topic == "state/pipeline/metrics") {
       muon::v1::PipelineMetricsSnapshot pm;
       if (pm.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
         cached_pipe_metrics = std::move(pm);
@@ -312,75 +312,90 @@ struct StationHost::Impl {
     }
 
     std::lock_guard<std::mutex> lk(cache_mu);
+    static constexpr std::string_view kDomPfx = "state/domain/";
+    static constexpr std::string_view kSuffix = "/status";
+    auto ends_with_status = [](std::string_view s) noexcept {
+      return s.size() >= kSuffix.size() &&
+             s.compare(s.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0;
+    };
     for (const auto& kv : cached_topic_bytes) {
       const std::string& t = kv.first;
       const std::string& bytes = kv.second;
       if (bytes.empty()) {
         continue;
       }
-      if (t == "daq/status") {
+      if (t == "state/daq/status" ||
+          (t.rfind("state/daq/", 0U) == 0U && ends_with_status(t))) {
         muon::v1::DaqStatus m;
-        if (m.ParseFromString(bytes)) UpsertSnapshotDaq(ov, m, t);
-      } else if (t == "domains/hv/status" || t.rfind("domains/hv/", 0U) == 0U) {
+        if (m.ParseFromString(bytes)) {
+          std::string inst;
+          static constexpr std::string_view kDaqPfx = "state/daq/";
+          if (t != "state/daq/status" && t.size() > kDaqPfx.size() + kSuffix.size()) {
+            inst = t.substr(kDaqPfx.size(), t.size() - kDaqPfx.size() - kSuffix.size());
+          }
+          UpsertSnapshotDaq(ov, m, t, inst);
+        }
+      } else if (t == "state/domain/hv/status" ||
+                 (t.rfind("state/domain/hv/", 0U) == 0U && ends_with_status(t))) {
         muon::v1::HvStatus m;
         if (m.ParseFromString(bytes)) {
           std::string inst;
-          static constexpr std::string_view kSuffix = "/status";
-          if (t != "domains/hv/status" && t.size() > 8U + kSuffix.size()) {
-            inst = t.substr(8U, t.size() - 8U - kSuffix.size());
+          if (t != "state/domain/hv/status" && t.size() > kDomPfx.size() + kSuffix.size()) {
+            inst = t.substr(kDomPfx.size(), t.size() - kDomPfx.size() - kSuffix.size());
           }
           UpsertSnapshotHv(ov, m, t, inst);
         }
-      } else if (t == "domains/lv/status" || t.rfind("domains/lv/", 0U) == 0U) {
+      } else if (t == "state/domain/lv/status" ||
+                 (t.rfind("state/domain/lv/", 0U) == 0U && ends_with_status(t))) {
         muon::v1::LvStatus m;
         if (m.ParseFromString(bytes)) {
           std::string inst;
-          static constexpr std::string_view kSuffix = "/status";
-          if (t != "domains/lv/status" && t.size() > 8U + kSuffix.size()) {
-            inst = t.substr(8U, t.size() - 8U - kSuffix.size());
+          if (t != "state/domain/lv/status" && t.size() > kDomPfx.size() + kSuffix.size()) {
+            inst = t.substr(kDomPfx.size(), t.size() - kDomPfx.size() - kSuffix.size());
           }
           UpsertSnapshotLv(ov, m, t, inst);
         }
-      } else if (t == "domains/gas/status" || t.rfind("domains/gas/", 0U) == 0U) {
+      } else if (t == "state/domain/gas/status" ||
+                 (t.rfind("state/domain/gas/", 0U) == 0U && ends_with_status(t))) {
         muon::v1::GasStatus m;
         if (m.ParseFromString(bytes)) {
           std::string inst;
-          static constexpr std::string_view kSuffix = "/status";
-          if (t != "domains/gas/status" && t.size() > 8U + kSuffix.size()) {
-            inst = t.substr(8U, t.size() - 8U - kSuffix.size());
+          if (t != "state/domain/gas/status" && t.size() > kDomPfx.size() + kSuffix.size()) {
+            inst = t.substr(kDomPfx.size(), t.size() - kDomPfx.size() - kSuffix.size());
           }
           UpsertSnapshotGas(ov, m, t, inst);
         }
-      } else if (t == "regime/status") {
+      } else if (t == "state/regime/status") {
         muon::v1::RegimeStatus m;
         if (m.ParseFromString(bytes)) UpsertSnapshotRegime(ov, m, t);
-      } else if (t == "domains/pose/status" || t.rfind("domains/pose/", 0U) == 0U) {
+      } else if (t == "state/domain/pose/status" ||
+                 (t.rfind("state/domain/pose/", 0U) == 0U && ends_with_status(t))) {
         muon::v1::PoseStatus m;
         if (m.ParseFromString(bytes)) {
           std::string inst;
-          static constexpr std::string_view kSuffix = "/status";
-          if (t != "domains/pose/status" && t.size() > 8U + kSuffix.size()) {
-            inst = t.substr(8U, t.size() - 8U - kSuffix.size());
+          if (t != "state/domain/pose/status" && t.size() > kDomPfx.size() + kSuffix.size()) {
+            inst = t.substr(kDomPfx.size(), t.size() - kDomPfx.size() - kSuffix.size());
           }
           UpsertSnapshotPose(ov, m, t, inst);
         }
-      } else if (t.rfind("domains/env/", 0U) == 0U) {
+      } else if ((t == "state/domain/env/status" || t.rfind("state/domain/env/", 0U) == 0U) &&
+                 ends_with_status(t)) {
         muon::v1::EnvStatus m;
         if (m.ParseFromString(bytes)) {
           std::string inst;
-          static constexpr std::string_view kSuffix = "/status";
-          if (t.size() > 8U + kSuffix.size()) {
-            inst = t.substr(8U, t.size() - 8U - kSuffix.size());
+          if (t.size() > kDomPfx.size() + kSuffix.size()) {
+            inst = t.substr(kDomPfx.size(), t.size() - kDomPfx.size() - kSuffix.size());
           }
           UpsertSnapshotEnv(ov, m, t, inst);
         }
-      } else if (t.rfind("domains/vibration/", 0U) == 0U) {
+      } else if ((t == "state/domain/vibration/status" ||
+                  t.rfind("state/domain/vibration/", 0U) == 0U) &&
+                 ends_with_status(t)) {
         muon::v1::VibrationStatus m;
         if (m.ParseFromString(bytes)) {
           std::string inst;
-          static constexpr std::string_view kSuffix = "/status";
-          if (t.size() > 8U + kSuffix.size()) {
-            inst = t.substr(8U, t.size() - 8U - kSuffix.size());
+          if (t.size() > kDomPfx.size() + kSuffix.size()) {
+            inst = t.substr(kDomPfx.size(), t.size() - kDomPfx.size() - kSuffix.size());
           }
           UpsertSnapshotVibration(ov, m, t, inst);
         }
@@ -481,7 +496,7 @@ struct StationHost::Impl {
     }
     if (out.daq_frames == 0U) {
       std::lock_guard<std::mutex> lk(cache_mu);
-      auto dit = cached_topic_bytes.find("daq/status");
+      auto dit = cached_topic_bytes.find("state/daq/status");
       if (dit != cached_topic_bytes.end()) {
         muon::v1::DaqStatus ds;
         if (ds.ParseFromString(dit->second)) {
@@ -590,8 +605,9 @@ struct StationHost::Impl {
     muon::v1::PipelineMetricsSnapshot pipe_snap;
     {
       std::lock_guard<std::mutex> lk(cache_mu);
-      for (const char* vt :
-           {"domains/vibration/external/status", "domains/vibration/internal/status"}) {
+      for (const char* vt : {"state/domain/vibration/external/status",
+                             "state/domain/vibration/internal/status",
+                             "state/domain/vibration/status"}) {
         auto it = cached_topic_bytes.find(vt);
         if (it != cached_topic_bytes.end()) {
           vib_payloads.push_back(it->second);
@@ -669,7 +685,7 @@ struct StationHost::Impl {
     if (have_new_pipe) {
       regime::SignalObservation pobs{};
       pobs.source_id =
-          !pipe_snap.pipeline_name().empty() ? pipe_snap.pipeline_name() : "muon_online_pipe";
+          !pipe_snap.pipeline_name().empty() ? pipe_snap.pipeline_name() : "muon-piped";
       pobs.origin_tier = regime::OriginTier::kMuonIntrinsic;
       pobs.event_time_utc_ns =
           (!replay_mode && pipe_snap.observed_at().utc_ns() != 0ULL)
@@ -748,12 +764,12 @@ struct StationHost::Impl {
     if (inst_server && coord_ptr.load(std::memory_order_acquire) != nullptr) {
       inst_server->PublishCurrentState();
     }
-    if (telem_tap) {
-      telem_tap->PollOnce();
+    if (telem_historian) {
+      telem_historian->PollOnce();
     }
     if (trace_cursor && state_pub && state_pub->is_running()) {
       PollDaqReplayStatusBestEffort();
-      (void)state_pub->publish_proto("scenario_replay/status", BuildScenarioReplaySnapshotProto());
+      (void)state_pub->publish_proto("state/hil_sim/status", BuildScenarioReplaySnapshotProto());
     }
   }
 
@@ -888,7 +904,7 @@ bool StationHost::Start(std::string& error_out) {
     if (!c.rpc_endpoint.empty()) {
       impl_->rpc_ep = c.rpc_endpoint;
     } else if (!c.ipc_dir.empty()) {
-      impl_->rpc_ep = "ipc://" + c.ipc_dir + "/station_rpc.ipc";
+      impl_->rpc_ep = "ipc://" + c.ipc_dir + "/muon-station.control.ipc";
     } else {
       impl_->rpc_ep = "inproc://muon/station/" + c.instance_id + "/rpc";
     }
@@ -896,7 +912,7 @@ bool StationHost::Start(std::string& error_out) {
     if (!c.state_endpoint.empty()) {
       impl_->state_ep = c.state_endpoint;
     } else if (!c.ipc_dir.empty()) {
-      impl_->state_ep = "ipc://" + c.ipc_dir + "/station_state.ipc";
+      impl_->state_ep = "ipc://" + c.ipc_dir + "/muon-station.state.ipc";
     } else {
       impl_->state_ep = "inproc://muon/station/" + c.instance_id + "/state";
     }
@@ -904,11 +920,11 @@ bool StationHost::Start(std::string& error_out) {
     if (!c.sync2_rpc_endpoint.empty()) {
       impl_->sync2_rpc_ep = c.sync2_rpc_endpoint;
     } else if (!c.ipc_dir.empty()) {
-      impl_->sync2_rpc_ep = "ipc://" + c.ipc_dir + "/station_sync2_rpc.ipc";
+      impl_->sync2_rpc_ep = "ipc://" + c.ipc_dir + "/muon-station-sync2.control.ipc";
     } else if (impl_->rpc_ep.compare(0U, 6U, "ipc://") == 0) {
       const auto slash = impl_->rpc_ep.rfind('/');
       if (slash != std::string::npos && slash >= 6U) {
-        impl_->sync2_rpc_ep = impl_->rpc_ep.substr(0U, slash) + "/station_sync2_rpc.ipc";
+        impl_->sync2_rpc_ep = impl_->rpc_ep.substr(0U, slash) + "/muon-station-sync2.control.ipc";
       } else {
         impl_->sync2_rpc_ep = "inproc://muon/station/" + c.instance_id + "/sync2";
       }
@@ -1102,7 +1118,7 @@ bool StationHost::Start(std::string& error_out) {
     const std::string eff_history_rpc =
         !c.history_rpc_endpoint.empty() ? c.history_rpc_endpoint
                                         : coord_opts.topology.history_rpc_endpoint;
-    const bool enable_embedded_telem_tap =
+    const bool enable_embedded_telem_historian =
         (!eff_history_rpc.empty() && eff_history_rpc != "none") || !c.telem_sqlite_path.empty();
     const bool history_rpc_is_inproc =
         (eff_history_rpc == "shared") || IsInprocEndpoint(eff_history_rpc);
@@ -1191,7 +1207,6 @@ bool StationHost::Start(std::string& error_out) {
         dcfg.enable_background_loop = false;
         dcfg.read_only = c.read_only;
         dcfg.advance_trace_cursor_on_tick = false;
-        dcfg.publish_base_topic_alias = (dom == "env/internal" || dom == "vibration/internal");
         if (domains::ClassifyDomainKind(dom) == domains::DomainKind::kHv &&
             coord_opts.topology.env_internal.presence != DomainPresence::kDisabled) {
           dcfg.local_env_rpc_endpoint = impl_->internal_domains_rpc_ep;
@@ -1470,8 +1485,8 @@ bool StationHost::Start(std::string& error_out) {
       return false;
     }
 
-    if (enable_embedded_telem_tap) {
-      telem_historian::TelemTapConfig tcfg{};
+    if (enable_embedded_telem_historian) {
+      telem_historian::TelemHistorianConfig tcfg{};
       tcfg.station_id = coord_opts.topology.machine_id;
       tcfg.shared_context = impl_->bb_ctx.get();
       tcfg.sqlite_spool_path =
@@ -1483,13 +1498,13 @@ bool StationHost::Start(std::string& error_out) {
       if (!c.pipe_state_endpoint.empty() && c.pipe_state_endpoint != "none") {
         tcfg.state_endpoints.push_back(c.pipe_state_endpoint);
       }
-      impl_->telem_tap = std::make_unique<telem_historian::TelemTap>(std::move(tcfg));
+      impl_->telem_historian = std::make_unique<telem_historian::TelemHistorian>(std::move(tcfg));
       if (!eff_history_rpc.empty() && eff_history_rpc != "none") {
         muon::backbone::ControlServer* hist_ep =
             (eff_history_rpc == impl_->rpc_ep || eff_history_rpc == "shared")
                 ? impl_->rpc_endpoint_ptr
                 : &impl_->node_host->add_endpoint("telemetry_history", eff_history_rpc);
-        telem_historian::RegisterTelemetryHistoryRpcHandlers(*hist_ep, *impl_->telem_tap);
+        telem_historian::RegisterTelemetryHistoryRpcHandlers(*hist_ep, *impl_->telem_historian);
       }
     }
 
@@ -1550,8 +1565,8 @@ bool StationHost::Start(std::string& error_out) {
                    s.compare(s.size() - kSfx.size(), kSfx.size(), kSfx) == 0;
           };
           for (const auto& [topic, payload] : impl_->cached_topic_bytes) {
-            if (topic == "daq/status" ||
-                (topic.rfind("daq/", 0U) == 0U && ends_with_status(topic))) {
+            if (topic == "state/daq/status" ||
+                (topic.rfind("state/daq/", 0U) == 0U && ends_with_status(topic))) {
               muon::v1::DaqStatus ds;
               if (ds.ParseFromString(payload) &&
                   (ds.state() == muon::v1::DAQ_STATE_RUNNING ||
@@ -1561,8 +1576,8 @@ bool StationHost::Start(std::string& error_out) {
                    ds.state() == muon::v1::DAQ_STATE_STOPPING)) {
                 daq_active = true;
               }
-            } else if (topic == "domains/hv/status" ||
-                       (topic.rfind("domains/hv/", 0U) == 0U && ends_with_status(topic))) {
+            } else if (topic == "state/domain/hv/status" ||
+                       (topic.rfind("state/domain/hv/", 0U) == 0U && ends_with_status(topic))) {
               muon::v1::HvStatus hs;
               if (hs.ParseFromString(payload)) {
                 for (const auto& ch : hs.channels()) {
@@ -1710,8 +1725,8 @@ bool StationHost::Start(std::string& error_out) {
             // External fallback must never impersonate internal InstrumentCore service headers.
             auto is_internal_claim = [](std::string_view v) noexcept {
               return v == "service" || v == "ROLE_KIND_SERVICE" ||
-                     v == "muon_instrument_core" || v == "muon_stationd" ||
-                     v == "instrument_core" || v == "coordinator";
+                     v == "muon_instrument_core" || v == "muon-stationd" ||
+                     v == "muon_stationd" || v == "instrument_core" || v == "coordinator";
             };
             if (!is_bg) {
               if (is_internal_claim(opts.role)) opts.role.clear();
@@ -1733,8 +1748,8 @@ bool StationHost::Start(std::string& error_out) {
           *impl_->bb_ctx, impl_->internal_domains_rpc_ep);
     }
 
-    if (impl_->telem_tap) {
-      if (!impl_->telem_tap->Start(error_out)) {
+    if (impl_->telem_historian) {
+      if (!impl_->telem_historian->Start(error_out)) {
         Stop();
         return false;
       }
@@ -1743,8 +1758,8 @@ bool StationHost::Start(std::string& error_out) {
     // 6. Attach overview cache subscriber(s).
     if (c.role == StationRole::kFull) {
       auto sub = std::make_unique<muon::backbone::StateSubscriber>(*impl_->bb_ctx, impl_->state_ep);
-      sub->subscribe("domains/");
-      sub->subscribe("regime/");
+      sub->subscribe("state/domain/");
+      sub->subscribe("state/regime/");
       sub->set_handler([this](std::string_view topic, std::string_view payload) {
         impl_->CacheTopicBytes(topic, payload);
       });
@@ -1780,8 +1795,8 @@ bool StationHost::Start(std::string& error_out) {
       }
       for (const auto& state_ep : ext_eps) {
         auto sub = std::make_unique<muon::backbone::StateSubscriber>(*impl_->bb_ctx, state_ep);
-        sub->subscribe("domains/");
-        sub->subscribe("regime/");
+        sub->subscribe("state/domain/");
+        sub->subscribe("state/regime/");
         sub->set_handler([this](std::string_view topic, std::string_view payload) {
           impl_->CacheTopicBytes(topic, payload);
         });
@@ -1793,7 +1808,7 @@ bool StationHost::Start(std::string& error_out) {
     if (!c.daq_state_endpoint.empty() && c.daq_state_endpoint != "none") {
       auto sub =
           std::make_unique<muon::backbone::StateSubscriber>(*impl_->bb_ctx, c.daq_state_endpoint);
-      sub->subscribe("daq/");
+      sub->subscribe("state/daq/");
       sub->set_handler([this](std::string_view topic, std::string_view payload) {
         impl_->CacheTopicBytes(topic, payload);
       });
@@ -1809,7 +1824,7 @@ bool StationHost::Start(std::string& error_out) {
     if (!c.pipe_state_endpoint.empty() && c.pipe_state_endpoint != "none") {
       auto sub =
           std::make_unique<muon::backbone::StateSubscriber>(*impl_->bb_ctx, c.pipe_state_endpoint);
-      sub->subscribe("pipeline/metrics");
+      sub->subscribe("state/pipeline/metrics");
       sub->set_handler([this](std::string_view topic, std::string_view payload) {
         impl_->CacheTopicBytes(topic, payload);
       });
@@ -2075,8 +2090,8 @@ void StationHost::Stop() {
   impl_->sync2_endpoint_ptr = nullptr;
   impl_->domains_rpc_endpoint_ptr = nullptr;
 
-  if (impl_->telem_tap) {
-    impl_->telem_tap->Stop();
+  if (impl_->telem_historian) {
+    impl_->telem_historian->Stop();
   }
 
   if (impl_->inst_server) {
@@ -2117,7 +2132,7 @@ void StationHost::Stop() {
     impl_->bb_ctx.reset();
   }
   impl_->config_service.reset();
-  impl_->telem_tap.reset();
+  impl_->telem_historian.reset();
 }
 
 void StationHost::TickDomainsOnce(double dt_s) { impl_->TickDomains(dt_s); }
@@ -2149,8 +2164,8 @@ regime::RegimeEngine* StationHost::regime_engine() noexcept {
   return impl_->regime_engine.get();
 }
 
-telem_historian::TelemTap* StationHost::telem_tap() noexcept {
-  return impl_->telem_tap.get();
+telem_historian::TelemHistorian* StationHost::telem_historian() noexcept {
+  return impl_->telem_historian.get();
 }
 
 config_service::StationConfigService* StationHost::config_service() noexcept {

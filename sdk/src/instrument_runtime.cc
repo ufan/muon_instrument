@@ -831,7 +831,7 @@ struct InstrumentRuntime::Impl {
     }
     {
       std::lock_guard<std::mutex> lk(cache_mu);
-      const auto it = cached_topic_bytes.find("domains/hv/status");
+      const auto it = cached_topic_bytes.find("state/domain/hv/status");
       if (it != cached_topic_bytes.end() && out.ParseFromString(it->second)) {
         return out;
       }
@@ -907,7 +907,7 @@ struct InstrumentRuntime::Impl {
       muon::v1::DomainSnapshot ds;
       ds.set_kind("daq");
       ds.set_instance_id("daq");
-      ds.set_state_topic("daq/status");
+      ds.set_state_topic("state/daq/status");
       *ds.mutable_daq() = daq_daemon->proto_status();
       ds.set_health(ds.daq().health());
       obs.domain_snapshots.push_back(std::move(ds));
@@ -1504,8 +1504,8 @@ bool InstrumentRuntime::Start(std::string& error_out) {
 
     impl_->overview_sub =
         std::make_unique<muon::backbone::StateSubscriber>(*impl_->bb_ctx, impl_->state_ep);
-    impl_->overview_sub->subscribe("domains/");
-    impl_->overview_sub->subscribe("daq/");
+    impl_->overview_sub->subscribe("state/domain/");
+    impl_->overview_sub->subscribe("state/daq/");
     impl_->overview_sub->set_handler([this](std::string_view topic, std::string_view payload) {
       std::lock_guard<std::mutex> lk(impl_->cache_mu);
       impl_->cached_topic_bytes[std::string(topic)] = std::string(payload);

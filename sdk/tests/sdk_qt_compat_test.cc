@@ -134,7 +134,8 @@ extern "C" void OnCAbiPushSample(const char* topic,
   if (std::this_thread::get_id() != probe->expected_gui_tid) {
     probe->wrong_thread_hits.fetch_add(1U, std::memory_order_relaxed);
   }
-  if (topic != nullptr && std::strcmp(topic, "pipeline/metrics") == 0 && proto_type != nullptr &&
+  if (topic != nullptr && std::strcmp(topic, "state/pipeline/metrics") == 0 &&
+      proto_type != nullptr &&
       std::strcmp(proto_type, "muon.v1.PipelineMetricsSnapshot") == 0 && proto_bytes != nullptr &&
       proto_size > 0U && received_utc_ms > 0ULL) {
     muon::v1::PipelineMetricsSnapshot snap;
@@ -171,14 +172,14 @@ void TestCase2InprocClientSessionOnGuiThread() {
   session->SetWakeupNotifier([&gui_loop]() { gui_loop.WakeupFromAnyThread(); });
 
   const std::uint64_t sub_id = session->Subscribe(
-      "pipeline/",
+      "state/pipeline/",
       [&](const muon::sdk::RawTopicSample& sample) {
         if (std::this_thread::get_id() != recorded_gui_tid) {
           wrong_thread_callbacks.fetch_add(1U, std::memory_order_relaxed);
         }
-        EXPECT_QT_SEAM(sample.topic.rfind("pipeline/", 0U) == 0U);
+        EXPECT_QT_SEAM(sample.topic.rfind("state/pipeline/", 0U) == 0U);
         EXPECT_QT_SEAM(sample.received_utc_ms > 0ULL);
-        if (sample.topic == "pipeline/metrics") {
+        if (sample.topic == "state/pipeline/metrics") {
           EXPECT_QT_SEAM(sample.proto_type == "muon.v1.PipelineMetricsSnapshot");
           muon::v1::PipelineMetricsSnapshot snap;
           EXPECT_QT_SEAM(snap.ParseFromArray(sample.proto_bytes.data(),
@@ -276,7 +277,7 @@ void TestCase1RemoteBackboneClientSessionIpc() {
   pre_lvc.set_run_id("remote-run-99");
   pre_lvc.set_total_frames(512ULL);
   pre_lvc.set_total_tracks(128ULL);
-  pub.publish_proto("pipeline/metrics", pre_lvc);
+  pub.publish_proto("state/pipeline/metrics", pre_lvc);
   pub.start();
 
   muon::sdk::RemoteSessionEndpoints eps{};
@@ -293,9 +294,9 @@ void TestCase1RemoteBackboneClientSessionIpc() {
 
   remote_sess->SetWakeupNotifier([&gui_loop]() { gui_loop.WakeupFromAnyThread(); });
   const auto sub_id = remote_sess->Subscribe(
-      "pipeline/", [&](const muon::sdk::RawTopicSample& sample) {
+      "state/pipeline/", [&](const muon::sdk::RawTopicSample& sample) {
         EXPECT_QT_SEAM(std::this_thread::get_id() == gui_tid);
-        if (sample.topic == "pipeline/metrics") {
+        if (sample.topic == "state/pipeline/metrics") {
           EXPECT_QT_SEAM(sample.proto_type == "muon.v1.PipelineMetricsSnapshot");
           muon::v1::PipelineMetricsSnapshot decoded;
           EXPECT_QT_SEAM(decoded.ParseFromArray(sample.proto_bytes.data(),
@@ -384,7 +385,8 @@ void TestGatewayFactorySeamAndCAbiPushHooks() {
   CAbiGuiProbe probe{};
   // Register wakeup & subscription BEFORE muon_sdk_start to verify pre-start hook binding too!
   EXPECT_QT_SEAM(muon_sdk_set_wakeup_hook(c_rt, &OnCAbiWakeup, &probe) == 0);
-  const uint64_t c_sub = muon_sdk_subscribe_push(c_rt, "pipeline/", &OnCAbiPushSample, &probe);
+  const uint64_t c_sub =
+      muon_sdk_subscribe_push(c_rt, "state/pipeline/", &OnCAbiPushSample, &probe);
   EXPECT_QT_SEAM(c_sub > 0ULL);
 
   EXPECT_QT_SEAM(muon_sdk_start(c_rt) == 0);

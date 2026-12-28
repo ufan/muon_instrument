@@ -81,13 +81,13 @@ struct StationTopology {
   SiteExtrinsicsConfig site{};
   StationSafetyConfig safety{};
 
-  DomainEndpointSlot daq{DomainPresence::kRequired, "ipc:///tmp/muon_daq_rpc.ipc",
-                         "ipc:///tmp/muon_daq_rpc.ipc", "ipc:///tmp/muon_daq_state.ipc"};
-  DomainEndpointSlot dqm{DomainPresence::kOptional, "ipc:///tmp/muon_pipe_rpc.ipc",
-                         "ipc:///tmp/muon_pipe_rpc.ipc", "ipc:///tmp/muon_pipe_state.ipc"};
-  DomainEndpointSlot regimed{DomainPresence::kDisabled, "ipc:///tmp/muon_regime_rpc.ipc",
-                             "ipc:///tmp/muon_regime_rpc.ipc",
-                             "ipc:///tmp/muon_regime_state.ipc"};
+  DomainEndpointSlot daq{DomainPresence::kRequired, "ipc:///tmp/muon-daq.control.ipc",
+                         "ipc:///tmp/muon-daq.control.ipc", "ipc:///tmp/muon-daq.state.ipc"};
+  DomainEndpointSlot dqm{DomainPresence::kOptional, "ipc:///tmp/muon-pipe.control.ipc",
+                         "ipc:///tmp/muon-pipe.control.ipc", "ipc:///tmp/muon-pipe.state.ipc"};
+  DomainEndpointSlot regimed{DomainPresence::kDisabled, "ipc:///tmp/muon-regime.control.ipc",
+                             "ipc:///tmp/muon-regime.control.ipc",
+                             "ipc:///tmp/muon-regime.state.ipc"};
 
   DomainEndpointSlot lv{DomainPresence::kDisabled, "", "", ""};
   DomainEndpointSlot hv{DomainPresence::kDisabled, "", "", ""};

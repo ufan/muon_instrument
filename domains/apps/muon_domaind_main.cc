@@ -26,7 +26,7 @@ void OnSignal(int /*sig*/) { g_stop_requested.store(true); }
 std::string DefaultSanitizedDomainName(const std::string& domain) {
   std::string out = domain;
   for (char& ch : out) {
-    if (ch == '/') ch = '_';
+    if (ch == '/' || ch == '_') ch = '-';
   }
   return out;
 }
@@ -66,7 +66,7 @@ int main(int argc, char** argv) {
   std::optional<double> velocity_scale_override;
   bool no_lease = false;
 
-  CLI::App app{"muon_domaind - Muon Slow-Control & Sensor Domain Daemon (Backbone)"};
+  CLI::App app{"muon-domaind - Muon Slow-Control & Sensor Domain Daemon (Backbone)"};
   muon::instrument::ConfigureCliConfigFile(
       app, "--config", "MUON_DOMAIND_CONFIG", "Read CLI options from INI/TOML config file", argc,
       argv);
@@ -85,8 +85,9 @@ int main(int argc, char** argv) {
       ->envname("MUON_DOMAIN_PLUGIN");
   app.add_option("--target-id", cfg.target_id, "Instrument/machine target ID")
       ->envname("MUON_TARGET_ID");
-  app.add_option("--rpc-endpoint", cfg.rpc_endpoint, "Backbone RPC bind URI")
-      ->envname("MUON_DOMAIN_RPC");
+  app.add_option("--control-endpoint,--rpc-endpoint", cfg.rpc_endpoint,
+                 "Backbone ControlBus bind URI")
+      ->envname("MUON_DOMAIN_CONTROL");
   app.add_option("--state-endpoint", cfg.state_endpoint, "Backbone StateBus XPUB URI")
       ->envname("MUON_DOMAIN_STATE");
   app.add_option("--device-map", device_map_path, "Station Modbus device_map.toml path")
@@ -111,13 +112,14 @@ int main(int argc, char** argv) {
       ->envname("MUON_VELOCITY_SCALE");
   app.add_option("--tick-ms", cfg.background_tick_ms, "Background polling period (ms)")
       ->envname("MUON_DOMAIN_TICK_MS");
-  app.add_option("--local-env-rpc", cfg.local_env_rpc_endpoint,
-                 "Backbone RPC endpoint for env/internal (used by hv local env interlock)")
-      ->envname("MUON_LOCAL_ENV_RPC");
+  app.add_option("--local-env-control,--local-env-rpc", cfg.local_env_rpc_endpoint,
+                 "Backbone ControlBus endpoint for env/internal (used by hv local env interlock)")
+      ->envname("MUON_LOCAL_ENV_CONTROL");
   app.add_flag("--require-lease", cfg.require_lease_for_commands,
                "Require ControlLease token for mutating RPC commands")
       ->envname("MUON_REQUIRE_LEASE");
-  app.add_flag("--no-lease", no_lease, "Disable ControlLease check for mutating commands")
+  app.add_flag("--no-require-lease,--no-lease", no_lease,
+               "Disable ControlLease check for mutating commands")
       ->envname("MUON_NO_LEASE");
   app.add_flag("--read-only", cfg.read_only,
                "Commissioning observe-only mode (forbids Modbus actuator writes)")
@@ -136,13 +138,11 @@ int main(int argc, char** argv) {
     ipc_base.pop_back();
   }
   if (cfg.rpc_endpoint.empty()) {
-    cfg.rpc_endpoint = "ipc://" + ipc_base + "/muon_domain_" + sanitized + "_rpc.ipc";
+    cfg.rpc_endpoint = "ipc://" + ipc_base + "/muon-" + sanitized + ".control.ipc";
   }
   if (cfg.state_endpoint.empty()) {
-    cfg.state_endpoint = "ipc://" + ipc_base + "/muon_domain_" + sanitized + "_state.ipc";
+    cfg.state_endpoint = "ipc://" + ipc_base + "/muon-" + sanitized + ".state.ipc";
   }
-  cfg.publish_base_topic_alias =
-      (cfg.domain_instance == "env/internal" || cfg.domain_instance == "vibration/internal");
 
   if (mode == "auto") {
     if (!replay_csv_path.empty()) mode = "replay";
@@ -254,12 +254,12 @@ int main(int argc, char** argv) {
   auto server = muon::domains::MakeBackboneDomainServer(cfg, std::move(adapters));
   std::string start_err;
   if (!server->Start(start_err)) {
-    std::cerr << "muon_domaind start failed: " << start_err << "\n";
+    std::cerr << "muon-domaind start failed: " << start_err << "\n";
     return 1;
   }
 
-  std::cout << "muon_domaind [" << server->domain_instance() << "] mode=" << mode
-            << " rpc=" << server->rpc_endpoint()
+  std::cout << "muon-domaind [" << server->domain_instance() << "] mode=" << mode
+            << " control=" << server->rpc_endpoint()
             << " state=" << server->state_endpoint() << std::endl;
 
   while (!g_stop_requested.load()) {

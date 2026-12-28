@@ -18,7 +18,7 @@
 #include "muon/regime/regime_engine.hh"
 #include "muon/regime/regime_server.hh"
 #include "muon/regime/regime_store.hh"
-#include "muon/telem_tap/telem_tap.hh"
+#include "muon/telem_historian/telem_historian.hh"
 
 namespace muon::instrument {
 
@@ -53,7 +53,7 @@ struct StationHostConfig {
   std::string replay_daq_rpc_endpoint{};
 
   // Transport: empty ipc_dir defaults to pure zero-I/O-thread inproc:// endpoints!
-  // Setting ipc_dir binds external ipc://<ipc_dir>/station_{rpc,state}.ipc endpoints.
+  // Setting ipc_dir binds external ipc://<ipc_dir>/muon-station.{control,state}.ipc endpoints.
   std::string ipc_dir{};
   std::string rpc_endpoint{};
   std::string state_endpoint{};
@@ -64,7 +64,7 @@ struct StationHostConfig {
   std::string pipe_rpc_endpoint{};
   std::string pipe_state_endpoint{};
 
-  // Optional embedded TelemTap SQLite spool & TelemetryHistoryService RPC bind endpoint.
+  // Optional embedded TelemHistorian SQLite spool & TelemetryHistoryService RPC bind endpoint.
   std::string history_rpc_endpoint{};
   std::string telem_sqlite_path{};
 
@@ -131,7 +131,7 @@ class StationHost {
   [[nodiscard]] muon::instrument_core::InstrumentCore* instrument_core() noexcept;
   [[nodiscard]] domains::IDomainServer* domain_server(std::string_view domain) const;
   [[nodiscard]] regime::RegimeEngine* regime_engine() noexcept;
-  [[nodiscard]] telem_historian::TelemTap* telem_tap() noexcept;
+  [[nodiscard]] telem_historian::TelemHistorian* telem_historian() noexcept;
   [[nodiscard]] config_service::StationConfigService* config_service() noexcept;
 
  private:

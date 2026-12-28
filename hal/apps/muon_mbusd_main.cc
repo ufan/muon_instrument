@@ -61,7 +61,7 @@ int main(int argc, char** argv) {
   int timeout_ms = -1;
   int max_consecutive_writes = 4;
 
-  CLI::App app{"muon_mbusd - Modbus-TCP Multiplexer & Write-Preemption Proxy"};
+  CLI::App app{"muon-mbusd - Modbus-TCP Multiplexer & Write-Preemption Proxy"};
   muon::instrument::ConfigureCliConfigFile(
       app, "--cli-config", "MUON_MBUSD_CLI_CONFIG",
       "Read CLI options from INI/TOML config file", argc, argv);
@@ -151,11 +151,11 @@ int main(int argc, char** argv) {
   muon::hal::MbusdServer server(mcfg);
   std::string start_err;
   if (!server.Start(start_err)) {
-    std::cerr << "muon_mbusd start failed: " << start_err << "\n";
+    std::cerr << "muon-mbusd start failed: " << start_err << "\n";
     return 1;
   }
 
-  std::cout << "muon_mbusd listening on " << mcfg.listen_host << ":" << server.bound_port()
+  std::cout << "muon-mbusd listening on " << mcfg.listen_host << ":" << server.bound_port()
             << " -> upstream " << mcfg.upstream_uri
             << " (delay_ms=" << mcfg.command_delay_ms << ")" << std::endl;
 

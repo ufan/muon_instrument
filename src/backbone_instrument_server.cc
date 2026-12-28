@@ -557,7 +557,7 @@ class BackboneInstrumentServer final : public IInstrumentServer {
       auto parsed = Json::parse(ev.data_json, nullptr, false);
       ce["data"] = parsed.is_discarded() ? Json(ev.data_json) : std::move(parsed);
     }
-    state_pub_->publish("telemetry/coordinator_events", ce.dump());
+    state_pub_->publish("event/instrument/lifecycle", ce.dump());
   }
 
   void PublishCurrentState() override {
@@ -572,16 +572,15 @@ class BackboneInstrumentServer final : public IInstrumentServer {
       const auto csnap = SnapshotToInstrumentStatusProto(snap);
       *inst_proto.mutable_conditions_status() = csnap.conditions_status();
     }
-    state_pub_->publish_proto("instrument/status", inst_proto);
+    state_pub_->publish_proto("state/instrument/status", inst_proto);
 
     if (core != nullptr) {
       const auto caps = core->GetCapabilities();
-      state_pub_->publish_proto("station/capabilities", caps);
-      state_pub_->publish_proto("instrument/capabilities", caps);
+      state_pub_->publish_proto("state/instrument/capabilities", caps);
     }
 
     if (cb_.get_scenario_replay_status) {
-      state_pub_->publish_proto("scenario_replay/status",
+      state_pub_->publish_proto("state/hil_sim/status",
                                 ToScenarioReplayProto(cb_.get_scenario_replay_status()));
     }
 
@@ -593,19 +592,19 @@ class BackboneInstrumentServer final : public IInstrumentServer {
           const muon::v1::InstrumentStatus prev_ov_inst = ov.instrument();
           *ov.mutable_instrument() = inst_proto;
           MergeLowGainDegradedFromOverview(prev_ov_inst, *ov.mutable_instrument());
-          state_pub_->publish_proto("station/overview", ov);
+          state_pub_->publish_proto("state/instrument/overview", ov);
         } else {
-          state_pub_->publish("station/overview", bytes);
+          state_pub_->publish("state/instrument/overview", bytes);
         }
         return;
       }
     }
     if (core != nullptr) {
-      state_pub_->publish_proto("station/overview", core->GetOverview());
+      state_pub_->publish_proto("state/instrument/overview", core->GetOverview());
       return;
     }
     const auto ov = BuildDefaultOverview(snap);
-    state_pub_->publish_proto("station/overview", ov);
+    state_pub_->publish_proto("state/instrument/overview", ov);
   }
 
  private:
@@ -613,7 +612,7 @@ class BackboneInstrumentServer final : public IInstrumentServer {
     if (core == nullptr) return;
     core->SetJournalObserver([this](const muon::v1::JournalEntry& je) {
       if (state_pub_ && running_.load(std::memory_order_acquire)) {
-        state_pub_->publish_proto("instrument/journal", je);
+        state_pub_->publish_proto("event/instrument/journal", je);
       }
     });
     core->SetStatusObserver([this](const muon::v1::InstrumentStatus&) {
@@ -1226,7 +1225,7 @@ class BackboneInstrumentServer final : public IInstrumentServer {
             }
             rep = ToScenarioReplayProto(cb_.control_scenario_replay(cmd));
             if (state_pub_ && running_.load(std::memory_order_acquire)) {
-              state_pub_->publish_proto("scenario_replay/status", rep);
+              state_pub_->publish_proto("state/hil_sim/status", rep);
             }
             return muon::backbone::ControlStatus::Ok();
           });

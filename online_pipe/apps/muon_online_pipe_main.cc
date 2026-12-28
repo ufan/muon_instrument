@@ -23,7 +23,7 @@ int main(int argc, char** argv) {
   muon::online_pipe::OnlinePipeConfig cfg{};
   std::string pattern_str = "pubsub";
 
-  CLI::App app{"muon_online_pipe - Streaming Backbone + MuonCore Online Reconstruction Process"};
+  CLI::App app{"muon-piped - Streaming Backbone + MuonCore Online Reconstruction Process"};
   muon::instrument::ConfigureCliConfigFile(
       app, "--cli-config", "MUON_PIPE_CLI_CONFIG", "Read CLI options from INI/TOML config file", argc,
       argv);
@@ -53,8 +53,10 @@ int main(int argc, char** argv) {
       ->envname("MUON_PIPE_METRICS");
   app.add_option("--workers,-j", cfg.workers, "oneTBB worker threads (0 = auto)")
       ->envname("MUON_PIPE_WORKERS");
-  app.add_option("--slab-endpoint,--slab-sub", cfg.slab_endpoint, "DataSubscriber endpoint URI")
-      ->envname("MUON_DAQ_SLAB");
+  auto* opt_data =
+      app.add_option("--data-endpoint,--slab-endpoint,--slab-sub", cfg.slab_endpoint,
+                     "DataSubscriber endpoint URI")
+          ->envname("MUON_DAQ_DATA");
   app.add_option("--pattern", pattern_str, "Slab transport pattern (pubsub | pushpull)")
       ->envname("MUON_PIPE_PATTERN");
   app.add_option("--rcvhwm", cfg.rcvhwm, "DataSubscriber ZMQ_RCVHWM")
@@ -64,17 +66,24 @@ int main(int argc, char** argv) {
       ->envname("MUON_PIPE_MAX_SLAB_QUEUE_MB");
   app.add_flag("--stop-on-eos", cfg.stop_on_eos, "Stop and flush cleanly upon DAQ EOS slab")
       ->envname("MUON_PIPE_STOP_ON_EOS");
-  app.add_option("--state-pub", cfg.state_pub_endpoint, "StatePublisher XPUB URI ('none' disables)")
-      ->envname("MUON_PIPE_STATE");
-  app.add_option("--rpc-endpoint", cfg.rpc_endpoint, "ControlServer RPC bind URI ('none' disables)")
-      ->envname("MUON_PIPE_RPC");
-  app.add_option("--replay-rpc", cfg.replay_rpc_endpoint, "Optional muon_replay RPC URI for readiness")
-      ->envname("MUON_REPLAY_RPC");
-  app.add_option("--replay-state", cfg.replay_state_endpoint, "Optional muon_replay StatePublisher URI")
+  auto* opt_state =
+      app.add_option("--state-endpoint,--state-pub", cfg.state_pub_endpoint,
+                     "StatePublisher XPUB URI ('none' disables)")
+          ->envname("MUON_PIPE_STATE");
+  auto* opt_control =
+      app.add_option("--control-endpoint,--rpc-endpoint", cfg.rpc_endpoint,
+                     "ControlServer bind URI ('none' disables)")
+          ->envname("MUON_PIPE_CONTROL");
+  app.add_option("--replay-control,--replay-rpc", cfg.replay_rpc_endpoint,
+                 "Optional muon-daq-replayd ControlBus URI for readiness")
+      ->envname("MUON_REPLAY_CONTROL");
+  app.add_option("--replay-state", cfg.replay_state_endpoint,
+                 "Optional muon-daq-replayd StatePublisher URI")
       ->envname("MUON_REPLAY_STATE");
-  app.add_option("--daq-state", cfg.daq_state_endpoint,
-                 "Optional muon_daqd StatePublisher URI for run_id provenance ('none' disables)")
-      ->envname("MUON_DAQ_STATE");
+  auto* opt_daq_state =
+      app.add_option("--daq-state", cfg.daq_state_endpoint,
+                     "Optional muon-daqd StatePublisher URI for run_id provenance ('none' disables)")
+          ->envname("MUON_DAQ_STATE");
   app.add_option("--tracks-out,-o", cfg.tracks_out_path, "Output file path (.jsonl, .edm, .mcap)")
       ->envname("MUON_PIPE_TRACKS_OUT");
   app.add_option("--tracks-cols", cfg.tracks_out_cols,
@@ -103,11 +112,31 @@ int main(int argc, char** argv) {
   app.add_flag("--quiet", cfg.quiet, "Suppress stderr runtime banner")
       ->envname("MUON_PIPE_QUIET");
   app.add_option("--log-file", cfg.log_file, "Optional rotating log file path")
-      ->envname("MUON_ONLINE_PIPE_LOG_FILE");
+      ->envname("MUON_PIPE_LOG_FILE");
   app.add_option("--log-level", cfg.log_level, "Quill log level (INFO|WARN|ERROR|DEBUG)")
       ->envname("MUON_LOG_LEVEL");
 
   CLI11_PARSE(app, argc, argv);
+
+  if (const char* env_ipc_dir = std::getenv("MUON_IPC_DIR");
+      env_ipc_dir != nullptr && env_ipc_dir[0] != '\0') {
+    std::string dir(env_ipc_dir);
+    while (dir.size() > 1U && dir.back() == '/') {
+      dir.pop_back();
+    }
+    if (opt_data->count() == 0U) {
+      cfg.slab_endpoint = "ipc://" + dir + "/muon-daq.data.ipc";
+    }
+    if (opt_state->count() == 0U) {
+      cfg.state_pub_endpoint = "ipc://" + dir + "/muon-pipe.state.ipc";
+    }
+    if (opt_control->count() == 0U) {
+      cfg.rpc_endpoint = "ipc://" + dir + "/muon-pipe.control.ipc";
+    }
+    if (opt_daq_state->count() == 0U && cfg.daq_state_endpoint.empty()) {
+      cfg.daq_state_endpoint = "ipc://" + dir + "/muon-daq.state.ipc";
+    }
+  }
 
   if (pattern_str == "pubsub") {
     cfg.pattern = muon::backbone::DataTransportPattern::PubSub;

@@ -739,8 +739,8 @@ void PollSnapshotOnce(muon::backbone::BackboneContext& ctx,
         state.overview = ov.reply;
         state.instrument = ov.reply.instrument();
       }
-      cache_proto_topic("station/overview", ov.reply);
-      cache_proto_topic("instrument/status", ov.reply.instrument());
+      cache_proto_topic("state/instrument/overview", ov.reply);
+      cache_proto_topic("state/instrument/status", ov.reply.instrument());
     }
     const auto sr = cli.call<muon::v1::GetStatusRequest, muon::v1::ScenarioReplayStatus>(
         "scenario_replay", "GetStatus", greq, ropts);
@@ -790,7 +790,7 @@ void PollSnapshotOnce(muon::backbone::BackboneContext& ctx,
             state.hv_online = true;
             muon::instrument::UpsertSnapshotHv(state.overview, r.reply);
           }
-          cache_proto_topic("domains/hv/status", r.reply);
+          cache_proto_topic("state/domain/hv/status", r.reply);
         }
       }
     }
@@ -805,7 +805,7 @@ void PollSnapshotOnce(muon::backbone::BackboneContext& ctx,
             state.gas_online = true;
             muon::instrument::UpsertSnapshotGas(state.overview, r.reply);
           }
-          cache_proto_topic("domains/gas/status", r.reply);
+          cache_proto_topic("state/domain/gas/status", r.reply);
         }
       }
     }
@@ -823,9 +823,9 @@ void PollSnapshotOnce(muon::backbone::BackboneContext& ctx,
             std::lock_guard<std::mutex> lk(state.mu);
             state.env_online = true;
             muon::instrument::UpsertSnapshotEnv(state.overview, r.reply,
-                                                "domains/env/internal/status", "env/internal");
+                                                "state/domain/env/internal/status", "env/internal");
           }
-          cache_proto_topic("domains/env/internal/status", r.reply);
+          cache_proto_topic("state/domain/env/internal/status", r.reply);
         }
       }
     }
@@ -840,7 +840,7 @@ void PollSnapshotOnce(muon::backbone::BackboneContext& ctx,
             state.pose_online = true;
             muon::instrument::UpsertSnapshotPose(state.overview, r.reply);
           }
-          cache_proto_topic("domains/pose/status", r.reply);
+          cache_proto_topic("state/domain/pose/status", r.reply);
         }
       }
     }
@@ -855,7 +855,7 @@ void PollSnapshotOnce(muon::backbone::BackboneContext& ctx,
             state.lv_online = true;
             muon::instrument::UpsertSnapshotLv(state.overview, r.reply);
           }
-          cache_proto_topic("domains/lv/status", r.reply);
+          cache_proto_topic("state/domain/lv/status", r.reply);
         }
       }
     }
@@ -877,7 +877,7 @@ void PollSnapshotOnce(muon::backbone::BackboneContext& ctx,
         state.daq_online = true;
         state.daq = dr.reply;
       }
-      cache_proto_topic("daq/status", dr.reply);
+      cache_proto_topic("state/daq/status", dr.reply);
     }
   }
 
@@ -895,7 +895,7 @@ void PollSnapshotOnce(muon::backbone::BackboneContext& ctx,
         state.replay_online = true;
         state.replay = rr.reply;
       }
-      cache_proto_topic("replay/status", rr.reply);
+      cache_proto_topic("state/daq_replay/status", rr.reply);
     }
   }
   if (!got_replay) {
@@ -921,7 +921,7 @@ void PollSnapshotOnce(muon::backbone::BackboneContext& ctx,
         state.clean_track_hist.push_back(pr.reply.clean_track_rate_hz());
         if (state.clean_track_hist.size() > 40U) state.clean_track_hist.pop_front();
       }
-      cache_proto_topic("pipeline/metrics", pr.reply);
+      cache_proto_topic("state/pipeline/metrics", pr.reply);
     }
   }
 }
@@ -1212,10 +1212,10 @@ int RunMuonctlTui(muon::backbone::BackboneContext& ctx,
 
   TuiRuntimeState state{};
   // Seed canonical LVC topic directory so F6 is immediately browsable even before messages arrive.
-  for (const char* seed_topic : {"station/overview", "instrument/status",
-                                 "daq/status", "pipeline/metrics", "domains/hv/status",
-                                 "domains/gas/status", "domains/env/internal/status",
-                                 "domains/pose/status"}) {
+  for (const char* seed_topic : {"state/instrument/overview", "state/instrument/status",
+                                 "state/daq/status", "state/pipeline/metrics",
+                                 "state/domain/hv/status", "state/domain/gas/status",
+                                 "state/domain/env/internal/status", "state/domain/pose/status"}) {
     state.lvc_topics[seed_topic] = LvcTopicRecord{seed_topic, 0ULL, 0U, "{}"};
   }
 
@@ -2323,7 +2323,7 @@ int RunMuonctlTui(muon::backbone::BackboneContext& ctx,
     left_lines.push_back(ftxui::separator());
     for (int i = 0; i < static_cast<int>(topics.size()); ++i) {
       const auto& t = topics[static_cast<std::size_t>(i)];
-      auto el = ftxui::text((i == sel ? "> " : "  ") + PadOrTrim(t.topic, 28) + " " +
+      auto el = ftxui::text((i == sel ? "> " : "  ") + PadOrTrim(t.topic, 34) + " " +
                             PadOrTrim(std::to_string(t.msg_count), 5, true));
       if (i == sel) el = el | ftxui::inverted;
       left_lines.push_back(el);
@@ -2345,14 +2345,14 @@ int RunMuonctlTui(muon::backbone::BackboneContext& ctx,
       std::string line;
       int line_cnt = 0;
       while (std::getline(iss, line) && line_cnt < 22) {
-        right_lines.push_back(ftxui::text(PadOrTrim(line, 74)));
+        right_lines.push_back(ftxui::text(PadOrTrim(line, 68)));
         ++line_cnt;
       }
     }
 
     return ftxui::hbox({
                ftxui::vbox(std::move(left_lines)) | ftxui::border |
-                   ftxui::size(ftxui::WIDTH, ftxui::EQUAL, 40),
+                   ftxui::size(ftxui::WIDTH, ftxui::EQUAL, 46),
                ftxui::vbox(std::move(right_lines)) | ftxui::border | ftxui::flex,
            }) |
            ftxui::flex;
@@ -2478,8 +2478,7 @@ int RunMuonctlTui(muon::backbone::BackboneContext& ctx,
   for (const auto& ep : topo.StateEndpointsForWatch()) {
     if (!IsEndpointLikelyReachable(ep)) continue;
     auto sub = std::make_unique<muon::backbone::StateSubscriber>(ctx, ep);
-    for (const char* pfx : {"instrument/", "station/", "domains/", "regime/", "daq/",
-                            "replay/", "pipeline/", "state/pipeline/", "scenario_replay/"}) {
+    for (const char* pfx : {"state/", "event/"}) {
       sub->subscribe(pfx);
     }
     sub->set_handler([&](std::string_view topic, std::string_view payload) {
@@ -2494,20 +2493,22 @@ int RunMuonctlTui(muon::backbone::BackboneContext& ctx,
         if (has_json) {
           rec.pretty_json = decoded.dump(2);
         }
-        if (topic == "station/overview") {
+        if (topic == "state/instrument/overview") {
           muon::v1::StationOverview m;
           if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
             state.station_online = true;
             state.overview = m;
             state.instrument = m.instrument();
           }
-        } else if (topic == "instrument/status") {
+        } else if (topic == "state/instrument/status") {
           muon::v1::InstrumentStatus m;
           if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
             state.station_online = true;
             state.instrument = std::move(m);
           }
-        } else if (topic == "daq/status") {
+        } else if (topic == "state/daq/status" ||
+                   (topic.rfind("state/daq/", 0U) == 0U && topic.size() > 17U &&
+                    topic.substr(topic.size() - 7U) == "/status")) {
           muon::v1::DaqStatus m;
           if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size())) &&
               m.identity().domain() != "replay" &&
@@ -2515,43 +2516,43 @@ int RunMuonctlTui(muon::backbone::BackboneContext& ctx,
             state.daq_online = true;
             state.daq = std::move(m);
           }
-        } else if (topic == "replay/status") {
+        } else if (topic == "state/daq_replay/status") {
           muon::v1::ReplayStatus m;
           if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
             state.replay_online = true;
             state.replay = std::move(m);
           }
-        } else if (topic == "pipeline/metrics" || topic == "state/pipeline/metrics") {
+        } else if (topic == "state/pipeline/metrics") {
           muon::v1::PipelineMetricsSnapshot m;
           if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
             state.pipe_online = true;
             state.pipe = std::move(m);
           }
-        } else if (topic == "domains/hv/status") {
+        } else if (topic == "state/domain/hv/status") {
           muon::v1::HvStatus m;
           if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
             state.hv_online = true;
             muon::instrument::UpsertSnapshotHv(state.overview, m, topic);
           }
-        } else if (topic == "domains/gas/status") {
+        } else if (topic == "state/domain/gas/status") {
           muon::v1::GasStatus m;
           if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
             state.gas_online = true;
             muon::instrument::UpsertSnapshotGas(state.overview, m, topic);
           }
-        } else if (topic.rfind("domains/env/", 0U) == 0U) {
+        } else if (topic.rfind("state/domain/env/", 0U) == 0U) {
           muon::v1::EnvStatus m;
           if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
             state.env_online = true;
             muon::instrument::UpsertSnapshotEnv(state.overview, m, topic);
           }
-        } else if (topic == "domains/pose/status") {
+        } else if (topic == "state/domain/pose/status") {
           muon::v1::PoseStatus m;
           if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
             state.pose_online = true;
             muon::instrument::UpsertSnapshotPose(state.overview, m, topic);
           }
-        } else if (topic == "domains/lv/status") {
+        } else if (topic == "state/domain/lv/status") {
           muon::v1::LvStatus m;
           if (m.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
             state.lv_online = true;

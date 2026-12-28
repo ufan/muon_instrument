@@ -45,14 +45,14 @@ struct OnlinePipeConfig {
   /// ZMQ I/O thread count used only when `shared_context == nullptr`.
   int backbone_io_threads{2};
 
-  std::string slab_endpoint{"ipc:///tmp/muon_daq_raw.ipc"};
+  std::string slab_endpoint{"ipc:///tmp/muon-daq.data.ipc"};
   muon::backbone::DataTransportPattern pattern{muon::backbone::DataTransportPattern::PubSub};
   int rcvhwm{2048};
   std::size_t max_slab_queue_mb{64U};
   bool stop_on_eos{false};
 
-  std::string state_pub_endpoint{"ipc:///tmp/muon_pipe_state.ipc"};
-  std::string rpc_endpoint{"ipc:///tmp/muon_pipe_rpc.ipc"};
+  std::string state_pub_endpoint{"ipc:///tmp/muon-pipe.state.ipc"};
+  std::string rpc_endpoint{"ipc:///tmp/muon-pipe.control.ipc"};
   std::string replay_rpc_endpoint{};
   std::string replay_state_endpoint{};
   std::string daq_state_endpoint{};
