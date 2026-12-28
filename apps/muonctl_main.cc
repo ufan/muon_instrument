@@ -1050,6 +1050,7 @@ int main(int argc, char** argv) {
   std::string rpc_body = "{}";
   auto* sc_rpc = app.add_subcommand(
       "rpc", "Dynamic schema-driven Backbone RPC invoker (DescriptorPool + DynamicMessageFactory)");
+  sc_rpc->fallthrough();
   sc_rpc->add_flag("--list", rpc_list_only, "List all discovered Backbone RPC services & methods offline");
   sc_rpc->add_option("--descriptors", rpc_desc_path, "Explicit contracts.d dir or contracts.pb.bin path");
   sc_rpc->add_option("--rpc", rpc_sub_ep, "Override target Backbone RPC endpoint");
@@ -1057,14 +1058,144 @@ int main(int argc, char** argv) {
   sc_rpc->add_option("method", rpc_method, "Method name");
   sc_rpc->add_option("json_body", rpc_body, "JSON request payload (defaults to '{}')");
 
+  // ---- Action Catalog Reflection (`muonctl actions`) ----
+  std::string actions_service_filter;
+  auto* sc_actions = app.add_subcommand(
+      "actions",
+      "Reflect compiled (muon.v1.action) MethodOptions catalog across all muon.v1.* services");
+  sc_actions->fallthrough();
+  sc_actions->add_option("--service", actions_service_filter,
+                         "Optional service name or alias filter (e.g. PipelineService, daq, hv)");
+
+  // ---- Live Pipeline Tuning & Hot-Reload CLI (`muonctl pipe`) ----
+  auto* sc_pipe_ng = app.add_subcommand(
+      "pipe",
+      "Live PipelineService CLI (status|topology|validate|reload|set|watch|tap|record|reset-qc)");
+  sc_pipe_ng->require_subcommand(1);
+  sc_pipe_ng->fallthrough();
+  std::string pipe_ng_endpoint;
+  std::string pipe_ng_state_endpoint;
+  sc_pipe_ng->add_option("--endpoint", pipe_ng_endpoint, "Override PipelineService RPC endpoint");
+  sc_pipe_ng->add_option("--state-endpoint", pipe_ng_state_endpoint,
+                         "Override PipelineService StateBus XPUB endpoint");
+
+  auto* sc_png_status = sc_pipe_ng->add_subcommand("status", "Read PipelineService/GetStatus");
+  sc_png_status->fallthrough();
+  sc_png_status->add_option("--endpoint", pipe_ng_endpoint,
+                            "Override PipelineService RPC endpoint");
+
+  bool png_topo_raw = false;
+  auto* sc_png_topo = sc_pipe_ng->add_subcommand(
+      "topology", "Read PipelineService/GetTopology (--raw prints raw TOML for redirection)");
+  sc_png_topo->fallthrough();
+  sc_png_topo->add_flag("--raw", png_topo_raw, "Print raw topology TOML directly");
+  sc_png_topo->add_option("--endpoint", pipe_ng_endpoint,
+                          "Override PipelineService RPC endpoint");
+
+  std::string png_toml_file;
+  auto* sc_png_val =
+      sc_pipe_ng->add_subcommand("validate", "Dry-run validate a pipeline topology TOML file");
+  sc_png_val->fallthrough();
+  sc_png_val->add_option("toml_file", png_toml_file, "Pipeline topology TOML path")->required();
+  sc_png_val->add_option("--endpoint", pipe_ng_endpoint,
+                         "Override PipelineService RPC endpoint");
+
+  bool png_persist = false;
+  auto* sc_png_reload = sc_pipe_ng->add_subcommand(
+      "reload", "Validate and hot-reload a pipeline topology TOML when idle");
+  sc_png_reload->fallthrough();
+  sc_png_reload->add_option("toml_file", png_toml_file, "Pipeline topology TOML path")->required();
+  sc_png_reload->add_flag("--persist", png_persist, "Persist reloaded TOML to active config_path");
+  sc_png_reload->add_option("--endpoint", pipe_ng_endpoint,
+                            "Override PipelineService RPC endpoint");
+
+  std::vector<std::string> png_set_exprs;
+  auto* sc_png_set = sc_pipe_ng->add_subcommand(
+      "set", "Patch <stage.key=val>... on active topology, validate, and hot-reload");
+  sc_png_set->fallthrough();
+  sc_png_set->add_option("assignments", png_set_exprs, "Stage parameter patch(es) <stage.key=val>")
+      ->required();
+  sc_png_set->add_flag("--persist", png_persist, "Persist patched TOML to active config_path");
+  sc_png_set->add_option("--endpoint", pipe_ng_endpoint,
+                         "Override PipelineService RPC endpoint");
+
+  int png_watch_interval_ms = 300;
+  bool png_watch_once = false;
+  auto* sc_png_watch = sc_pipe_ng->add_subcommand(
+      "watch", "Watch a topology TOML file and hot-reload PipelineService on save");
+  sc_png_watch->fallthrough();
+  sc_png_watch->add_option("toml_file", png_toml_file, "Pipeline topology TOML path")->required();
+  sc_png_watch->add_option("--interval-ms", png_watch_interval_ms, "File poll interval in ms");
+  sc_png_watch->add_flag("--once", png_watch_once,
+                         "Run one validation+reload pass and exit 0/1");
+  sc_png_watch->add_flag("--persist", png_persist, "Persist reloaded TOML to active config_path");
+  sc_png_watch->add_option("--endpoint", pipe_ng_endpoint,
+                           "Override PipelineService RPC endpoint");
+
+  std::string png_tap_stage;
+  double png_tap_max_hz = 10.0;
+  int png_tap_count = 5;
+  int png_tap_wait_ms = 5000;
+  std::string png_tap_out;
+  auto* sc_png_tap = sc_pipe_ng->add_subcommand(
+      "tap", "Enable ConfigureTap and capture PipelineTapSample frames from StateBus");
+  sc_png_tap->fallthrough();
+  sc_png_tap->add_option("stage_id", png_tap_stage, "Stage ID to tap")->required();
+  sc_png_tap->add_option("--max-hz", png_tap_max_hz, "Maximum tap rate in Hz (default 10)");
+  sc_png_tap->add_option("--count", png_tap_count, "Number of frames to capture (default 5)");
+  sc_png_tap->add_option("--wait-ms", png_tap_wait_ms, "Max wait time in ms (default 5000)");
+  sc_png_tap->add_option("--out", png_tap_out, "Optional JSONL output file path");
+  sc_png_tap->add_option("--endpoint", pipe_ng_endpoint,
+                         "Override PipelineService RPC endpoint");
+  sc_png_tap->add_option("--state-endpoint", pipe_ng_state_endpoint,
+                         "Override PipelineService StateBus XPUB endpoint");
+
+  std::string png_rec_stage;
+  bool png_rec_start = false;
+  bool png_rec_stop = false;
+  bool png_rec_list = false;
+  std::string png_rec_output;
+  std::string png_rec_fmt;
+  std::string png_rec_id;
+  std::vector<std::string> png_rec_cols;
+  std::uint64_t png_rec_max_events = 0ULL;
+  auto* sc_png_rec = sc_pipe_ng->add_subcommand(
+      "record", "Start, stop, or list intermediate EDM/MCAP/JSONL stage recordings");
+  sc_png_rec->fallthrough();
+  sc_png_rec->add_option("stage_id", png_rec_stage, "Stage ID to record");
+  sc_png_rec->add_flag("--start", png_rec_start, "Start stage recording");
+  sc_png_rec->add_flag("--stop", png_rec_stop, "Stop active stage recording");
+  sc_png_rec->add_flag("--list", png_rec_list, "List stage recordings");
+  sc_png_rec->add_option("--output,--out", png_rec_output, "Output file path");
+  sc_png_rec->add_option("--format", png_rec_fmt, "edm | mcap | jsonl");
+  sc_png_rec->add_option("--id,--recording-id", png_rec_id, "Optional recording ID");
+  sc_png_rec->add_option("--columns", png_rec_cols, "Optional column tags filter");
+  auto* opt_png_rec_max = sc_png_rec->add_option(
+      "--max-events,--max-frames", png_rec_max_events, "Optional max frames/batches to record");
+  sc_png_rec->add_option("--endpoint", pipe_ng_endpoint,
+                         "Override PipelineService RPC endpoint");
+
+  std::string png_rqc_reason = "muonctl pipe reset-qc";
+  std::string png_rqc_profile;
+  bool png_rqc_preserve = false;
+  auto* sc_png_rqc =
+      sc_pipe_ng->add_subcommand("reset-qc", "Reset accumulated online QC histograms & counters");
+  sc_png_rqc->fallthrough();
+  sc_png_rqc->add_option("--reason", png_rqc_reason, "Reset reason");
+  sc_png_rqc->add_option("--profile", png_rqc_profile, "Optional replacement QC profile ID");
+  sc_png_rqc->add_flag("--preserve", png_rqc_preserve, "Preserve existing accumulators");
+  sc_png_rqc->add_option("--endpoint", pipe_ng_endpoint,
+                         "Override PipelineService RPC endpoint");
+
   muon::ctl::MuonctlTuiOptions tui_opts{};
   auto* sc_tui = app.add_subcommand(
       "tui", "Full-screen 6-tab FTXUI console (Rich UTF-8/Braille default; Serial-ASCII --ascii fallback)");
+  sc_tui->fallthrough();
   sc_tui->add_flag("--ascii", tui_opts.force_ascii,
                    "Force pure 7-bit Serial-ASCII 16-color fallback (auto on UART ttyS*/vt100/dumb/LANG=C)");
   sc_tui->add_flag("--rich,--unicode", tui_opts.force_unicode,
                    "Force Rich UTF-8 box-drawing, Braille 2x4 plots & TrueColor ISA-101 palette");
-  sc_tui->add_flag("--dump-frame", tui_opts.dump_frame,
+  sc_tui->add_flag("--dump-frame,--once", tui_opts.dump_frame,
                    "Render one 120x36 frame off-screen to stdout and exit 0 (no PTY required)");
   sc_tui->add_option("--tab", tui_opts.initial_tab, "Initial / dumped tab (1..6)")
       ->check(CLI::Range(1, 6));
@@ -1075,6 +1206,17 @@ int main(int argc, char** argv) {
                      "Optional initial modal for --dump-frame (safe_standby|abort|slowctrl_edit)");
 
   CLI11_PARSE(app, argc, argv);
+
+  // Offline `muonctl actions` reflects compiled (muon.v1.action) MethodOptions directly.
+  if (*sc_actions) {
+    const auto entries = muon::ctl::ReflectCompiledActionCatalog(actions_service_filter);
+    if (as_json) {
+      std::cout << muon::ctl::ActionCatalogToJson(entries).dump(2) << "\n";
+    } else {
+      std::cout << muon::ctl::FormatActionCatalogTable(entries);
+    }
+    return entries.empty() ? 1 : 0;
+  }
 
   // Offline `muonctl rpc --list` requires zero Backbone sockets or topology files.
   if (*sc_rpc && rpc_list_only) {
@@ -2799,6 +2941,493 @@ int main(int argc, char** argv) {
         }
         if (!res.reply.ok()) exit_code = 1;
       }
+      rpc.stop();
+    }
+  } else if (*sc_pipe_ng) {
+    const std::string target_pipe_rpc =
+        !pipe_ng_endpoint.empty() ? muon::ctl::ExpandRuntimeDirUri(pipe_ng_endpoint) : pipe_rpc;
+
+    auto read_toml_file = [&](const std::string& path, std::string& content_out) -> bool {
+      if (path == "-") {
+        std::ostringstream oss;
+        oss << std::cin.rdbuf();
+        content_out = oss.str();
+        return true;
+      }
+      std::ifstream ifs(path, std::ios::in | std::ios::binary);
+      if (!ifs) {
+        if (as_json) {
+          std::cout << Json{{"ok", false},
+                            {"error_code", "FILE_READ_ERROR"},
+                            {"detail", "Cannot open TOML file: " + path}}
+                           .dump(2)
+                    << "\n";
+        } else {
+          std::cerr << "Cannot open TOML file: " << path << "\n";
+        }
+        return false;
+      }
+      std::ostringstream oss;
+      oss << ifs.rdbuf();
+      content_out = oss.str();
+      return true;
+    };
+
+    auto print_val_diags = [](const muon::v1::ValidateTopologyResponse& v) {
+      for (const auto& d : v.diagnostics()) {
+        std::cerr << "  [" << d.severity() << "]"
+                  << (d.stage_id().empty() ? "" : (" (" + d.stage_id() + ")")) << ": "
+                  << d.message() << "\n";
+      }
+    };
+
+    if (*sc_png_status) {
+      muon::bb::RpcClient rpc(ctx, target_pipe_rpc);
+      muon::v1::GetStatusRequest req;
+      req.set_request_id("muonctl-pipe-status");
+      const auto res = rpc.call<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
+          "pipeline", "GetStatus", req, make_opts());
+      rpc.stop();
+      if (!res.status.ok) {
+        PrintRpcFailure(res.status, as_json);
+        exit_code = 1;
+      } else if (as_json) {
+        std::cout << ProtoToJson(res.reply).dump(2) << "\n";
+      } else {
+        const std::string qc_st =
+            res.reply.has_live_qc() ? res.reply.live_qc().usability_status() : "-";
+        std::cout << "Pipeline: name=" << res.reply.pipeline_name()
+                  << " run=" << (res.reply.run_id().empty() ? "-" : res.reply.run_id())
+                  << " frames=" << res.reply.total_frames()
+                  << " events=" << res.reply.total_events()
+                  << " tracks=" << res.reply.total_tracks()
+                  << " event_rate_hz=" << res.reply.event_rate_hz()
+                  << " track_rate_hz=" << res.reply.track_rate_hz()
+                  << " stages=" << res.reply.stages_size()
+                  << " active_recordings=" << res.reply.active_recordings()
+                  << " qc=" << qc_st << "\n";
+      }
+    } else if (*sc_png_topo) {
+      muon::bb::RpcClient rpc(ctx, target_pipe_rpc);
+      muon::v1::GetStatusRequest req;
+      req.set_request_id("muonctl-pipe-topology");
+      const auto res = rpc.call<muon::v1::GetStatusRequest, muon::v1::PipelineTopologySnapshot>(
+          "pipeline", "GetTopology", req, make_opts());
+      rpc.stop();
+      if (!res.status.ok) {
+        PrintRpcFailure(res.status, as_json);
+        exit_code = 1;
+      } else if (png_topo_raw) {
+        std::cout << res.reply.topology_toml();
+        if (!res.reply.topology_toml().empty() && res.reply.topology_toml().back() != '\n') {
+          std::cout << "\n";
+        }
+      } else if (as_json) {
+        auto j = ProtoToJson(res.reply);
+        j["raw_topology_toml"] = res.reply.topology_toml();
+        std::cout << j.dump(2) << "\n";
+      } else {
+        std::cout << "Topology: pipeline=" << res.reply.pipeline_name()
+                  << " active_run=" << (res.reply.active_run() ? "true" : "false")
+                  << " mode=" << res.reply.active_mode()
+                  << " nodes=" << res.reply.nodes_size()
+                  << " edges=" << res.reply.edges_size() << "\n";
+        for (const auto& n : res.reply.nodes()) {
+          std::cout << "  [" << n.stage_id() << "] type=" << n.stage_type();
+          if (!n.params_toml().empty()) {
+            std::string flat = n.params_toml();
+            std::replace(flat.begin(), flat.end(), '\n', ' ');
+            std::cout << " params={ " << flat << "}";
+          }
+          std::cout << "\n";
+        }
+      }
+    } else if (*sc_png_val) {
+      std::string toml_text;
+      if (!read_toml_file(png_toml_file, toml_text)) {
+        exit_code = 1;
+      } else {
+        muon::bb::RpcClient rpc(ctx, target_pipe_rpc);
+        muon::v1::ValidateTopologyRequest req;
+        req.set_topology_toml(toml_text);
+        const auto res =
+            rpc.call<muon::v1::ValidateTopologyRequest, muon::v1::ValidateTopologyResponse>(
+                "pipeline", "ValidateTopology", req, make_opts());
+        rpc.stop();
+        if (!res.status.ok) {
+          PrintRpcFailure(res.status, as_json);
+          exit_code = 1;
+        } else {
+          if (as_json) {
+            std::cout << ProtoToJson(res.reply).dump(2) << "\n";
+          } else {
+            std::cout << (res.reply.valid() ? "VALID" : "INVALID")
+                      << " pipeline=" << res.reply.pipeline_name()
+                      << " nodes=" << res.reply.resolved_nodes_size()
+                      << " diagnostics=" << res.reply.diagnostics_size() << "\n";
+            print_val_diags(res.reply);
+          }
+          if (!res.reply.valid()) exit_code = 1;
+        }
+      }
+    } else if (*sc_png_reload) {
+      std::string toml_text;
+      if (!read_toml_file(png_toml_file, toml_text)) {
+        exit_code = 1;
+      } else {
+        muon::bb::RpcClient rpc(ctx, target_pipe_rpc);
+        muon::v1::ReloadTopologyRequest req;
+        req.set_topology_toml(toml_text);
+        req.set_persist_to_active_path(png_persist);
+        auto ropts = make_opts();
+        ropts.timeout = std::chrono::milliseconds(std::max(5500, timeout_ms));
+        const auto res =
+            rpc.call<muon::v1::ReloadTopologyRequest, muon::v1::ReloadTopologyResponse>(
+                "pipeline", "ReloadTopology", req, ropts);
+        rpc.stop();
+        if (!res.status.ok) {
+          PrintRpcFailure(res.status, as_json);
+          exit_code = 1;
+        } else {
+          if (as_json) {
+            std::cout << ProtoToJson(res.reply).dump(2) << "\n";
+          } else {
+            std::cout << (res.reply.ok() ? "RELOADED" : "REJECTED") << " message=\""
+                      << res.reply.message() << "\"\n";
+            if (!res.reply.ok()) print_val_diags(res.reply.validation());
+          }
+          if (!res.reply.ok()) exit_code = 1;
+        }
+      }
+    } else if (*sc_png_set) {
+      muon::bb::RpcClient rpc(ctx, target_pipe_rpc);
+      muon::v1::GetStatusRequest greq;
+      greq.set_request_id("muonctl-pipe-set-get");
+      const auto gres = rpc.call<muon::v1::GetStatusRequest, muon::v1::PipelineTopologySnapshot>(
+          "pipeline", "GetTopology", greq, make_opts());
+      if (!gres.status.ok) {
+        PrintRpcFailure(gres.status, as_json);
+        exit_code = 1;
+      } else {
+        std::string patched_toml;
+        std::string perr;
+        if (!muon::ctl::PatchPipelineTopologyToml(gres.reply.topology_toml(), png_set_exprs,
+                                                  patched_toml, perr)) {
+          if (as_json) {
+            std::cout << Json{{"ok", false}, {"error_code", "PATCH_ERROR"}, {"detail", perr}}
+                             .dump(2)
+                      << "\n";
+          } else {
+            std::cerr << "Parameter patch error: " << perr << "\n";
+          }
+          exit_code = 1;
+        } else {
+          muon::v1::ValidateTopologyRequest vreq;
+          vreq.set_topology_toml(patched_toml);
+          const auto vres =
+              rpc.call<muon::v1::ValidateTopologyRequest, muon::v1::ValidateTopologyResponse>(
+                  "pipeline", "ValidateTopology", vreq, make_opts());
+          if (!vres.status.ok) {
+            PrintRpcFailure(vres.status, as_json);
+            exit_code = 1;
+          } else if (!vres.reply.valid()) {
+            if (as_json) {
+              std::cout << Json{{"ok", false},
+                                {"error_code", "VALIDATION_FAILED"},
+                                {"validation", ProtoToJson(vres.reply)}}
+                               .dump(2)
+                        << "\n";
+            } else {
+              std::cerr << "Validation failed for patched topology:\n";
+              print_val_diags(vres.reply);
+            }
+            exit_code = 1;
+          } else {
+            muon::v1::ReloadTopologyRequest rreq;
+            rreq.set_topology_toml(patched_toml);
+            rreq.set_persist_to_active_path(png_persist);
+            auto ropts = make_opts();
+            ropts.timeout = std::chrono::milliseconds(std::max(5500, timeout_ms));
+            const auto rres =
+                rpc.call<muon::v1::ReloadTopologyRequest, muon::v1::ReloadTopologyResponse>(
+                    "pipeline", "ReloadTopology", rreq, ropts);
+            if (!rres.status.ok) {
+              PrintRpcFailure(rres.status, as_json);
+              exit_code = 1;
+            } else {
+              if (as_json) {
+                std::cout << ProtoToJson(rres.reply).dump(2) << "\n";
+              } else {
+                std::cout << (rres.reply.ok() ? "RELOADED" : "REJECTED") << " message=\""
+                          << rres.reply.message() << "\"\n";
+                if (!rres.reply.ok()) print_val_diags(rres.reply.validation());
+              }
+              if (!rres.reply.ok()) exit_code = 1;
+            }
+          }
+        }
+      }
+      rpc.stop();
+    } else if (*sc_png_watch) {
+      std::signal(SIGINT, OnSignal);
+      std::signal(SIGTERM, OnSignal);
+      muon::bb::RpcClient rpc(ctx, target_pipe_rpc);
+
+      auto run_one_reload_pass = [&](const std::string& toml_text) -> bool {
+        muon::v1::ValidateTopologyRequest vreq;
+        vreq.set_topology_toml(toml_text);
+        const auto vres =
+            rpc.call<muon::v1::ValidateTopologyRequest, muon::v1::ValidateTopologyResponse>(
+                "pipeline", "ValidateTopology", vreq, make_opts());
+        if (!vres.status.ok) {
+          PrintRpcFailure(vres.status, as_json);
+          return false;
+        }
+        if (!vres.reply.valid()) {
+          if (as_json) {
+            std::cout << Json{{"ok", false},
+                              {"error_code", "VALIDATION_FAILED"},
+                              {"validation", ProtoToJson(vres.reply)}}
+                             .dump()
+                      << std::endl;
+          } else {
+            std::cerr << "[watch] INVALID topology:\n";
+            print_val_diags(vres.reply);
+          }
+          return false;
+        }
+        muon::v1::ReloadTopologyRequest rreq;
+        rreq.set_topology_toml(toml_text);
+        rreq.set_persist_to_active_path(png_persist);
+        auto ropts = make_opts();
+        ropts.timeout = std::chrono::milliseconds(std::max(5500, timeout_ms));
+        const auto rres =
+            rpc.call<muon::v1::ReloadTopologyRequest, muon::v1::ReloadTopologyResponse>(
+                "pipeline", "ReloadTopology", rreq, ropts);
+        if (!rres.status.ok) {
+          PrintRpcFailure(rres.status, as_json);
+          return false;
+        }
+        if (as_json) {
+          std::cout << ProtoToJson(rres.reply).dump(png_watch_once ? 2 : -1) << std::endl;
+        } else {
+          std::cout << "[watch] " << (rres.reply.ok() ? "RELOADED" : "REJECTED") << ": "
+                    << rres.reply.message() << std::endl;
+          if (!rres.reply.ok()) print_val_diags(rres.reply.validation());
+        }
+        return rres.reply.ok();
+      };
+
+      std::string last_content;
+      if (!read_toml_file(png_toml_file, last_content)) {
+        exit_code = 1;
+      } else if (png_watch_once) {
+        if (!run_one_reload_pass(last_content)) {
+          exit_code = 1;
+        }
+      } else {
+        std::error_code ec;
+        auto last_mtime = std::filesystem::last_write_time(png_toml_file, ec);
+        if (!as_json) {
+          std::cerr << "[watch] Watching " << png_toml_file << " every " << png_watch_interval_ms
+                    << " ms (Ctrl-C to stop)...\n";
+        }
+        const int sleep_ms = std::max(50, png_watch_interval_ms);
+        while (!g_stop_watch.load(std::memory_order_acquire)) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
+          if (g_stop_watch.load(std::memory_order_acquire)) break;
+          std::error_code cur_ec;
+          const auto cur_mtime = std::filesystem::last_write_time(png_toml_file, cur_ec);
+          if (cur_ec) continue;
+          std::string cur_content;
+          if (cur_mtime != last_mtime || true) {
+            std::ifstream ifs(png_toml_file, std::ios::in | std::ios::binary);
+            if (!ifs) continue;
+            std::ostringstream oss;
+            oss << ifs.rdbuf();
+            cur_content = oss.str();
+          }
+          if (!cur_content.empty() && cur_content != last_content) {
+            last_mtime = cur_mtime;
+            last_content = cur_content;
+            (void)run_one_reload_pass(cur_content);
+          }
+        }
+      }
+      rpc.stop();
+    } else if (*sc_png_tap) {
+      std::signal(SIGINT, OnSignal);
+      std::signal(SIGTERM, OnSignal);
+      muon::bb::RpcClient rpc(ctx, target_pipe_rpc);
+      muon::v1::ConfigureTapRequest en_req;
+      en_req.set_stage_id(png_tap_stage);
+      en_req.set_enable(true);
+      en_req.set_policy(muon::v1::TAP_POLICY_LATEST_HZ);
+      en_req.set_max_rate_hz(png_tap_max_hz);
+      const auto en_res = rpc.call<muon::v1::ConfigureTapRequest, muon::v1::CommandResponse>(
+          "pipeline", "ConfigureTap", en_req, make_opts());
+      if (!en_res.status.ok || !en_res.reply.accepted()) {
+        if (!en_res.status.ok) {
+          PrintRpcFailure(en_res.status, as_json);
+        } else {
+          PrintCommandResponse(en_res.reply, as_json);
+        }
+        rpc.stop();
+        exit_code = 1;
+      } else {
+        struct PipeTapDisableGuard {
+          muon::bb::RpcClient& client;
+          std::string stage;
+          muon::bb::RpcCallOptions opts;
+          ~PipeTapDisableGuard() {
+            muon::v1::ConfigureTapRequest dis_req;
+            dis_req.set_stage_id(stage);
+            dis_req.set_enable(false);
+            (void)client.call<muon::v1::ConfigureTapRequest, muon::v1::CommandResponse>(
+                "pipeline", "ConfigureTap", dis_req, opts);
+            client.stop();
+          }
+        } tap_guard{rpc, png_tap_stage, make_opts()};
+
+        std::ofstream out_ofs;
+        if (!png_tap_out.empty()) {
+          std::error_code fs_ec;
+          const auto parent = std::filesystem::path(png_tap_out).parent_path();
+          if (!parent.empty()) std::filesystem::create_directories(parent, fs_ec);
+          out_ofs.open(png_tap_out, std::ios::out | std::ios::trunc);
+        }
+
+        std::vector<std::string> tap_state_eps;
+        if (!pipe_ng_state_endpoint.empty()) {
+          tap_state_eps.push_back(muon::ctl::ExpandRuntimeDirUri(pipe_ng_state_endpoint));
+        } else {
+          tap_state_eps = topo.StateEndpointsForTap();
+        }
+
+        const std::string tap_topic = "tap/pipeline/" + png_tap_stage;
+        std::mutex io_mu;
+        std::atomic<int> received{0};
+        std::vector<std::unique_ptr<muon::bb::StateSubscriber>> subs;
+        for (const auto& ep : tap_state_eps) {
+          auto sub = std::make_unique<muon::bb::StateSubscriber>(ctx, ep);
+          sub->subscribe(tap_topic);
+          sub->set_handler([&](std::string_view /*topic*/, std::string_view payload) {
+            muon::v1::PipelineTapSample sample;
+            if (!sample.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+              return;
+            }
+            const int prev = received.fetch_add(1, std::memory_order_acq_rel);
+            if (png_tap_count > 0 && prev >= png_tap_count) {
+              g_stop_watch.store(true, std::memory_order_release);
+              return;
+            }
+            const std::string jline = muon::ctl::TapSampleToJson(sample).dump();
+            {
+              std::lock_guard<std::mutex> lk(io_mu);
+              if (out_ofs.is_open()) {
+                out_ofs << jline << "\n";
+                out_ofs.flush();
+              }
+              std::cout << jline << std::endl;
+            }
+            if (png_tap_count > 0 && (prev + 1) >= png_tap_count) {
+              g_stop_watch.store(true, std::memory_order_release);
+            }
+          });
+          sub->start();
+          subs.push_back(std::move(sub));
+        }
+
+        const auto start_tp = std::chrono::steady_clock::now();
+        while (!g_stop_watch.load(std::memory_order_acquire)) {
+          if (png_tap_wait_ms > 0) {
+            const auto el = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - start_tp)
+                                .count();
+            if (el >= png_tap_wait_ms) break;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        for (auto& s : subs) {
+          s->stop();
+        }
+      }
+    } else if (*sc_png_rec) {
+      muon::bb::RpcClient rpc(ctx, target_pipe_rpc);
+      if (png_rec_list) {
+        muon::v1::GetStatusRequest req;
+        req.set_request_id("muonctl-pipe-record-list");
+        const auto res = rpc.call<muon::v1::GetStatusRequest, muon::v1::GetRecordingsResponse>(
+            "pipeline", "GetRecordings", req, make_opts());
+        if (!res.status.ok) {
+          PrintRpcFailure(res.status, as_json);
+          exit_code = 1;
+        } else if (as_json) {
+          if (png_rec_stage.empty()) {
+            std::cout << ProtoToJson(res.reply).dump(2) << "\n";
+          } else {
+            muon::v1::GetRecordingsResponse filtered;
+            for (const auto& r : res.reply.recordings()) {
+              if (r.stage_id() == png_rec_stage) *filtered.add_recordings() = r;
+            }
+            std::cout << ProtoToJson(filtered).dump(2) << "\n";
+          }
+        } else {
+          for (const auto& r : res.reply.recordings()) {
+            if (!png_rec_stage.empty() && r.stage_id() != png_rec_stage) continue;
+            std::cout << r.recording_id() << " stage=" << r.stage_id()
+                      << " active=" << (r.active() ? "true" : "false")
+                      << " frames=" << r.frames_written() << " bytes=" << r.bytes_written()
+                      << " path=" << r.output_path() << "\n";
+          }
+        }
+      } else {
+        if (png_rec_stage.empty() && png_rec_id.empty()) {
+          std::cerr << "muonctl pipe record requires <stage_id> (or --list)\n";
+          exit_code = 2;
+        } else {
+          const bool enable = png_rec_stop ? false : true;
+          (void)png_rec_start;
+          muon::v1::RecordStageRequest req;
+          req.set_recording_id(png_rec_id);
+          req.set_stage_id(png_rec_stage);
+          req.set_enable(enable);
+          req.set_output_path(png_rec_output);
+          req.set_format(png_rec_fmt);
+          for (const auto& c : png_rec_cols) req.add_columns(c);
+          if (opt_png_rec_max->count() > 0 && png_rec_max_events > 0ULL) {
+            req.set_max_frames(png_rec_max_events);
+          }
+          const auto res = rpc.call<muon::v1::RecordStageRequest, muon::v1::RecordStageStatus>(
+              "pipeline", "RecordStage", req, make_opts());
+          if (!res.status.ok) {
+            PrintRpcFailure(res.status, as_json);
+            exit_code = 1;
+          } else {
+            if (as_json) {
+              std::cout << ProtoToJson(res.reply).dump(2) << "\n";
+            } else {
+              std::cout << (res.reply.ok() ? "OK" : "REJECTED")
+                        << " id=" << res.reply.recording_id()
+                        << " stage=" << res.reply.stage_id()
+                        << " active=" << (res.reply.active() ? "true" : "false")
+                        << " frames=" << res.reply.frames_written()
+                        << " message=\"" << res.reply.message() << "\"\n";
+            }
+            if (!res.reply.ok()) exit_code = 1;
+          }
+        }
+      }
+      rpc.stop();
+    } else if (*sc_png_rqc) {
+      muon::bb::RpcClient rpc(ctx, target_pipe_rpc);
+      muon::v1::ResetQcRequest req;
+      req.set_reason(png_rqc_reason);
+      req.set_issued_by(CurrentLocalUsername());
+      if (!png_rqc_profile.empty()) req.set_qc_profile(png_rqc_profile);
+      if (png_rqc_preserve) req.set_preserve_accumulators(true);
+      handle_cmd_res(rpc.call<muon::v1::ResetQcRequest, muon::v1::CommandResponse>(
+          "pipeline", "ResetQc", req, make_opts()));
       rpc.stop();
     }
   } else if (*sc_tui) {

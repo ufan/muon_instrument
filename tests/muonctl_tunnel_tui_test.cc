@@ -15,6 +15,9 @@
 #include "muonctl_hw.hh"
 #include "muonctl_support.hh"
 #include "muonctl_tui.hh"
+#if defined(MUON_TEST_HAS_ONLINE_PIPE)
+#include "muon/online_pipe/online_pipe_app.hh"
+#endif
 
 #include <sqlite3.h>
 #include <sys/stat.h>
@@ -1590,6 +1593,197 @@ void TestIpcDirAndSockDiscovery() {
   std::cout << "  [PASS] MUON_IPC_DIR .sock auto-discovery + safety abort direct daq_rpc.sock\n";
 }
 
+void TestActionsCatalogReflectionAndBenchSlices() {
+  // 1. Verify `muonctl actions --json` reflects compiled (muon.v1.action) MethodOptions offline.
+  const auto act_all = RunMuonctlProcess({"actions", "--json"});
+  EXPECT_TRUE(act_all.exit_code == 0);
+  const auto arr = Json::parse(act_all.out);
+  EXPECT_TRUE(arr.is_array() && arr.size() >= 40U);
+
+  bool saw_safety_preempt = false;
+  bool saw_reload_topology = false;
+  bool saw_daq_configure = false;
+  for (const auto& item : arr) {
+    const std::string method = item.value("method", "");
+    const std::string svc = item.value("service", "");
+    if (svc == "muon.v1.InstrumentControlService" && method == "SafetyPreempt") {
+      saw_safety_preempt = true;
+      EXPECT_TRUE(item.value("safety_exempt", false));
+      EXPECT_TRUE(item.value("audit", false));
+      EXPECT_TRUE(!item.value("verb", "").empty());
+    } else if (svc == "muon.v1.PipelineService" && method == "ReloadTopology") {
+      saw_reload_topology = true;
+      EXPECT_TRUE(item.value("required_role", "") == "ROLE_KIND_ENGINEER");
+    } else if (svc == "muon.v1.DaqService" && method == "Configure") {
+      saw_daq_configure = true;
+      EXPECT_TRUE(!item.value("summary", "").empty());
+    }
+  }
+  EXPECT_TRUE(saw_safety_preempt && saw_reload_topology && saw_daq_configure);
+
+  // Filtered `muonctl actions --service PipelineService --json`
+  const auto act_pipe = RunMuonctlProcess({"actions", "--service", "PipelineService", "--json"});
+  EXPECT_TRUE(act_pipe.exit_code == 0);
+  const auto pipe_arr = Json::parse(act_pipe.out);
+  EXPECT_TRUE(pipe_arr.is_array() && pipe_arr.size() >= 8U);
+  for (const auto& item : pipe_arr) {
+    EXPECT_TRUE(item.value("service", "") == "muon.v1.PipelineService");
+  }
+
+  // Table output check
+  const auto act_tbl = RunMuonctlProcess({"actions", "--service", "hv"});
+  EXPECT_TRUE(act_tbl.exit_code == 0);
+  EXPECT_TRUE(act_tbl.out.find("HvService") != std::string::npos);
+  EXPECT_TRUE(act_tbl.out.find("SetChannel") != std::string::npos);
+
+  // 2. Verify MUON_IPC_DIR standalone slice discovery (`muon_pipe_rpc.ipc`, `muon_domain_hv_rpc.ipc`)
+  // and `muonctl tui --once` graceful degradation when stationd is offline!
+  const fs::path base =
+      fs::path("/tmp") / ("muon_ctl_m7_slice_" + std::to_string(static_cast<long>(::getpid())));
+  std::error_code ec;
+  fs::remove_all(base, ec);
+  fs::create_directories(base, ec);
+
+  muon::bb::BackboneContext ctx(1);
+  const std::string hv_ep = "ipc://" + (base / "muon_domain_hv_rpc.ipc").string();
+  muon::bb::ServiceEndpoint hv_svc(ctx, hv_ep);
+  hv_svc.register_handler<muon::v1::GetStatusRequest, muon::v1::HvStatus>(
+      "hv", "GetStatus",
+      [](const muon::bb::RpcContext&, const muon::v1::GetStatusRequest&, muon::v1::HvStatus& rep) {
+        rep.mutable_identity()->set_instance_id("hv-slice-01");
+        rep.set_health(muon::v1::HEALTH_OK);
+        auto* ch = rep.add_channels();
+        ch->set_channel_id("mesh_top");
+        ch->set_state(muon::v1::HV_STATE_ON);
+        ch->set_setpoint_v(840.0);
+        ch->set_voltage_v(839.8);
+        ch->set_current_na(12.5);
+        return muon::bb::RpcStatus::Ok();
+      });
+  hv_svc.start();
+
+  // Check endpoint resolution under MUON_IPC_DIR with stationd offline
+  ::setenv("MUON_IPC_DIR", base.c_str(), 1);
+  {
+    muon::ctl::MuonctlEndpointOverrides ov{};
+    muon::ctl::MuonctlResolvedTopology resolved{};
+    std::string err;
+    EXPECT_TRUE(muon::ctl::ResolveMuonctlEndpoints(ov, resolved, err));
+    EXPECT_TRUE(resolved.pipe_rpc == "ipc://" + (base / "muon_pipe_rpc.ipc").string());
+    EXPECT_TRUE(resolved.pipe_state == "ipc://" + (base / "muon_pipe_state.ipc").string());
+    EXPECT_TRUE(resolved.RpcForService("hv") == hv_ep);
+  }
+  ::unsetenv("MUON_IPC_DIR");
+
+  // Run `muonctl hv status --json` and `muonctl tui --once --ascii --tab 3` using ONLY MUON_IPC_DIR!
+  const auto hv_cli = RunMuonctlProcess(
+      {"hv", "status", "--json"},
+      {{"MUON_IPC_DIR", base.string()}, {"MUON_STATION_TOPOLOGY", "__UNSET__"}},
+      base.string());
+  EXPECT_TRUE(hv_cli.exit_code == 0);
+  EXPECT_TRUE(Json::parse(hv_cli.out)["hv"]["channels"][0]["channel_id"] == "mesh_top");
+
+  const auto tui_once = RunMuonctlProcess(
+      {"tui", "--once", "--ascii", "--tab", "3"},
+      {{"MUON_IPC_DIR", base.string()}, {"MUON_STATION_TOPOLOGY", "__UNSET__"}},
+      base.string());
+  EXPECT_TRUE(tui_once.exit_code == 0);
+  EXPECT_TRUE(tui_once.out.find("HV/mesh_top") != std::string::npos);
+  EXPECT_TRUE(tui_once.out.find("839.8 V") != std::string::npos);
+
+  hv_svc.stop();
+
+#if defined(MUON_TEST_HAS_ONLINE_PIPE)
+  // 3. Live `muonctl pipe status|topology|set|watch --once|reset-qc` against a real OnlinePipeApp!
+  const std::string slab_ep = "ipc://" + (base / "muon_daq_raw.ipc").string();
+  const std::string pipe_rpc_ep = "ipc://" + (base / "muon_pipe_rpc.ipc").string();
+  const std::string pipe_state_ep = "ipc://" + (base / "muon_pipe_state.ipc").string();
+
+  muon::bb::SlabStore slab_store(8U, 4096U);
+  muon::bb::SlabPublisher slab_pub(ctx, slab_store, slab_ep);
+  slab_pub.start();
+
+  muon::online::OnlinePipeConfig pcfg{};
+  pcfg.config_path = "T1_standard_muon.toml";
+  pcfg.detector = "shentie";
+  pcfg.slab_endpoint = slab_ep;
+  pcfg.rpc_endpoint = pipe_rpc_ep;
+  pcfg.state_pub_endpoint = pipe_state_ep;
+  pcfg.workers = 1U;
+  pcfg.quiet = true;
+
+  muon::online::OnlinePipeApp pipe_app(pcfg);
+  std::string perr;
+  if (!pipe_app.Start(perr)) {
+    std::cerr << "OnlinePipeApp::Start failed in muonctl_tunnel_tui_test: " << perr << "\n";
+    EXPECT_TRUE(false);
+  }
+
+  const std::vector<std::pair<std::string, std::string>> slice_env = {
+      {"MUON_IPC_DIR", base.string()},
+      {"MUON_STATION_TOPOLOGY", "__UNSET__"},
+  };
+
+  // `muonctl pipe status --json`
+  const auto p_st = RunMuonctlProcess({"pipe", "status", "--json"}, slice_env, base.string());
+  EXPECT_TRUE(p_st.exit_code == 0);
+  EXPECT_TRUE(Json::parse(p_st.out)["pipeline_name"] == "T1_standard_muon");
+
+  // `muonctl pipe topology --raw`
+  const auto p_raw = RunMuonctlProcess({"pipe", "topology", "--raw"}, slice_env, base.string());
+  EXPECT_TRUE(p_raw.exit_code == 0);
+  EXPECT_TRUE(p_raw.out.find("T1_standard_muon") != std::string::npos);
+
+  // `muonctl pipe set event_builder.window_triggers=128 --json`
+  const auto p_set = RunMuonctlProcess(
+      {"pipe", "set", "event_builder.window_triggers=128", "--json"}, slice_env, base.string());
+  EXPECT_TRUE(p_set.exit_code == 0);
+  EXPECT_TRUE(Json::parse(p_set.out)["ok"].get<bool>());
+
+  // Verify patched parameter took effect on the live OnlinePipeApp!
+  const auto p_after_set =
+      RunMuonctlProcess({"pipe", "topology", "--raw"}, slice_env, base.string());
+  EXPECT_TRUE(p_after_set.exit_code == 0);
+  EXPECT_TRUE(p_after_set.out.find("128") != std::string::npos);
+
+  // Write modified topology file and run `muonctl pipe watch <file> --once --json`
+  const fs::path watched_toml = base / "watched_tune.toml";
+  {
+    std::string tuned = p_after_set.out;
+    const auto pos = tuned.find("T1_standard_muon");
+    EXPECT_TRUE(pos != std::string::npos);
+    tuned.replace(pos, std::string("T1_standard_muon").size(), "T1_watched_reload");
+    std::ofstream(watched_toml) << tuned;
+  }
+  const auto p_watch = RunMuonctlProcess(
+      {"pipe", "watch", watched_toml.string(), "--once", "--json"}, slice_env, base.string());
+  EXPECT_TRUE(p_watch.exit_code == 0);
+  EXPECT_TRUE(Json::parse(p_watch.out)["ok"].get<bool>());
+
+  const auto p_st2 = RunMuonctlProcess({"pipe", "status", "--json"}, slice_env, base.string());
+  EXPECT_TRUE(p_st2.exit_code == 0);
+  EXPECT_TRUE(Json::parse(p_st2.out)["pipeline_name"] == "T1_watched_reload");
+
+  // `muonctl pipe reset-qc --json`
+  const auto p_rqc = RunMuonctlProcess({"pipe", "reset-qc", "--json"}, slice_env, base.string());
+  EXPECT_TRUE(p_rqc.exit_code == 0);
+  EXPECT_TRUE(Json::parse(p_rqc.out)["accepted"].get<bool>());
+
+  // `muonctl tui --once --ascii --tab 4` in daq-pipe slice without stationd!
+  const auto tui_pipe =
+      RunMuonctlProcess({"tui", "--once", "--ascii", "--tab", "4"}, slice_env, base.string());
+  EXPECT_TRUE(tui_pipe.exit_code == 0);
+  EXPECT_TRUE(tui_pipe.out.find("T1_watched_reload") != std::string::npos);
+
+  pipe_app.Stop();
+  slab_pub.stop();
+#endif
+
+  ctx.shutdown();
+  fs::remove_all(base, ec);
+  std::cout << "  [PASS] muonctl actions reflection, MUON_IPC_DIR slices & muonctl pipe live hot-reload\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1600,6 +1794,7 @@ int main() {
   TestDualPlaneHwAndConfigCli();
   TestM4FiveTierMuonctlCli();
   TestIpcDirAndSockDiscovery();
+  TestActionsCatalogReflectionAndBenchSlices();
   std::cout << "instrument.muonctl_tunnel_tui_test PASS\n";
   return 0;
 }

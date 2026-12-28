@@ -22,8 +22,11 @@ unset(ENV{DESTDIR})
 
 file(RENAME "${area}/stage/opt/muon" "${area}/relocated")
 file(MAKE_DIRECTORY "${area}/consumer")
+file(MAKE_DIRECTORY "${area}/scratch")
 
-get_filename_component(_ws_root_real "${MUON_WORKSPACE_ROOT}" REALPATH)
+if(NOT EXISTS "${area}/relocated/share/muon_instrument/configs")
+  message(FATAL_ERROR "WS-004 violation: expected share/muon_instrument/configs under ${area}/relocated")
+endif()
 
 file(WRITE "${area}/consumer/main.cc" [=[
 #define signals public
@@ -105,11 +108,11 @@ int main() {
     return 2;
   }
 
-  // 2. Muon::OnlinePipe in-process OnlinePipeApp on shared_ctx (`inproc://`).
+  // 2. Muon::OnlinePipe in-process OnlinePipeApp on shared_ctx (`inproc://`) using 100% installed share/ resources!
   muon::online::OnlinePipeConfig pcfg{};
   pcfg.shared_context = &shared_ctx;
-  pcfg.config_path = std::string(CONSUMER_WORKSPACE_ROOT) + "/core/configs/topologies/T1_standard_muon.toml";
-  pcfg.site_config_dir = std::string(CONSUMER_WORKSPACE_ROOT) + "/legacy/config/shentie";
+  pcfg.config_path = std::string(INSTALLED_SHARE_CORE_DIR) + "/topologies/T1_standard_muon.toml";
+  pcfg.detector = "shentie";
   pcfg.slab_endpoint = "inproc://muon/consumer/daq/slab";
   pcfg.state_pub_endpoint = "inproc://muon/consumer/pipe/state";
   pcfg.rpc_endpoint = "inproc://muon/consumer/pipe/rpc";
@@ -232,7 +235,7 @@ int main() {
     ic_opts.identity.instance_id = "relocated-ic-consumer";
     ic_opts.identity.station_id = "desktop-bench";
     ic_opts.identity.campaign_id = "relocated-pkg";
-    ic_opts.work_dir = "/tmp/muon_pkg_consumer_ic";
+    ic_opts.work_dir = std::string(CONSUMER_SCRATCH_DIR) + "/ic_work";
     ic_opts.active_deployment_profile = "daq_only";
     ic_opts.require_lease_for_domains = false;
     muon::instrument_core::InstrumentCore ic(ic_opts);
@@ -331,9 +334,18 @@ foreach(_tgt IN ITEMS
   endif()
 endforeach()
 
+get_filename_component(_installed_share_core "${MuonCore_DIR}/../../../share/muon_core" REALPATH)
+if(NOT EXISTS "${_installed_share_core}/topologies/T1_standard_muon.toml")
+  message(FATAL_ERROR "WS-004 violation: installed T1_standard_muon.toml missing under ${_installed_share_core}")
+endif()
+if(NOT EXISTS "${_installed_share_core}/qc/field_target.toml")
+  message(FATAL_ERROR "WS-004 violation: installed qc/field_target.toml missing under ${_installed_share_core}")
+endif()
+
 add_executable(instrument_consumer main.cc)
 target_compile_definitions(instrument_consumer PRIVATE
-  CONSUMER_WORKSPACE_ROOT="${CONSUMER_WS_ROOT}"
+  INSTALLED_SHARE_CORE_DIR="${_installed_share_core}"
+  CONSUMER_SCRATCH_DIR="${CONSUMER_SCRATCH_DIR}"
 )
 target_link_libraries(instrument_consumer PRIVATE
   Muon::InstrumentSdk
@@ -384,7 +396,7 @@ if(DEFINED CONSUMER_C_FLAGS AND NOT "${CONSUMER_C_FLAGS}" STREQUAL "" AND
     -S "${area}/consumer"
     -B "${area}/build"
     "-DCMAKE_PREFIX_PATH=${_prefix_arg}"
-    "-DCONSUMER_WS_ROOT=${_ws_root_real}"
+    "-DCONSUMER_SCRATCH_DIR=${area}/scratch"
     "-DCMAKE_C_FLAGS=${CONSUMER_C_FLAGS}"
     "-DCMAKE_CXX_FLAGS=${CONSUMER_CXX_FLAGS}"
   )
@@ -393,7 +405,7 @@ elseif(DEFINED CONSUMER_CXX_FLAGS AND NOT "${CONSUMER_CXX_FLAGS}" STREQUAL "")
     -S "${area}/consumer"
     -B "${area}/build"
     "-DCMAKE_PREFIX_PATH=${_prefix_arg}"
-    "-DCONSUMER_WS_ROOT=${_ws_root_real}"
+    "-DCONSUMER_SCRATCH_DIR=${area}/scratch"
     "-DCMAKE_CXX_FLAGS=${CONSUMER_CXX_FLAGS}"
   )
 elseif(DEFINED CONSUMER_C_FLAGS AND NOT "${CONSUMER_C_FLAGS}" STREQUAL "")
@@ -401,7 +413,7 @@ elseif(DEFINED CONSUMER_C_FLAGS AND NOT "${CONSUMER_C_FLAGS}" STREQUAL "")
     -S "${area}/consumer"
     -B "${area}/build"
     "-DCMAKE_PREFIX_PATH=${_prefix_arg}"
-    "-DCONSUMER_WS_ROOT=${_ws_root_real}"
+    "-DCONSUMER_SCRATCH_DIR=${area}/scratch"
     "-DCMAKE_C_FLAGS=${CONSUMER_C_FLAGS}"
   )
 else()
@@ -409,7 +421,7 @@ else()
     -S "${area}/consumer"
     -B "${area}/build"
     "-DCMAKE_PREFIX_PATH=${_prefix_arg}"
-    "-DCONSUMER_WS_ROOT=${_ws_root_real}"
+    "-DCONSUMER_SCRATCH_DIR=${area}/scratch"
   )
 endif()
 run("${CMAKE_COMMAND}" --build "${area}/build" --parallel)

@@ -27,6 +27,10 @@ if(NOT _muon_stage_cfg)
 endif()
 
 if(UNIX AND NOT APPLE)
+  list(PREPEND CMAKE_BUILD_RPATH
+    "${CMAKE_CURRENT_BINARY_DIR}"
+    "${CMAKE_CURRENT_BINARY_DIR}/online_pipe"
+  )
   set(CMAKE_INSTALL_RPATH "$ORIGIN;$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
   set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 endif()
@@ -570,6 +574,24 @@ if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND TARGET Muon::Core)
   endif()
 
   # 6b-py. Optional nanobind Python 3.12+ abi3 bindings (`_muon_sdk` + `muon_sdk` package, ADR-023 §4).
+  set(_muon_py_pkg_files
+    "${CMAKE_CURRENT_SOURCE_DIR}/sdk/python/muon_sdk/__init__.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/sdk/python/muon_sdk/__init__.pyi"
+    "${CMAKE_CURRENT_SOURCE_DIR}/sdk/python/muon_sdk/gateway_client.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/sdk/python/muon_sdk/py.typed"
+  )
+  foreach(_pyf IN LISTS _muon_py_pkg_files)
+    get_filename_component(_pyf_name "${_pyf}" NAME)
+    configure_file(
+      "${_pyf}"
+      "${CMAKE_CURRENT_BINARY_DIR}/python/muon_sdk/${_pyf_name}"
+      COPYONLY
+    )
+  endforeach()
+  install(FILES ${_muon_py_pkg_files}
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/python/muon_sdk"
+  )
+
   set(_muon_has_nanobind FALSE)
   if(MUON_INSTRUMENT_BUILD_PYTHON)
     muon_provide_nanobind(_muon_has_nanobind)
@@ -587,16 +609,8 @@ if(MUON_INSTRUMENT_BUILD_ONLINE_PIPE AND TARGET Muon::Core)
         INSTALL_RPATH "$ORIGIN;$ORIGIN/../..;$ORIGIN/../../${CMAKE_INSTALL_LIBDIR}"
       )
     endif()
-    configure_file(
-      "${CMAKE_CURRENT_SOURCE_DIR}/sdk/python/muon_sdk/__init__.py"
-      "${CMAKE_CURRENT_BINARY_DIR}/python/muon_sdk/__init__.py"
-      COPYONLY
-    )
     install(TARGETS _muon_sdk
       LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}/python/muon_sdk"
-    )
-    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/sdk/python/muon_sdk/__init__.py"
-      DESTINATION "${CMAKE_INSTALL_LIBDIR}/python/muon_sdk"
     )
   endif()
 
@@ -688,6 +702,11 @@ if(TARGET muon_instrument_sdk)
 endif()
 if(TARGET muon_workbench_replay_lib)
   install(DIRECTORY workbench_replay/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/configs")
+  install(DIRECTORY configs/ DESTINATION "${CMAKE_INSTALL_DATADIR}/muon_instrument/configs")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/config")
+  install(DIRECTORY config/ DESTINATION "${CMAKE_INSTALL_DATADIR}/muon_instrument/configs")
 endif()
 
 install(TARGETS
@@ -1010,6 +1029,10 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     muonctl_lib
     muon_config_service_lib
   )
+  if(TARGET muon_online_pipe_lib)
+    target_link_libraries(muonctl_tunnel_tui_test PRIVATE muon_online_pipe_lib)
+    target_compile_definitions(muonctl_tunnel_tui_test PRIVATE MUON_TEST_HAS_ONLINE_PIPE=1)
+  endif()
   muon_apply_compile_options(muonctl_tunnel_tui_test PEDANTIC)
   target_compile_definitions(muonctl_tunnel_tui_test PRIVATE
     MUON_INSTRUMENT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
@@ -1071,16 +1094,14 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
       set_tests_properties(instrument.sdk_fx3_test PROPERTIES LABELS "instrument:FR-009;ADR-023")
     endif()
 
-    if(TARGET _muon_sdk)
-      add_test(
-        NAME instrument.sdk_python_test
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/sdk/tests/test_python_sdk.py
-      )
-      set_tests_properties(instrument.sdk_python_test PROPERTIES
-        ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}/python"
-        LABELS "instrument:FR-009;ADR-023"
-      )
-    endif()
+    add_test(
+      NAME instrument.sdk_python_test
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/sdk/tests/test_python_sdk.py
+    )
+    set_tests_properties(instrument.sdk_python_test PROPERTIES
+      ENVIRONMENT "PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}/python"
+      LABELS "instrument:FR-009;ADR-023"
+    )
 
     add_executable(instrument_sdk_c_abi_test
       sdk/tests/instrument_sdk_c_abi_test.c
@@ -1179,7 +1200,6 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     NAME instrument.package_consumer
     COMMAND "${CMAKE_COMMAND}"
       "-DINSTRUMENT_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
-      "-DMUON_WORKSPACE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}/.."
       "-DEXTRA_PREFIX_PATH=${_inst_pkg_prefixes_escaped}"
       "-DUPSTREAM_BINARY_DIRS=${_inst_upstream_bdirs_joined}"
       "-DCONSUMER_C_FLAGS=${CMAKE_C_FLAGS}"

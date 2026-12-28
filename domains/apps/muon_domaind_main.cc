@@ -129,11 +129,17 @@ int main(int argc, char** argv) {
     cfg.require_lease_for_commands = false;
   }
   const std::string sanitized = DefaultSanitizedDomainName(cfg.domain_instance);
+  const char* raw_ipc_dir = std::getenv("MUON_IPC_DIR");
+  std::string ipc_base =
+      (raw_ipc_dir != nullptr && raw_ipc_dir[0] != '\0') ? std::string(raw_ipc_dir) : "/tmp";
+  while (ipc_base.size() > 1U && ipc_base.back() == '/') {
+    ipc_base.pop_back();
+  }
   if (cfg.rpc_endpoint.empty()) {
-    cfg.rpc_endpoint = "ipc:///tmp/muon_domain_" + sanitized + "_rpc.ipc";
+    cfg.rpc_endpoint = "ipc://" + ipc_base + "/muon_domain_" + sanitized + "_rpc.ipc";
   }
   if (cfg.state_endpoint.empty()) {
-    cfg.state_endpoint = "ipc:///tmp/muon_domain_" + sanitized + "_state.ipc";
+    cfg.state_endpoint = "ipc://" + ipc_base + "/muon_domain_" + sanitized + "_state.ipc";
   }
   cfg.publish_base_topic_alias =
       (cfg.domain_instance == "env/internal" || cfg.domain_instance == "vibration/internal");

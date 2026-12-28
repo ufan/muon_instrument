@@ -1,5 +1,18 @@
 #include "muonctl_support.hh"
 
+#include "muon/v1/common.pb.h"
+#include "muon/v1/daq.pb.h"
+#include "muon/v1/env.pb.h"
+#include "muon/v1/gas.pb.h"
+#include "muon/v1/hv.pb.h"
+#include "muon/v1/instrument.pb.h"
+#include "muon/v1/instrument_control.pb.h"
+#include "muon/v1/lv.pb.h"
+#include "muon/v1/pose.pb.h"
+#include "muon/v1/regime.pb.h"
+#include "muon/v1/telemetry.pb.h"
+#include "muon/v1/vibration.pb.h"
+
 #include <unistd.h>
 
 #include <algorithm>
@@ -271,30 +284,56 @@ bool ResolveMuonctlEndpoints(const MuonctlEndpointOverrides& ov,
                              std::string& error_out) {
   MuonctlResolvedTopology resolved{};
 
-  // Prefer MUON_IPC_DIR or systemd /run/muon/*.sock when present before /tmp/*.ipc defaults.
-  auto pick_default_sock = [](std::string_view sock_name, std::string_view tmp_fallback) {
-    if (const char* env_dir = std::getenv("MUON_IPC_DIR"); env_dir != nullptr && env_dir[0] != '\0') {
-      const std::string sock_cand = std::string(env_dir) + "/" + std::string(sock_name);
-      if (::access(sock_cand.c_str(), F_OK) == 0) {
-        return "ipc://" + sock_cand;
+  // Prefer MUON_IPC_DIR (probing both muon_*.ipc and *.sock) or systemd /run/muon/*.sock before /tmp/*.ipc.
+  const char* raw_ipc_dir = std::getenv("MUON_IPC_DIR");
+  std::string ipc_dir = (raw_ipc_dir != nullptr && raw_ipc_dir[0] != '\0') ? std::string(raw_ipc_dir) : std::string{};
+  while (ipc_dir.size() > 1U && ipc_dir.back() == '/') {
+    ipc_dir.pop_back();
+  }
+
+  auto pick_default_sock = [&](std::initializer_list<std::string_view> ipc_dir_candidates,
+                               std::string_view ipc_dir_default,
+                               std::string_view run_sock_name,
+                               std::string_view tmp_fallback) {
+    if (!ipc_dir.empty()) {
+      for (std::string_view name : ipc_dir_candidates) {
+        const std::string cand = ipc_dir + "/" + std::string(name);
+        if (::access(cand.c_str(), F_OK) == 0) {
+          return "ipc://" + cand;
+        }
       }
-      return "ipc://" + sock_cand;
+      return "ipc://" + ipc_dir + "/" + std::string(ipc_dir_default);
     }
-    const std::string run_sock = "/run/muon/" + std::string(sock_name);
+    const std::string run_sock = "/run/muon/" + std::string(run_sock_name);
     if (::access(run_sock.c_str(), F_OK) == 0) {
       return "ipc://" + run_sock;
     }
     return std::string(tmp_fallback);
   };
-  resolved.station_rpc = pick_default_sock("station_rpc.sock", resolved.station_rpc);
-  resolved.station_state = pick_default_sock("station_state.sock", resolved.station_state);
-  resolved.daq_rpc = pick_default_sock("daq_rpc.sock", resolved.daq_rpc);
-  resolved.daq_state = pick_default_sock("daq_state.sock", resolved.daq_state);
-  resolved.pipe_rpc = pick_default_sock("pipe_rpc.sock", resolved.pipe_rpc);
-  resolved.pipe_state = pick_default_sock("pipe_state.sock", resolved.pipe_state);
+  resolved.station_rpc = pick_default_sock(
+      {"station_rpc.sock", "muon_station_rpc.ipc"}, "station_rpc.sock", "station_rpc.sock",
+      resolved.station_rpc);
+  resolved.station_state = pick_default_sock(
+      {"station_state.sock", "muon_station_state.ipc"}, "muon_station_state.ipc",
+      "station_state.sock", resolved.station_state);
+  resolved.daq_rpc = pick_default_sock(
+      {"daq_rpc.sock", "muon_daq_rpc.ipc"}, "daq_rpc.sock", "daq_rpc.sock", resolved.daq_rpc);
+  resolved.daq_state = pick_default_sock(
+      {"daq_state.sock", "muon_daq_state.ipc"}, "muon_daq_state.ipc", "daq_state.sock",
+      resolved.daq_state);
+  resolved.pipe_rpc = pick_default_sock(
+      {"muon_pipe_rpc.ipc", "pipe_rpc.sock"}, "muon_pipe_rpc.ipc", "pipe_rpc.sock",
+      resolved.pipe_rpc);
+  resolved.pipe_state = pick_default_sock(
+      {"muon_pipe_state.ipc", "pipe_state.sock"}, "muon_pipe_state.ipc", "pipe_state.sock",
+      resolved.pipe_state);
   resolved.regime_rpc = resolved.station_rpc;
-  resolved.replay_rpc = pick_default_sock("replay_rpc.sock", resolved.replay_rpc);
-  resolved.replay_state = pick_default_sock("replay_state.sock", resolved.replay_state);
+  resolved.replay_rpc = pick_default_sock(
+      {"muon_replay_rpc.ipc", "replay_rpc.sock"}, "muon_replay_rpc.ipc", "replay_rpc.sock",
+      resolved.replay_rpc);
+  resolved.replay_state = pick_default_sock(
+      {"muon_replay_state.ipc", "replay_state.sock"}, "muon_replay_state.ipc", "replay_state.sock",
+      resolved.replay_state);
 
   std::string chosen_topo_path = ov.explicit_topology_path;
   bool topo_required = !chosen_topo_path.empty();
@@ -590,21 +629,77 @@ bool ResolveMuonctlEndpoints(const MuonctlEndpointOverrides& ov,
   bind_default_if_unset("regime", resolved.regime_rpc);
 
   const auto& tp = resolved.topology;
-  auto domain_ep_or_station = [&](const muon::instrument::DomainEndpointSlot& slot) {
-    if (!ov.has_station_rpc && resolved.topology_loaded &&
-        !slot.effective_rpc_endpoint().empty()) {
-      return slot.effective_rpc_endpoint();
+  const bool station_reachable = IsEndpointLikelyReachable(resolved.station_rpc);
+  auto sanitize_dom = [](std::string_view dom) {
+    std::string s(dom);
+    for (char& ch : s) {
+      if (ch == '/') ch = '_';
+    }
+    return s;
+  };
+  auto discover_standalone_domain_sock = [&](std::string_view dom,
+                                             std::string_view kind_suffix) -> std::string {
+    const std::string san = sanitize_dom(dom);
+    std::vector<std::string> names = {
+        "muon_" + san + "_" + std::string(kind_suffix) + ".ipc",
+        "muon_domain_" + san + "_" + std::string(kind_suffix) + ".ipc",
+        san + "_" + std::string(kind_suffix) + ".sock",
+        "domain_" + san + "_" + std::string(kind_suffix) + ".sock",
+    };
+    const auto slash = dom.find('/');
+    if (slash != std::string_view::npos && dom.substr(slash + 1U) == "internal") {
+      const std::string base(dom.substr(0U, slash));
+      names.push_back("muon_" + base + "_" + std::string(kind_suffix) + ".ipc");
+      names.push_back("muon_domain_" + base + "_" + std::string(kind_suffix) + ".ipc");
+      names.push_back(base + "_" + std::string(kind_suffix) + ".sock");
+      names.push_back("domain_" + base + "_" + std::string(kind_suffix) + ".sock");
+    }
+    std::vector<std::string> dirs;
+    if (!ipc_dir.empty()) {
+      dirs.push_back(ipc_dir);
+    } else {
+      dirs.push_back("/run/muon");
+      dirs.push_back("/tmp");
+    }
+    for (const auto& d : dirs) {
+      for (const auto& n : names) {
+        const std::string cand = d + "/" + n;
+        if (::access(cand.c_str(), F_OK) == 0) {
+          return "ipc://" + cand;
+        }
+      }
+    }
+    if (!ipc_dir.empty() && !station_reachable && kind_suffix == "rpc") {
+      return "ipc://" + ipc_dir + "/muon_domain_" + san + "_rpc.ipc";
+    }
+    return {};
+  };
+
+  auto domain_ep_or_station = [&](std::string_view dom,
+                                  const muon::instrument::DomainEndpointSlot& slot) {
+    if (!ov.has_station_rpc) {
+      if (resolved.topology_loaded && !slot.effective_rpc_endpoint().empty()) {
+        return slot.effective_rpc_endpoint();
+      }
+      if (!resolved.topology_loaded) {
+        const std::string standalone = discover_standalone_domain_sock(dom, "rpc");
+        if (!standalone.empty()) {
+          return standalone;
+        }
+      }
     }
     return resolved.station_rpc;
   };
-  bind_default_if_unset("lv", domain_ep_or_station(tp.lv));
-  bind_default_if_unset("hv", domain_ep_or_station(tp.hv));
-  bind_default_if_unset("gas", domain_ep_or_station(tp.gas));
-  bind_default_if_unset("env/internal", domain_ep_or_station(tp.env_internal));
-  bind_default_if_unset("env/external", domain_ep_or_station(tp.env_external));
-  bind_default_if_unset("vibration/internal", domain_ep_or_station(tp.vibration_internal));
-  bind_default_if_unset("vibration/external", domain_ep_or_station(tp.vibration_external));
-  bind_default_if_unset("pose", domain_ep_or_station(tp.pose));
+  bind_default_if_unset("lv", domain_ep_or_station("lv", tp.lv));
+  bind_default_if_unset("hv", domain_ep_or_station("hv", tp.hv));
+  bind_default_if_unset("gas", domain_ep_or_station("gas", tp.gas));
+  bind_default_if_unset("env/internal", domain_ep_or_station("env/internal", tp.env_internal));
+  bind_default_if_unset("env/external", domain_ep_or_station("env/external", tp.env_external));
+  bind_default_if_unset("vibration/internal",
+                        domain_ep_or_station("vibration/internal", tp.vibration_internal));
+  bind_default_if_unset("vibration/external",
+                        domain_ep_or_station("vibration/external", tp.vibration_external));
+  bind_default_if_unset("pose", domain_ep_or_station("pose", tp.pose));
   if (!tp.history_rpc_endpoint.empty() && tp.history_rpc_endpoint != "shared") {
     bind_default_if_unset("history", tp.history_rpc_endpoint);
   } else {
@@ -626,8 +721,23 @@ bool ResolveMuonctlEndpoints(const MuonctlEndpointOverrides& ov,
       }
     }
     AppendUniqueEndpoint(resolved.all_state_endpoints, resolved.replay_state);
-  } else if (ov.has_pipe_state) {
-    AppendUniqueEndpoint(resolved.all_state_endpoints, resolved.pipe_state);
+  } else if (!resolved.global_state_override_active) {
+    if (ov.has_pipe_state || IsEndpointLikelyReachable(resolved.pipe_state)) {
+      AppendUniqueEndpoint(resolved.all_state_endpoints, resolved.pipe_state);
+    }
+    if (IsEndpointLikelyReachable(resolved.daq_state)) {
+      AppendUniqueEndpoint(resolved.all_state_endpoints, resolved.daq_state);
+    }
+    if (IsEndpointLikelyReachable(resolved.replay_state)) {
+      AppendUniqueEndpoint(resolved.all_state_endpoints, resolved.replay_state);
+    }
+    for (std::string_view dom : {"lv", "hv", "gas", "env/internal", "env/external",
+                                 "vibration/internal", "vibration/external", "pose"}) {
+      const std::string st_ep = discover_standalone_domain_sock(dom, "state");
+      if (!st_ep.empty() && IsEndpointLikelyReachable(st_ep)) {
+        AppendUniqueEndpoint(resolved.all_state_endpoints, st_ep);
+      }
+    }
   }
 
   out = std::move(resolved);
@@ -1117,6 +1227,303 @@ bool DynamicRpcCatalog::DecodeStateTopicToJson(std::string_view topic,
     return false;
   }
   json_out = std::move(parsed);
+  return true;
+}
+
+// ---------------- Action Catalog Reflection & Pipeline TOML Patching ----------------
+
+std::vector<ReflectedActionEntry> ReflectCompiledActionCatalog(std::string_view service_filter) {
+  // Force-reference compiled .pb.h descriptors so linker retains every service in generated_pool().
+  (void)muon::v1::ActionCatalogSpec::descriptor();
+  (void)muon::v1::InstrumentStatus::descriptor();
+  (void)muon::v1::StationConfigSnapshot::descriptor();
+  (void)muon::v1::PipelineMetricsSnapshot::descriptor();
+  (void)muon::v1::DaqStatus::descriptor();
+  (void)muon::v1::ReplayStatus::descriptor();
+  (void)muon::v1::HvStatus::descriptor();
+  (void)muon::v1::LvStatus::descriptor();
+  (void)muon::v1::GasStatus::descriptor();
+  (void)muon::v1::EnvStatus::descriptor();
+  (void)muon::v1::VibrationStatus::descriptor();
+  (void)muon::v1::PoseStatus::descriptor();
+  (void)muon::v1::RegimeStatus::descriptor();
+
+  static constexpr std::array<std::string_view, 15> kCanonicalServices = {
+      "muon.v1.InstrumentControlService",
+      "muon.v1.ConfigService",
+      "muon.v1.PipelineService",
+      "muon.v1.WorkbenchReplayService",
+      "muon.v1.TelemetryHistoryService",
+      "muon.v1.DaqService",
+      "muon.v1.ReplayService",
+      "muon.v1.ScenarioReplayService",
+      "muon.v1.HvService",
+      "muon.v1.LvService",
+      "muon.v1.GasService",
+      "muon.v1.EnvService",
+      "muon.v1.VibrationService",
+      "muon.v1.PoseService",
+      "muon.v1.RegimeService",
+  };
+
+  const std::string filt_low = ToLowerAscii(service_filter);
+  const std::string filt_group =
+      filt_low.empty() ? std::string{} : CanonicalServiceGroupKey(filt_low);
+
+  const auto* pool = google::protobuf::DescriptorPool::generated_pool();
+  std::vector<ReflectedActionEntry> out;
+  if (pool == nullptr) {
+    return out;
+  }
+
+  for (std::string_view svc_full : kCanonicalServices) {
+    const auto* svc = pool->FindServiceByName(std::string(svc_full));
+    if (svc == nullptr) {
+      continue;
+    }
+    if (!filt_low.empty()) {
+      const std::string full_low = ToLowerAscii(svc->full_name());
+      const std::string short_low = ToLowerAscii(svc->name());
+      const std::string svc_grp = CanonicalServiceGroupKey(svc->name());
+      bool match = (full_low.find(filt_low) != std::string::npos) ||
+                   (short_low.find(filt_low) != std::string::npos) ||
+                   (svc_grp == filt_group);
+      if (!match) {
+        for (const auto& al : CanonicalAliasesForProtoService(svc->name())) {
+          if (ToLowerAscii(al) == filt_low) {
+            match = true;
+            break;
+          }
+        }
+      }
+      if (!match) {
+        continue;
+      }
+    }
+
+    for (int i = 0; i < svc->method_count(); ++i) {
+      const auto* md = svc->method(i);
+      if (md == nullptr) continue;
+      ReflectedActionEntry e{};
+      e.service = svc->full_name();
+      e.short_service = svc->name();
+      e.method = md->name();
+      if (md->options().HasExtension(muon::v1::action)) {
+        const auto& spec = md->options().GetExtension(muon::v1::action);
+        e.verb = spec.verb().empty() ? md->name() : spec.verb();
+        e.required_role = muon::v1::RoleKind_Name(spec.required_role());
+        for (int a = 0; a < spec.allowed_authorities_size(); ++a) {
+          e.allowed_authorities.push_back(
+              muon::v1::AuthorityKind_Name(
+                  static_cast<muon::v1::AuthorityKind>(spec.allowed_authorities(a))));
+        }
+        for (int g = 0; g < spec.guard_ids_size(); ++g) {
+          e.guard_ids.push_back(spec.guard_ids(g));
+        }
+        e.confirmation_level = muon::v1::ConfirmationLevel_Name(spec.confirmation_level());
+        e.audit = spec.audit();
+        e.safety_exempt = spec.safety_exempt();
+        e.summary = spec.summary();
+      } else {
+        e.verb = md->name();
+        e.required_role = muon::v1::RoleKind_Name(muon::v1::ROLE_KIND_UNSPECIFIED);
+        e.confirmation_level =
+            muon::v1::ConfirmationLevel_Name(muon::v1::CONFIRMATION_LEVEL_UNSPECIFIED);
+      }
+      out.push_back(std::move(e));
+    }
+  }
+  return out;
+}
+
+Json ActionCatalogToJson(const std::vector<ReflectedActionEntry>& entries) {
+  Json arr = Json::array();
+  for (const auto& e : entries) {
+    arr.push_back({
+        {"service", e.service},
+        {"method", e.method},
+        {"verb", e.verb},
+        {"required_role", e.required_role},
+        {"allowed_authorities", e.allowed_authorities},
+        {"confirmation_level", e.confirmation_level},
+        {"audit", e.audit},
+        {"safety_exempt", e.safety_exempt},
+        {"summary", e.summary},
+    });
+  }
+  return arr;
+}
+
+std::string FormatActionCatalogTable(const std::vector<ReflectedActionEntry>& entries) {
+  auto trim_prefix = [](std::string s, std::string_view pfx) {
+    if (s.rfind(pfx, 0U) == 0U) {
+      s.erase(0U, pfx.size());
+    }
+    return s;
+  };
+  std::ostringstream oss;
+  oss << std::left << std::setw(26) << "SERVICE" << " "
+      << std::setw(24) << "METHOD" << " "
+      << std::setw(26) << "VERB" << " "
+      << std::setw(11) << "ROLE" << " "
+      << std::setw(14) << "CONFIRM" << " "
+      << std::setw(5) << "AUDIT" << " "
+      << std::setw(6) << "EXEMPT" << " "
+      << std::setw(22) << "AUTHORITIES" << " SUMMARY\n";
+  oss << std::string(150, '-') << "\n";
+  for (const auto& e : entries) {
+    std::string auths;
+    for (std::size_t i = 0; i < e.allowed_authorities.size(); ++i) {
+      if (i > 0U) auths += ",";
+      std::string a = trim_prefix(e.allowed_authorities[i], "AUTHORITY_KIND_");
+      if (a == "AUTONOMOUS") a = "AUTO";
+      else if (a == "OPERATOR") a = "OP";
+      else if (a == "MAINTENANCE") a = "MAINT";
+      else if (a == "EXTERNAL") a = "EXT";
+      else if (a == "BREAK_GLASS") a = "BG";
+      auths += a;
+    }
+    oss << std::left << std::setw(26) << e.short_service.substr(0, 26) << " "
+        << std::setw(24) << e.method.substr(0, 24) << " "
+        << std::setw(26) << e.verb.substr(0, 26) << " "
+        << std::setw(11) << trim_prefix(e.required_role, "ROLE_KIND_").substr(0, 11) << " "
+        << std::setw(14)
+        << trim_prefix(e.confirmation_level, "CONFIRMATION_LEVEL_").substr(0, 14) << " "
+        << std::setw(5) << (e.audit ? "yes" : "no") << " "
+        << std::setw(6) << (e.safety_exempt ? "yes" : "no") << " "
+        << std::setw(22) << auths.substr(0, 22) << " "
+        << e.summary << "\n";
+  }
+  return oss.str();
+}
+
+bool PatchPipelineTopologyToml(std::string_view raw_topology_toml,
+                               const std::vector<std::string>& assignments,
+                               std::string& patched_toml_out,
+                               std::string& error_out) {
+  if (assignments.empty()) {
+    error_out = "At least one <stage.key=val> assignment is required";
+    return false;
+  }
+
+  toml::table root;
+  try {
+    root = toml::parse(raw_topology_toml);
+  } catch (const toml::parse_error& err) {
+    std::ostringstream oss;
+    oss << "Failed to parse active pipeline topology TOML: " << err.description();
+    error_out = oss.str();
+    return false;
+  }
+
+  auto assign_typed_scalar = [](toml::table& dst, const std::string& key, const std::string& val) {
+    if (val == "true") {
+      dst.insert_or_assign(key, true);
+      return;
+    }
+    if (val == "false") {
+      dst.insert_or_assign(key, false);
+      return;
+    }
+    if (!val.empty()) {
+      char* end_int = nullptr;
+      const long long iv = std::strtoll(val.c_str(), &end_int, 10);
+      if (end_int != val.c_str() && *end_int == '\0') {
+        dst.insert_or_assign(key, static_cast<std::int64_t>(iv));
+        return;
+      }
+      char* end_flt = nullptr;
+      const double dv = std::strtod(val.c_str(), &end_flt);
+      if (end_flt != val.c_str() && *end_flt == '\0' && std::isfinite(dv)) {
+        dst.insert_or_assign(key, dv);
+        return;
+      }
+      try {
+        auto parsed_expr = toml::parse("v = " + val);
+        if (const auto* n = parsed_expr.get("v")) {
+          dst.insert_or_assign(key, *n);
+          return;
+        }
+      } catch (...) {
+      }
+    }
+    dst.insert_or_assign(key, val);
+  };
+
+  for (const auto& expr : assignments) {
+    const auto eq = expr.find('=');
+    if (eq == std::string::npos || eq == 0U) {
+      error_out = "Invalid parameter assignment '" + expr + "' (expected <stage.key=val>)";
+      return false;
+    }
+    const std::string lhs = expr.substr(0U, eq);
+    const std::string rhs = expr.substr(eq + 1U);
+
+    std::string stage_name;
+    std::string param_key;
+    if (lhs.rfind("pipeline.tuning.", 0U) == 0U) {
+      stage_name = "pipeline.tuning";
+      param_key = lhs.substr(16U);
+    } else {
+      const auto dot = lhs.find('.');
+      if (dot == std::string::npos || dot == 0U || dot + 1U >= lhs.size()) {
+        error_out = "Invalid parameter path '" + lhs + "' (expected <stage>.<key>=<val>)";
+        return false;
+      }
+      stage_name = lhs.substr(0U, dot);
+      param_key = lhs.substr(dot + 1U);
+    }
+
+    if (stage_name == "tuning" || stage_name == "pipeline.tuning") {
+      if (!root["pipeline"].is_table()) {
+        root.insert_or_assign("pipeline", toml::table{});
+      }
+      auto* pipe_tbl = root["pipeline"].as_table();
+      if (!(*pipe_tbl)["tuning"].is_table()) {
+        pipe_tbl->insert_or_assign("tuning", toml::table{});
+      }
+      assign_typed_scalar(*(*pipe_tbl)["tuning"].as_table(), param_key, rhs);
+      continue;
+    }
+
+    bool patched = false;
+    if (auto* st_arr = root["stages"].as_array()) {
+      for (auto& elem : *st_arr) {
+        auto* st_tbl = elem.as_table();
+        if (st_tbl == nullptr) continue;
+        const auto id_opt = (*st_tbl)["id"].value<std::string>();
+        const auto name_opt = (*st_tbl)["name"].value<std::string>();
+        if ((id_opt && *id_opt == stage_name) || (name_opt && *name_opt == stage_name)) {
+          if (!(*st_tbl)["params"].is_table()) {
+            st_tbl->insert_or_assign("params", toml::table{});
+          }
+          assign_typed_scalar(*(*st_tbl)["params"].as_table(), param_key, rhs);
+          patched = true;
+          break;
+        }
+      }
+    } else if (auto* st_map = root["stages"].as_table()) {
+      if (auto* st_tbl = (*st_map)[stage_name].as_table()) {
+        if (!(*st_tbl)["params"].is_table()) {
+          st_tbl->insert_or_assign("params", toml::table{});
+        }
+        assign_typed_scalar(*(*st_tbl)["params"].as_table(), param_key, rhs);
+        patched = true;
+      }
+    }
+
+    if (!patched) {
+      error_out = "Stage '" + stage_name + "' not found in active pipeline topology";
+      return false;
+    }
+  }
+
+  std::ostringstream oss;
+  oss << root;
+  patched_toml_out = oss.str();
+  if (patched_toml_out.empty() || patched_toml_out.back() != '\n') {
+    patched_toml_out.push_back('\n');
+  }
   return true;
 }
 

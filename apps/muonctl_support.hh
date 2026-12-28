@@ -148,6 +148,39 @@ class DynamicRpcCatalog {
   std::unique_ptr<Impl> impl_;
 };
 
+struct ReflectedActionEntry {
+  std::string service{};
+  std::string short_service{};
+  std::string method{};
+  std::string verb{};
+  std::string required_role{};
+  std::vector<std::string> allowed_authorities{};
+  std::vector<std::string> guard_ids{};
+  std::string confirmation_level{};
+  bool audit{false};
+  bool safety_exempt{false};
+  std::string summary{};
+};
+
+/// Reflects compiled `(muon.v1.action)` MethodOptions directly from
+/// `google::protobuf::DescriptorPool::generated_pool()` across all `muon.v1.*` services.
+[[nodiscard]] std::vector<ReflectedActionEntry> ReflectCompiledActionCatalog(
+    std::string_view service_filter = {});
+
+[[nodiscard]] nlohmann::json ActionCatalogToJson(
+    const std::vector<ReflectedActionEntry>& entries);
+
+[[nodiscard]] std::string FormatActionCatalogTable(
+    const std::vector<ReflectedActionEntry>& entries);
+
+/// Patches `<stage>.<key>=<val>` assignments into a pipeline topology TOML string using `toml++`,
+/// supporting both `[[stages]]` array entries (`id`/`name` == `<stage>`) with `[params]` subtable,
+/// `[stages.<stage>.params]` tables, and `tuning.<key>` (`[pipeline.tuning]`).
+[[nodiscard]] bool PatchPipelineTopologyToml(std::string_view raw_topology_toml,
+                                             const std::vector<std::string>& assignments,
+                                             std::string& patched_toml_out,
+                                             std::string& error_out);
+
 /// Populates a QcReportSnapshot with the 9 canonical Muon::Qc telescope checks in
 /// INCONCLUSIVE_LOW_STATS state when a fresh pipeline has not yet evaluated events.
 [[nodiscard]] muon::v1::QcReportSnapshot SynthesizeDefaultNineCheckQcReport(

@@ -2395,7 +2395,7 @@ int RunMuonctlTui(muon::bb::BackboneContext& ctx,
     const std::string st_name =
         snap.station_online && !snap.instrument.identity().instance_id().empty()
             ? snap.instrument.identity().instance_id()
-            : topo.topology.machine_id;
+            : (!topo.topology.machine_id.empty() ? topo.topology.machine_id : "standalone-slice");
 
     auto top_bar = ftxui::hbox({
         ftxui::text(" MUONCTL TUNNEL TUI ") | ftxui::bold | ftxui::inverted,

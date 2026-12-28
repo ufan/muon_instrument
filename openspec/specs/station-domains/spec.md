@@ -99,3 +99,10 @@ Domain daemons and `muon_daqd` SHALL require `InstrumentCore` lease ownership (`
 #### Scenario: Multi-board PSB aggregation, shared board session, and fail-closed hardware liveness
 - **WHEN** `device_map.toml` v2 binds one `hv` domain across multiple 2-channel `jw_hvb` boards, shares board 1's `EXT_ENV` sensor with `env/internal`, and a board communication poll fails
 - **THEN** `BoardSessionRegistry` serves both domains from one board poll while healthy, and upon communication loss `DomainServiceHost` latches `HEALTH_FAULT` without invoking simulated `Step(dt, nullptr)` or advancing `observed_at`
+
+### Requirement: Zero-source SDK relocation, `muonctl actions` catalog reflection, and dual-mode `muon_sdk` wheel
+`instrument/` SHALL verify relocated SDK installs without workspace source paths, expose `muonctl actions` directly from compiled `(muon.v1.action)` descriptors plus `MUON_IPC_DIR` standalone domain discovery, and package Python `muon_sdk` (`0.3.0a1` wheel + `.pyi`) with a zero-C++-dep HTTP/SSE/WS `GatewayClient` alongside lazy-loaded native `_muon_sdk` (`FR-007`, `FR-009`, `ADR-023`, `ADR-025`).
+
+#### Scenario: Pure-Python GatewayClient runs without native C++ libraries while relocated C/C++ consumer runs without workspace paths
+- **WHEN** `muon_sdk.GatewayClient` is imported in an isolated Python `venv` without native `.so` libraries and `instrument.package_consumer` runs without `CONSUMER_WORKSPACE_ROOT`
+- **THEN** `GatewayClient` drives live Gateway RPC/stream calls cleanly, `muonctl actions --json` reflects `(muon.v1.action)` specs, and the relocated C11/C++17 SDK consumer passes using installed `share/` resources

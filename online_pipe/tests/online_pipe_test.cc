@@ -1609,21 +1609,27 @@ bool TestConditionsLiveWalWatchAndReload(const fs::path& tmp_dir) {
   };
 
   bool connected = false;
-  for (int i = 0; i < 400; ++i) {
-    if (app_rc.load(std::memory_order_acquire) != -1) break;
+  {
     muon::bb::RpcClient probe(ext_ctx, rpc_ep);
-    muon::bb::RpcCallOptions ropts{};
-    ropts.timeout = std::chrono::milliseconds(100);
-    muon::v1::GetStatusRequest qreq;
-    const auto res =
-        probe.call<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
-            "pipeline", "GetStatus", qreq, ropts);
-    probe.stop();
-    if (res.status.ok) {
-      connected = true;
-      break;
+    for (int i = 0; i < 200; ++i) {
+      if (app_rc.load(std::memory_order_acquire) != -1) break;
+      if (!fs::exists(tmp_dir / "wal_rpc.ipc")) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        continue;
+      }
+      muon::bb::RpcCallOptions ropts{};
+      ropts.timeout = std::chrono::milliseconds(250);
+      muon::v1::GetStatusRequest qreq;
+      const auto res =
+          probe.call<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
+              "pipeline", "GetStatus", qreq, ropts);
+      if (res.status.ok) {
+        connected = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    probe.stop();
   }
   if (!connected) {
     stop_and_join();
@@ -1814,6 +1820,77 @@ bool TestTrackSinkRecoversExistingSegmentsAcrossRestart(const fs::path& tmp_dir)
   return true;
 }
 
+bool TestRelocatedShareDiscoveryBareTopologyAndQc(const fs::path& tmp_dir) {
+  // Verify OnlinePipeApp resolves bare topology ("T1_standard_muon.toml"), detector ("shentie"),
+  // and QC profiles via runtime dladdr (<prefix>/share/muon_core/{topologies,conditions,qc})
+  // from an isolated empty working directory with zero workspace source paths!
+  const fs::path isolated_cwd = tmp_dir / "isolated_cwd";
+  fs::create_directories(isolated_cwd);
+  const fs::path saved_cwd = fs::current_path();
+  fs::current_path(isolated_cwd);
+
+  struct CwdRestore {
+    fs::path prev;
+    ~CwdRestore() {
+      std::error_code ec;
+      fs::current_path(prev, ec);
+    }
+  } restore{saved_cwd};
+
+  muon::bb::BackboneContext ctx(0);
+  muon::bb::SlabStore store(8U, 4096U);
+  const std::string slab_ep = "inproc://reloc_share_slab";
+  muon::bb::SlabPublisher pub(ctx, store, slab_ep);
+  pub.start();
+
+  muon::online::OnlinePipeConfig cfg{};
+  cfg.shared_context = &ctx;
+  cfg.config_path = "T1_standard_muon.toml";  // bare filename resolved via share/muon_core/topologies
+  cfg.detector = "shentie";                   // resolved via share/muon_core/conditions/shentie
+  cfg.qc_profile = "field_target";            // resolved via share/muon_core/qc
+  cfg.slab_endpoint = slab_ep;
+  cfg.state_pub_endpoint = "inproc://reloc_share_state";
+  cfg.rpc_endpoint = "inproc://reloc_share_rpc";
+  cfg.workers = 1U;
+  cfg.quiet = true;
+
+  muon::online::OnlinePipeApp app(cfg);
+  std::string err;
+  if (!app.Start(err)) {
+    std::cerr << "Bare topology OnlinePipeApp::Start failed: " << err << "\n";
+    pub.stop();
+    ctx.shutdown();
+    return false;
+  }
+
+  muon::v1::PipelineMetricsSnapshot snap;
+  if (!app.GetStatusSnapshot(snap) || snap.pipeline_name() != "T1_standard_muon") {
+    std::cerr << "Bare topology GetStatusSnapshot mismatch\n";
+    app.Stop();
+    pub.stop();
+    ctx.shutdown();
+    return false;
+  }
+
+  // Also test ResetQc loading another installed QC profile ("open_sky_bench") via runtime share/ discovery!
+  muon::v1::ResetQcRequest rreq;
+  rreq.set_qc_profile("open_sky_bench");
+  rreq.set_reason("verify_relocated_qc_dir");
+  muon::v1::CommandResponse rrep;
+  if (!app.ResetQc(rreq, rrep) || !rrep.accepted()) {
+    std::cerr << "ResetQc(open_sky_bench) failed: " << rrep.message() << "\n";
+    app.Stop();
+    pub.stop();
+    ctx.shutdown();
+    return false;
+  }
+
+  app.Stop();
+  pub.stop();
+  ctx.shutdown();
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1861,6 +1938,9 @@ int main() {
     return EXIT_FAILURE;
   }
   if (!TestConditionsLiveWalWatchAndReload(tmp_dir.path)) {
+    return EXIT_FAILURE;
+  }
+  if (!TestRelocatedShareDiscoveryBareTopologyAndQc(tmp_dir.path)) {
     return EXIT_FAILURE;
   }
 

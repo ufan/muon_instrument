@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "muon-sdk"
+version = "0.3.0a1"
+description = "Muon Platform v3 Dual-Mode Python SDK (zero-dep HTTP/SSE/WS GatewayClient + optional nanobind abi3 C++ runtime)"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["muon_sdk*"]
+
+[tool.setuptools.package-data]
+muon_sdk = ["py.typed", "*.pyi", "*.so", "*.pyd", "*.dylib"]

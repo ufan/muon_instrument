@@ -71,7 +71,8 @@ endif()
 if(_muon_inst_want_instrument_core OR _muon_inst_want_domains OR _muon_inst_want_telem_tap OR
    _muon_inst_want_config_service OR _muon_inst_want_online_pipe OR _muon_inst_want_sdk OR
    _muon_inst_want_wb_replay)
-  if(NOT TARGET Muon::ContractsProto OR NOT TARGET Muon::ContractsEnvelope OR NOT TARGET Muon::WireFx3)
+  if(NOT TARGET Muon::ContractsProto OR NOT TARGET Muon::ContractsEnvelope OR
+     NOT TARGET Muon::WireFx3 OR NOT TARGET protobuf::libprotobuf)
     find_dependency(MuonContracts CONFIG COMPONENTS
       WireFx3 ContractsEnvelope ContractsProto)
   endif()

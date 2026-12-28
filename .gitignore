@@ -1,4 +1,6 @@
 /build/
+__pycache__/
+*.py[cod]
 
 # muon agents sync: generated agent files (platform governance/engineering_process.md §7)
 /.agents/skills/muon-*

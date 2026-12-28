@@ -1,5 +1,7 @@
 #include "muon/online_pipe/online_pipe_app.hh"
 
+#include <dlfcn.h>
+#include <link.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -53,6 +55,137 @@
 namespace muon::online {
 
 namespace {
+
+std::vector<std::filesystem::path> CollectRuntimeAnchorDirs(const void* sym_addr = nullptr) {
+  std::vector<std::filesystem::path> anchors;
+  auto push_unique = [&](const std::filesystem::path& p) {
+    if (p.empty()) return;
+    std::error_code ec;
+    const auto norm = std::filesystem::weakly_canonical(p, ec);
+    const auto& eff = ec ? p : norm;
+    if (std::find(anchors.begin(), anchors.end(), eff) == anchors.end()) {
+      anchors.push_back(eff);
+    }
+  };
+
+  auto probe_dladdr = [&](const void* addr) {
+    if (addr == nullptr) return;
+    Dl_info dli{};
+    if (::dladdr(addr, &dli) != 0 && dli.dli_fname != nullptr && dli.dli_fname[0] != '\0') {
+      push_unique(std::filesystem::path(dli.dli_fname).parent_path());
+    }
+  };
+
+  probe_dladdr(sym_addr);
+  probe_dladdr(reinterpret_cast<const void*>(&RegisterOnlinePipeStages));
+  probe_dladdr(reinterpret_cast<const void*>(&muon::qc::LoadQcProfile));
+
+  // Also inspect loaded shared libraries via dl_iterate_phdr (immune to PLT stubs in callers)
+  // so split-prefix or relocated libmuon_core_*.so / libmuon_online_pipe.so are always found.
+  ::dl_iterate_phdr(
+      [](struct ::dl_phdr_info* info, std::size_t /*size*/, void* data) -> int {
+        if (info != nullptr && info->dlpi_name != nullptr && info->dlpi_name[0] != '\0') {
+          const std::string_view sv(info->dlpi_name);
+          if (sv.find("libmuon_") != std::string_view::npos) {
+            auto* out = static_cast<std::vector<std::filesystem::path>*>(data);
+            std::error_code ec;
+            const auto dir = std::filesystem::path(sv).parent_path();
+            if (!dir.empty()) {
+              const auto norm = std::filesystem::weakly_canonical(dir, ec);
+              const auto& eff = ec ? dir : norm;
+              if (std::find(out->begin(), out->end(), eff) == out->end()) {
+                out->push_back(eff);
+              }
+            }
+          }
+        }
+        return 0;
+      },
+      &anchors);
+
+  std::error_code ec;
+  const auto exe_path = std::filesystem::read_symlink("/proc/self/exe", ec);
+  if (!ec && !exe_path.empty()) {
+    push_unique(exe_path.parent_path());
+  }
+  return anchors;
+}
+
+std::string ResolveInstalledCoreSubdir(std::string_view subdir,
+                                       std::string_view env_var_name,
+                                       std::string_view fallback_compile_dir = {}) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  if (!env_var_name.empty()) {
+    if (const char* env_val = std::getenv(std::string(env_var_name).c_str());
+        env_val != nullptr && env_val[0] != '\0') {
+      if (fs::is_directory(env_val, ec)) {
+        return std::string(env_val);
+      }
+    }
+  }
+
+  for (fs::path root : CollectRuntimeAnchorDirs()) {
+    for (int d = 0; d < 6 && !root.empty(); ++d) {
+      const fs::path cand = root / "share" / "muon_core" / std::string(subdir);
+      if (fs::is_directory(cand, ec)) {
+        const auto norm = fs::weakly_canonical(cand, ec);
+        return (ec ? cand : norm).string();
+      }
+      const fs::path parent = root.parent_path();
+      if (parent == root) break;
+      root = parent;
+    }
+  }
+
+  if (!fallback_compile_dir.empty() && fs::is_directory(fallback_compile_dir, ec)) {
+    return std::string(fallback_compile_dir);
+  }
+  return std::string(fallback_compile_dir);
+}
+
+std::string ResolveEffectiveQcConfigsDir(const OnlinePipeConfig& cfg,
+                                         std::string_view fallback_compile_dir) {
+  if (!cfg.qc_configs_dir.empty()) {
+    return cfg.qc_configs_dir;
+  }
+  return ResolveInstalledCoreSubdir("qc", "MUON_QC_CONFIGS_DIR", fallback_compile_dir);
+}
+
+#ifndef MUON_DEFAULT_TOPOLOGIES_DIR
+#define MUON_DEFAULT_TOPOLOGIES_DIR ""
+#endif
+
+std::string ResolvePipelineConfigPath(const std::string& requested_path) {
+  if (requested_path.empty()) {
+    return {};
+  }
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path req(requested_path);
+  if (fs::is_regular_file(req, ec)) {
+    return requested_path;
+  }
+  // Bare topology filename (e.g. "T1_standard_muon.toml" or "T1_standard_muon"):
+  // check MUON_TOPOLOGIES_DIR and <prefix>/share/muon_core/topologies/ before compile-time fallback.
+  if (!req.has_parent_path()) {
+    const std::string topo_dir = ResolveInstalledCoreSubdir(
+        "topologies", "MUON_TOPOLOGIES_DIR", MUON_DEFAULT_TOPOLOGIES_DIR);
+    if (!topo_dir.empty()) {
+      const fs::path cand = fs::path(topo_dir) / req;
+      if (fs::is_regular_file(cand, ec)) {
+        return cand.string();
+      }
+      if (req.extension() != ".toml") {
+        const fs::path cand_toml = fs::path(topo_dir) / (requested_path + ".toml");
+        if (fs::is_regular_file(cand_toml, ec)) {
+          return cand_toml.string();
+        }
+      }
+    }
+  }
+  return requested_path;
+}
 
 std::string NormalizeRecFormat(std::string fmt, const std::string& path) {
   if (fmt.empty()) {
@@ -685,9 +818,8 @@ bool PreparePipelineConfigAndOptions(const OnlinePipeConfig& cfg,
       auto p = probe(std::filesystem::path(cfg.config_path).parent_path());
       if (!p.empty()) return p;
     }
-    const auto exe_path = std::filesystem::read_symlink("/proc/self/exe", ec);
-    if (!ec && !exe_path.empty()) {
-      auto p = probe(exe_path.parent_path());
+    for (const auto& anchor : CollectRuntimeAnchorDirs()) {
+      auto p = probe(anchor);
       if (!p.empty()) return p;
     }
     return probe(std::filesystem::current_path(ec));
@@ -1487,9 +1619,8 @@ struct OnlinePipeApp::Impl {
     {
       muon::qc::QcProfile qprof{};
       std::string qerr;
-      const std::string qc_dir = !cfg_.qc_configs_dir.empty()
-                                     ? cfg_.qc_configs_dir
-                                     : std::string(MUON_DEFAULT_QC_CONFIGS_DIR);
+      const std::string qc_dir =
+          ResolveEffectiveQcConfigsDir(cfg_, MUON_DEFAULT_QC_CONFIGS_DIR);
       if (!muon::qc::LoadQcProfile(cfg_.qc_profile, qprof, qerr, qc_dir)) {
         qprof = muon::qc::QcProfile{};
       }
@@ -1709,9 +1840,8 @@ struct OnlinePipeApp::Impl {
     if (req.has_qc_profile() && !req.qc_profile().empty()) {
       muon::qc::QcProfile next_prof{};
       std::string qerr;
-      const std::string qc_dir = !cfg_.qc_configs_dir.empty()
-                                     ? cfg_.qc_configs_dir
-                                     : std::string(MUON_DEFAULT_QC_CONFIGS_DIR);
+      const std::string qc_dir =
+          ResolveEffectiveQcConfigsDir(cfg_, MUON_DEFAULT_QC_CONFIGS_DIR);
       if (!muon::qc::LoadQcProfile(req.qc_profile(), next_prof, qerr, qc_dir)) {
         rep.set_accepted(false);
         rep.set_error_code("INVALID_QC_PROFILE");
@@ -2393,6 +2523,7 @@ struct OnlinePipeApp::Impl {
       }
     }
 
+    std::string resolved_cfg_path = cfg_.config_path;
     std::string initial_toml;
     if (!cfg_.topology_toml.empty()) {
       initial_toml = cfg_.topology_toml;
@@ -2401,7 +2532,8 @@ struct OnlinePipeApp::Impl {
         error_out = "OnlinePipeConfig requires either config_path or topology_toml";
         return false;
       }
-      std::ifstream ifs(cfg_.config_path, std::ios::binary);
+      resolved_cfg_path = ResolvePipelineConfigPath(cfg_.config_path);
+      std::ifstream ifs(resolved_cfg_path, std::ios::binary);
       if (!ifs.is_open()) {
         error_out = "Failed to open pipeline TOML: " + cfg_.config_path;
         return false;
@@ -2413,8 +2545,8 @@ struct OnlinePipeApp::Impl {
 
     if (!cfg_.topology_base_dir.empty()) {
       base_dir_ = cfg_.topology_base_dir;
-    } else if (!cfg_.config_path.empty()) {
-      base_dir_ = std::filesystem::path(cfg_.config_path).parent_path().string();
+    } else if (!resolved_cfg_path.empty()) {
+      base_dir_ = std::filesystem::path(resolved_cfg_path).parent_path().string();
     } else {
       base_dir_ = ".";
     }

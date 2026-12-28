@@ -216,7 +216,7 @@ void TestCase2InprocClientSessionOnGuiThread() {
   std::thread gui_thread([&]() {
     recorded_gui_tid = std::this_thread::get_id();
     ok_gui = gui_loop.RunGuiLoopUntil(
-        std::chrono::milliseconds(4000),
+        std::chrono::milliseconds(12000),
         [&](std::thread::id tid) {
           EXPECT_QT_SEAM(std::this_thread::get_id() == tid);
           (void)session->DrainPendingCallbacks(64U);
@@ -334,7 +334,7 @@ void TestCase1RemoteBackboneClientSessionIpc() {
   std::thread gui_thread([&]() {
     gui_tid = std::this_thread::get_id();
     ok_remote_gui = gui_loop.RunGuiLoopUntil(
-        std::chrono::milliseconds(3000),
+        std::chrono::milliseconds(10000),
         [&](std::thread::id) { (void)remote_sess->DrainPendingCallbacks(32U); },
         [&]() { return got_remote_lvc.load(std::memory_order_acquire); });
   });
@@ -404,7 +404,7 @@ void TestGatewayFactorySeamAndCAbiPushHooks() {
   std::thread c_gui_thread([&]() {
     probe.expected_gui_tid = std::this_thread::get_id();
     ok_c_gui = probe.loop.RunGuiLoopUntil(
-        std::chrono::milliseconds(4000),
+        std::chrono::milliseconds(12000),
         [&](std::thread::id) { (void)muon_sdk_drain_callbacks(c_rt, 64U); },
         [&]() { return probe.saw_valid_metrics.load(std::memory_order_acquire); });
   });

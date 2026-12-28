@@ -64,6 +64,7 @@ target_include_directories(muon_online_pipe_lib
 target_compile_definitions(muon_online_pipe_lib
   PRIVATE
     MUON_DEFAULT_QC_CONFIGS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../core/configs/qc"
+    MUON_DEFAULT_TOPOLOGIES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../core/configs/topologies"
 )
 
 target_link_libraries(muon_online_pipe_lib
@@ -74,6 +75,7 @@ target_link_libraries(muon_online_pipe_lib
     Muon::WireFx3
     Threads::Threads
   PRIVATE
+    ${CMAKE_DL_LIBS}
     $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>
     $<BUILD_INTERFACE:Muon::Quill>
 )

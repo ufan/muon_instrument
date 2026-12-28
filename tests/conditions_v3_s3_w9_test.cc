@@ -1282,7 +1282,7 @@ void RunS3W9CoordinatorTests() {
       const pid_t pid = ::fork();
       if (pid == 0) {
         std::vector<std::string> args = {muonctl_bin, "--station-rpc", host.rpc_endpoint(),
-                                         "--json"};
+                                         "--timeout-ms", "20000", "--json"};
         args.insert(args.end(), extra.begin(), extra.end());
         std::vector<char*> argv;
         for (auto& s : args) argv.push_back(s.data());

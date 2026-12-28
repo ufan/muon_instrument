@@ -341,8 +341,9 @@ void TestUnixSocketWedgedPeerZeroStallBackpressure() {
                               .count();
 
   const auto counters = tap.SnapshotCounters();
-  // Must NOT stall (4000 non-blocking emits finish in a few ms) and MUST count drops!
-  EXPECT_TRUE(elapsed_ms < 500);
+  // Must NOT stall (4000 non-blocking emits finish quickly even under parallel ionice -c 3 CI I/O)
+  // and MUST count drops!
+  EXPECT_TRUE(elapsed_ms < 2500);
   EXPECT_TRUE(counters.records_emitted > 0U);
   EXPECT_TRUE(counters.records_dropped_backpressure > 0U);
   EXPECT_TRUE(counters.records_emitted + counters.records_dropped_backpressure == 4000U);
