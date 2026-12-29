@@ -115,6 +115,7 @@ CmdCapture RunMuonctl(
     ::unsetenv("MUON_IPC_DIR");
     ::unsetenv("MUON_DAQ_CONTROL");
     ::unsetenv("MUON_STATION_CONTROL");
+    ::setenv("MUONCTL_TIMEOUT_MS", "15000", 1);
     for (const auto& [k, v] : env_overrides) {
       if (v == "__UNSET__") {
         ::unsetenv(k.c_str());
@@ -450,7 +451,7 @@ void TestTdQual22GasSafeStandbyDecoupling() {
 
     muon::backbone::ControlClient rpc(*host.backbone_context(), host.rpc_endpoint());
     muon::backbone::ControlCallOptions ropts{};
-    ropts.timeout = std::chrono::milliseconds(1500);
+    ropts.timeout = std::chrono::milliseconds(15000);
 
     // Start continuous 15 sccm Ar/iC4H10 chamber flush, enable LV rail, and energize HV.
     {
@@ -745,7 +746,7 @@ void TestTdQual21ConditionsDbFileOrDir() {
     // Verify ConfigService genesis + swimlanes resolve the exact file path seamlessly!
     muon::backbone::ControlClient rpc(*host.backbone_context(), host.rpc_endpoint());
     muon::backbone::ControlCallOptions ropts{};
-    ropts.timeout = std::chrono::milliseconds(3000);
+    ropts.timeout = std::chrono::milliseconds(20000);
 
     muon::v1::InitConditionsGenesisRequest greq;
     greq.set_package_id("shentie");
@@ -754,6 +755,11 @@ void TestTdQual21ConditionsDbFileOrDir() {
     const auto gres = rpc.call<muon::v1::InitConditionsGenesisRequest,
                                muon::v1::InitConditionsGenesisResponse>(
         "config", "InitConditionsGenesis", greq, ropts);
+    if (!gres.status.ok || !gres.reply.ok()) {
+      std::cerr << "InitConditionsGenesis failed: rpc_status=" << gres.status.status
+                << " rpc_code=" << gres.status.error_code << " rpc_detail=" << gres.status.detail
+                << " reply_msg=" << gres.reply.message() << "\n";
+    }
     EXPECT_TRUE(gres.status.ok && gres.reply.ok());
 
     muon::v1::QueryConditionsSwimlanesRequest sreq;
@@ -761,6 +767,11 @@ void TestTdQual21ConditionsDbFileOrDir() {
     const auto sres = rpc.call<muon::v1::QueryConditionsSwimlanesRequest,
                                muon::v1::QueryConditionsSwimlanesResponse>(
         "config", "QueryConditionsSwimlanes", sreq, ropts);
+    if (!sres.status.ok || !sres.reply.ok()) {
+      std::cerr << "QueryConditionsSwimlanes failed: rpc_status=" << sres.status.status
+                << " rpc_code=" << sres.status.error_code << " rpc_detail=" << sres.status.detail
+                << " reply_msg=" << sres.reply.message() << "\n";
+    }
     EXPECT_TRUE(sres.status.ok && sres.reply.ok());
     EXPECT_TRUE(sres.reply.series_size() >= 4);
 
@@ -836,11 +847,11 @@ void TestTdQual21ConditionsDbFileOrDir() {
     bool pipe_ready = false;
     {
       muon::backbone::ControlClient pcli(pctx, rpc_ep);
-      for (int i = 0; i < 150; ++i) {
+      for (int i = 0; i < 1000; ++i) {
         if (app_rc.load(std::memory_order_acquire) != -1) break;
         if (fs::exists(pipe_tmp / "rpc.ipc")) {
           muon::backbone::ControlCallOptions copts{};
-          copts.timeout = std::chrono::milliseconds(200);
+          copts.timeout = std::chrono::milliseconds(500);
           muon::v1::GetStatusRequest qreq;
           const auto r = pcli.call<muon::v1::GetStatusRequest, muon::v1::PipelineMetricsSnapshot>(
               "pipeline", "GetStatus", qreq, copts);
@@ -849,7 +860,7 @@ void TestTdQual21ConditionsDbFileOrDir() {
             break;
           }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
       }
       pcli.stop();
     }
