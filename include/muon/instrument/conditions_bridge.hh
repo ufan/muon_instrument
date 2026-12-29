@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 
+#include "muon/instrument/conditions_path.hh"
 #include "muon/instrument/extrinsics_synthesizer.hh"
 
 namespace muon::instrument {

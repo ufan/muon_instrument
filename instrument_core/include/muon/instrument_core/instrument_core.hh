@@ -176,7 +176,8 @@ class InstrumentCore {
   [[nodiscard]] ControlActionOutcome FaultReset(
       const muon::v1::FaultResetRequest& req,
       const std::string& actor = {},
-      const std::string& caller_role = "operator");
+      const std::string& caller_role = "operator",
+      bool is_break_glass_local = false);
 
   [[nodiscard]] muon::v1::SetBypassResponse SetBypass(
       const muon::v1::SetBypassRequest& req,

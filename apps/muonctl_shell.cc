@@ -569,11 +569,11 @@ class ShellCompletionCatalog {
     scope_verbs_["safety"] = {"standby", "abort"};
     scope_verbs_["station"] = {
         "status",         "overview",       "start-campaign", "stop-campaign",
-        "run-calibration","mode",           "safety-ack",     "bypass",
-        "safety-preempt", "maint",          "safety",         "domains",
-        "config",         "conditions",     "hw",             "qc",
-        "watch",          "tap",            "actions",        "rpc",
-        "tui",
+        "run-calibration","mode",           "safety-ack",     "fault-reset",
+        "bypass",         "safety-preempt", "maint",          "safety",
+        "domains",        "config",         "conditions",     "hw",
+        "qc",             "watch",          "tap",            "actions",
+        "rpc",            "tui",
     };
 
     top_level_cmds_ = {
@@ -584,7 +584,8 @@ class ShellCompletionCatalog {
         "actions",        "tap",            "watch",          "qc",
         "rpc",            "tui",            "status",         "overview",
         "start-campaign", "stop-campaign",  "run-calibration","mode",
-        "safety-ack",     "bypass",         "safety-preempt", "domains",
+        "safety-ack",     "fault-reset",    "bypass",         "safety-preempt",
+        "domains",
         "hv-set",         "hv-clear-trip",  "hv-ramp-all-off","lv-set",
         "lv-all-off",     "gas-set",        "gas-set-flow",   "gas-stop-flow",
         "vib-ack-shock",  "pose-tare",      "pipeline",       "pipe-record",
@@ -3004,7 +3005,8 @@ int RunMuonctlShell(const MuonctlShellOptions& options,
         append_lease_if_held(vib_svc);
       } else if ((top == "pose" && sub == "tare") || top == "pose-tare") {
         append_lease_if_held("pose");
-      } else if (top == "conditions" && (sub == "apply" || sub == "rollback")) {
+      } else if ((top == "conditions" && (sub == "apply" || sub == "rollback")) ||
+                 top == "fault-reset") {
         append_lease_if_held("instrument");
       }
     }

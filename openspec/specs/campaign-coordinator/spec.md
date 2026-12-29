@@ -35,7 +35,7 @@ Every live `Sync-2` bundle activation SHALL enter `PROBATION` (`probation_state.
 
 #### Scenario: Safety interlock trips while Operator or Maintenance holds authority
 - **WHEN** an un-bypassed HV, gas, or environmental interlock breaches its critical limit under `Operator` or `Maintenance` authority
-- **THEN** `Safety` enters `Interlocked`, dispatches lease-exempt downward safety preemption, transitions `Lifecycle` to `Fault(cause)`, and requires both `SafetyAck` and `FaultReset` before resuming recipes
+- **THEN** `Safety` enters `Interlocked`, dispatches lease-exempt downward safety preemption (preserving continuous `gas` purge flow on non-gas `SAFE_STANDBY` while closing `gas` on active gas hazards or `ABORT`), transitions `Lifecycle` to `Fault(cause)`, and requires both `SafetyAck` and `FaultReset` before resuming recipes
 
 ### Requirement: Action Catalog guard evaluation, principal propagation, and SQLite WAL journal
 `Muon::InstrumentCore` SHALL guard every `InstrumentControlService` RPC via Action Catalog predicates (`allowed_actions[]`, `Authority`, `Safety`, `Lifecycle`), record caller-attributed transitions, commands, and ISA-18.2 alarms (`QueryJournal`, `AckAlarm`) in SQLite WAL, and return typed `ErrorCode` rejections on guard failure. Refines `FR-001`, `FR-004` (`ADR-023`, `ADR-025`).
@@ -52,7 +52,7 @@ Every live `Sync-2` bundle activation SHALL enter `PROBATION` (`probation_state.
 - **THEN** the policy emits `PauseRequested`, `Lifecycle` enters `Paused{microphonics}` preserving the active recipe step cursor, and `ResumePermitted` resumes the recipe when `Context` returns quiet
 
 ### Requirement: Unified `muonctl` Runtime Control CLI and `replxx` Interactive REPL Shell
-`muonctl` SHALL serve as the single runtime control CLI across station coordination, DAQ (`muonctl daq`), pipeline (`muonctl pipe`), domains, conditions, and gateway (`muonctl gateway`), and SHALL provide an interactive REPL (`muonctl shell`) backed by `IShellLineEditor` (`P1` `replxx`) with persistent connections, lease renewal, schema completion, async alerts, and batch execution.
+`muonctl` SHALL serve as the single runtime control CLI across station coordination (`safety-ack`, `fault-reset`, `safety`), DAQ (`muonctl daq` with top-level `--break-glass` forwarding), pipeline (`muonctl pipe`), domains, conditions, and gateway, and SHALL provide a `replxx` REPL (`muonctl shell`) with lease renewal, schema completion, and async alerts.
 
 #### Scenario: Interactive REPL maintains session across commands and async alarm print
 - **WHEN** an operator runs `muonctl shell` in a PTY, switches focus with `use daq`, and an asynchronous alarm arrives while typing a command

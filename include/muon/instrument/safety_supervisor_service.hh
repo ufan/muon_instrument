@@ -10,8 +10,11 @@
 
 #include "muon/instrument/domain_clients.hh"
 #include "muon/instrument/instrument_server.hh"
+#include "muon/instrument_core/types.hh"
 
 namespace muon::instrument {
+
+using muon::instrument_core::ShouldPreemptGasOnSafeStandby;
 
 /// Freshness-evaluated view of one polled domain (`ADR-018` P0-3 staleness supervision).
 template <typename Dto>

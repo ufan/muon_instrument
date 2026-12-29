@@ -1000,9 +1000,24 @@ class BackboneInstrumentServer final : public IInstrumentServer {
             if (core == nullptr) {
               return MakeRpcError(500, "NO_CORE", "InstrumentCore not attached", rctx.request_id);
             }
+            ConditionsRpcAuth auth{};
+            muon::backbone::ControlStatus auth_err;
+            if (!BuildConditionsRpcAuth(rctx, cfg_.rpc_endpoint, req.authority_token(), auth,
+                                        auth_err)) {
+              rep.set_request_id(rctx.request_id);
+              rep.set_accepted(false);
+              rep.set_code(auth_err.code);
+              rep.set_error_code(auth_err.error_code);
+              rep.set_message(auth_err.detail);
+              return auth_err;
+            }
+            muon::v1::FaultResetRequest eff_req = req;
+            if (eff_req.authority_token().empty() && !auth.lease_token.empty()) {
+              eff_req.set_authority_token(auth.lease_token);
+            }
             const std::string actor = !rctx.principal.empty() ? rctx.principal : rctx.caller;
-            const std::string role = ResolveRpcCallerRole(rctx, cfg_.rpc_endpoint);
-            const auto o = core->FaultReset(req, actor, role);
+            const auto o =
+                core->FaultReset(eff_req, actor, auth.caller_role, auth.is_break_glass_local);
             PublishCurrentState();
             FillCommandReplyFromOutcome(rctx.request_id, o, rep);
             return RpcStatusFromOutcome(o, rctx.request_id);

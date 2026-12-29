@@ -47,6 +47,65 @@ namespace muon::instrument_core {
          state == "DAQ_STATE_STOPPING";
 }
 
+/// True iff `reason` contains an active gas-domain hazard indicator requiring gas inlet
+/// preemption on SAFE_STANDBY (`TD-QUAL-22`): `gas_overpressure` (including
+/// `gas_overpressure_inlet_closed`), `gas_pressure_sensor_nan`, `gas_underpressure`,
+/// `gas_leak`, `gas_fault`, or a token-bounded `gas:` prefix (case-insensitive).
+/// Non-gas hazards (`hv_*`, `env_*`, `vibration_*`), staleness (`required_*_stale`),
+/// and generic station `SafetyPreempt(SAFE_STANDBY)` return `false` so continuous
+/// Micromegas chamber purge/flush flow remains active during standby.
+[[nodiscard]] inline bool ShouldPreemptGasOnSafeStandby(std::string_view reason) noexcept {
+  if (reason.empty()) {
+    return false;
+  }
+  auto ascii_lower = [](char c) noexcept -> char {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+  };
+  auto is_ascii_alnum = [](char c) noexcept -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+  };
+  auto match_at = [&](std::size_t pos, std::string_view needle) noexcept -> bool {
+    if (pos + needle.size() > reason.size()) {
+      return false;
+    }
+    for (std::size_t i = 0U; i < needle.size(); ++i) {
+      if (ascii_lower(reason[pos + i]) != needle[i]) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  static constexpr std::string_view kGasHazardTokens[] = {
+      "gas_overpressure",
+      "gas_pressure_sensor_nan",
+      "gas_underpressure",
+      "gas_leak",
+      "gas_fault",
+  };
+
+  for (std::size_t i = 0U; i < reason.size(); ++i) {
+    if (ascii_lower(reason[i]) != 'g') {
+      continue;
+    }
+    const bool non_alnum_prev = (i == 0U) || !is_ascii_alnum(reason[i - 1U]);
+    if (!non_alnum_prev) {
+      continue;
+    }
+    for (std::string_view tok : kGasHazardTokens) {
+      if (match_at(i, tok)) {
+        return true;
+      }
+    }
+    const bool strict_tok_start =
+        (i == 0U) || (!is_ascii_alnum(reason[i - 1U]) && reason[i - 1U] != '_');
+    if (strict_tok_start && match_at(i, "gas:")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /// Converts a Muon::Component Diagnostic to protobuf muon::v1::Diagnostic.
 [[nodiscard]] inline muon::v1::Diagnostic ToProtoDiagnostic(
     const muon::component::Diagnostic& d) {

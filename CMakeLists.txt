@@ -1098,6 +1098,39 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     LABELS "instrument:FR-006;instrument:FR-007;ADR-032"
   )
 
+  add_executable(instrument_wave2_qual_remediations_test
+    tests/wave2_qual_remediations_test.cc
+  )
+  target_link_libraries(instrument_wave2_qual_remediations_test PRIVATE
+    muon_station_host
+    muon_config_service_lib
+    Muon::Conditions
+    $<BUILD_INTERFACE:Muon::Asio>
+    nlohmann_json::nlohmann_json
+    Threads::Threads
+  )
+  if(TARGET muon_online_pipe_lib)
+    target_link_libraries(instrument_wave2_qual_remediations_test PRIVATE muon_online_pipe_lib)
+    target_compile_definitions(instrument_wave2_qual_remediations_test PRIVATE
+      MUON_TEST_HAS_ONLINE_PIPE=1
+    )
+  endif()
+  muon_apply_compile_options(instrument_wave2_qual_remediations_test PEDANTIC)
+  target_compile_definitions(instrument_wave2_qual_remediations_test PRIVATE
+    MUON_INSTRUMENT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    MUON_WORKSPACE_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/.."
+    MUON_CTL_BIN_HINT="$<TARGET_FILE:muonctl>"
+  )
+  add_dependencies(instrument_wave2_qual_remediations_test muonctl)
+  foreach(_tid TD-QUAL-22 TD-QUAL-21 TD-QUAL-18 TD-QUAL-17)
+    add_test(NAME "instrument.${_tid}"
+      COMMAND instrument_wave2_qual_remediations_test "[${_tid}]"
+    )
+    set_tests_properties("instrument.${_tid}" PROPERTIES
+      LABELS "${_tid};instrument:FR-004;instrument:FR-005;instrument:FR-006;instrument:FR-007;instrument:wave2"
+    )
+  endforeach()
+
   add_executable(instrument_config_service_test
     config_service/tests/config_service_test.cc
   )

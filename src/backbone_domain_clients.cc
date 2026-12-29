@@ -1,3 +1,4 @@
+#include "muon/instrument/conditions_path.hh"
 #include "muon/instrument/domain_clients.hh"
 
 #include <errno.h>
@@ -1820,12 +1821,10 @@ class SubprocessCalibrationRunner final : public ICalibrationRunner {
       args.push_back(req.channel_map_path);
     }
     if (!req.conditions_db_dir.empty()) {
-      const std::filesystem::path p(req.conditions_db_dir);
-      const std::filesystem::path db =
-          (p.extension() == ".db") ? p : (p / "conditions.db");
-      if (std::filesystem::is_regular_file(db)) {
+      const auto resolved = ResolveConditionsStoreDirAndDbFile(req.conditions_db_dir);
+      if (!resolved.db_file.empty() && std::filesystem::is_regular_file(resolved.db_file)) {
         args.push_back("--db");
-        args.push_back(db.string());
+        args.push_back(resolved.db_file);
       }
     }
     if (!req.campaign_id.empty()) {
@@ -1916,12 +1915,10 @@ class SubprocessCalibrationRunner final : public ICalibrationRunner {
       args.push_back(req.channel_map_path);
     }
     if (!req.conditions_db_dir.empty()) {
-      const std::filesystem::path p(req.conditions_db_dir);
-      const std::filesystem::path db =
-          (p.extension() == ".db") ? p : (p / "conditions.db");
-      if (std::filesystem::is_regular_file(db)) {
+      const auto resolved = ResolveConditionsStoreDirAndDbFile(req.conditions_db_dir);
+      if (!resolved.db_file.empty() && std::filesystem::is_regular_file(resolved.db_file)) {
         args.push_back("--db");
-        args.push_back(db.string());
+        args.push_back(resolved.db_file);
       }
     }
     if (!req.snapshot_id.empty()) {
@@ -1994,12 +1991,10 @@ class SubprocessCalibrationRunner final : public ICalibrationRunner {
       args.push_back(req.site_config_dir);
     }
     if (!req.conditions_db_dir.empty()) {
-      const std::filesystem::path p(req.conditions_db_dir);
-      const std::filesystem::path db =
-          (p.extension() == ".db") ? p : (p / "conditions.db");
-      if (std::filesystem::is_regular_file(db)) {
+      const auto resolved = ResolveConditionsStoreDirAndDbFile(req.conditions_db_dir);
+      if (!resolved.db_file.empty() && std::filesystem::is_regular_file(resolved.db_file)) {
         args.push_back("--db");
-        args.push_back(db.string());
+        args.push_back(resolved.db_file);
       }
     }
     const std::string report_path =
@@ -2012,7 +2007,10 @@ class SubprocessCalibrationRunner final : public ICalibrationRunner {
     if (req.publish_conditions) {
       const std::string cand_db =
           !req.conditions_db_dir.empty()
-              ? (std::filesystem::path(req.conditions_db_dir) / "align_candidate.cond.db").string()
+              ? (std::filesystem::path(
+                     ResolveConditionsStoreDirAndDbFile(req.conditions_db_dir).store_dir) /
+                 "align_candidate.cond.db")
+                    .string()
               : (report_path + ".cond.db");
       args.push_back("--out-candidate");
       args.push_back(cand_db);

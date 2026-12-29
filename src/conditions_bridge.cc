@@ -629,20 +629,26 @@ bool ConditionsBridge::Open(const std::string& store_dir,
   error_out.clear();
   v3::RegisterBuiltinConditionTypes();
 
-  std::error_code ec;
-  fs::create_directories(store_dir, ec);
-  if (ec) {
-    error_out = "failed to create conditions dir '" + store_dir + "': " + ec.message();
+  const auto resolved = ResolveConditionsStoreDirAndDbFile(store_dir);
+  if (resolved.store_dir.empty() || resolved.db_file.empty()) {
+    error_out = "conditions store path must not be empty";
     return false;
   }
 
-  impl_->store_dir = store_dir;
-  impl_->db_path = (fs::path(store_dir) / "conditions.db").string();
+  std::error_code ec;
+  fs::create_directories(resolved.store_dir, ec);
+  if (ec) {
+    error_out = "failed to create conditions dir '" + resolved.store_dir + "': " + ec.message();
+    return false;
+  }
+
+  impl_->store_dir = resolved.store_dir;
+  impl_->db_path = resolved.db_file;
   if (impl_->allowed_stage_roots.empty()) {
-    impl_->allowed_stage_roots.push_back(store_dir);
+    impl_->allowed_stage_roots.push_back(resolved.store_dir);
   } else if (std::find(impl_->allowed_stage_roots.begin(), impl_->allowed_stage_roots.end(),
-                       store_dir) == impl_->allowed_stage_roots.end()) {
-    impl_->allowed_stage_roots.push_back(store_dir);
+                       resolved.store_dir) == impl_->allowed_stage_roots.end()) {
+    impl_->allowed_stage_roots.push_back(resolved.store_dir);
   }
   if (!station_id.empty()) {
     impl_->station_id = station_id;

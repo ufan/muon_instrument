@@ -1472,6 +1472,7 @@ struct StationConfigService::Impl {
   fs::path gateway_file;
   fs::path extrinsics_file;
   fs::path conditions_dir;
+  fs::path conditions_db_file;
   fs::path approved_profiles_file;
   fs::path state_meta_file;
   fs::path revisions_dir;
@@ -1506,8 +1507,11 @@ struct StationConfigService::Impl {
     gateway_file = !opts.gateway_path.empty() ? fs::path(opts.gateway_path)
                                               : (config_dir / "gateway.toml");
     extrinsics_file = config_dir / "station.extrinsics.cond.toml";
-    conditions_dir = !opts.conditions_dir.empty() ? fs::path(opts.conditions_dir)
-                                                  : (config_dir / "conditions");
+    const std::string raw_cond =
+        !opts.conditions_dir.empty() ? opts.conditions_dir : (config_dir / "conditions").string();
+    const auto resolved_cond = muon::instrument::ResolveConditionsStoreDirAndDbFile(raw_cond);
+    conditions_dir = fs::path(resolved_cond.store_dir);
+    conditions_db_file = fs::path(resolved_cond.db_file);
     approved_profiles_file = config_dir / "approved_profiles.json";
     revisions_dir = config_dir / ".revisions";
     state_meta_file = revisions_dir / "index.json";
@@ -2850,7 +2854,9 @@ void StationConfigService::PublishApprovedProfile(
 
 void StationConfigService::SetConditionsDir(std::string dir) {
   std::lock_guard<std::mutex> lk(impl_->mu);
-  impl_->conditions_dir = fs::path(std::move(dir));
+  const auto resolved = muon::instrument::ResolveConditionsStoreDirAndDbFile(dir);
+  impl_->conditions_dir = fs::path(resolved.store_dir);
+  impl_->conditions_db_file = fs::path(resolved.db_file);
 }
 
 void StationConfigService::SetConditionsStatusCallback(
@@ -2883,7 +2889,7 @@ void StationConfigService::InitConditionsGenesis(
     resp.set_message("Failed to create conditions_dir: " + ec.message());
     return;
   }
-  const fs::path db_path = impl_->conditions_dir / "conditions.db";
+  const fs::path db_path = impl_->conditions_db_file;
   const std::string station_id =
       req.station_id().empty() ? impl_->opts.default_station_id : req.station_id();
   const std::string author = req.author().empty() ? "commissioner" : req.author();
@@ -2998,7 +3004,7 @@ void StationConfigService::InitConditionsGenesis(
     tmp_st.reset();
 
     muon::instrument::ConditionsBridge bridge;
-    if (!bridge.Open(impl_->conditions_dir.string(), station_id, gerr)) {
+    if (!bridge.Open(impl_->conditions_db_file.string(), station_id, gerr)) {
       return false;
     }
     if (!bridge.UpdateUncommissionedStationId(station_id, gerr)) {
@@ -3018,7 +3024,7 @@ void StationConfigService::InitConditionsGenesis(
 
   if (!req.inline_package_zstd_bytes().empty()) {
     muon::instrument::ConditionsBridge bridge;
-    if (!bridge.Open(impl_->conditions_dir.string(), station_id, err)) {
+    if (!bridge.Open(impl_->conditions_db_file.string(), station_id, err)) {
       resp.set_ok(false);
       resp.set_code(muon::v1::ERROR_CODE_INTERNAL);
       resp.set_message(err);
@@ -3167,7 +3173,7 @@ void StationConfigService::QueryConditionsSwimlanes(
   namespace v3 = muon::conditions::v3;
   v3::RegisterBuiltinConditionTypes();
 
-  const fs::path db_path = impl_->conditions_dir / "conditions.db";
+  const fs::path db_path = impl_->conditions_db_file;
   std::unique_ptr<v3::SqliteConditionsStoreV3> store;
   std::string err;
   if (!v3::SqliteConditionsStoreV3::OpenReadOnly(db_path.string(), store, err)) {
@@ -3263,7 +3269,7 @@ void StationConfigService::GetConditionPayload(
   namespace v3 = muon::conditions::v3;
   v3::RegisterBuiltinConditionTypes();
 
-  const fs::path db_path = impl_->conditions_dir / "conditions.db";
+  const fs::path db_path = impl_->conditions_db_file;
   std::unique_ptr<v3::SqliteConditionsStoreV3> store;
   std::string err;
   if (!v3::SqliteConditionsStoreV3::OpenReadOnly(db_path.string(), store, err)) {
@@ -3448,7 +3454,7 @@ void StationConfigService::DiffConditionPayloads(
   namespace v3 = muon::conditions::v3;
   v3::RegisterBuiltinConditionTypes();
 
-  const fs::path db_path = impl_->conditions_dir / "conditions.db";
+  const fs::path db_path = impl_->conditions_db_file;
   std::unique_ptr<v3::SqliteConditionsStoreV3> store;
   std::string err;
   if (!v3::SqliteConditionsStoreV3::OpenReadOnly(db_path.string(), store, err)) {
@@ -3536,7 +3542,7 @@ void StationConfigService::ExportConditionsBundle(
   namespace v3 = muon::conditions::v3;
   v3::RegisterBuiltinConditionTypes();
 
-  const fs::path db_path = impl_->conditions_dir / "conditions.db";
+  const fs::path db_path = impl_->conditions_db_file;
   std::unique_ptr<v3::SqliteConditionsStoreV3> store;
   std::string err;
   if (!v3::SqliteConditionsStoreV3::OpenReadOnly(db_path.string(), store, err)) {

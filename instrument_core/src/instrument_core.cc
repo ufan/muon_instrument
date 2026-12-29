@@ -894,15 +894,25 @@ struct InstrumentCore::Impl {
   void DispatchSafetyPreemptToDomains(muon::v1::SafetyPreemptionVerb verb,
                                       const std::string& actor,
                                       const std::string& reason) {
+    const bool preempt_gas =
+        (verb == muon::v1::SAFETY_PREEMPTION_ABORT) || ShouldPreemptGasOnSafeStandby(reason);
+    auto is_gas_domain_key = [](std::string_view key) noexcept {
+      return key == "gas" || key.rfind("gas/", 0U) == 0U;
+    };
     auto dispatch_one = [verb, actor, reason](const std::shared_ptr<IDomainPort>& dp) {
       if (dp) (void)dp->SafetyPreempt(verb, actor, reason);
     };
     dispatch_one(ports.hv);
     dispatch_one(ports.lv);
-    dispatch_one(ports.gas);
+    if (preempt_gas) {
+      dispatch_one(ports.gas);
+    }
     for (const auto& [k, dp] : ports.extra_domains) {
       if (dp && dp.get() != ports.hv.get() && dp.get() != ports.lv.get() &&
           dp.get() != ports.gas.get()) {
+        if (!preempt_gas && is_gas_domain_key(k)) {
+          continue;
+        }
         dispatch_one(dp);
       }
     }
@@ -3503,10 +3513,15 @@ ControlActionOutcome InstrumentCore::SafetyAck(
 ControlActionOutcome InstrumentCore::FaultReset(
     const muon::v1::FaultResetRequest& req,
     const std::string& actor,
-    const std::string& caller_role) {
+    const std::string& caller_role,
+    bool is_break_glass_local) {
   GuardEvaluationContext gctx{};
   gctx.fsm = impl_->fsm.Snapshot();
-  gctx.authority_token = req.authority_token();
+  if (is_break_glass_local && req.authority_token().empty()) {
+    gctx.authority_token = gctx.fsm.authority_detail.authority_token;
+  } else {
+    gctx.authority_token = req.authority_token();
+  }
   gctx.caller_role = caller_role;
 
   std::vector<ActiveHazardInfo> effective_hazards;

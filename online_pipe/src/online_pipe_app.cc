@@ -36,6 +36,7 @@
 #include "muon/conditions/v3/builtin_types.hh"
 #include "muon/conditions/v3/provider.hh"
 #include "muon/conditions/v3/types.hh"
+#include "muon/instrument/conditions_path.hh"
 #include "muon/edm/column_schema.hh"
 #include "muon/io/data_sources.hh"
 #include "muon/monitoring/monitoring_stages.hh"
@@ -860,12 +861,8 @@ bool PreparePipelineConfigAndOptions(const OnlinePipeConfig& cfg,
     };
 
     if (!cfg.conditions_db_dir.empty()) {
-      const std::filesystem::path p(cfg.conditions_db_dir);
-      if (p.extension() == ".db") {
-        binding.db_path = p.string();
-      } else {
-        binding.db_path = (p / "conditions.db").string();
-      }
+      binding.db_path =
+          muon::instrument::ResolveConditionsStoreDirAndDbFile(cfg.conditions_db_dir).db_file;
       binding.package_dir.reset();
       clear_default_sources();
     } else if (!cfg.detector.empty()) {

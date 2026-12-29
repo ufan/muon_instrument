@@ -502,7 +502,13 @@ class GenericDomainPortAdapter final : public muon::instrument_core::IDomainPort
                    : muon::instrument_core::DomainPortCommandResult{
                          true, false, 200, "", "", "", "", ""};
     }
-    if (gas_) return ToCoreSafetyResult(abort ? gas_->Abort(reason) : gas_->SafeStandby(reason));
+    if (gas_) {
+      if (abort) return ToCoreSafetyResult(gas_->Abort(reason));
+      if (muon::instrument_core::ShouldPreemptGasOnSafeStandby(reason)) {
+        return ToCoreSafetyResult(gas_->SafeStandby(reason));
+      }
+      return {true, false, 200, "", "", "gas_flush_preserved_on_standby", "", ""};
+    }
     return {true, false, 200, "", "", "", "", ""};
   }
 
@@ -1033,8 +1039,11 @@ struct StationCoreHost::Impl {
         extrinsics_synth_(options_.topology.site) {
     EnsureDir(options_.work_dir);
     if (!options_.conditions_db_dir.empty()) {
+      const auto resolved_cond = ResolveConditionsStoreDirAndDbFile(options_.conditions_db_dir);
       std::vector<std::string> stage_roots;
-      stage_roots.push_back(options_.conditions_db_dir);
+      if (!resolved_cond.store_dir.empty()) {
+        stage_roots.push_back(resolved_cond.store_dir);
+      }
       if (!options_.work_dir.empty()) stage_roots.push_back(options_.work_dir);
       if (!options_.bundle_stage_dir.empty()) stage_roots.push_back(options_.bundle_stage_dir);
       if (const char* env_b = std::getenv("MUON_BUNDLE_STAGE_DIR");
@@ -2100,8 +2109,10 @@ struct StationCoreHost::Impl {
 
   void LoadProbationStateLocked() {
     const std::filesystem::path base =
-        !options_.conditions_db_dir.empty() ? std::filesystem::path(options_.conditions_db_dir)
-                                            : std::filesystem::path(options_.work_dir);
+        !options_.conditions_db_dir.empty()
+            ? std::filesystem::path(
+                  ResolveConditionsStoreDirAndDbFile(options_.conditions_db_dir).store_dir)
+            : std::filesystem::path(options_.work_dir);
     const std::filesystem::path pfile = base / "probation_state.json";
     std::error_code ec;
     if (!std::filesystem::is_regular_file(pfile, ec)) return;
@@ -2130,8 +2141,10 @@ struct StationCoreHost::Impl {
 
   void SaveProbationStateLocked() const {
     const std::filesystem::path base =
-        !options_.conditions_db_dir.empty() ? std::filesystem::path(options_.conditions_db_dir)
-                                            : std::filesystem::path(options_.work_dir);
+        !options_.conditions_db_dir.empty()
+            ? std::filesystem::path(
+                  ResolveConditionsStoreDirAndDbFile(options_.conditions_db_dir).store_dir)
+            : std::filesystem::path(options_.work_dir);
     std::error_code ec;
     std::filesystem::create_directories(base, ec);
     const std::filesystem::path pfile = base / "probation_state.json";
@@ -2230,7 +2243,8 @@ struct StationCoreHost::Impl {
         !options_.work_dir.empty()
             ? std::filesystem::path(options_.work_dir)
             : (!options_.conditions_db_dir.empty()
-                   ? std::filesystem::path(options_.conditions_db_dir)
+                   ? std::filesystem::path(
+                         ResolveConditionsStoreDirAndDbFile(options_.conditions_db_dir).store_dir)
                    : std::filesystem::temp_directory_path());
     const std::filesystem::path ecsv_path =
         base / "sync2_active" /
@@ -3412,7 +3426,9 @@ ControlActionResult StationCoreHost::RequestApplyConditionsBundle(
     if (!staged_bundle_path.empty()) {
       const std::filesystem::path inbox_root =
           (!impl_->options_.conditions_db_dir.empty()
-               ? std::filesystem::path(impl_->options_.conditions_db_dir)
+               ? std::filesystem::path(
+                     ResolveConditionsStoreDirAndDbFile(impl_->options_.conditions_db_dir)
+                         .store_dir)
                : (!impl_->options_.work_dir.empty()
                       ? std::filesystem::path(impl_->options_.work_dir)
                       : std::filesystem::temp_directory_path())) /

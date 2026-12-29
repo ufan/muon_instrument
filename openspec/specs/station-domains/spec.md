@@ -45,7 +45,7 @@ Defines optional transport-decoupled station slow-control/sensor domains, `muon_
 - **THEN** background StateBus arrivals trigger an edge wakeup without invoking widget callbacks on the I/O thread, and `DrainPendingCallbacks` (`muon_sdk_drain_callbacks`) delivers `RawTopicSample` binary Protobuf payloads (`muon.v1.PipelineMetricsSnapshot`) strictly on the calling GUI thread
 
 ### Requirement: Single-truth `station.extrinsics` topology and `ConditionsBridge` v3
-`station_topology.toml` and `station_topology.cc` SHALL reject `[site]` sections (migrating surveying pose into `station.extrinsics` genesis), and `ConditionsBridge` SHALL use `SqliteConditionsStoreV3` (`0x4D434E33`) + `ContinuousStreamGate`, retiring raw v2 SQLite DDL while retaining `muon::instrument::CampaignConfig`. Refines `FR-005` (`ADR-026`, `OD-05`).
+`station_topology.toml` SHALL reject `[site]` sections (migrating surveying pose into `station.extrinsics` genesis), and `ConditionsBridge`, `StationHost`, `StationConfigService`, and `OnlinePipeApp` SHALL resolve file-or-directory `--conditions-db` paths seamlessly over `SqliteConditionsStoreV3` (`0x4D434E33`) + `ContinuousStreamGate`. Refines `FR-005`, `FR-006` (`ADR-026`, `OD-05`).
 
 #### Scenario: Strict station validation rejects legacy `[site]` and ConditionsBridge uses v3 store
 - **WHEN** `muon station validate --strict` inspects all 4 station configs and `ConditionsBridge` persists live telemetry
