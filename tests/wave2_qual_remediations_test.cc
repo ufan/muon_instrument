@@ -370,14 +370,51 @@ void TestTdQual22GasSafeStandbyDecoupling() {
     }
     EXPECT_TRUE(core.GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_IDLE);
 
+    // [P0] Secondary gas hazard escalation while ALREADY in SAFETY_STATE_INTERLOCKED
+    //      from a prior non-gas hazard (WITHOUT intermediate SafetyAck or FaultReset!):
+    //   Tick 1: hv_channel_tripped -> INTERLOCKED, hv standby called, gas standby NOT called.
+    //   Tick 2: hv_channel_tripped + gas_pressure_sensor_nan -> gas SafeStandby IS dispatched once!
+    //   Tick 3: hv_channel_tripped + gas_pressure_sensor_nan + gas_overpressure_inlet_closed ->
+    //           already preempted in this interlock episode, NOT spammed on Tick 3!
+    muon::instrument_core::StationHealthObservation tick1_hv{};
+    tick1_hv.dispatch_domain_safety = true;
+    tick1_hv.hazards.push_back({"hv_channel_tripped", "mesh_top", false, false});
+    core.OnStationObservation(tick1_hv);
+    EXPECT_TRUE(core.GetStatus().safety() == muon::v1::SAFETY_STATE_INTERLOCKED);
+    EXPECT_TRUE(hv->standby_calls == 3);
+    EXPECT_TRUE(gas->standby_calls == 0);
+    EXPECT_TRUE(gas_aux->standby_calls == 0);
+
+    muon::instrument_core::StationHealthObservation tick2_hv_plus_gas = tick1_hv;
+    tick2_hv_plus_gas.hazards.push_back(
+        {"gas_pressure_sensor_nan", "non-finite box_pressure_kpa", false, false});
+    core.OnStationObservation(tick2_hv_plus_gas);
+    EXPECT_TRUE(core.GetStatus().safety() == muon::v1::SAFETY_STATE_INTERLOCKED);
+    EXPECT_TRUE(gas->standby_calls == 1);
+    EXPECT_TRUE(gas_aux->standby_calls == 1);
+
+    muon::instrument_core::StationHealthObservation tick3_same_episode = tick2_hv_plus_gas;
+    tick3_same_episode.hazards.push_back(
+        {"gas_overpressure_inlet_closed", "box_pressure_kpa=2.5", false, false});
+    core.OnStationObservation(tick3_same_episode);
+    EXPECT_TRUE(gas->standby_calls == 1);
+    EXPECT_TRUE(gas_aux->standby_calls == 1);
+
+    // Clear episode, then verify direct gas_overpressure from NORMAL also dispatches once.
+    tick3_same_episode.hazards.clear();
+    core.OnStationObservation(tick3_same_episode);
+    EXPECT_TRUE(core.SafetyAck(ack, "op1", "operator").ok);
+    if (core.GetStatus().lifecycle() == muon::v1::LIFECYCLE_STATE_FAULT) {
+      EXPECT_TRUE(core.FaultReset(fr, "op1", "operator").ok);
+    }
+
     muon::instrument_core::StationHealthObservation gas_obs{};
     gas_obs.dispatch_domain_safety = true;
     gas_obs.hazards.push_back(
         {"gas_overpressure_inlet_closed", "box_pressure_kpa=2.4", false, false});
     core.OnStationObservation(gas_obs);
-    EXPECT_TRUE(hv->standby_calls == 3);
-    EXPECT_TRUE(gas->standby_calls == 1);
-    EXPECT_TRUE(gas_aux->standby_calls == 1);
+    EXPECT_TRUE(gas->standby_calls == 2);
+    EXPECT_TRUE(gas_aux->standby_calls == 2);
 
     // ABORT always preempts gas & gas/aux regardless of reason!
     muon::v1::SafetyCommandRequest areq;
@@ -1100,6 +1137,49 @@ void TestTdQual17MuonctlBreakGlassDaqForwarding() {
         return muon::backbone::ControlStatus::Ok();
       });
 
+  srv.register_handler<muon::v1::ManageLeaseRequest, muon::v1::ManageLeaseResponse>(
+      "daq", "ManageLease",
+      [&](const muon::backbone::ControlContext& rctx, const muon::v1::ManageLeaseRequest&,
+          muon::v1::ManageLeaseResponse& rep) {
+        std::lock_guard<std::mutex> lk(call_mu);
+        last_method = "ManageLease";
+        last_auth_source = rctx.auth_source;
+        rep.set_ok(true);
+        rep.mutable_lease()->set_holder("station");
+        return muon::backbone::ControlStatus::Ok();
+      });
+
+  const std::string rep_svc_ep = "ipc://" + (dir.path / "live-replay.control.ipc").string();
+  nh.add_endpoint("replay", rep_svc_ep)
+      .register_handler<muon::v1::GetStatusRequest, muon::v1::ReplayStatus>(
+          "replay", "GetReplayStatus",
+          [&](const muon::backbone::ControlContext&, const muon::v1::GetStatusRequest&,
+              muon::v1::ReplayStatus& rep) {
+            rep.set_state(muon::v1::DAQ_STATE_IDLE);
+            rep.set_health(muon::v1::HEALTH_OK);
+            return muon::backbone::ControlStatus::Ok();
+          });
+
+  std::atomic<int> station_bg_notifications{0};
+  const std::string live_station_ep = "ipc://" + (dir.path / "live-station.control.ipc").string();
+  auto& st_srv = nh.add_endpoint("station", live_station_ep);
+  st_srv.register_handler<muon::v1::RequestAuthorityRequest, muon::v1::RequestAuthorityResponse>(
+      "instrument", "RequestAuthority",
+      [&](const muon::backbone::ControlContext&, const muon::v1::RequestAuthorityRequest&,
+          muon::v1::RequestAuthorityResponse& rep) {
+        station_bg_notifications.fetch_add(1, std::memory_order_acq_rel);
+        rep.set_granted(true);
+        rep.set_authority_token("bg-tmp-tok");
+        return muon::backbone::ControlStatus::Ok();
+      });
+  st_srv.register_handler<muon::v1::ReleaseAuthorityRequest, muon::v1::ReleaseAuthorityResponse>(
+      "instrument", "ReleaseAuthority",
+      [&](const muon::backbone::ControlContext&, const muon::v1::ReleaseAuthorityRequest&,
+          muon::v1::ReleaseAuthorityResponse& rep) {
+        rep.set_released(true);
+        return muon::backbone::ControlStatus::Ok();
+      });
+
   nh.start_all();
 
   // 4a. Top-level `muonctl --break-glass daq status` (no --break-glass-reason needed, calls GetStatus!)
@@ -1178,6 +1258,116 @@ void TestTdQual17MuonctlBreakGlassDaqForwarding() {
          "--json", "daq", "--control-endpoint", "tcp://127.0.0.1:19999", "stop-run"});
     EXPECT_TRUE(bad_tcp.exit_code != 0);
     EXPECT_TRUE(bad_tcp.out.find("BREAK_GLASS_LOCAL_ONLY") != std::string::npos);
+  }
+
+  // 4f. Read-only two-word DAQ subverbs (`daq lease status`, `daq lease get`, `daq replay status`)
+  //     with `--break-glass` MUST NOT write break-glass journal or notify stationd!
+  {
+    const std::string ro_journal = (dir.path / "ro_should_not_exist.jsonl").string();
+    station_bg_notifications.store(0, std::memory_order_release);
+
+    const auto ls = RunMuonctl({"--daq-rpc", daq_ep, "--station-rpc", live_station_ep,
+                                "--break-glass-journal", ro_journal, "--break-glass", "--json",
+                                "daq", "lease", "status"});
+    EXPECT_TRUE(ls.exit_code == 0);
+    const auto lg = RunMuonctl({"--daq-rpc", daq_ep, "--station-rpc", live_station_ep,
+                                "--break-glass-journal", ro_journal, "--break-glass", "--json",
+                                "daq", "lease", "get"});
+    EXPECT_TRUE(lg.exit_code == 0);
+    const auto rs = RunMuonctl({"--station-rpc", live_station_ep, "--break-glass-journal",
+                                ro_journal, "--break-glass", "--json", "daq",
+                                "--control-endpoint", rep_svc_ep, "replay", "status"});
+    EXPECT_TRUE(rs.exit_code == 0);
+
+    EXPECT_TRUE(!fs::exists(ro_journal));
+    EXPECT_TRUE(station_bg_notifications.load(std::memory_order_acquire) == 0);
+  }
+
+  // 4g. Inline `muonctl daq --break-glass stop-run --reason <R>` records `<R>` in 0600 journal!
+  {
+    const std::string inl_journal = (dir.path / "inline_bg_reason.jsonl").string();
+    const auto r = RunMuonctl({"--daq-rpc", daq_ep, "--station-rpc", live_station_ep,
+                               "--break-glass-journal", inl_journal, "--json", "daq",
+                               "--break-glass", "stop-run", "--reason", "inline_stop_reason"});
+    EXPECT_TRUE(r.exit_code == 0);
+    std::ifstream ifs(inl_journal);
+    const std::string jtxt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    EXPECT_TRUE(jtxt.find("inline_stop_reason") != std::string::npos);
+    EXPECT_TRUE(station_bg_notifications.load(std::memory_order_acquire) == 1);
+  }
+
+  // 4h. Remote `muonctl --url <gw> daq configure|start-run` accepts all symmetric TD-QUAL-17 aliases!
+  {
+    asio::io_context io;
+    asio::ip::tcp::acceptor acc(
+        io, asio::ip::tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0));
+    const std::string gw_url = "http://127.0.0.1:" + std::to_string(acc.local_endpoint().port());
+    Json captured_req;
+    std::string captured_path;
+
+    auto serve_daq_rpc = [&]() {
+      asio::ip::tcp::socket sock(io);
+      acc.accept(sock);
+      asio::streambuf buf;
+      asio::error_code ec;
+      asio::read_until(sock, buf, "\r\n\r\n", ec);
+      std::istream is(&buf);
+      std::string req_line;
+      std::getline(is, req_line);
+      std::istringstream rls(req_line);
+      std::string m;
+      rls >> m >> captured_path;
+      std::size_t clen = 0U;
+      std::string hl;
+      while (std::getline(is, hl) && hl != "\r" && !hl.empty()) {
+        if (hl.back() == '\r') hl.pop_back();
+        if (hl.rfind("Content-Length:", 0U) == 0U || hl.rfind("content-length:", 0U) == 0U) {
+          clen = static_cast<std::size_t>(std::stoul(hl.substr(15U)));
+        }
+      }
+      std::string bstr(clen, '\0');
+      const std::size_t ready = std::min(clen, buf.size());
+      if (ready > 0U) is.read(bstr.data(), static_cast<std::streamsize>(ready));
+      if (ready < clen) asio::read(sock, asio::buffer(bstr.data() + ready, clen - ready), ec);
+      captured_req = Json::parse(bstr, nullptr, false);
+
+      const std::string resp = R"({"accepted":true,"state":"running"})";
+      std::ostringstream oss;
+      oss << "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+          << resp.size() << "\r\nConnection: close\r\n\r\n"
+          << resp;
+      const std::string wire = oss.str();
+      asio::write(sock, asio::buffer(wire), ec);
+      sock.close(ec);
+    };
+
+    std::thread t_cfg(serve_daq_rpc);
+    const auto r_cfg = RunMuonctl(
+        {"--url", gw_url, "--json", "daq", "configure", "--work-mode", "cosmic", "--fired-strips",
+         "2", "--threshold-file", "/tmp/th.csv", "--data-dir", "/tmp/mcap", "--recording",
+         "false"});
+    t_cfg.join();
+    EXPECT_TRUE(r_cfg.exit_code == 0);
+    EXPECT_TRUE(captured_path == "/api/v1/rpc/daq/Configure");
+    EXPECT_TRUE(captured_req["fired_strips"] == 2);
+    EXPECT_TRUE(captured_req["thresholds_file"] == "/tmp/th.csv");
+    EXPECT_TRUE(captured_req["data_dir"] == "/tmp/mcap");
+    EXPECT_TRUE(captured_req["extra_params"]["work_mode"] == "cosmic");
+    EXPECT_TRUE(captured_req["extra_params"]["recording_enabled"] == "false");
+
+    std::thread t_sr(serve_daq_rpc);
+    const auto r_sr = RunMuonctl(
+        {"--url", gw_url, "--json", "daq", "start-run", "--work-mode", "cosmic", "--fired-strips",
+         "3", "--threshold-file", "/tmp/th2.csv", "--data-dir", "/tmp/mcap2", "--recording",
+         "true"});
+    t_sr.join();
+    EXPECT_TRUE(r_sr.exit_code == 0);
+    EXPECT_TRUE(captured_path == "/api/v1/rpc/daq/StartRun");
+    EXPECT_TRUE(captured_req["mode"] == "DAQ_MODE_COSMIC");
+    EXPECT_TRUE(captured_req["threshold_count"] == 3);
+    EXPECT_TRUE(captured_req["threshold_csv_path"] == "/tmp/th2.csv");
+    EXPECT_TRUE(captured_req["mcap_output_dir"] == "/tmp/mcap2");
+    EXPECT_TRUE(captured_req["record_mcap"] == true);
   }
 
   nh.stop_all();

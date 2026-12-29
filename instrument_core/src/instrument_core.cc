@@ -322,6 +322,7 @@ struct InstrumentCore::Impl {
   std::uint64_t canaries_failed{0};
   std::uint64_t rollbacks_executed{0};
   std::uint64_t safety_preemptions_executed{0};
+  bool gas_preempted_in_interlock_episode{false};
   double latest_rate_1s_hz{0.0};
   double latest_rate_10s_hz{0.0};
 
@@ -896,6 +897,10 @@ struct InstrumentCore::Impl {
                                       const std::string& reason) {
     const bool preempt_gas =
         (verb == muon::v1::SAFETY_PREEMPTION_ABORT) || ShouldPreemptGasOnSafeStandby(reason);
+    if (preempt_gas) {
+      std::lock_guard<std::mutex> lk(state_mu);
+      gas_preempted_in_interlock_episode = true;
+    }
     auto is_gas_domain_key = [](std::string_view key) noexcept {
       return key == "gas" || key.rfind("gas/", 0U) == 0U;
     };
@@ -2384,11 +2389,37 @@ struct InstrumentCore::Impl {
           }
           muon::v1::TransitionRecord itr;
           if (fsm.RaiseSafetyInterlock(any_hard, false, combined, post_expiry_hazards, &itr)) {
-            ++safety_preemptions_executed;
+            {
+              std::lock_guard<std::mutex> lk(state_mu);
+              ++safety_preemptions_executed;
+              last_error = "Safety preemption: " + combined;
+            }
             RecordTransitionAndNotify(itr, "Hazard interlock on bypass expiry: " + combined);
             NotifyLegacyEvent("muon.instrument.safety_preempted", "critical",
                               "SafetySupervisor preempted station (" + combined + ")");
             if (exp_dispatch_domains) {
+              DispatchSafetyPreemptToDomains(
+                  any_hard ? muon::v1::SAFETY_PREEMPTION_ABORT
+                           : muon::v1::SAFETY_PREEMPTION_SAFE_STANDBY,
+                  "safety_supervisor", combined);
+            }
+          } else if (exp_dispatch_domains) {
+            bool escalate_gas = false;
+            {
+              std::lock_guard<std::mutex> lk(state_mu);
+              if (!any_hard && !ShouldPreemptGasOnSafeStandby(combined)) {
+                gas_preempted_in_interlock_episode = false;
+              } else if (!gas_preempted_in_interlock_episode) {
+                ++safety_preemptions_executed;
+                last_error = "Safety preemption: " + combined;
+                escalate_gas = true;
+              }
+            }
+            if (escalate_gas) {
+              NotifyLegacyEvent(
+                  "muon.instrument.safety_preempted", "critical",
+                  "SafetySupervisor escalated active interlock on bypass expiry (" + combined +
+                      ")");
               DispatchSafetyPreemptToDomains(
                   any_hard ? muon::v1::SAFETY_PREEMPTION_ABORT
                            : muon::v1::SAFETY_PREEMPTION_SAFE_STANDBY,
@@ -2837,8 +2868,34 @@ void InstrumentCore::OnStationObservation(const StationHealthObservation& obs) {
                      : muon::v1::SAFETY_PREEMPTION_SAFE_STANDBY,
             "safety_supervisor", combined);
       }
+    } else if (obs.dispatch_domain_safety) {
+      bool escalate_gas = false;
+      {
+        std::lock_guard<std::mutex> lk(impl_->state_mu);
+        if (!any_hard && !ShouldPreemptGasOnSafeStandby(combined)) {
+          impl_->gas_preempted_in_interlock_episode = false;
+        } else if (!impl_->gas_preempted_in_interlock_episode) {
+          ++impl_->safety_preemptions_executed;
+          impl_->last_error = "Safety preemption: " + combined;
+          escalate_gas = true;
+        }
+      }
+      if (escalate_gas) {
+        impl_->NotifyLegacyEvent(
+            "muon.instrument.safety_preempted", "critical",
+            "SafetySupervisor escalated active interlock (" + combined + ")");
+        impl_->DispatchSafetyPreemptToDomains(
+            any_hard ? muon::v1::SAFETY_PREEMPTION_ABORT
+                     : muon::v1::SAFETY_PREEMPTION_SAFE_STANDBY,
+            "safety_supervisor", combined);
+        impl_->NotifyStatus();
+      }
     }
   } else {
+    {
+      std::lock_guard<std::mutex> lk(impl_->state_mu);
+      impl_->gas_preempted_in_interlock_episode = false;
+    }
     muon::v1::TransitionRecord tr;
     impl_->fsm.ClearSafetyIfRecovered("All physical hazards clear", &tr);
   }
@@ -3481,6 +3538,7 @@ ControlActionOutcome InstrumentCore::SafetyAck(
     {
       std::lock_guard<std::mutex> lk(impl_->state_mu);
       impl_->last_error.clear();
+      impl_->gas_preempted_in_interlock_episode = false;
     }
     impl_->NotifyLegacyEvent("muon.instrument.safety_acknowledged", "info",
                              "Safety interlock acknowledged",
@@ -3559,6 +3617,7 @@ ControlActionOutcome InstrumentCore::FaultReset(
     {
       std::lock_guard<std::mutex> lk(impl_->state_mu);
       impl_->last_error.clear();
+      impl_->gas_preempted_in_interlock_episode = false;
     }
     impl_->ForceReclaimAllDomainLeases();
     muon::v1::JournalEntry je;

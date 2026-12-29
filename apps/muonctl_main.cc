@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -17,6 +18,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -2575,7 +2577,18 @@ int RunMuonctlInvocation(int argc,
       std::string daq_lease;
       std::string daq_work_mode;
       std::string daq_th_file;
+      std::string daq_data_dir;
+      std::string daq_th_mode;
+      std::string daq_run_id;
+      std::string daq_run_type;
+      std::string daq_comment;
       std::string daq_reason;
+      std::string daq_recording_raw;
+      bool daq_record_mcap = false;
+      bool daq_no_record_mcap = false;
+      std::optional<std::uint32_t> daq_th_count;
+      std::optional<std::uint32_t> daq_trig_layers;
+      std::optional<std::uint32_t> daq_adc_gain;
       std::uint32_t daq_dur_s = 0U;
       bool rem_json = eff_daq_json;
 
@@ -2585,8 +2598,25 @@ int RunMuonctlInvocation(int argc,
       rem_app.add_flag("--json", rem_json, "Output JSON");
       rem_app.add_option("--timeout-ms", timeout_ms, "HTTP timeout ms");
       rem_app.add_option("op", daq_op, "DAQ operation");
-      rem_app.add_option("--work-mode,--mode", daq_work_mode, "baseline | cosmic");
-      rem_app.add_option("--threshold-file,--thresholds-file", daq_th_file, "Threshold file");
+      rem_app.add_option("--mode,--work-mode", daq_work_mode, "baseline | cosmic");
+      rem_app.add_option("--threshold-file,--threshold-csv,--thresholds-file", daq_th_file,
+                         "Threshold CSV/JSON file");
+      rem_app.add_option("--fired-strips,--threshold-count", daq_th_count,
+                         "Trigger threshold count");
+      rem_app.add_option("--trigger-layers", daq_trig_layers, "Trigger layers");
+      rem_app.add_option("--data-dir,--mcap-dir,--output-dir", daq_data_dir,
+                         "MCAP output directory");
+      rem_app.add_option("--threshold-mode,--threshold-convention", daq_th_mode,
+                         "field_relative | lab_absolute");
+      rem_app.add_option("--adc-gain-code", daq_adc_gain, "ADAS1128 CR0 F[7:0] gain (1..255)");
+      auto* opt_rem_rec =
+          rem_app.add_option("--recording", daq_recording_raw, "true | false")
+              ->multi_option_policy(CLI::MultiOptionPolicy::TakeLast);
+      rem_app.add_flag("--record-mcap", daq_record_mcap, "Enable MCAP recording");
+      rem_app.add_flag("--no-record-mcap", daq_no_record_mcap, "Disable MCAP recording");
+      rem_app.add_option("--run-id", daq_run_id, "Explicit run ID");
+      rem_app.add_option("--run-type", daq_run_type, "Run type");
+      rem_app.add_option("--comment", daq_comment, "Optional run comment");
       auto* opt_rem_dur = rem_app.add_option("--duration-s", daq_dur_s, "Duration (s)");
       rem_app.add_option("--lease-token,--lease-id", daq_lease, "Lease token");
       rem_app.add_option("--reason", daq_reason, "Reason");
@@ -2603,6 +2633,53 @@ int RunMuonctlInvocation(int argc,
         return rem_app.exit(e);
       }
 
+      std::optional<bool> daq_recording_resolved;
+      {
+        bool want_true = daq_record_mcap;
+        bool want_false = daq_no_record_mcap;
+        for (const auto& raw_v : opt_rem_rec->results()) {
+          std::string low;
+          low.reserve(raw_v.size());
+          for (unsigned char c : raw_v) low.push_back(static_cast<char>(std::tolower(c)));
+          if (low == "true" || low == "1") {
+            want_true = true;
+          } else if (low == "false" || low == "0") {
+            want_false = true;
+          } else {
+            const std::string rec_err =
+                "invalid --recording value '" + raw_v + "' (expected true|false|1|0)";
+            if (rem_json) {
+              std::cout << Json{{"ok", false},
+                                {"error_code", "INVALID_PARAMETERS"},
+                                {"detail", rec_err}}
+                               .dump(2)
+                        << "\n";
+            } else {
+              std::cerr << "error: " << rec_err << "\n";
+            }
+            ctx.shutdown();
+            return 2;
+          }
+        }
+        if (want_true && want_false) {
+          const std::string rec_err =
+              "conflicting MCAP recording flags: cannot combine enabling and disabling options";
+          if (rem_json) {
+            std::cout << Json{{"ok", false},
+                              {"error_code", "INVALID_PARAMETERS"},
+                              {"detail", rec_err}}
+                             .dump(2)
+                      << "\n";
+          } else {
+            std::cerr << "error: " << rec_err << "\n";
+          }
+          ctx.shutdown();
+          return 2;
+        }
+        if (want_true) daq_recording_resolved = true;
+        else if (want_false) daq_recording_resolved = false;
+      }
+
       std::string method = "GetStatus";
       Json body = Json::object();
       if (daq_op == "status") {
@@ -2617,7 +2694,18 @@ int RunMuonctlInvocation(int argc,
         body["issued_by"] = "muonctl";
         if (!daq_lease.empty()) body["lease_token"] = daq_lease;
         if (!daq_th_file.empty()) body["thresholds_file"] = daq_th_file;
-        if (!daq_work_mode.empty()) body["extra_params"] = {{"work_mode", daq_work_mode}};
+        if (!daq_data_dir.empty()) body["data_dir"] = daq_data_dir;
+        if (daq_th_count.has_value()) body["fired_strips"] = *daq_th_count;
+        if (daq_trig_layers.has_value()) body["trigger_layers"] = *daq_trig_layers;
+        if (daq_adc_gain.has_value()) body["adc_gain_code"] = *daq_adc_gain;
+        if (!daq_th_mode.empty()) body["threshold_convention"] = daq_th_mode;
+        if (!daq_run_type.empty()) body["run_type"] = daq_run_type;
+        Json extra = Json::object();
+        if (!daq_work_mode.empty()) extra["work_mode"] = daq_work_mode;
+        if (daq_recording_resolved.has_value()) {
+          extra["recording_enabled"] = *daq_recording_resolved ? "true" : "false";
+        }
+        if (!extra.empty()) body["extra_params"] = std::move(extra);
       } else if (daq_op == "set-thresholds") {
         method = "SetThresholds";
         body["issued_by"] = "muonctl";
@@ -2627,13 +2715,57 @@ int RunMuonctlInvocation(int argc,
         method = "StartBaseline";
         body["issued_by"] = "muonctl";
         if (!daq_lease.empty()) body["lease_token"] = daq_lease;
+        if (!daq_data_dir.empty()) body["output_dir"] = daq_data_dir;
         if (opt_rem_dur->count() > 0 && daq_dur_s > 0U) body["duration_s"] = daq_dur_s;
       } else if (daq_op == "start" || daq_op == "start-run") {
+        if (daq_adc_gain.has_value() || !daq_th_mode.empty()) {
+          Json pre_body = {{"issued_by", "muonctl"}};
+          if (!daq_lease.empty()) pre_body["lease_token"] = daq_lease;
+          if (daq_adc_gain.has_value()) pre_body["adc_gain_code"] = *daq_adc_gain;
+          if (!daq_th_mode.empty()) pre_body["threshold_convention"] = daq_th_mode;
+          if (!daq_work_mode.empty()) pre_body["extra_params"] = {{"work_mode", daq_work_mode}};
+          if (daq_trig_layers.has_value() && *daq_trig_layers > 0U) {
+            pre_body["trigger_layers"] = *daq_trig_layers;
+          }
+          if (daq_th_count.has_value() && *daq_th_count > 0U) {
+            pre_body["fired_strips"] = *daq_th_count;
+          }
+          if (!daq_th_file.empty()) pre_body["thresholds_file"] = daq_th_file;
+          int pre_st = 0;
+          std::string pre_resp;
+          std::string pre_err;
+          if (!muon::instrument::cli::InvokeGatewayRemoteRpcJson(
+                  rem_url, rem_tok, "daq", "Configure", pre_body.dump(), timeout_ms, pre_st,
+                  pre_resp, pre_err)) {
+            std::cerr << "error: " << pre_err << "\n";
+            ctx.shutdown();
+            return 2;
+          }
+          const auto pre_parsed = Json::parse(pre_resp, nullptr, false);
+          if (pre_st >= 400 ||
+              (pre_parsed.is_object() && !pre_parsed.value("accepted", true))) {
+            if (rem_json) {
+              std::cout << (pre_parsed.is_discarded() ? pre_resp : pre_parsed.dump(2)) << "\n";
+            } else {
+              std::cout << pre_resp << "\n";
+            }
+            ctx.shutdown();
+            return 1;
+          }
+        }
         method = "StartRun";
         if (!daq_lease.empty()) body["lease_token"] = daq_lease;
+        if (!daq_run_id.empty()) body["run_id"] = daq_run_id;
+        if (!daq_run_type.empty()) body["run_type"] = daq_run_type;
         if (daq_work_mode == "baseline") body["mode"] = "DAQ_MODE_BASELINE";
         else if (daq_work_mode == "cosmic") body["mode"] = "DAQ_MODE_COSMIC";
+        if (daq_trig_layers.has_value()) body["trigger_layers"] = *daq_trig_layers;
+        if (daq_th_count.has_value()) body["threshold_count"] = *daq_th_count;
+        if (!daq_th_file.empty()) body["threshold_csv_path"] = daq_th_file;
+        if (!daq_data_dir.empty()) body["mcap_output_dir"] = daq_data_dir;
+        if (daq_recording_resolved.has_value()) body["record_mcap"] = *daq_recording_resolved;
         if (opt_rem_dur->count() > 0 && daq_dur_s > 0U) body["duration_s"] = daq_dur_s;
+        if (!daq_comment.empty()) body["comment"] = daq_comment;
       } else if (daq_op == "stop" || daq_op == "stop-run") {
         method = "StopRun";
         body["reason"] = daq_reason.empty() ? "muonctl_stop" : daq_reason;
@@ -2723,24 +2855,54 @@ int RunMuonctlInvocation(int argc,
       norm_verb = daq_raw_args[verb_idx];
     }
 
+    std::string second_daq_positional;
+    if (verb_idx < daq_raw_args.size()) {
+      auto takes_value_after_verb = [&](std::string_view flag) noexcept {
+        if (takes_value_before_verb(flag)) return true;
+        return flag == "--owner" || flag == "--holder" || flag == "--token" || flag == "--ttl" ||
+               flag == "--reason" || flag == "--action";
+      };
+      for (std::size_t j = verb_idx + 1U; j < daq_raw_args.size(); ++j) {
+        const std::string& tok = daq_raw_args[j];
+        if (!tok.empty() && tok[0] == '-') {
+          if (takes_value_after_verb(tok) && (j + 1U) < daq_raw_args.size()) {
+            ++j;
+          }
+          continue;
+        }
+        second_daq_positional = tok;
+        break;
+      }
+    }
+
     const bool is_daq_readonly_verb =
         (norm_verb == "status" || norm_verb == "board-params" || norm_verb == "tail-state" ||
-         norm_verb == "tap-raw" || norm_verb == "tui");
+         norm_verb == "tap-raw" || norm_verb == "tui" ||
+         (norm_verb == "lease" &&
+          (second_daq_positional.empty() || second_daq_positional == "status" ||
+           second_daq_positional == "get")) ||
+         (norm_verb == "replay" && second_daq_positional == "status"));
+    const std::string eff_daq_bg_reason =
+        (break_glass || has_inline_break_glass)
+            ? (!eff_bg_reason.empty() ? eff_bg_reason
+                                      : ResolveBreakGlassReason(argc, argv, break_glass_reason))
+            : std::string{};
     const std::string eff_daq_ep = has_inline_control_ep ? inline_control_ep : daq_rpc;
     if ((break_glass || has_inline_break_glass) && !is_daq_readonly_verb &&
         RejectNonLocalBreakGlass(eff_daq_ep, eff_daq_json)) {
       WriteBreakGlassJournalEntry(break_glass_journal_path, "daq",
-                                  norm_verb.empty() ? "daq" : norm_verb, eff_bg_reason, false,
+                                  norm_verb.empty() ? "daq" : norm_verb, eff_daq_bg_reason, false,
                                   "non_local_endpoint");
       ctx.shutdown();
       return 1;
     }
 
-    if (break_glass && !eff_bg_reason.empty() && !has_inline_reason &&
+    if (break_glass && !eff_daq_bg_reason.empty() && !has_inline_reason &&
         (norm_verb == "disconnect" || norm_verb == "stop-run" || norm_verb == "recover" ||
-         norm_verb == "lease" || norm_verb == "bypass" || norm_verb == "safety")) {
+         (norm_verb == "lease" && !is_daq_readonly_verb) || norm_verb == "bypass" ||
+         norm_verb == "safety")) {
       daq_raw_args.push_back("--reason");
-      daq_raw_args.push_back(eff_bg_reason);
+      daq_raw_args.push_back(eff_daq_bg_reason);
     }
 
     if (norm_verb == "start-run" || norm_verb == "baseline") {
@@ -2788,7 +2950,7 @@ int RunMuonctlInvocation(int argc,
     const int daq_rc = muon::daq::hmi::RunDaqCliArgs(hmi_args);
     if ((break_glass || has_inline_break_glass) && !is_daq_readonly_verb) {
       const std::string j_reason =
-          !eff_bg_reason.empty() ? eff_bg_reason : std::string("daq_break_glass");
+          !eff_daq_bg_reason.empty() ? eff_daq_bg_reason : std::string("daq_break_glass");
       WriteBreakGlassJournalEntry(break_glass_journal_path, "daq",
                                   norm_verb.empty() ? "daq" : norm_verb, j_reason, daq_rc == 0,
                                   daq_rc == 0 ? "accepted" : "rejected");
