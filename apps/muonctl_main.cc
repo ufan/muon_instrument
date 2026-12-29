@@ -3435,6 +3435,21 @@ int RunMuonctlInvocation(int argc,
       rpc.stop();
     }
   } else if (*sc_pipe_ng) {
+    const bool use_remote_gateway_pipe =
+        (opt_gateway_url->count() > 0) && pipe_ng_endpoint.empty() &&
+        (opt_pipe_rpc->count() == 0) && (opt_global_rpc->count() == 0);
+    if (use_remote_gateway_pipe && (*sc_png_status || (*sc_png_topo && !png_topo_raw))) {
+      ctx.shutdown();
+      std::vector<std::string> gw_args = {
+          "rpc", "pipeline", *sc_png_status ? "GetStatus" : "GetTopology", "{}"};
+      return muon::instrument::cli::RunGatewayCliArgs(
+          gw_args,
+          gateway_url,
+          gateway_token,
+          opt_timeout_ms->count() > 0 ? timeout_ms : 0,
+          as_json);
+    }
+
     const std::string target_pipe_rpc =
         !pipe_ng_endpoint.empty() ? muon::instrument::cli::ExpandRuntimeDirUri(pipe_ng_endpoint) : pipe_rpc;
 

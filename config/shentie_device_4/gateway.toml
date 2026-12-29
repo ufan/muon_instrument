@@ -4,8 +4,8 @@ schema_version = 1
 
 [http]
 bind_host = "0.0.0.0"
-# Port 1880 is already permitted through shentie-device-4's UFW firewall (formerly Node-RED web UI).
-bind_port = 1880
+# Use port 18080 so muon-gatewayd coexists cleanly alongside legacy Node-RED (:1880) slow-control UI.
+bind_port = 18080
 cors_allowed_origin = "*"
 worker_threads = 1
 protect_metrics = false
