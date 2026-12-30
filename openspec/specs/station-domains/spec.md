@@ -108,7 +108,7 @@ Domain daemons and `muon_daqd` SHALL require `InstrumentCore` lease ownership (`
 - **THEN** `GatewayClient` drives live Gateway RPC/stream calls cleanly, `muonctl actions --json` reflects `(muon.v1.action)` specs, and the relocated C11/C++17 SDK consumer passes using installed `share/` resources
 
 ### Requirement: `TelemHistorian` (`muon-telemd`) and Canonical `state/*` / `event/*` Topics
-`instrument` SHALL package the SQLite time-series rollup archiver as `Muon::TelemHistorian` (`muon-telemd`, `backend = "telem_historian_sqlite"`), SHALL flush SQLite spool/rollup transactions asynchronously on a dedicated background writer thread without blocking `StateSubscriber` or slow-control domain loops, and SHALL publish single-source canonical `state/instrument/*`, `state/domain/*`, `state/regime/status`, `state/pipeline/*`, `state/hil_sim/status`, `state/workbench_replay/session`, and `event/*` topics without duplicate alias broadcasts.
+`instrument` SHALL package the SQLite rollup archiver as `Muon::TelemHistorian` (`muon-telemd`), flushing SQLite transactions asynchronously on a dedicated writer thread without blocking slow-control loops, and SHALL publish canonical `state/{instrument,domain,regime,pipeline,hil_sim,workbench_replay}/*` and `event/*` topics without duplicate alias broadcasts.
 
 #### Scenario: Multi-instance domain publishes canonical topic once
 - **WHEN** `muon-domaind` or `muon-stationd` publishes status for `env/internal`
