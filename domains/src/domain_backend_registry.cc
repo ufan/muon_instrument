@@ -397,9 +397,10 @@ class HostHvBackend final : public IHvBackend {
       liveness_.hardware_mode = true;
       if (!modbus_ && ctx.device_map != nullptr) {
         const auto bind = BuildModbusAdaptersFromDeviceMap(
-            *ctx.device_map, ctx.domain_instance, ctx.sim_bus, ctx.sim_buses_by_id);
+            *ctx.device_map, ctx.domain_instance, ctx.sim_bus, ctx.sim_buses_by_id,
+            ctx.suppress_cross_bus_local_env_modbus);
         modbus_ = bind.hv_modbus;
-        if (!local_env_modbus_) {
+        if (!local_env_modbus_ && !ctx.suppress_cross_bus_local_env_modbus) {
           local_env_modbus_ = bind.hv_local_env_modbus;
         }
       }

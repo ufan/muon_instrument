@@ -816,6 +816,22 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
   )
   add_test(NAME instrument.instrument_core_m3_test COMMAND instrument_core_m3_test)
 
+  add_executable(instrument_td_qual_28_test
+    tests/td_qual_28_slowctrl_staleness_test.cc
+  )
+  target_link_libraries(instrument_td_qual_28_test PRIVATE
+    muon_station_host
+    muon_telem_historian_lib
+    $<BUILD_INTERFACE:Muon::Asio>
+    Threads::Threads
+  )
+  muon_apply_compile_options(instrument_td_qual_28_test PEDANTIC)
+  target_compile_definitions(instrument_td_qual_28_test PRIVATE
+    MUON_INSTRUMENT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+  )
+  add_test(NAME instrument.TD-QUAL-28 COMMAND instrument_td_qual_28_test)
+  set_tests_properties(instrument.TD-QUAL-28 PROPERTIES LABELS "instrument:TD-QUAL-28;ADR-018")
+
   # Optional hints for sibling v3 binaries (muon-daqd, muon-pipe, muon-gatewayd) for live E2E.
   get_filename_component(_active_preset_name "${CMAKE_CURRENT_BINARY_DIR}" NAME)
   set(_muon_bin_hints "")

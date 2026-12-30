@@ -130,6 +130,7 @@ class StationHost {
   [[nodiscard]] StationCoreHost* core_host() noexcept;
   [[nodiscard]] muon::instrument_core::InstrumentCore* instrument_core() noexcept;
   [[nodiscard]] domains::IDomainServer* domain_server(std::string_view domain) const;
+  [[nodiscard]] std::vector<std::string> bus_worker_ids() const;
   [[nodiscard]] regime::RegimeEngine* regime_engine() noexcept;
   [[nodiscard]] telem_historian::TelemHistorian* telem_historian() noexcept;
   [[nodiscard]] config_service::StationConfigService* config_service() noexcept;

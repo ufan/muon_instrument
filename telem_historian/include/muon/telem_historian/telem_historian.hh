@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -10,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <variant>
 #include <vector>
 
@@ -113,6 +115,9 @@ class TelemHistorian {
   // Directly projects and emits a single TelemetryPoint to configured non-blocking sinks.
   bool EmitPoint(const TelemetryPoint& pt);
 
+  // Non-blocking StateBus message ingestion hook for embedded hosts sharing a StateSubscriber.
+  void IngestStateMessage(std::string_view topic, std::string_view payload);
+
   // Thread-safe read-only SQLite rollup query for muon.v1.TelemetryHistoryService.
   bool QueryRollups(const muon::v1::QueryRollupsRequest& req,
                     muon::v1::QueryRollupsResponse& resp,
@@ -125,6 +130,8 @@ class TelemHistorian {
 
  private:
   void OnStateMessage(std::string_view topic, std::string_view payload);
+  void SqliteWorkerLoop();
+  void DrainAsyncSqliteQueue() const;
   bool WriteRawLineNonBlocking(const std::string& line_with_nl);
   bool WriteToSpoolLocked(const std::string& line_with_nl);
   bool WriteSingleToSqliteLocked(const TelemetryPoint& pt, const std::string& json_line);
@@ -145,6 +152,20 @@ class TelemHistorian {
   std::vector<std::unique_ptr<muon::backbone::StateSubscriber>> subs_;
   std::atomic<bool> running_{false};
 
+  mutable std::mutex queue_mu_;
+  mutable std::condition_variable queue_cv_;
+  mutable std::condition_variable flushed_cv_;
+  std::vector<PendingSqliteRecord> async_sqlite_queue_;
+  std::size_t max_async_queue_rows_{8192U};
+  std::uint64_t enqueued_seq_{0U};
+  mutable std::uint64_t flush_requested_seq_{0U};
+  std::uint64_t flushed_seq_{0U};
+  bool stop_sqlite_worker_{false};
+  std::atomic<bool> sqlite_worker_active_{false};
+  std::thread::id sqlite_worker_tid_{};
+  std::thread sqlite_worker_;
+  std::map<std::string, std::pair<std::string, std::uint64_t>> last_topic_event_ns_by_instance_;
+
   mutable std::mutex sink_mu_;
   int spool_fd_{-1};
   std::size_t spool_bytes_written_{0};
@@ -155,7 +176,6 @@ class TelemHistorian {
   ::sqlite3_stmt* stmt_rollup_10m_{nullptr};
   std::size_t sqlite_row_count_{0};
   std::vector<PendingSqliteRecord> pending_sqlite_;
-  std::map<std::string, std::pair<std::string, std::uint64_t>> last_topic_event_ns_by_instance_;
   std::chrono::steady_clock::time_point last_sqlite_flush_tp_{std::chrono::steady_clock::now()};
   std::chrono::steady_clock::time_point last_wal_checkpoint_tp_{};
   int unix_fd_{-1};

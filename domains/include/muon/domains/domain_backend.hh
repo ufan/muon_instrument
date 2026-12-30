@@ -18,7 +18,9 @@
 #include "muon/v1/pose.pb.h"
 #include "muon/v1/vibration.pb.h"
 
+#include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <optional>
@@ -66,6 +68,70 @@ struct LocalEnvFeed {
   double temperature_c{25.0};
   double humidity_rh{45.0};
   std::uint64_t observed_utc_ns{0};
+  std::uint64_t observed_mono_ns{0};
+};
+
+// Lock-free atomic LVC cache for feeding local cabinet temperature/RH into HvController
+// without blocking RPCs or cross-bus Modbus reads inside HvDomainServer::TickOnce (TD-QUAL-28).
+class AtomicLocalEnvCache {
+ public:
+  void Store(double temperature_c,
+             double humidity_rh,
+             std::uint64_t observed_utc_ns,
+             std::uint64_t observed_mono_ns) noexcept {
+    std::uint64_t t_bits = 0ULL;
+    std::uint64_t h_bits = 0ULL;
+    std::memcpy(&t_bits, &temperature_c, sizeof(t_bits));
+    std::memcpy(&h_bits, &humidity_rh, sizeof(h_bits));
+    const std::uint64_t s = seq_.load(std::memory_order_relaxed);
+    seq_.store(s + 1ULL, std::memory_order_release);
+    temp_bits_.store(t_bits, std::memory_order_relaxed);
+    rh_bits_.store(h_bits, std::memory_order_relaxed);
+    utc_ns_.store(observed_utc_ns, std::memory_order_relaxed);
+    mono_ns_.store(observed_mono_ns, std::memory_order_relaxed);
+    valid_.store(true, std::memory_order_relaxed);
+    seq_.store(s + 2ULL, std::memory_order_release);
+  }
+
+  void Invalidate() noexcept {
+    const std::uint64_t s = seq_.load(std::memory_order_relaxed);
+    seq_.store(s + 1ULL, std::memory_order_release);
+    valid_.store(false, std::memory_order_relaxed);
+    seq_.store(s + 2ULL, std::memory_order_release);
+  }
+
+  [[nodiscard]] LocalEnvFeed Load() const noexcept {
+    for (int attempt = 0; attempt < 16; ++attempt) {
+      const std::uint64_t s1 = seq_.load(std::memory_order_acquire);
+      if ((s1 & 1ULL) != 0ULL) {
+        continue;
+      }
+      LocalEnvFeed out{};
+      out.valid = valid_.load(std::memory_order_relaxed);
+      const std::uint64_t t_bits = temp_bits_.load(std::memory_order_relaxed);
+      const std::uint64_t h_bits = rh_bits_.load(std::memory_order_relaxed);
+      out.observed_utc_ns = utc_ns_.load(std::memory_order_relaxed);
+      out.observed_mono_ns = mono_ns_.load(std::memory_order_relaxed);
+      std::atomic_thread_fence(std::memory_order_acquire);
+      const std::uint64_t s2 = seq_.load(std::memory_order_relaxed);
+      if (s1 == s2) {
+        if (out.valid) {
+          std::memcpy(&out.temperature_c, &t_bits, sizeof(out.temperature_c));
+          std::memcpy(&out.humidity_rh, &h_bits, sizeof(out.humidity_rh));
+        }
+        return out;
+      }
+    }
+    return LocalEnvFeed{};
+  }
+
+ private:
+  std::atomic<std::uint64_t> seq_{0ULL};
+  std::atomic<bool> valid_{false};
+  std::atomic<std::uint64_t> temp_bits_{0ULL};
+  std::atomic<std::uint64_t> rh_bits_{0ULL};
+  std::atomic<std::uint64_t> utc_ns_{0ULL};
+  std::atomic<std::uint64_t> mono_ns_{0ULL};
 };
 
 // Async notification sink allowing event-driven backends (e.g. SocketCAN fault frames) to wake
@@ -82,6 +148,7 @@ struct BackendBuildContext {
   std::string params_json{"{}"};
   bool read_only{false};
   bool require_hardware{false};
+  bool suppress_cross_bus_local_env_modbus{false};
   const hal::DeviceMap* device_map{nullptr};
   std::shared_ptr<BoardSessionRegistry> board_sessions;
   std::shared_ptr<hal::SimModbusBus> sim_bus;

@@ -891,6 +891,24 @@ bool TelemHistorian::Start(std::string& error_out) {
     }
   }
 
+  if (!cfg_.unix_socket_path.empty()) {
+    std::lock_guard<std::mutex> lk(sink_mu_);
+    (void)EnsureUnixSocketConnectedLocked();
+  }
+
+  if (!cfg_.sqlite_spool_path.empty()) {
+    {
+      std::lock_guard<std::mutex> qlk(queue_mu_);
+      stop_sqlite_worker_ = false;
+    }
+    sqlite_worker_active_.store(true, std::memory_order_release);
+    sqlite_worker_ = std::thread([this]() { SqliteWorkerLoop(); });
+    {
+      std::lock_guard<std::mutex> qlk(queue_mu_);
+      sqlite_worker_tid_ = sqlite_worker_.get_id();
+    }
+  }
+
   if (cfg_.shared_rpc_endpoint != nullptr) {
     RegisterTelemetryHistoryRpcHandlers(*cfg_.shared_rpc_endpoint, *this);
   } else if (has_own_rpc_ep && ctx_ != nullptr) {
@@ -922,11 +940,6 @@ bool TelemHistorian::Start(std::string& error_out) {
     }
   }
 
-  if (!cfg_.unix_socket_path.empty()) {
-    std::lock_guard<std::mutex> lk(sink_mu_);
-    (void)EnsureUnixSocketConnectedLocked();
-  }
-
   running_.store(true, std::memory_order_release);
   return true;
 }
@@ -946,8 +959,122 @@ void TelemHistorian::Stop() {
     owned_ctx_.reset();
   }
   ctx_ = nullptr;
+
+  if (sqlite_worker_.joinable()) {
+    {
+      std::lock_guard<std::mutex> qlk(queue_mu_);
+      stop_sqlite_worker_ = true;
+    }
+    queue_cv_.notify_all();
+    sqlite_worker_.join();
+  }
+  {
+    std::lock_guard<std::mutex> qlk(queue_mu_);
+    sqlite_worker_tid_ = std::thread::id{};
+  }
+  sqlite_worker_active_.store(false, std::memory_order_release);
+
+  std::vector<PendingSqliteRecord> leftover;
+  {
+    std::lock_guard<std::mutex> qlk(queue_mu_);
+    leftover.swap(async_sqlite_queue_);
+    flushed_seq_ = enqueued_seq_;
+  }
+  flushed_cv_.notify_all();
+
   std::lock_guard<std::mutex> lk(sink_mu_);
+  if (!leftover.empty()) {
+    pending_sqlite_.insert(pending_sqlite_.end(), std::make_move_iterator(leftover.begin()),
+                           std::make_move_iterator(leftover.end()));
+  }
   CloseSinksLocked();
+}
+
+void TelemHistorian::SqliteWorkerLoop() {
+  auto last_worker_flush_tp = std::chrono::steady_clock::now();
+  while (true) {
+    std::vector<PendingSqliteRecord> batch;
+    std::uint64_t batch_seq = 0U;
+    bool should_stop = false;
+    {
+      std::unique_lock<std::mutex> qlk(queue_mu_);
+      auto ready = [this]() {
+        return stop_sqlite_worker_ || async_sqlite_queue_.size() >= 32U ||
+               flush_requested_seq_ > flushed_seq_;
+      };
+      if (!ready()) {
+        // Use system_clock wait_until (pthread_cond_timedwait) for GCC libtsan compatibility.
+        queue_cv_.wait_until(
+            qlk, std::chrono::system_clock::now() + std::chrono::milliseconds(250), ready);
+      }
+      should_stop = stop_sqlite_worker_;
+      const auto now = std::chrono::steady_clock::now();
+      const bool due_timer =
+          !async_sqlite_queue_.empty() &&
+          (now - last_worker_flush_tp) >= std::chrono::milliseconds(1000);
+      const bool flush_req = (flush_requested_seq_ > flushed_seq_);
+      if (!async_sqlite_queue_.empty() &&
+          (should_stop || async_sqlite_queue_.size() >= 32U || flush_req || due_timer)) {
+        batch.swap(async_sqlite_queue_);
+        batch_seq = enqueued_seq_;
+      } else if (flush_req && async_sqlite_queue_.empty()) {
+        batch_seq = enqueued_seq_;
+      }
+    }
+
+    if (!batch.empty()) {
+      std::lock_guard<std::mutex> slk(sink_mu_);
+      pending_sqlite_.insert(pending_sqlite_.end(), std::make_move_iterator(batch.begin()),
+                             std::make_move_iterator(batch.end()));
+      (void)FlushSqliteLocked();
+      last_worker_flush_tp = std::chrono::steady_clock::now();
+    }
+
+    if (batch_seq > 0U) {
+      {
+        std::lock_guard<std::mutex> qlk(queue_mu_);
+        if (batch_seq > flushed_seq_) {
+          flushed_seq_ = batch_seq;
+        }
+      }
+      flushed_cv_.notify_all();
+    }
+
+    if (should_stop) {
+      break;
+    }
+  }
+}
+
+void TelemHistorian::IngestStateMessage(std::string_view topic, std::string_view payload) {
+  OnStateMessage(topic, payload);
+}
+
+void TelemHistorian::DrainAsyncSqliteQueue() const {
+  if (cfg_.sqlite_spool_path.empty()) {
+    return;
+  }
+  if (sqlite_worker_active_.load(std::memory_order_acquire)) {
+    std::unique_lock<std::mutex> qlk(queue_mu_);
+    if (std::this_thread::get_id() != sqlite_worker_tid_) {
+      const std::uint64_t target_seq = enqueued_seq_;
+      if (target_seq <= flushed_seq_ && async_sqlite_queue_.empty()) {
+        return;
+      }
+      if (target_seq > flush_requested_seq_) {
+        flush_requested_seq_ = target_seq;
+      }
+      queue_cv_.notify_one();
+      flushed_cv_.wait_until(
+          qlk, std::chrono::system_clock::now() + std::chrono::seconds(5),
+          [this, target_seq]() { return flushed_seq_ >= target_seq || stop_sqlite_worker_; });
+      return;
+    }
+  }
+  std::lock_guard<std::mutex> lk(sink_mu_);
+  if (sqlite_db_ != nullptr && !pending_sqlite_.empty()) {
+    (void)const_cast<TelemHistorian*>(this)->FlushSqliteLocked();
+  }
 }
 
 void TelemHistorian::CloseSinksLocked() noexcept {
@@ -1000,7 +1127,7 @@ void TelemHistorian::OnStateMessage(std::string_view topic, std::string_view pay
     if (pt.has_source_event_time && pt.event_time_utc_ns > 0ULL && !pt.instance_id.empty()) {
       bool is_alias_dup = false;
       {
-        std::lock_guard<std::mutex> lk(sink_mu_);
+        std::lock_guard<std::mutex> lk(queue_mu_);
         const std::string key = pt.measurement + ":" + pt.domain + ":" + pt.instance_id;
         auto it = last_topic_event_ns_by_instance_.find(key);
         if (it != last_topic_event_ns_by_instance_.end() &&
@@ -1020,12 +1147,12 @@ void TelemHistorian::OnStateMessage(std::string_view topic, std::string_view pay
 }
 
 void TelemHistorian::PollOnce() {
-  std::lock_guard<std::mutex> lk(sink_mu_);
-  if (sqlite_db_ != nullptr && !pending_sqlite_.empty()) {
-    (void)FlushSqliteLocked();
-  }
-  if (!cfg_.unix_socket_path.empty() && unix_fd_ < 0) {
-    (void)EnsureUnixSocketConnectedLocked();
+  DrainAsyncSqliteQueue();
+  if (!cfg_.unix_socket_path.empty()) {
+    std::lock_guard<std::mutex> lk(sink_mu_);
+    if (unix_fd_ < 0) {
+      (void)EnsureUnixSocketConnectedLocked();
+    }
   }
 }
 
@@ -1039,12 +1166,29 @@ bool TelemHistorian::EmitPoint(const TelemetryPoint& pt) {
     ok = WriteRawLineNonBlocking(json_line + "\n") && ok;
   }
   if (!cfg_.sqlite_spool_path.empty()) {
-    std::lock_guard<std::mutex> lk(sink_mu_);
-    pending_sqlite_.push_back(PendingSqliteRecord{pt, json_line});
-    const auto now = std::chrono::steady_clock::now();
-    if (pending_sqlite_.size() >= 32U ||
-        (now - last_sqlite_flush_tp_) >= std::chrono::milliseconds(1000)) {
-      (void)FlushSqliteLocked();
+    if (sqlite_worker_active_.load(std::memory_order_acquire)) {
+      bool should_notify = false;
+      {
+        std::lock_guard<std::mutex> qlk(queue_mu_);
+        if (async_sqlite_queue_.size() >= max_async_queue_rows_) {
+          records_dropped_backpressure_.fetch_add(1U, std::memory_order_relaxed);
+          return false;
+        }
+        async_sqlite_queue_.push_back(PendingSqliteRecord{pt, json_line});
+        ++enqueued_seq_;
+        should_notify = (async_sqlite_queue_.size() >= 32U);
+      }
+      if (should_notify) {
+        queue_cv_.notify_one();
+      }
+    } else {
+      std::lock_guard<std::mutex> lk(sink_mu_);
+      pending_sqlite_.push_back(PendingSqliteRecord{pt, json_line});
+      const auto now = std::chrono::steady_clock::now();
+      if (pending_sqlite_.size() >= 32U ||
+          (now - last_sqlite_flush_tp_) >= std::chrono::milliseconds(1000)) {
+        (void)FlushSqliteLocked();
+      }
     }
   }
   return ok;
@@ -1311,10 +1455,7 @@ bool TelemHistorian::WriteToUnixSocketLocked(const std::string& line_with_nl) {
 
 TelemHistorianCounters TelemHistorian::SnapshotCounters() const noexcept {
   try {
-    std::lock_guard<std::mutex> lk(sink_mu_);
-    if (sqlite_db_ != nullptr && !pending_sqlite_.empty()) {
-      (void)const_cast<TelemHistorian*>(this)->FlushSqliteLocked();
-    }
+    DrainAsyncSqliteQueue();
   } catch (...) {
   }
   TelemHistorianCounters c{};
@@ -1698,14 +1839,10 @@ bool TelemHistorian::QueryRollups(const muon::v1::QueryRollupsRequest& req,
 
   const bool is_mem_db = (cfg_.sqlite_spool_path == ":memory:" ||
                           cfg_.sqlite_spool_path.find("mode=memory") != std::string::npos);
-  {
+  DrainAsyncSqliteQueue();
+  if (is_mem_db) {
     std::lock_guard<std::mutex> lk(sink_mu_);
-    if (sqlite_db_ != nullptr && !pending_sqlite_.empty()) {
-      (void)const_cast<TelemHistorian*>(this)->FlushSqliteLocked();
-    }
-    if (is_mem_db) {
-      return run_query(sqlite_db_);
-    }
+    return run_query(sqlite_db_);
   }
 
   std::error_code fs_ec;

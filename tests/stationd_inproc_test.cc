@@ -53,6 +53,13 @@ bool WaitUntil(Pred&& pred, int timeout_ms) {
 }
 
 int ReadCurrentProcessThreadCount() {
+  // Ensure sanitizer runtimes (e.g. libtsan's permanent background thread) complete one-time
+  // initialization before sampling /proc/self/status thread deltas.
+  static const bool kWarmup = []() {
+    std::thread([] {}).join();
+    return true;
+  }();
+  (void)kWarmup;
   std::ifstream ifs("/proc/self/status");
   std::string line;
   while (std::getline(ifs, line)) {

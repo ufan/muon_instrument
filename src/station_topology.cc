@@ -72,6 +72,29 @@ bool ParseSlotNode(const toml::node* node,
   } else if (const auto* i = (*tbl)["max_age_s"].as_integer()) {
     slot.max_age_s = static_cast<double>(i->get());
   }
+  if (const auto* f = (*tbl)["stale_warn_s"].as_floating_point()) {
+    slot.stale_warn_s = f->get();
+  } else if (const auto* i = (*tbl)["stale_warn_s"].as_integer()) {
+    slot.stale_warn_s = static_cast<double>(i->get());
+  }
+  if (tbl->contains("stale_warn_s") && slot.stale_warn_s <= 0.0) {
+    error_out = "domains." + name + ".stale_warn_s must be > 0";
+    return false;
+  }
+  if (const auto* f = (*tbl)["stale_interlock_s"].as_floating_point()) {
+    slot.stale_interlock_s = f->get();
+  } else if (const auto* i = (*tbl)["stale_interlock_s"].as_integer()) {
+    slot.stale_interlock_s = static_cast<double>(i->get());
+  }
+  if (tbl->contains("stale_interlock_s") && slot.stale_interlock_s <= 0.0) {
+    error_out = "domains." + name + ".stale_interlock_s must be > 0";
+    return false;
+  }
+  if (slot.stale_warn_s > 0.0 && slot.stale_interlock_s > 0.0 &&
+      slot.stale_interlock_s < slot.stale_warn_s) {
+    error_out = "domains." + name + ".stale_interlock_s must be >= stale_warn_s";
+    return false;
+  }
   return true;
 }
 
@@ -251,8 +274,39 @@ bool LoadStationTopologyFromTomlFile(const std::string& path,
         topo.safety.domain_read_timeout_ms =
             static_cast<std::uint32_t>(std::max<std::int64_t>(50, rt->get()));
       }
-      topo.safety.default_max_age_s =
-          std::max(0.2, ReadDoubleOr(*sf, "default_max_age_s", topo.safety.default_max_age_s));
+      if (sf->contains("default_max_age_s")) {
+        topo.safety.default_max_age_s = std::max(0.2, ReadDoubleOr(*sf, "default_max_age_s", 5.0));
+      }
+      if (sf->contains("stale_warn_s")) {
+        const double sw = ReadDoubleOr(*sf, "stale_warn_s", -1.0);
+        if (sw <= 0.0) {
+          error_out = "safety.stale_warn_s must be > 0";
+          return false;
+        }
+        topo.safety.stale_warn_s = sw;
+        topo.safety.has_explicit_stale_warn = true;
+      }
+      if (sf->contains("stale_interlock_s")) {
+        const double si = ReadDoubleOr(*sf, "stale_interlock_s", -1.0);
+        if (si <= 0.0) {
+          error_out = "safety.stale_interlock_s must be > 0";
+          return false;
+        }
+        topo.safety.stale_interlock_s = si;
+        topo.safety.has_explicit_stale_interlock = true;
+      }
+      if (topo.safety.has_explicit_stale_warn || topo.safety.has_explicit_stale_interlock) {
+        const double eff_warn = topo.safety.effective_stale_warn_s();
+        const double raw_interlock = topo.safety.has_explicit_stale_interlock
+                                         ? topo.safety.stale_interlock_s
+                                         : (topo.safety.default_max_age_s > 0.0
+                                                ? topo.safety.default_max_age_s
+                                                : topo.safety.stale_interlock_s);
+        if (raw_interlock < eff_warn) {
+          error_out = "safety.stale_interlock_s must be >= safety.stale_warn_s";
+          return false;
+        }
+      }
       topo.safety.max_clock_skew_s =
           std::max(0.0, ReadDoubleOr(*sf, "max_clock_skew_s", topo.safety.max_clock_skew_s));
       topo.safety.min_gain_mesh_voltage_v =
@@ -362,7 +416,8 @@ bool LoadStationTopologyFromTomlFile(const std::string& path,
       };
       auto is_slot_field = [](std::string_view k) noexcept {
         return k == "presence" || k == "enabled" || k == "url" || k == "control_endpoint" ||
-               k == "rpc_endpoint" || k == "state_endpoint" || k == "max_age_s";
+               k == "rpc_endpoint" || k == "state_endpoint" || k == "max_age_s" ||
+               k == "stale_warn_s" || k == "stale_interlock_s";
       };
 
       for (const char* base_dom : {"hv", "lv", "gas", "pose"}) {

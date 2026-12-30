@@ -22,8 +22,12 @@ struct DomainView {
   bool configured{false};
   bool required{false};
   bool reachable{false};  // last poll returned ok
-  bool fresh{false};      // reachable, recent, value advancing and (live) clock-consistent
-  double age_s{0.0};      // since last ok poll (monotonic); large if never ok
+  bool fresh{false};            // reachable, recent, value advancing and (live) clock-consistent
+  bool stale_warn_only{false};  // Stage 1 grace window [stale_warn_s, stale_interlock_s]
+  double age_s{0.0};            // since last ok poll (monotonic); large if never ok
+  double sample_age_s{0.0};     // hardware sample age (monotonic; immune to host NTP jumps)
+  double stale_warn_s{10.0};
+  double stale_interlock_s{30.0};
   std::uint32_t consecutive_failures{0};
   std::string stale_reason{};
   Dto value{};

@@ -134,7 +134,8 @@ DomainAdaptersBinding BuildModbusAdaptersFromDeviceMap(
     const hal::DeviceMap& map,
     std::string_view domain_instance,
     std::shared_ptr<hal::SimModbusBus> sim_bus,
-    const std::map<std::string, std::shared_ptr<hal::SimModbusBus>>* sim_buses_by_id) {
+    const std::map<std::string, std::shared_ptr<hal::SimModbusBus>>* sim_buses_by_id,
+    bool suppress_cross_bus_local_env_modbus) {
   DomainAdaptersBinding out{};
 
   auto sim_for = [&](const hal::DeviceBinding& b) -> std::shared_ptr<hal::SimModbusBus> {
@@ -171,15 +172,18 @@ DomainAdaptersBinding BuildModbusAdaptersFromDeviceMap(
     }
   } else if (kind == DomainKind::kHv) {
     const std::string_view comp = (domain_instance == "hv") ? "hv_bias_4ch" : "";
-    if (const auto* b = find_dev(comp, domain_instance)) {
-      if (auto cli = MakeClientForDeviceBinding(map, *b, sim_for(*b))) {
-        out.hv_modbus = std::make_shared<Gen1HvModbusAdapter>(std::move(cli), b->unit_id);
+    const hal::DeviceBinding* hv_b = find_dev(comp, domain_instance);
+    if (hv_b != nullptr) {
+      if (auto cli = MakeClientForDeviceBinding(map, *hv_b, sim_for(*hv_b))) {
+        out.hv_modbus = std::make_shared<Gen1HvModbusAdapter>(std::move(cli), hv_b->unit_id);
       }
     }
-    if (const auto* env_b = find_dev("box_th_sensor", "env/internal")) {
-      if (auto env_cli = MakeClientForDeviceBinding(map, *env_b, sim_for(*env_b))) {
-        out.hv_local_env_modbus = std::make_shared<Gen1EnvModbusAdapter>(
-            std::move(env_cli), env_b->unit_id, env_b->driver_model);
+    if (!suppress_cross_bus_local_env_modbus) {
+      if (const auto* env_b = find_dev("box_th_sensor", "env/internal")) {
+        if (auto env_cli = MakeClientForDeviceBinding(map, *env_b, sim_for(*env_b))) {
+          out.hv_local_env_modbus = std::make_shared<Gen1EnvModbusAdapter>(
+              std::move(env_cli), env_b->unit_id, env_b->driver_model);
+        }
       }
     }
   } else if (kind == DomainKind::kGas) {
@@ -365,12 +369,18 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
   }
 
   bool TickOnce(double dt_s, std::string& error_out) override {
-    // Poll optional remote local_env RPC outside mutex so network I/O never stalls RPC handlers.
+    // Prefer lock-free atomic LVC cache (TD-QUAL-28) over blocking remote RPC.
     LocalEnvFeed remote_env{};
-    if (hv_ != nullptr && hv_->NeedsRemoteLocalEnv() && !cfg_.local_env_rpc_endpoint.empty()) {
-      remote_env.valid = PollRemoteLocalEnv(remote_env.temperature_c, remote_env.humidity_rh);
-      if (remote_env.valid) {
-        remote_env.observed_utc_ns = MakeCurrentHostTimestamp().utc_ns;
+    if (hv_ != nullptr && hv_->NeedsRemoteLocalEnv()) {
+      if (cfg_.local_env_cache != nullptr) {
+        remote_env = cfg_.local_env_cache->Load();
+      } else if (!cfg_.local_env_rpc_endpoint.empty()) {
+        remote_env.valid = PollRemoteLocalEnv(remote_env.temperature_c, remote_env.humidity_rh);
+        if (remote_env.valid) {
+          const auto ts = MakeCurrentHostTimestamp();
+          remote_env.observed_utc_ns = ts.utc_ns;
+          remote_env.observed_mono_ns = ts.mono_ns;
+        }
       }
     }
 
@@ -454,6 +464,8 @@ class BackboneDomainServer final : public IDomainServer, private IBackendEventSi
       bctx.params_json = chosen_params;
       bctx.read_only = cfg_.read_only;
       bctx.require_hardware = cfg_.require_hardware;
+      bctx.suppress_cross_bus_local_env_modbus =
+          cfg_.suppress_cross_bus_local_env_modbus || (cfg_.local_env_cache != nullptr);
       bctx.device_map = cfg_.device_map;
       bctx.board_sessions = cfg_.board_sessions;
       bctx.sim_bus = cfg_.sim_bus;

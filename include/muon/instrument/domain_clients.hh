@@ -13,6 +13,7 @@
 
 namespace muon::backbone {
 class BackboneContext;
+class ControlClient;
 }  // namespace muon::backbone
 
 namespace muon::v1 {
@@ -178,6 +179,8 @@ struct ContextStateDto {
   bool has_chainage_m{false};
   double chainage_m{0.0};
   std::string health{"unknown"};
+  std::uint64_t observed_mono_ns{0};
+  std::string observed_boot_id{};
 };
 
 struct ContextBackfillBatchDto {
@@ -234,6 +237,8 @@ struct LvStatusDto {
   std::string error{};
   std::string health{"unknown"};
   std::int64_t observed_utc_ns{0};
+  std::uint64_t observed_mono_ns{0};
+  std::string observed_boot_id{};
   std::vector<LvRailDto> rails{};
 };
 
@@ -285,6 +290,8 @@ struct HvStatusDto {
   std::string error{};
   std::string health{"unknown"};
   std::int64_t observed_utc_ns{0};
+  std::uint64_t observed_mono_ns{0};
+  std::string observed_boot_id{};
   bool local_env_interlocked{false};
   std::string local_env_interlock_reason{};
   std::vector<HvChannelDto> channels{};
@@ -337,6 +344,8 @@ struct GasStatusDto {
   std::string error{};
   std::string health{"unknown"};
   std::int64_t observed_utc_ns{0};
+  std::uint64_t observed_mono_ns{0};
+  std::string observed_boot_id{};
   std::string mode{"closed"};
   double flow_in_sccm{0.0};
   double flow_set_sccm{0.0};
@@ -397,6 +406,8 @@ struct EnvStatusDto {
   std::string error{};
   std::string health{"unknown"};
   std::int64_t observed_utc_ns{0};
+  std::uint64_t observed_mono_ns{0};
+  std::string observed_boot_id{};
   std::string zone{"internal"};
   double temperature_c{25.0};
   double humidity_rh{40.0};
@@ -428,6 +439,8 @@ struct VibrationStatusDto {
   std::string error{};
   std::string health{"unknown"};
   std::int64_t observed_utc_ns{0};
+  std::uint64_t observed_mono_ns{0};
+  std::string observed_boot_id{};
   std::string zone{"internal"};
   double vel_norm_mm_s{0.0};
   double peak_g{0.0};
@@ -466,6 +479,8 @@ struct PoseStatusDto {
   std::string error{};
   std::string health{"unknown"};
   std::int64_t observed_utc_ns{0};
+  std::uint64_t observed_mono_ns{0};
+  std::string observed_boot_id{};
   double roll_deg{0.0};
   double pitch_deg{0.0};
   double yaw_deg{0.0};
@@ -628,43 +643,50 @@ std::unique_ptr<IContextServiceClient> MakeBackboneContextServiceClient(
     muon::backbone::BackboneContext& ctx,
     std::string rpc_endpoint,
     int timeout_ms = 2000,
-    std::string state_endpoint = {});
+    std::string state_endpoint = {},
+    std::shared_ptr<muon::backbone::ControlClient> shared_rpc_client = nullptr);
 std::unique_ptr<ILvDomainClient> MakeBackboneLvDomainClient(
     muon::backbone::BackboneContext& ctx,
     std::string rpc_endpoint,
     int timeout_ms = 2000,
     std::string service_name = "lv",
-    std::string state_endpoint = {});
+    std::string state_endpoint = {},
+    std::shared_ptr<muon::backbone::ControlClient> shared_rpc_client = nullptr);
 std::unique_ptr<IHvDomainClient> MakeBackboneHvDomainClient(
     muon::backbone::BackboneContext& ctx,
     std::string rpc_endpoint,
     int timeout_ms = 2000,
     std::string service_name = "hv",
-    std::string state_endpoint = {});
+    std::string state_endpoint = {},
+    std::shared_ptr<muon::backbone::ControlClient> shared_rpc_client = nullptr);
 std::unique_ptr<IGasDomainClient> MakeBackboneGasDomainClient(
     muon::backbone::BackboneContext& ctx,
     std::string rpc_endpoint,
     int timeout_ms = 2000,
     std::string service_name = "gas",
-    std::string state_endpoint = {});
+    std::string state_endpoint = {},
+    std::shared_ptr<muon::backbone::ControlClient> shared_rpc_client = nullptr);
 std::unique_ptr<IEnvDomainClient> MakeBackboneEnvDomainClient(
     muon::backbone::BackboneContext& ctx,
     std::string rpc_endpoint,
     int timeout_ms = 2000,
     std::string service_name = "env/internal",
-    std::string state_endpoint = {});
+    std::string state_endpoint = {},
+    std::shared_ptr<muon::backbone::ControlClient> shared_rpc_client = nullptr);
 std::unique_ptr<IVibrationDomainClient> MakeBackboneVibrationDomainClient(
     muon::backbone::BackboneContext& ctx,
     std::string rpc_endpoint,
     int timeout_ms = 2000,
     std::string service_name = "vibration/internal",
-    std::string state_endpoint = {});
+    std::string state_endpoint = {},
+    std::shared_ptr<muon::backbone::ControlClient> shared_rpc_client = nullptr);
 std::unique_ptr<IPoseDomainClient> MakeBackbonePoseDomainClient(
     muon::backbone::BackboneContext& ctx,
     std::string rpc_endpoint,
     int timeout_ms = 2000,
     std::string service_name = "pose",
-    std::string state_endpoint = {});
+    std::string state_endpoint = {},
+    std::shared_ptr<muon::backbone::ControlClient> shared_rpc_client = nullptr);
 std::unique_ptr<ICalibrationRunner> MakeSubprocessCalibrationRunner(std::string calib_binary_path);
 
 }  // namespace muon::instrument

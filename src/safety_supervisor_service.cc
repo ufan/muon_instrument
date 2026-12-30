@@ -112,7 +112,10 @@ HazardAssessment SafetySupervisorService::AssessHazards(const StationSnapshot& s
     return name.find("external") != std::string_view::npos ||
            name.find("ambient") != std::string_view::npos;
   };
-  // Staleness supervision (ADR-018 P0-3): required -> bypassable hazard, optional -> degraded.
+  // Two-stage staleness supervision (ADR-018 P0-3, TD-QUAL-28):
+  //   required + stale_warn_only -> Stage 1 HEALTH_DEGRADED warning (non-disruptive)
+  //   required + !stale_warn_only -> Stage 2 bypassable SAFETY_STATE_INTERLOCKED hazard
+  //   optional -> degraded
   auto check_fresh = [&](const auto& view, std::string_view name) {
     if (!view.configured || view.fresh) {
       return;
@@ -120,8 +123,12 @@ HazardAssessment SafetySupervisorService::AssessHazards(const StationSnapshot& s
     const std::string key_name = sanitize_name(name);
     const std::string why = view.stale_reason.empty() ? "stale" : view.stale_reason;
     if (view.required) {
-      add_hazard("required_" + key_name + "_stale", why, /*hard=*/false,
-                 /*bypassable=*/true);
+      if (view.stale_warn_only) {
+        a.degraded.push_back("required_" + key_name + "_stale:" + why);
+      } else {
+        add_hazard("required_" + key_name + "_stale", why, /*hard=*/false,
+                   /*bypassable=*/true);
+      }
     } else {
       a.degraded.push_back(std::string(name) + ":" + why);
     }
