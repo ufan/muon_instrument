@@ -19,9 +19,14 @@ struct DomainEndpointSlot {
   std::string url{};             // Legacy / generic endpoint alias
   std::string rpc_endpoint{};    // Backbone ROUTER/DEALER endpoint (inproc://, ipc://, tcp://)
   std::string state_endpoint{};  // Optional Backbone XPUB StateBus endpoint
-  // Maximum tolerated age of the last good sample (poll freshness, frozen-value detection and,
-  // in live time mode, observed_at.utc_ns age). <= 0 uses StationSafetyConfig::default_max_age_s.
+  // Legacy single-threshold staleness limit. <= 0 uses StationSafetyConfig defaults.
   double max_age_s{0.0};
+  // Two-stage staleness supervision (TD-QUAL-28):
+  //   stale_warn_s      -> Stage 1 HEALTH_DEGRADED warning (auto-clears on recovery)
+  //   stale_interlock_s -> Stage 2 SAFETY_STATE_INTERLOCKED sustained loss-of-visibility cutoff
+  // <= 0 uses StationSafetyConfig defaults (or max_age_s if explicitly set).
+  double stale_warn_s{0.0};
+  double stale_interlock_s{0.0};
 
   [[nodiscard]] const std::string& effective_rpc_endpoint() const noexcept {
     return !rpc_endpoint.empty() ? rpc_endpoint : url;
@@ -37,13 +42,36 @@ enum class StationTimeSource {
 struct StationSafetyConfig {
   StationTimeSource time_source{StationTimeSource::kLive};
   std::uint32_t poll_interval_ms{500};
-  double default_max_age_s{5.0};
+  // Two-stage staleness thresholds (TD-QUAL-28):
+  //   stale_warn_s      -> non-disruptive HEALTH_DEGRADED warning
+  //   stale_interlock_s -> sustained loss-of-visibility SAFETY_STATE_INTERLOCKED
+  double stale_warn_s{10.0};
+  double stale_interlock_s{30.0};
+  // Legacy single-threshold alias: when > 0 and stale_warn_s / stale_interlock_s are not
+  // explicitly set, both resolve to default_max_age_s for backward compatibility.
+  double default_max_age_s{0.0};
+  bool has_explicit_stale_warn{false};
+  bool has_explicit_stale_interlock{false};
   double max_clock_skew_s{2.0};
   std::uint32_t domain_connect_timeout_ms{500};
   std::uint32_t domain_read_timeout_ms{1500};
   // Minimum expected |mesh voltage| during cosmic acquisition before raising low-gain warning
   // (<= 0 disables the voltage-floor warning for custom low-bias detectors/mixtures).
   double min_gain_mesh_voltage_v{700.0};
+
+  [[nodiscard]] double effective_stale_warn_s() const noexcept {
+    if (has_explicit_stale_warn) return stale_warn_s;
+    if (default_max_age_s > 0.0) return default_max_age_s;
+    return stale_warn_s;
+  }
+
+  [[nodiscard]] double effective_stale_interlock_s() const noexcept {
+    const double warn = effective_stale_warn_s();
+    const double raw = has_explicit_stale_interlock
+                           ? stale_interlock_s
+                           : (default_max_age_s > 0.0 ? default_max_age_s : stale_interlock_s);
+    return raw < warn ? warn : raw;
+  }
 };
 
 struct TunnelAlignmentWaypoint {

@@ -65,9 +65,13 @@ struct DomainServerConfig {
   double pose_tilt_warn_deg{0.5};
 
   // Optional env/internal Backbone RPC endpoint for HV autonomous local environmental interlock
-  // when HV does not have a direct local env Modbus binding.
+  // when HV does not have a direct local env Modbus binding or atomic LVC cache.
   std::string local_env_rpc_endpoint{};
   std::string local_env_rpc_service{"env/internal"};
+  // Optional atomic LVC cache fed by in-process env/internal updates (eliminates blocking RPCs
+  // and cross-bus Modbus reads inside HvDomainServer::TickOnce, TD-QUAL-28).
+  std::shared_ptr<const AtomicLocalEnvCache> local_env_cache{};
+  bool suppress_cross_bus_local_env_modbus{false};
 
   // Observe-only / shadow commissioning mode: polls hardware telemetry, adopts state, never
   // writes hardware actuator outputs, and rejects mutating commands with error_code=READ_ONLY_MODE.
@@ -82,7 +86,8 @@ struct DomainServerConfig {
     const hal::DeviceMap& map,
     std::string_view domain_instance,
     std::shared_ptr<hal::SimModbusBus> sim_bus = nullptr,
-    const std::map<std::string, std::shared_ptr<hal::SimModbusBus>>* sim_buses_by_id = nullptr);
+    const std::map<std::string, std::shared_ptr<hal::SimModbusBus>>* sim_buses_by_id = nullptr,
+    bool suppress_cross_bus_local_env_modbus = false);
 
 class IDomainServer {
  public:

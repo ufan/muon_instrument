@@ -1917,6 +1917,37 @@ struct StationConfigService::Impl {
                         "safety.time_source must be 'live' or 'replay'");
               }
             }
+            auto read_num = [](const toml::table& tbl, std::string_view k, double& val_out) -> bool {
+              if (const auto* f = tbl[k].as_floating_point()) {
+                val_out = f->get();
+                return true;
+              }
+              if (const auto* i = tbl[k].as_integer()) {
+                val_out = static_cast<double>(i->get());
+                return true;
+              }
+              return false;
+            };
+            double sw = 0.0;
+            double si = 0.0;
+            const bool has_sw = sf->contains("stale_warn_s");
+            const bool has_si = sf->contains("stale_interlock_s");
+            if (has_sw) {
+              if (!read_num(*sf, "stale_warn_s", sw) || !std::isfinite(sw) || sw <= 0.0) {
+                AddDiag(resp, "ERROR", "station_topology", "safety.stale_warn_s",
+                        "safety.stale_warn_s must be a positive number");
+              }
+            }
+            if (has_si) {
+              if (!read_num(*sf, "stale_interlock_s", si) || !std::isfinite(si) || si <= 0.0) {
+                AddDiag(resp, "ERROR", "station_topology", "safety.stale_interlock_s",
+                        "safety.stale_interlock_s must be a positive number");
+              }
+            }
+            if (has_sw && has_si && sw > 0.0 && si > 0.0 && si < sw) {
+              AddDiag(resp, "ERROR", "station_topology", "safety.stale_interlock_s",
+                      "safety.stale_interlock_s must be >= safety.stale_warn_s");
+            }
           }
 
           if (const auto* st = root["station"].as_table()) {

@@ -108,8 +108,15 @@ Domain daemons and `muon_daqd` SHALL require `InstrumentCore` lease ownership (`
 - **THEN** `GatewayClient` drives live Gateway RPC/stream calls cleanly, `muonctl actions --json` reflects `(muon.v1.action)` specs, and the relocated C11/C++17 SDK consumer passes using installed `share/` resources
 
 ### Requirement: `TelemHistorian` (`muon-telemd`) and Canonical `state/*` / `event/*` Topics
-`instrument` SHALL package the SQLite time-series rollup archiver as `Muon::TelemHistorian` (`muon-telemd`, `backend = "telem_historian_sqlite"`) and SHALL publish single-source canonical `state/instrument/*`, `state/domain/*`, `state/regime/status`, `state/pipeline/*`, `state/hil_sim/status`, `state/workbench_replay/session`, and `event/*` topics without duplicate alias broadcasts.
+`instrument` SHALL package the SQLite time-series rollup archiver as `Muon::TelemHistorian` (`muon-telemd`, `backend = "telem_historian_sqlite"`), SHALL flush SQLite spool/rollup transactions asynchronously on a dedicated background writer thread without blocking `StateSubscriber` or slow-control domain loops, and SHALL publish single-source canonical `state/instrument/*`, `state/domain/*`, `state/regime/status`, `state/pipeline/*`, `state/hil_sim/status`, `state/workbench_replay/session`, and `event/*` topics without duplicate alias broadcasts.
 
 #### Scenario: Multi-instance domain publishes canonical topic once
 - **WHEN** `muon-domaind` or `muon-stationd` publishes status for `env/internal`
 - **THEN** it publishes `state/domain/env/internal/status` without duplicate base-topic alias broadcasts
+
+### Requirement: Per-Physical-Bus Worker Isolation and Atomic LVC Local Environmental Feed
+`StationHost` SHALL isolate hardware slow-control domain polling onto one worker thread per physical bus group derived from `device_map.toml` (keeping steady-state thread count within the `<= 16` SBC budget) and SHALL feed `HvController` local cabinet temperature/RH via an atomic LVC cache (`AtomicLocalEnvCache`) rather than blocking RPCs or cross-bus Modbus reads inside `TickOnce` (`TD-QUAL-28`, `FR-004`, `FR-005`).
+
+#### Scenario: Blocking external TCP bus does not stall dedicated HV RTU worker
+- **WHEN** a TCP sensor bus (`bus_ext_tcp` or `bus_box_tcp`) stalls while `hv` runs on a dedicated RTU bus (`bus_hv_rtu`)
+- **THEN** `hv` continues advancing `observed_at.mono_ns` at its configured tick cadence without blocking on the stalled bus or invoking remote `GetStatus` RPCs inside `TickOnce`

@@ -170,8 +170,14 @@ std::string OriginTierToString(muon::v1::OriginTier t) {
 
 class RpcEndpointClientBase {
  public:
-  RpcEndpointClientBase(muon::backbone::BackboneContext& ctx, std::string endpoint, int timeout_ms)
-      : ctx_(ctx), endpoint_(std::move(endpoint)), timeout_ms_(std::max(50, timeout_ms)) {}
+  RpcEndpointClientBase(muon::backbone::BackboneContext& ctx,
+                        std::string endpoint,
+                        int timeout_ms,
+                        std::shared_ptr<muon::backbone::ControlClient> shared_rpc_client = nullptr)
+      : ctx_(ctx),
+        endpoint_(std::move(endpoint)),
+        timeout_ms_(std::max(50, timeout_ms)),
+        shared_rpc_(std::move(shared_rpc_client)) {}
 
   ~RpcEndpointClientBase() {
     std::lock_guard<std::mutex> lk(mu_);
@@ -179,6 +185,7 @@ class RpcEndpointClientBase {
       rpc_->stop();
       rpc_.reset();
     }
+    shared_rpc_.reset();
   }
 
  protected:
@@ -189,10 +196,14 @@ class RpcEndpointClientBase {
     muon::backbone::ControlClient* cli = nullptr;
     {
       std::lock_guard<std::mutex> lk(mu_);
-      if (!rpc_) {
-        rpc_ = std::make_unique<muon::backbone::ControlClient>(ctx_, endpoint_);
+      if (shared_rpc_) {
+        cli = shared_rpc_.get();
+      } else {
+        if (!rpc_) {
+          rpc_ = std::make_unique<muon::backbone::ControlClient>(ctx_, endpoint_);
+        }
+        cli = rpc_.get();
       }
-      cli = rpc_.get();
     }
     muon::backbone::ControlCallOptions ropts{};
     ropts.timeout = std::chrono::milliseconds(timeout_ms_);
@@ -206,6 +217,7 @@ class RpcEndpointClientBase {
   std::string endpoint_;
   int timeout_ms_;
   std::mutex mu_;
+  std::shared_ptr<muon::backbone::ControlClient> shared_rpc_;
   std::unique_ptr<muon::backbone::ControlClient> rpc_;
 };
 
@@ -879,11 +891,14 @@ class BackboneDqmServiceClient final : public IDqmServiceClient, public RpcEndpo
 class BackboneContextServiceClient final : public IContextServiceClient,
                                          public RpcEndpointClientBase {
  public:
-  BackboneContextServiceClient(muon::backbone::BackboneContext& ctx,
-                               std::string rpc_endpoint,
-                               int timeout_ms,
-                               std::string /*state_endpoint*/)
-      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms) {}
+  BackboneContextServiceClient(
+      muon::backbone::BackboneContext& ctx,
+      std::string rpc_endpoint,
+      int timeout_ms,
+      std::string /*state_endpoint*/,
+      std::shared_ptr<muon::backbone::ControlClient> shared_rpc_client = nullptr)
+      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms,
+                              std::move(shared_rpc_client)) {}
 
   ContextStateDto GetContextState() override {
     ContextStateDto out{};
@@ -900,6 +915,8 @@ class BackboneContextServiceClient final : public IContextServiceClient,
     out.ok = true;
     out.health = HealthToString(rs.health());
     out.observed_utc_ns = static_cast<std::int64_t>(s.observed_at().utc_ns());
+    out.observed_mono_ns = s.observed_at().mono_ns();
+    out.observed_boot_id = s.observed_at().boot_id();
     out.noise_level = ParseNoiseLevel(s.noise_level());
     out.motion_state = ParseMotionState(s.motion_state());
     out.regime_label = s.regime_label().empty() ? "quiet" : s.regime_label();
@@ -995,11 +1012,14 @@ class BackboneContextServiceClient final : public IContextServiceClient,
 
 class BackboneLvDomainClient final : public ILvDomainClient, public RpcEndpointClientBase {
  public:
-  BackboneLvDomainClient(muon::backbone::BackboneContext& ctx,
-                         std::string rpc_endpoint,
-                         int timeout_ms,
-                         std::string service_name)
-      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms),
+  BackboneLvDomainClient(
+      muon::backbone::BackboneContext& ctx,
+      std::string rpc_endpoint,
+      int timeout_ms,
+      std::string service_name,
+      std::shared_ptr<muon::backbone::ControlClient> shared_rpc_client = nullptr)
+      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms,
+                              std::move(shared_rpc_client)),
         service_(std::move(service_name)) {}
 
   LvStatusDto GetStatus() override {
@@ -1015,6 +1035,8 @@ class BackboneLvDomainClient final : public ILvDomainClient, public RpcEndpointC
     out.ok = true;
     out.health = HealthToString(s.health());
     out.observed_utc_ns = static_cast<std::int64_t>(s.observed_at().utc_ns());
+    out.observed_mono_ns = s.observed_at().mono_ns();
+    out.observed_boot_id = s.observed_at().boot_id();
     for (const auto& rl : s.rails()) {
       LvRailDto d{};
       d.rail_id = rl.rail_id();
@@ -1113,11 +1135,14 @@ class BackboneLvDomainClient final : public ILvDomainClient, public RpcEndpointC
 
 class BackboneHvDomainClient final : public IHvDomainClient, public RpcEndpointClientBase {
  public:
-  BackboneHvDomainClient(muon::backbone::BackboneContext& ctx,
-                         std::string rpc_endpoint,
-                         int timeout_ms,
-                         std::string service_name)
-      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms),
+  BackboneHvDomainClient(
+      muon::backbone::BackboneContext& ctx,
+      std::string rpc_endpoint,
+      int timeout_ms,
+      std::string service_name,
+      std::shared_ptr<muon::backbone::ControlClient> shared_rpc_client = nullptr)
+      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms,
+                              std::move(shared_rpc_client)),
         service_(std::move(service_name)) {}
 
   HvStatusDto GetStatus() override {
@@ -1133,6 +1158,8 @@ class BackboneHvDomainClient final : public IHvDomainClient, public RpcEndpointC
     out.ok = true;
     out.health = HealthToString(s.health());
     out.observed_utc_ns = static_cast<std::int64_t>(s.observed_at().utc_ns());
+    out.observed_mono_ns = s.observed_at().mono_ns();
+    out.observed_boot_id = s.observed_at().boot_id();
     for (const auto& al : s.alarms()) {
       if (al.code() == "HV_LOCAL_ENV_INTERLOCK" || al.code() == "HV_LOCAL_EXTREME_OVERTEMP") {
         out.local_env_interlocked = true;
@@ -1260,11 +1287,14 @@ class BackboneHvDomainClient final : public IHvDomainClient, public RpcEndpointC
 
 class BackboneGasDomainClient final : public IGasDomainClient, public RpcEndpointClientBase {
  public:
-  BackboneGasDomainClient(muon::backbone::BackboneContext& ctx,
-                          std::string rpc_endpoint,
-                          int timeout_ms,
-                          std::string service_name)
-      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms),
+  BackboneGasDomainClient(
+      muon::backbone::BackboneContext& ctx,
+      std::string rpc_endpoint,
+      int timeout_ms,
+      std::string service_name,
+      std::shared_ptr<muon::backbone::ControlClient> shared_rpc_client = nullptr)
+      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms,
+                              std::move(shared_rpc_client)),
         service_(std::move(service_name)) {}
 
   GasStatusDto GetStatus() override {
@@ -1281,6 +1311,8 @@ class BackboneGasDomainClient final : public IGasDomainClient, public RpcEndpoin
     out.ok = true;
     out.health = HealthToString(s.health());
     out.observed_utc_ns = static_cast<std::int64_t>(s.observed_at().utc_ns());
+    out.observed_mono_ns = s.observed_at().mono_ns();
+    out.observed_boot_id = s.observed_at().boot_id();
     out.mode = GasModeToString(s.mode());
     out.flow_in_sccm = s.flow_in_sccm();
     out.flow_set_sccm = s.flow_set_sccm();
@@ -1404,11 +1436,14 @@ class BackboneGasDomainClient final : public IGasDomainClient, public RpcEndpoin
 
 class BackboneEnvDomainClient final : public IEnvDomainClient, public RpcEndpointClientBase {
  public:
-  BackboneEnvDomainClient(muon::backbone::BackboneContext& ctx,
-                          std::string rpc_endpoint,
-                          int timeout_ms,
-                          std::string service_name)
-      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms),
+  BackboneEnvDomainClient(
+      muon::backbone::BackboneContext& ctx,
+      std::string rpc_endpoint,
+      int timeout_ms,
+      std::string service_name,
+      std::shared_ptr<muon::backbone::ControlClient> shared_rpc_client = nullptr)
+      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms,
+                              std::move(shared_rpc_client)),
         service_(std::move(service_name)) {}
 
   EnvStatusDto GetStatus() override {
@@ -1425,6 +1460,8 @@ class BackboneEnvDomainClient final : public IEnvDomainClient, public RpcEndpoin
     out.ok = true;
     out.health = HealthToString(s.health());
     out.observed_utc_ns = static_cast<std::int64_t>(s.observed_at().utc_ns());
+    out.observed_mono_ns = s.observed_at().mono_ns();
+    out.observed_boot_id = s.observed_at().boot_id();
     out.zone = s.zone().empty() ? "internal" : s.zone();
     out.temperature_c = s.temperature_c();
     out.humidity_rh = s.humidity_rh();
@@ -1465,11 +1502,14 @@ class BackboneEnvDomainClient final : public IEnvDomainClient, public RpcEndpoin
 class BackboneVibrationDomainClient final : public IVibrationDomainClient,
                                           public RpcEndpointClientBase {
  public:
-  BackboneVibrationDomainClient(muon::backbone::BackboneContext& ctx,
-                                std::string rpc_endpoint,
-                                int timeout_ms,
-                                std::string service_name)
-      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms),
+  BackboneVibrationDomainClient(
+      muon::backbone::BackboneContext& ctx,
+      std::string rpc_endpoint,
+      int timeout_ms,
+      std::string service_name,
+      std::shared_ptr<muon::backbone::ControlClient> shared_rpc_client = nullptr)
+      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms,
+                              std::move(shared_rpc_client)),
         service_(std::move(service_name)) {}
 
   VibrationStatusDto GetStatus() override {
@@ -1487,6 +1527,8 @@ class BackboneVibrationDomainClient final : public IVibrationDomainClient,
     out.ok = true;
     out.health = HealthToString(st.health());
     out.observed_utc_ns = static_cast<std::int64_t>(s.observed_at().utc_ns());
+    out.observed_mono_ns = s.observed_at().mono_ns();
+    out.observed_boot_id = s.observed_at().boot_id();
     out.zone = s.zone().empty() ? "internal" : s.zone();
     out.shock_detected = s.shock_detected();
     out.peak_g = s.peak_g();
@@ -1546,11 +1588,14 @@ class BackboneVibrationDomainClient final : public IVibrationDomainClient,
 
 class BackbonePoseDomainClient final : public IPoseDomainClient, public RpcEndpointClientBase {
  public:
-  BackbonePoseDomainClient(muon::backbone::BackboneContext& ctx,
-                           std::string rpc_endpoint,
-                           int timeout_ms,
-                           std::string service_name)
-      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms),
+  BackbonePoseDomainClient(
+      muon::backbone::BackboneContext& ctx,
+      std::string rpc_endpoint,
+      int timeout_ms,
+      std::string service_name,
+      std::shared_ptr<muon::backbone::ControlClient> shared_rpc_client = nullptr)
+      : RpcEndpointClientBase(ctx, std::move(rpc_endpoint), timeout_ms,
+                              std::move(shared_rpc_client)),
         service_(std::move(service_name)) {}
 
   PoseStatusDto GetStatus() override {
@@ -1568,6 +1613,8 @@ class BackbonePoseDomainClient final : public IPoseDomainClient, public RpcEndpo
     out.ok = true;
     out.health = HealthToString(st.health());
     out.observed_utc_ns = static_cast<std::int64_t>(a.observed_at().utc_ns());
+    out.observed_mono_ns = a.observed_at().mono_ns();
+    out.observed_boot_id = a.observed_at().boot_id();
     out.roll_deg = a.roll_deg();
     out.pitch_deg = a.pitch_deg();
     out.yaw_deg = a.yaw_deg();
@@ -2214,45 +2261,59 @@ std::unique_ptr<IContextServiceClient> MakeBackboneContextServiceClient(
     muon::backbone::BackboneContext& ctx,
     std::string rpc_endpoint,
     int timeout_ms,
-    std::string state_endpoint) {
+    std::string state_endpoint,
+    std::shared_ptr<muon::backbone::ControlClient> shared_rpc_client) {
   return std::make_unique<BackboneContextServiceClient>(
-      ctx, std::move(rpc_endpoint), timeout_ms, std::move(state_endpoint));
+      ctx, std::move(rpc_endpoint), timeout_ms, std::move(state_endpoint),
+      std::move(shared_rpc_client));
 }
 
-std::unique_ptr<ILvDomainClient> MakeBackboneLvDomainClient(muon::backbone::BackboneContext& ctx,
-                                                            std::string rpc_endpoint,
-                                                            int timeout_ms,
-                                                            std::string service_name,
-                                                            std::string /*state_endpoint*/) {
+std::unique_ptr<ILvDomainClient> MakeBackboneLvDomainClient(
+    muon::backbone::BackboneContext& ctx,
+    std::string rpc_endpoint,
+    int timeout_ms,
+    std::string service_name,
+    std::string /*state_endpoint*/,
+    std::shared_ptr<muon::backbone::ControlClient> shared_rpc_client) {
   return std::make_unique<BackboneLvDomainClient>(
-      ctx, std::move(rpc_endpoint), timeout_ms, std::move(service_name));
+      ctx, std::move(rpc_endpoint), timeout_ms, std::move(service_name),
+      std::move(shared_rpc_client));
 }
 
-std::unique_ptr<IHvDomainClient> MakeBackboneHvDomainClient(muon::backbone::BackboneContext& ctx,
-                                                            std::string rpc_endpoint,
-                                                            int timeout_ms,
-                                                            std::string service_name,
-                                                            std::string /*state_endpoint*/) {
+std::unique_ptr<IHvDomainClient> MakeBackboneHvDomainClient(
+    muon::backbone::BackboneContext& ctx,
+    std::string rpc_endpoint,
+    int timeout_ms,
+    std::string service_name,
+    std::string /*state_endpoint*/,
+    std::shared_ptr<muon::backbone::ControlClient> shared_rpc_client) {
   return std::make_unique<BackboneHvDomainClient>(
-      ctx, std::move(rpc_endpoint), timeout_ms, std::move(service_name));
+      ctx, std::move(rpc_endpoint), timeout_ms, std::move(service_name),
+      std::move(shared_rpc_client));
 }
 
-std::unique_ptr<IGasDomainClient> MakeBackboneGasDomainClient(muon::backbone::BackboneContext& ctx,
-                                                              std::string rpc_endpoint,
-                                                              int timeout_ms,
-                                                              std::string service_name,
-                                                              std::string /*state_endpoint*/) {
+std::unique_ptr<IGasDomainClient> MakeBackboneGasDomainClient(
+    muon::backbone::BackboneContext& ctx,
+    std::string rpc_endpoint,
+    int timeout_ms,
+    std::string service_name,
+    std::string /*state_endpoint*/,
+    std::shared_ptr<muon::backbone::ControlClient> shared_rpc_client) {
   return std::make_unique<BackboneGasDomainClient>(
-      ctx, std::move(rpc_endpoint), timeout_ms, std::move(service_name));
+      ctx, std::move(rpc_endpoint), timeout_ms, std::move(service_name),
+      std::move(shared_rpc_client));
 }
 
-std::unique_ptr<IEnvDomainClient> MakeBackboneEnvDomainClient(muon::backbone::BackboneContext& ctx,
-                                                              std::string rpc_endpoint,
-                                                              int timeout_ms,
-                                                              std::string service_name,
-                                                              std::string /*state_endpoint*/) {
+std::unique_ptr<IEnvDomainClient> MakeBackboneEnvDomainClient(
+    muon::backbone::BackboneContext& ctx,
+    std::string rpc_endpoint,
+    int timeout_ms,
+    std::string service_name,
+    std::string /*state_endpoint*/,
+    std::shared_ptr<muon::backbone::ControlClient> shared_rpc_client) {
   return std::make_unique<BackboneEnvDomainClient>(
-      ctx, std::move(rpc_endpoint), timeout_ms, std::move(service_name));
+      ctx, std::move(rpc_endpoint), timeout_ms, std::move(service_name),
+      std::move(shared_rpc_client));
 }
 
 std::unique_ptr<IVibrationDomainClient> MakeBackboneVibrationDomainClient(
@@ -2260,18 +2321,23 @@ std::unique_ptr<IVibrationDomainClient> MakeBackboneVibrationDomainClient(
     std::string rpc_endpoint,
     int timeout_ms,
     std::string service_name,
-    std::string /*state_endpoint*/) {
+    std::string /*state_endpoint*/,
+    std::shared_ptr<muon::backbone::ControlClient> shared_rpc_client) {
   return std::make_unique<BackboneVibrationDomainClient>(
-      ctx, std::move(rpc_endpoint), timeout_ms, std::move(service_name));
+      ctx, std::move(rpc_endpoint), timeout_ms, std::move(service_name),
+      std::move(shared_rpc_client));
 }
 
-std::unique_ptr<IPoseDomainClient> MakeBackbonePoseDomainClient(muon::backbone::BackboneContext& ctx,
-                                                                std::string rpc_endpoint,
-                                                                int timeout_ms,
-                                                                std::string service_name,
-                                                                std::string /*state_endpoint*/) {
+std::unique_ptr<IPoseDomainClient> MakeBackbonePoseDomainClient(
+    muon::backbone::BackboneContext& ctx,
+    std::string rpc_endpoint,
+    int timeout_ms,
+    std::string service_name,
+    std::string /*state_endpoint*/,
+    std::shared_ptr<muon::backbone::ControlClient> shared_rpc_client) {
   return std::make_unique<BackbonePoseDomainClient>(
-      ctx, std::move(rpc_endpoint), timeout_ms, std::move(service_name));
+      ctx, std::move(rpc_endpoint), timeout_ms, std::move(service_name),
+      std::move(shared_rpc_client));
 }
 
 std::unique_ptr<ICalibrationRunner> MakeSubprocessCalibrationRunner(std::string calib_binary_path) {

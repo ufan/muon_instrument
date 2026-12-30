@@ -37,6 +37,13 @@ Every live `Sync-2` bundle activation SHALL enter `PROBATION` (`probation_state.
 - **WHEN** an un-bypassed HV, gas, or environmental interlock breaches its critical limit under `Operator` or `Maintenance` authority
 - **THEN** `Safety` enters `Interlocked`, dispatches lease-exempt downward safety preemption (preserving continuous `gas` purge flow on non-gas `SAFE_STANDBY` while closing `gas` on active gas hazards or `ABORT`), transitions `Lifecycle` to `Fault(cause)`, and requires both `SafetyAck` and `FaultReset` before resuming recipes
 
+### Requirement: Monotonic Sample-Age Tracking and Two-Stage Staleness Supervision
+`StationCoreHost` and `SafetySupervisorService` SHALL measure hardware sample age using monotonic `observed_at.mono_ns` (immune to host NTP wall-clock jumps on the same kernel `boot_id`), SHALL report distinct `rpc_unreachable`, `hardware_sample_stale_<N>s`, and `clock_skew_exceeded` reasons, and SHALL split required-domain staleness into a non-disruptive `HEALTH_DEGRADED` warning stage (`stale_warn_s = 10.0 s`, auto-clearing on recovery) followed by sustained loss-of-visibility `SAFETY_STATE_INTERLOCKED` (`stale_interlock_s = 30.0 s`), while keeping physical hazards (`hv_channel_tripped`, `overtemp`, `condensation`, `overpressure`) at `0 ms` immediate interlock (`TD-QUAL-28`, `FR-001`, `FR-004`).
+
+#### Scenario: Transient staleness between stale_warn_s and stale_interlock_s degrades and auto-recovers without halting DAQ
+- **WHEN** a required slow-control domain's physical sample stalls past `stale_warn_s` but recovers before `stale_interlock_s`
+- **THEN** `Safety` transitions to `SAFETY_STATE_DEGRADED` (`HEALTH_DEGRADED`) without preempting HV or stopping DAQ, and automatically returns to `SAFETY_STATE_NORMAL` (`HEALTH_OK`) upon receiving a fresh sample; stalling past `stale_interlock_s` escalates to `SAFETY_STATE_INTERLOCKED`
+
 ### Requirement: Action Catalog guard evaluation, principal propagation, and SQLite WAL journal
 `Muon::InstrumentCore` SHALL guard every `InstrumentControlService` RPC via Action Catalog predicates (`allowed_actions[]`, `Authority`, `Safety`, `Lifecycle`), record caller-attributed transitions, commands, and ISA-18.2 alarms (`QueryJournal`, `AckAlarm`) in SQLite WAL, and return typed `ErrorCode` rejections on guard failure. Refines `FR-001`, `FR-004` (`ADR-023`, `ADR-025`).
 

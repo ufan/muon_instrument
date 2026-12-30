@@ -64,6 +64,47 @@ std::int64_t ObservedUtc(const EnvStatusDto& d) noexcept { return d.observed_utc
 std::int64_t ObservedUtc(const VibrationStatusDto& d) noexcept { return d.observed_utc_ns; }
 std::int64_t ObservedUtc(const PoseStatusDto& d) noexcept { return d.observed_utc_ns; }
 
+std::uint64_t ObservedMono(const DqmStatusDto&) noexcept { return 0; }
+std::uint64_t ObservedMono(const DaqStatusDto&) noexcept { return 0; }
+std::uint64_t ObservedMono(const ContextStateDto& d) noexcept { return d.observed_mono_ns; }
+std::uint64_t ObservedMono(const LvStatusDto& d) noexcept { return d.observed_mono_ns; }
+std::uint64_t ObservedMono(const HvStatusDto& d) noexcept { return d.observed_mono_ns; }
+std::uint64_t ObservedMono(const GasStatusDto& d) noexcept { return d.observed_mono_ns; }
+std::uint64_t ObservedMono(const EnvStatusDto& d) noexcept { return d.observed_mono_ns; }
+std::uint64_t ObservedMono(const VibrationStatusDto& d) noexcept { return d.observed_mono_ns; }
+std::uint64_t ObservedMono(const PoseStatusDto& d) noexcept { return d.observed_mono_ns; }
+
+const std::string& EmptyBootId() noexcept {
+  static const std::string kEmpty{};
+  return kEmpty;
+}
+const std::string& ObservedBootId(const DqmStatusDto&) noexcept { return EmptyBootId(); }
+const std::string& ObservedBootId(const DaqStatusDto&) noexcept { return EmptyBootId(); }
+const std::string& ObservedBootId(const ContextStateDto& d) noexcept { return d.observed_boot_id; }
+const std::string& ObservedBootId(const LvStatusDto& d) noexcept { return d.observed_boot_id; }
+const std::string& ObservedBootId(const HvStatusDto& d) noexcept { return d.observed_boot_id; }
+const std::string& ObservedBootId(const GasStatusDto& d) noexcept { return d.observed_boot_id; }
+const std::string& ObservedBootId(const EnvStatusDto& d) noexcept { return d.observed_boot_id; }
+const std::string& ObservedBootId(const VibrationStatusDto& d) noexcept {
+  return d.observed_boot_id;
+}
+const std::string& ObservedBootId(const PoseStatusDto& d) noexcept { return d.observed_boot_id; }
+
+const std::string& LocalHostBootId() {
+  static const std::string kBootId = []() {
+    std::ifstream ifs("/proc/sys/kernel/random/boot_id");
+    std::string id;
+    if (std::getline(ifs, id)) {
+      while (!id.empty() && (id.back() == '\n' || id.back() == '\r' || id.back() == ' ')) {
+        id.pop_back();
+      }
+      if (!id.empty()) return id;
+    }
+    return std::string("local-boot-0");
+  }();
+  return kBootId;
+}
+
 bool EnsureDir(const std::string& dir) {
   if (dir.empty()) return false;
   struct stat st {};
@@ -796,7 +837,9 @@ struct PollSlotBase {
   virtual ~PollSlotBase() = default;
   std::string name{};
   bool required{false};
-  double max_age_s{5.0};
+  double stale_warn_s{10.0};
+  double stale_interlock_s{30.0};
+  std::chrono::steady_clock::time_point created_mono{std::chrono::steady_clock::now()};
   std::atomic<bool> in_flight{false};
   std::function<void()> post_poll{};
 
@@ -805,6 +848,8 @@ struct PollSlotBase {
   std::chrono::steady_clock::time_point last_ok_mono{};
   std::chrono::steady_clock::time_point last_advance_mono{};
   std::int64_t last_observed_utc_ns{0};
+  std::uint64_t last_observed_mono_ns{0};
+  std::string last_observed_boot_id{};
   std::uint32_t consecutive_failures{0};
 
   virtual std::function<void(bool replay_frozen)> PollOnce() = 0;
@@ -829,11 +874,17 @@ struct TypedPollSlot final : PollSlotBase {
     return [this, dto = std::move(dto), now](bool replay_frozen) mutable {
       last_dto = dto;
       if (dto.ok) {
-        const std::int64_t obs = ObservedUtc(dto);
-        if (!ever_ok || obs != last_observed_utc_ns || obs == 0 || replay_frozen) {
+        const std::int64_t obs_utc = ObservedUtc(dto);
+        const std::uint64_t obs_mono = ObservedMono(dto);
+        const std::string obs_boot = ObservedBootId(dto);
+        const bool mono_advanced = (obs_mono > 0U && obs_mono != last_observed_mono_ns);
+        const bool utc_advanced = (obs_mono == 0U && (obs_utc != last_observed_utc_ns || obs_utc == 0));
+        if (!ever_ok || replay_frozen || mono_advanced || utc_advanced) {
           last_advance_mono = now;
         }
-        last_observed_utc_ns = obs;
+        last_observed_utc_ns = obs_utc;
+        last_observed_mono_ns = obs_mono;
+        last_observed_boot_id = obs_boot;
         ever_ok = true;
         last_ok = true;
         last_ok_mono = now;
@@ -857,40 +908,97 @@ struct TypedPollSlot final : PollSlotBase {
     v.reachable = last_ok;
     v.consecutive_failures = consecutive_failures;
     v.value = ever_ok ? last_good : last_dto;
-    v.age_s = ever_ok ? std::chrono::duration<double>(now_mono - last_ok_mono).count() : 1e9;
+    v.stale_warn_s = stale_warn_s;
+    v.stale_interlock_s = stale_interlock_s;
+    const double rpc_age_s =
+        ever_ok ? std::chrono::duration<double>(now_mono - last_ok_mono).count()
+                : std::chrono::duration<double>(now_mono - created_mono).count();
+    v.age_s = ever_ok ? rpc_age_s : 1e9;
 
     if (!ever_ok) {
       v.fresh = false;
-      v.stale_reason = "never_reachable";
+      v.sample_age_s = rpc_age_s;
+      v.stale_reason = "rpc_unreachable";
+      v.stale_warn_only = (rpc_age_s <= stale_interlock_s);
       return;
     }
-    if (v.age_s > max_age_s) {
+    if (rpc_age_s > stale_warn_s) {
       v.fresh = false;
-      v.stale_reason = "unreachable_for_" + std::to_string(static_cast<int>(v.age_s)) + "s";
+      v.sample_age_s = rpc_age_s;
+      v.stale_reason = "rpc_unreachable";
+      v.stale_warn_only = (rpc_age_s <= stale_interlock_s);
       return;
     }
-    if (last_observed_utc_ns > 0) {
-      const double since_advance =
-          std::chrono::duration<double>(now_mono - last_advance_mono).count();
-      if (!replay_frozen && since_advance > max_age_s) {
+
+    const bool has_mono = (last_observed_mono_ns > 0U);
+    const bool same_boot =
+        has_mono && (last_observed_boot_id.empty() || last_observed_boot_id == LocalHostBootId());
+    if (same_boot) {
+      const std::uint64_t now_mono_ns = static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(now_mono.time_since_epoch())
+              .count());
+      const double hw_sample_age_s =
+          (now_mono_ns >= last_observed_mono_ns)
+              ? static_cast<double>(now_mono_ns - last_observed_mono_ns) * 1e-9
+              : 0.0;
+      v.sample_age_s = hw_sample_age_s;
+      if (!replay_frozen && hw_sample_age_s > stale_warn_s) {
         v.fresh = false;
-        v.stale_reason = "frozen_value";
+        v.stale_reason =
+            "hardware_sample_stale_" + std::to_string(static_cast<int>(hw_sample_age_s)) + "s";
+        v.stale_warn_only = (hw_sample_age_s <= stale_interlock_s);
         return;
       }
-      if (safety.time_source == StationTimeSource::kLive) {
-        const double obs_age_s =
+      // Same-boot CLOCK_MONOTONIC sample age is immune to local host NTP wall-clock jumps.
+      v.fresh = true;
+      v.stale_warn_only = false;
+      v.stale_reason.clear();
+      return;
+    }
+
+    if (last_observed_utc_ns > 0 || has_mono) {
+      const double since_advance =
+          std::chrono::duration<double>(now_mono - last_advance_mono).count();
+      v.sample_age_s = since_advance;
+      if (!replay_frozen && since_advance > stale_warn_s) {
+        v.fresh = false;
+        v.stale_reason =
+            "hardware_sample_stale_" + std::to_string(static_cast<int>(since_advance)) + "s";
+        v.stale_warn_only = (since_advance <= stale_interlock_s);
+        return;
+      }
+      if (safety.time_source == StationTimeSource::kLive && last_observed_utc_ns > 0) {
+        const double wall_delta_s =
             std::fabs(static_cast<double>(now_utc_ns - last_observed_utc_ns)) * 1e-9;
-        if (obs_age_s > max_age_s + safety.max_clock_skew_s) {
+        if (wall_delta_s > stale_warn_s + safety.max_clock_skew_s) {
           v.fresh = false;
-          v.stale_reason = "observed_time_out_of_range";
+          v.stale_reason = "clock_skew_exceeded";
+          v.stale_warn_only = (wall_delta_s <= stale_interlock_s + safety.max_clock_skew_s);
           return;
         }
       }
+    } else {
+      v.sample_age_s = rpc_age_s;
     }
     v.fresh = true;
+    v.stale_warn_only = false;
     v.stale_reason.clear();
   }
 };
+
+void ResolveSlotThresholds(const DomainEndpointSlot& cfg,
+                           const StationSafetyConfig& safety,
+                           double& warn_out,
+                           double& interlock_out) noexcept {
+  warn_out = (cfg.stale_warn_s > 0.0)
+                 ? cfg.stale_warn_s
+                 : (cfg.max_age_s > 0.0 ? cfg.max_age_s : safety.effective_stale_warn_s());
+  const double raw_interlock =
+      (cfg.stale_interlock_s > 0.0)
+          ? cfg.stale_interlock_s
+          : (cfg.max_age_s > 0.0 ? cfg.max_age_s : safety.effective_stale_interlock_s());
+  interlock_out = std::max(warn_out, raw_interlock);
+}
 
 template <typename Dto>
 std::unique_ptr<PollSlotBase> MakePollSlot(const std::string& name,
@@ -901,7 +1009,7 @@ std::unique_ptr<PollSlotBase> MakePollSlot(const std::string& name,
   auto s = std::make_unique<TypedPollSlot<Dto>>();
   s->name = name;
   s->required = (cfg.presence == DomainPresence::kRequired);
-  s->max_age_s = (cfg.max_age_s > 0.0) ? cfg.max_age_s : safety.default_max_age_s;
+  ResolveSlotThresholds(cfg, safety, s->stale_warn_s, s->stale_interlock_s);
   s->fetch = std::move(fetch);
   s->field = field;
   return s;
@@ -917,7 +1025,7 @@ std::unique_ptr<PollSlotBase> MakeMapPollSlot(
   auto s = std::make_unique<TypedPollSlot<Dto>>();
   s->name = name;
   s->required = (cfg.presence == DomainPresence::kRequired);
-  s->max_age_s = (cfg.max_age_s > 0.0) ? cfg.max_age_s : safety.default_max_age_s;
+  ResolveSlotThresholds(cfg, safety, s->stale_warn_s, s->stale_interlock_s);
   s->fetch = std::move(fetch);
   s->map_field = map_field;
   return s;
@@ -1565,6 +1673,9 @@ struct StationCoreHost::Impl {
     const StationSnapshot snap = CaptureStationSnapshot(bump_cycle);
     RecordBridgeIovs(snap);
     ObserveSnapshot(snap);
+    if (options_.post_poll_tick_hook) {
+      options_.post_poll_tick_hook();
+    }
   }
 
   void RecordBridgeIovs(const StationSnapshot& snap) {

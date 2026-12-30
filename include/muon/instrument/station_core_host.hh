@@ -43,6 +43,9 @@ struct StationCoreHostOptions {
   std::function<std::map<std::string, muon::v1::DomainBackendCapabilities>()>
       domain_capabilities_provider{};
   std::function<bool()> replay_clock_frozen_fn{};
+  // Optional non-blocking periodic housekeeping callback invoked on StationCoreHost's poll pool
+  // (used by StationHost to tick RegimeEngine without sharing threads with physical Modbus buses).
+  std::function<void()> post_poll_tick_hook{};
   double probation_duration_s{300.0};
   std::uint32_t probation_tracks_required{200U};
   double probation_stall_grace_s{3.0};

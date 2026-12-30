@@ -145,7 +145,7 @@ struct StationHost::Impl {
   std::string internal_domains_rpc_ep{};
   muon::backbone::ControlServer* domains_rpc_endpoint_ptr{nullptr};
   std::mutex domain_proxy_mu;
-  std::unique_ptr<muon::backbone::ControlClient> domain_proxy_client;
+  std::shared_ptr<muon::backbone::ControlClient> domain_proxy_client;
   std::unique_ptr<muon::backbone::StatePublisher> state_pub;
 
   hal::DeviceMap device_map;
@@ -165,14 +165,24 @@ struct StationHost::Impl {
 
   std::map<std::string, std::unique_ptr<domains::IDomainServer>> domain_servers;
   std::shared_ptr<domains::BoardSessionRegistry> board_sessions;
+  std::shared_ptr<domains::AtomicLocalEnvCache> local_env_cache{
+      std::make_shared<domains::AtomicLocalEnvCache>()};
   double min_gain_mesh_voltage_v{700.0};
   regime::RegimeStore regime_store;
   std::unique_ptr<regime::RegimeEngine> regime_engine;
   std::unique_ptr<regime::IRegimeServer> regime_server;
 
-  std::unique_ptr<asio::io_context> domain_io_ctx;
-  std::unique_ptr<asio::executor_work_guard<asio::io_context::executor_type>> domain_work_guard;
-  std::unique_ptr<asio::steady_timer> domain_tick_timer;
+  struct BusWorker {
+    std::string group_id;
+    std::vector<std::string> domains;
+    bool runs_regime_and_replay{false};
+    std::unique_ptr<asio::io_context> io_ctx;
+    std::unique_ptr<asio::executor_work_guard<asio::io_context::executor_type>> work_guard;
+    std::unique_ptr<asio::steady_timer> tick_timer;
+    std::thread worker_thread;
+  };
+  std::vector<std::unique_ptr<BusWorker>> bus_workers;
+  bool hw_bus_isolation_active{false};
 
   std::unique_ptr<IInstrumentServer> inst_server;
   std::unique_ptr<StationCoreHost> core_host;
@@ -191,13 +201,46 @@ struct StationHost::Impl {
   std::uint64_t pipe_metrics_seq{0};
   std::uint64_t last_fed_pipe_metrics_seq{0};
 
-  std::thread domain_io_thread;
   std::atomic<bool> running{false};
   std::atomic<bool> stopping{false};
 
   explicit Impl(StationHostConfig c) : cfg(std::move(c)) {}
 
+  void UpdateLocalEnvCacheFromEnvProto(const muon::v1::EnvStatus& env) noexcept {
+    if (!local_env_cache) return;
+    if (!std::isfinite(env.temperature_c()) || !std::isfinite(env.humidity_rh())) {
+      return;
+    }
+    if (env.observed_at().utc_ns() == 0ULL && env.observed_at().mono_ns() == 0ULL) {
+      return;
+    }
+    for (const auto& al : env.alarms()) {
+      if (al.code() == "COMM_LOST" || al.code() == "BACKEND_UNBOUND" ||
+          al.code() == "COMM_PENDING") {
+        return;
+      }
+    }
+    local_env_cache->Store(env.temperature_c(), env.humidity_rh(), env.observed_at().utc_ns(),
+                           env.observed_at().mono_ns());
+  }
+
+  void OnSubscribedBusMessage(std::string_view topic, std::string_view payload) {
+    if (topic.rfind("state/domain/", 0U) == 0U || topic.rfind("state/regime/", 0U) == 0U ||
+        topic.rfind("state/daq/", 0U) == 0U || topic == "state/pipeline/metrics") {
+      CacheTopicBytes(topic, payload);
+    }
+    if (telem_historian) {
+      telem_historian->IngestStateMessage(topic, payload);
+    }
+  }
+
   void CacheTopicBytes(std::string_view topic, std::string_view payload) {
+    if (topic == "state/domain/env/internal/status" || topic == "state/domain/env/status") {
+      muon::v1::EnvStatus env;
+      if (env.ParseFromArray(payload.data(), static_cast<int>(payload.size()))) {
+        UpdateLocalEnvCacheFromEnvProto(env);
+      }
+    }
     std::lock_guard<std::mutex> lk(cache_mu);
     cached_topic_bytes[std::string(topic)] = std::string(payload);
     if (topic == "state/pipeline/metrics") {
@@ -755,7 +798,12 @@ struct StationHost::Impl {
       }
     }
 
+    // Tick env/internal before hv/* so AtomicLocalEnvCache has fresh local env on deterministic ticks.
+    if (auto it = domain_servers.find("env/internal"); it != domain_servers.end() && it->second) {
+      (void)it->second->TickOnce(domain_dt_s);
+    }
     for (auto& kv : domain_servers) {
+      if (kv.first == "env/internal") continue;
       if (kv.second) {
         (void)kv.second->TickOnce(domain_dt_s);
       }
@@ -764,12 +812,178 @@ struct StationHost::Impl {
     if (inst_server && coord_ptr.load(std::memory_order_acquire) != nullptr) {
       inst_server->PublishCurrentState();
     }
-    if (telem_historian) {
-      telem_historian->PollOnce();
-    }
     if (trace_cursor && state_pub && state_pub->is_running()) {
       PollDaqReplayStatusBestEffort();
       (void)state_pub->publish_proto("state/hil_sim/status", BuildScenarioReplaySnapshotProto());
+    }
+  }
+
+  void TickBusWorkerDomains(const BusWorker& worker, double dt_s) {
+    if (worker.runs_regime_and_replay) {
+      TickDomains(dt_s);
+      return;
+    }
+    for (const auto& dom : worker.domains) {
+      if (stopping.load(std::memory_order_acquire)) break;
+      auto it = domain_servers.find(dom);
+      if (it != domain_servers.end() && it->second) {
+        (void)it->second->TickOnce(dt_s);
+      }
+    }
+  }
+
+  void ScheduleBusWorkerTick(BusWorker* worker) {
+    if (!worker || !worker->tick_timer || stopping.load(std::memory_order_acquire)) {
+      return;
+    }
+    const std::uint32_t period_ms = std::max<std::uint32_t>(50U, cfg.domain_tick_ms);
+    worker->tick_timer->expires_after(std::chrono::milliseconds(period_ms));
+    worker->tick_timer->async_wait([this, worker, period_ms](const asio::error_code& ec) {
+      if (ec || stopping.load(std::memory_order_acquire)) return;
+      TickBusWorkerDomains(*worker, static_cast<double>(period_ms) / 1000.0);
+      ScheduleBusWorkerTick(worker);
+    });
+  }
+
+  static std::vector<std::string> ResolveDomainPhysicalBusIds(const hal::DeviceMap& dmap,
+                                                              const std::string& dom) {
+    std::vector<std::string> bus_ids;
+    auto add_bus = [&](const std::string& bid) {
+      if (!bid.empty() && std::find(bus_ids.begin(), bus_ids.end(), bid) == bus_ids.end()) {
+        bus_ids.push_back(bid);
+      }
+    };
+    const std::string lookup =
+        (dom == "env") ? std::string("env/internal")
+                       : ((dom == "vibration") ? std::string("vibration/internal") : dom);
+
+    if (dmap.schema_version == 2) {
+      if (const auto* bnd = dmap.FindBinding(lookup)) {
+        const Json pj = Json::parse(bnd->params_json.empty() ? "{}" : bnd->params_json, nullptr,
+                                    false);
+        if (pj.is_object()) {
+          if (pj.contains("board") && pj["board"].is_string()) {
+            if (const auto* brd = dmap.FindBoard(pj["board"].get<std::string>())) {
+              add_bus(brd->bus_id);
+            }
+          }
+          if (pj.contains("channels") && pj["channels"].is_array()) {
+            for (const auto& ch : pj["channels"]) {
+              if (ch.is_object() && ch.contains("board") && ch["board"].is_string()) {
+                if (const auto* brd = dmap.FindBoard(ch["board"].get<std::string>())) {
+                  add_bus(brd->bus_id);
+                }
+              }
+            }
+          }
+        }
+      }
+      return bus_ids;
+    }
+
+    const auto devs = dmap.DevicesForDomain(lookup);
+    for (const auto& d : devs) {
+      add_bus(d.bus_id);
+    }
+    if (bus_ids.empty()) {
+      const auto kind = domains::ClassifyDomainKind(dom);
+      if (kind == domains::DomainKind::kLv && dom == "lv") {
+        if (const auto* d = dmap.FindComponent("lv_pdu")) add_bus(d->bus_id);
+      } else if (kind == domains::DomainKind::kHv && dom == "hv") {
+        if (const auto* d = dmap.FindComponent("hv_bias_4ch")) add_bus(d->bus_id);
+      } else if (kind == domains::DomainKind::kGas && dom == "gas") {
+        if (const auto* d = dmap.FindComponent("gas_mfc")) add_bus(d->bus_id);
+        if (const auto* d = dmap.FindComponent("gas_usrio")) add_bus(d->bus_id);
+      } else if (kind == domains::DomainKind::kPose && dom == "pose") {
+        if (const auto* d = dmap.FindComponent("box_inclinometer")) add_bus(d->bus_id);
+      }
+    }
+    return bus_ids;
+  }
+
+  void BuildBusWorkerPlan(const std::vector<std::string>& enabled_domains, bool hw_mode) {
+    bus_workers.clear();
+    hw_bus_isolation_active = false;
+    if (!hw_mode || !has_device_map || trace_cursor) {
+      auto w = std::make_unique<BusWorker>();
+      w->group_id = trace_cursor ? "bus_replay" : "bus_virtual";
+      w->runs_regime_and_replay = true;
+      w->domains = enabled_domains;
+      bus_workers.push_back(std::move(w));
+      return;
+    }
+
+    hw_bus_isolation_active = true;
+    // Union-Find over physical bus_ids touched by each enabled domain so domains sharing a
+    // physical RS-485/TCP bus share one serialized worker while disjoint physical buses run
+    // on completely independent worker threads (TD-QUAL-28).
+    std::map<std::string, std::string> parent;
+    auto find_root = [&](const std::string& x) {
+      std::string r = x;
+      while (parent[r] != r) {
+        r = parent[r];
+      }
+      std::string cur = x;
+      while (parent[cur] != r) {
+        std::string nxt = parent[cur];
+        parent[cur] = r;
+        cur = std::move(nxt);
+      }
+      return r;
+    };
+    auto unite = [&](const std::string& a, const std::string& b) {
+      const std::string ra = find_root(a);
+      const std::string rb = find_root(b);
+      if (ra != rb) {
+        if (ra < rb) parent[rb] = ra;
+        else parent[ra] = rb;
+      }
+    };
+
+    std::map<std::string, std::vector<std::string>> dom_buses;
+    for (const auto& dom : enabled_domains) {
+      auto bids = ResolveDomainPhysicalBusIds(device_map, dom);
+      for (const auto& bid : bids) {
+        if (parent.find(bid) == parent.end()) {
+          parent[bid] = bid;
+        }
+      }
+      for (std::size_t i = 1U; i < bids.size(); ++i) {
+        unite(bids[0], bids[i]);
+      }
+      dom_buses.emplace(dom, std::move(bids));
+    }
+
+    std::map<std::string, std::vector<std::string>> root_buses;
+    for (const auto& [bid, _] : parent) {
+      root_buses[find_root(bid)].push_back(bid);
+    }
+
+    std::map<std::string, std::vector<std::string>> group_domains;
+    for (const auto& dom : enabled_domains) {
+      const auto& bids = dom_buses[dom];
+      if (bids.empty()) {
+        group_domains["bus_unbound"].push_back(dom);
+      } else {
+        const std::string root = find_root(bids.front());
+        std::string gid;
+        for (const auto& b : root_buses[root]) {
+          if (!gid.empty()) gid += "+";
+          gid += b;
+        }
+        group_domains[gid].push_back(dom);
+      }
+    }
+
+    for (auto& [gid, doms] : group_domains) {
+      // Order env/internal first within its bus group so AtomicLocalEnvCache refreshes promptly.
+      std::stable_partition(doms.begin(), doms.end(),
+                            [](const std::string& d) { return d == "env/internal"; });
+      auto w = std::make_unique<BusWorker>();
+      w->group_id = gid;
+      w->domains = std::move(doms);
+      w->runs_regime_and_replay = false;
+      bus_workers.push_back(std::move(w));
     }
   }
 
@@ -868,19 +1082,6 @@ struct StationHost::Impl {
     TickDomains(0.0, /*advance_cursor=*/false);
     ForwardDaqReplayControlBestEffort(cmd);
     return BuildScenarioReplaySnapshot();
-  }
-
-  void ScheduleDomainTick() {
-    if (!domain_tick_timer || stopping.load(std::memory_order_acquire)) {
-      return;
-    }
-    const std::uint32_t period_ms = std::max<std::uint32_t>(50U, cfg.domain_tick_ms);
-    domain_tick_timer->expires_after(std::chrono::milliseconds(period_ms));
-    domain_tick_timer->async_wait([this, period_ms](const asio::error_code& ec) {
-      if (ec || stopping.load(std::memory_order_acquire)) return;
-      TickDomains(static_cast<double>(period_ms) / 1000.0);
-      ScheduleDomainTick();
-    });
   }
 };
 
@@ -1209,8 +1410,8 @@ bool StationHost::Start(std::string& error_out) {
         dcfg.advance_trace_cursor_on_tick = false;
         if (domains::ClassifyDomainKind(dom) == domains::DomainKind::kHv &&
             coord_opts.topology.env_internal.presence != DomainPresence::kDisabled) {
-          dcfg.local_env_rpc_endpoint = impl_->internal_domains_rpc_ep;
-          dcfg.local_env_rpc_service = "env/internal";
+          dcfg.local_env_cache = impl_->local_env_cache;
+          dcfg.suppress_cross_bus_local_env_modbus = true;
         }
         if (hw_mode) {
           dcfg.require_hardware = true;
@@ -1491,13 +1692,8 @@ bool StationHost::Start(std::string& error_out) {
       tcfg.shared_context = impl_->bb_ctx.get();
       tcfg.sqlite_spool_path =
           !c.telem_sqlite_path.empty() ? c.telem_sqlite_path : (c.db_dir + "/telem_spool.sqlite");
-      tcfg.state_endpoints.push_back(impl_->state_ep);
-      if (!c.daq_state_endpoint.empty() && c.daq_state_endpoint != "none") {
-        tcfg.state_endpoints.push_back(c.daq_state_endpoint);
-      }
-      if (!c.pipe_state_endpoint.empty() && c.pipe_state_endpoint != "none") {
-        tcfg.state_endpoints.push_back(c.pipe_state_endpoint);
-      }
+      // Embedded TelemHistorian receives StateBus messages via StationHost::overview_subs
+      // (zero duplicate StateSubscriber reactor threads; TD-QUAL-28).
       impl_->telem_historian = std::make_unique<telem_historian::TelemHistorian>(std::move(tcfg));
       if (!eff_history_rpc.empty() && eff_history_rpc != "none") {
         muon::backbone::ControlServer* hist_ep =
@@ -1744,8 +1940,14 @@ bool StationHost::Start(std::string& error_out) {
 
     if (c.role == StationRole::kFull) {
       std::lock_guard<std::mutex> dlk(impl_->domain_proxy_mu);
-      impl_->domain_proxy_client = std::make_unique<muon::backbone::ControlClient>(
+      impl_->domain_proxy_client = std::make_shared<muon::backbone::ControlClient>(
           *impl_->bb_ctx, impl_->internal_domains_rpc_ep);
+      const std::vector<std::string> enabled_doms = coord_opts.topology.EnabledSlowControlDomains();
+      const bool hw_mode =
+          impl_->has_device_map &&
+          (c.mode == StationMode::kGen1 || c.sim_modbus_bus || !c.sim_modbus_buses.empty()) &&
+          !impl_->trace_cursor;
+      impl_->BuildBusWorkerPlan(enabled_doms, hw_mode);
     }
 
     if (impl_->telem_historian) {
@@ -1755,19 +1957,30 @@ bool StationHost::Start(std::string& error_out) {
       }
     }
 
-    // 6. Attach overview cache subscriber(s).
-    if (c.role == StationRole::kFull) {
-      auto sub = std::make_unique<muon::backbone::StateSubscriber>(*impl_->bb_ctx, impl_->state_ep);
-      sub->subscribe("state/domain/");
-      sub->subscribe("state/regime/");
+    // 6. Attach shared overview cache + embedded TelemHistorian subscriber(s).
+    std::set<std::string> attached_state_eps;
+    auto attach_sub = [&](const std::string& ep, std::initializer_list<const char*> prefixes) {
+      if (ep.empty() || ep == "none" || !attached_state_eps.insert(ep).second) {
+        return;
+      }
+      auto sub = std::make_unique<muon::backbone::StateSubscriber>(*impl_->bb_ctx, ep);
+      if (impl_->telem_historian) {
+        sub->subscribe("state/");
+        sub->subscribe("event/");
+      } else {
+        for (const char* pfx : prefixes) {
+          sub->subscribe(pfx);
+        }
+      }
       sub->set_handler([this](std::string_view topic, std::string_view payload) {
-        impl_->CacheTopicBytes(topic, payload);
+        impl_->OnSubscribedBusMessage(topic, payload);
       });
       sub->start();
       impl_->overview_subs.push_back(std::move(sub));
+    };
 
-      // Populate initial LVC domain/regime states immediately.
-      impl_->TickDomains(0.05);
+    if (c.role == StationRole::kFull) {
+      attach_sub(impl_->state_ep, {"state/domain/", "state/regime/"});
     } else {
       std::set<std::string> ext_eps;
       const std::vector<const DomainEndpointSlot*> eps = {
@@ -1794,42 +2007,19 @@ bool StationHost::Start(std::string& error_out) {
         }
       }
       for (const auto& state_ep : ext_eps) {
-        auto sub = std::make_unique<muon::backbone::StateSubscriber>(*impl_->bb_ctx, state_ep);
-        sub->subscribe("state/domain/");
-        sub->subscribe("state/regime/");
-        sub->set_handler([this](std::string_view topic, std::string_view payload) {
-          impl_->CacheTopicBytes(topic, payload);
-        });
-        sub->start();
-        impl_->overview_subs.push_back(std::move(sub));
+        attach_sub(state_ep, {"state/domain/", "state/regime/"});
+      }
+      if (impl_->telem_historian) {
+        attach_sub(impl_->state_ep, {"state/", "event/"});
       }
     }
 
-    if (!c.daq_state_endpoint.empty() && c.daq_state_endpoint != "none") {
-      auto sub =
-          std::make_unique<muon::backbone::StateSubscriber>(*impl_->bb_ctx, c.daq_state_endpoint);
-      sub->subscribe("state/daq/");
-      sub->set_handler([this](std::string_view topic, std::string_view payload) {
-        impl_->CacheTopicBytes(topic, payload);
-      });
-      sub->start();
-      impl_->overview_subs.push_back(std::move(sub));
-    }
+    attach_sub(c.daq_state_endpoint, {"state/daq/"});
+    attach_sub(c.pipe_state_endpoint, {"state/pipeline/metrics"});
 
     if (c.role == StationRole::kFull) {
       // Populate initial LVC domain/regime states immediately.
       impl_->TickDomains(0.05);
-    }
-
-    if (!c.pipe_state_endpoint.empty() && c.pipe_state_endpoint != "none") {
-      auto sub =
-          std::make_unique<muon::backbone::StateSubscriber>(*impl_->bb_ctx, c.pipe_state_endpoint);
-      sub->subscribe("state/pipeline/metrics");
-      sub->set_handler([this](std::string_view topic, std::string_view payload) {
-        impl_->CacheTopicBytes(topic, payload);
-      });
-      sub->start();
-      impl_->overview_subs.push_back(std::move(sub));
     }
 
     // 7. Wire StationCoreHost clients pointing at internal_domains_rpc_ep (kFull) or external endpoints (kCoordinator).
@@ -1849,55 +2039,69 @@ bool StationHost::Start(std::string& error_out) {
     }
 
     const int rto = static_cast<int>(coord_opts.topology.safety.domain_read_timeout_ms);
+    std::shared_ptr<muon::backbone::ControlClient> shared_internal_cli;
+    if (c.role == StationRole::kFull) {
+      std::lock_guard<std::mutex> dlk(impl_->domain_proxy_mu);
+      shared_internal_cli = impl_->domain_proxy_client;
+    }
+    auto shared_for = [&](const std::string& ep) -> std::shared_ptr<muon::backbone::ControlClient> {
+      return (shared_internal_cli && ep == impl_->internal_domains_rpc_ep) ? shared_internal_cli
+                                                                           : nullptr;
+    };
     StationDomainClients dom_clients{};
     if (coord_opts.topology.regimed.presence != DomainPresence::kDisabled &&
         !coord_opts.topology.regimed.effective_rpc_endpoint().empty()) {
-      dom_clients.context = MakeBackboneContextServiceClient(
-          *impl_->bb_ctx, coord_opts.topology.regimed.effective_rpc_endpoint(), rto);
+      const auto& ep = coord_opts.topology.regimed.effective_rpc_endpoint();
+      dom_clients.context =
+          MakeBackboneContextServiceClient(*impl_->bb_ctx, ep, rto, {}, shared_for(ep));
     }
     if (coord_opts.topology.lv.presence != DomainPresence::kDisabled &&
         !coord_opts.topology.lv.effective_rpc_endpoint().empty()) {
-      dom_clients.lv = MakeBackboneLvDomainClient(
-          *impl_->bb_ctx, coord_opts.topology.lv.effective_rpc_endpoint(), rto, "lv");
+      const auto& ep = coord_opts.topology.lv.effective_rpc_endpoint();
+      dom_clients.lv =
+          MakeBackboneLvDomainClient(*impl_->bb_ctx, ep, rto, "lv", {}, shared_for(ep));
     }
     if (coord_opts.topology.hv.presence != DomainPresence::kDisabled &&
         !coord_opts.topology.hv.effective_rpc_endpoint().empty()) {
-      dom_clients.hv = MakeBackboneHvDomainClient(
-          *impl_->bb_ctx, coord_opts.topology.hv.effective_rpc_endpoint(), rto, "hv");
+      const auto& ep = coord_opts.topology.hv.effective_rpc_endpoint();
+      dom_clients.hv =
+          MakeBackboneHvDomainClient(*impl_->bb_ctx, ep, rto, "hv", {}, shared_for(ep));
     }
     if (coord_opts.topology.gas.presence != DomainPresence::kDisabled &&
         !coord_opts.topology.gas.effective_rpc_endpoint().empty()) {
-      dom_clients.gas = MakeBackboneGasDomainClient(
-          *impl_->bb_ctx, coord_opts.topology.gas.effective_rpc_endpoint(), rto, "gas");
+      const auto& ep = coord_opts.topology.gas.effective_rpc_endpoint();
+      dom_clients.gas =
+          MakeBackboneGasDomainClient(*impl_->bb_ctx, ep, rto, "gas", {}, shared_for(ep));
     }
     if (coord_opts.topology.env_internal.presence != DomainPresence::kDisabled &&
         !coord_opts.topology.env_internal.effective_rpc_endpoint().empty()) {
+      const auto& ep = coord_opts.topology.env_internal.effective_rpc_endpoint();
       dom_clients.env_internal = MakeBackboneEnvDomainClient(
-          *impl_->bb_ctx, coord_opts.topology.env_internal.effective_rpc_endpoint(), rto,
-          "env/internal");
+          *impl_->bb_ctx, ep, rto, "env/internal", {}, shared_for(ep));
     }
     if (coord_opts.topology.env_external.presence != DomainPresence::kDisabled &&
         !coord_opts.topology.env_external.effective_rpc_endpoint().empty()) {
+      const auto& ep = coord_opts.topology.env_external.effective_rpc_endpoint();
       dom_clients.env_external = MakeBackboneEnvDomainClient(
-          *impl_->bb_ctx, coord_opts.topology.env_external.effective_rpc_endpoint(), rto,
-          "env/external");
+          *impl_->bb_ctx, ep, rto, "env/external", {}, shared_for(ep));
     }
     if (coord_opts.topology.vibration_internal.presence != DomainPresence::kDisabled &&
         !coord_opts.topology.vibration_internal.effective_rpc_endpoint().empty()) {
+      const auto& ep = coord_opts.topology.vibration_internal.effective_rpc_endpoint();
       dom_clients.vibration_internal = MakeBackboneVibrationDomainClient(
-          *impl_->bb_ctx, coord_opts.topology.vibration_internal.effective_rpc_endpoint(), rto,
-          "vibration/internal");
+          *impl_->bb_ctx, ep, rto, "vibration/internal", {}, shared_for(ep));
     }
     if (coord_opts.topology.vibration_external.presence != DomainPresence::kDisabled &&
         !coord_opts.topology.vibration_external.effective_rpc_endpoint().empty()) {
+      const auto& ep = coord_opts.topology.vibration_external.effective_rpc_endpoint();
       dom_clients.vibration_external = MakeBackboneVibrationDomainClient(
-          *impl_->bb_ctx, coord_opts.topology.vibration_external.effective_rpc_endpoint(), rto,
-          "vibration/external");
+          *impl_->bb_ctx, ep, rto, "vibration/external", {}, shared_for(ep));
     }
     if (coord_opts.topology.pose.presence != DomainPresence::kDisabled &&
         !coord_opts.topology.pose.effective_rpc_endpoint().empty()) {
-      dom_clients.pose = MakeBackbonePoseDomainClient(
-          *impl_->bb_ctx, coord_opts.topology.pose.effective_rpc_endpoint(), rto, "pose");
+      const auto& ep = coord_opts.topology.pose.effective_rpc_endpoint();
+      dom_clients.pose =
+          MakeBackbonePoseDomainClient(*impl_->bb_ctx, ep, rto, "pose", {}, shared_for(ep));
     }
     for (const auto& [edom, eslot] : coord_opts.topology.extra_domains) {
       if (eslot.presence == DomainPresence::kDisabled ||
@@ -1907,24 +2111,28 @@ bool StationHost::Start(std::string& error_out) {
       const std::string& ep = eslot.effective_rpc_endpoint();
       switch (domains::ClassifyDomainKind(edom)) {
         case domains::DomainKind::kLv:
-          dom_clients.extra_lv[edom] = MakeBackboneLvDomainClient(*impl_->bb_ctx, ep, rto, edom);
+          dom_clients.extra_lv[edom] =
+              MakeBackboneLvDomainClient(*impl_->bb_ctx, ep, rto, edom, {}, shared_for(ep));
           break;
         case domains::DomainKind::kHv:
-          dom_clients.extra_hv[edom] = MakeBackboneHvDomainClient(*impl_->bb_ctx, ep, rto, edom);
+          dom_clients.extra_hv[edom] =
+              MakeBackboneHvDomainClient(*impl_->bb_ctx, ep, rto, edom, {}, shared_for(ep));
           break;
         case domains::DomainKind::kGas:
-          dom_clients.extra_gas[edom] = MakeBackboneGasDomainClient(*impl_->bb_ctx, ep, rto, edom);
+          dom_clients.extra_gas[edom] =
+              MakeBackboneGasDomainClient(*impl_->bb_ctx, ep, rto, edom, {}, shared_for(ep));
           break;
         case domains::DomainKind::kEnv:
-          dom_clients.extra_env[edom] = MakeBackboneEnvDomainClient(*impl_->bb_ctx, ep, rto, edom);
+          dom_clients.extra_env[edom] =
+              MakeBackboneEnvDomainClient(*impl_->bb_ctx, ep, rto, edom, {}, shared_for(ep));
           break;
         case domains::DomainKind::kVibration:
-          dom_clients.extra_vibration[edom] =
-              MakeBackboneVibrationDomainClient(*impl_->bb_ctx, ep, rto, edom);
+          dom_clients.extra_vibration[edom] = MakeBackboneVibrationDomainClient(
+              *impl_->bb_ctx, ep, rto, edom, {}, shared_for(ep));
           break;
         case domains::DomainKind::kPose:
           dom_clients.extra_pose[edom] =
-              MakeBackbonePoseDomainClient(*impl_->bb_ctx, ep, rto, edom);
+              MakeBackbonePoseDomainClient(*impl_->bb_ctx, ep, rto, edom, {}, shared_for(ep));
           break;
         case domains::DomainKind::kUnknown:
           break;
@@ -1954,6 +2162,18 @@ bool StationHost::Start(std::string& error_out) {
     std::unique_ptr<ICalibrationRunner> calib_runner =
         c.calib_runner_factory ? c.calib_runner_factory()
                                : MakeSubprocessCalibrationRunner(c.calib_bin);
+
+    if (c.role == StationRole::kFull && impl_->hw_bus_isolation_active) {
+      // Tick RegimeEngine + overview publication on StationCoreHost's non-blocking poll pool
+      // (zero physical Modbus bus coupling, zero extra OS threads).
+      coord_opts.post_poll_tick_hook = [this]() {
+        if (impl_->stopping.load(std::memory_order_acquire)) return;
+        impl_->FeedRegimeFromStationState(0ULL, std::nullopt, {});
+        if (impl_->inst_server && impl_->coord_ptr.load(std::memory_order_acquire) != nullptr) {
+          impl_->inst_server->PublishCurrentState();
+        }
+      };
+    }
 
     impl_->core_host = std::make_unique<StationCoreHost>(
         coord_opts, camp_cfg, std::move(daq_client), std::move(dqm_client),
@@ -1996,13 +2216,16 @@ bool StationHost::Start(std::string& error_out) {
     impl_->inst_server->AttachCore(&impl_->core_host->core());
 
     if (c.role == StationRole::kFull) {
-      impl_->domain_io_ctx = std::make_unique<asio::io_context>();
-      impl_->domain_work_guard =
-          std::make_unique<asio::executor_work_guard<asio::io_context::executor_type>>(
-              asio::make_work_guard(*impl_->domain_io_ctx));
-      impl_->domain_tick_timer = std::make_unique<asio::steady_timer>(*impl_->domain_io_ctx);
-      impl_->ScheduleDomainTick();
-      impl_->domain_io_thread = std::thread([this]() { impl_->domain_io_ctx->run(); });
+      for (auto& w : impl_->bus_workers) {
+        w->io_ctx = std::make_unique<asio::io_context>();
+        w->work_guard =
+            std::make_unique<asio::executor_work_guard<asio::io_context::executor_type>>(
+                asio::make_work_guard(*w->io_ctx));
+        w->tick_timer = std::make_unique<asio::steady_timer>(*w->io_ctx);
+        impl_->ScheduleBusWorkerTick(w.get());
+        Impl::BusWorker* wptr = w.get();
+        w->worker_thread = std::thread([wptr]() { wptr->io_ctx->run(); });
+      }
     }
     impl_->inst_server->PublishCurrentState();
     impl_->running.store(true, std::memory_order_release);
@@ -2032,29 +2255,37 @@ void StationHost::Stop() {
   }
   impl_->coord_ready_cv.notify_all();
 
-  // 1. Stop periodic domain/telem_tap tick thread FIRST so no new Modbus/SQLite ticks begin.
-  if (impl_->domain_io_ctx) {
-    asio::post(*impl_->domain_io_ctx, [p = impl_.get()]() {
-      if (p->domain_tick_timer) {
-        try {
-          p->domain_tick_timer->cancel();
-        } catch (...) {
+  // 1. Stop periodic per-bus worker threads FIRST so no new Modbus ticks begin.
+  for (auto& w : impl_->bus_workers) {
+    if (w && w->io_ctx) {
+      Impl::BusWorker* wptr = w.get();
+      asio::post(*w->io_ctx, [wptr]() {
+        if (wptr->tick_timer) {
+          try {
+            wptr->tick_timer->cancel();
+          } catch (...) {
+          }
         }
-      }
-    });
+      });
+    }
+    if (w && w->work_guard) {
+      w->work_guard->reset();
+    }
+    if (w && w->io_ctx) {
+      w->io_ctx->stop();
+    }
   }
-  if (impl_->domain_work_guard) {
-    impl_->domain_work_guard->reset();
+  for (auto& w : impl_->bus_workers) {
+    if (w && w->worker_thread.joinable()) {
+      w->worker_thread.join();
+    }
+    if (w) {
+      w->tick_timer.reset();
+      w->work_guard.reset();
+      w->io_ctx.reset();
+    }
   }
-  if (impl_->domain_io_ctx) {
-    impl_->domain_io_ctx->stop();
-  }
-  if (impl_->domain_io_thread.joinable()) {
-    impl_->domain_io_thread.join();
-  }
-  impl_->domain_tick_timer.reset();
-  impl_->domain_work_guard.reset();
-  impl_->domain_io_ctx.reset();
+  impl_->bus_workers.clear();
 
   // 2. Drain outer station & sync2 RPC endpoints BEFORE nulling coord_ptr / shutting down Coordinator,
   // while keeping internal `domains_rpc_endpoint_ptr` alive so Coordinator/Core lease release succeeds!
@@ -2158,6 +2389,15 @@ muon::instrument_core::InstrumentCore* StationHost::instrument_core() noexcept {
 domains::IDomainServer* StationHost::domain_server(std::string_view domain) const {
   const auto it = impl_->domain_servers.find(std::string(domain));
   return (it != impl_->domain_servers.end()) ? it->second.get() : nullptr;
+}
+
+std::vector<std::string> StationHost::bus_worker_ids() const {
+  std::vector<std::string> out;
+  out.reserve(impl_->bus_workers.size());
+  for (const auto& w : impl_->bus_workers) {
+    if (w) out.push_back(w->group_id);
+  }
+  return out;
 }
 
 regime::RegimeEngine* StationHost::regime_engine() noexcept {
