@@ -740,6 +740,15 @@ bool ConditionsBridge::EnsureInitGenesis(const std::string& package_dir,
     return false;
   }
   const std::int64_t now_ns = impl_->NextMonotonicUtcNsUnlocked(NowUtcNs());
+  const std::string eff_author = author.empty() ? "station_genesis" : author;
+  if (!v3::ConditionsEditor::EnsureBuiltinTypesAndSets(*impl_->store, now_ns, eff_author,
+                                                       error_out)) {
+    return false;
+  }
+  if (!v3::ConditionsEditor::AppendMissingNominalSeedDocs(docs, station_id, eff_author, now_ns,
+                                                          error_out)) {
+    return false;
+  }
   std::vector<v3::WindowInsertSpec> specs;
   for (const auto& doc : docs) {
     std::string sha;
@@ -748,6 +757,10 @@ bool ConditionsBridge::EnsureInitGenesis(const std::string& package_dir,
                          : v3::PayloadFormat::kJsonZst;
     if (!impl_->store->PutPayload(doc, fmt, now_ns, sha, error_out)) {
       return false;
+    }
+    std::string calib_json = "{}";
+    if (!doc.ExportCalibrationJsonString(calib_json, error_out)) {
+      calib_json = "{}";
     }
     v3::WindowInsertSpec w{};
     w.condition_type = doc.condition_type();
@@ -761,7 +774,8 @@ bool ConditionsBridge::EnsureInitGenesis(const std::string& package_dir,
     w.observed_mono_ns = NowMonoNs();
     w.clock_quality = v3::ClockQuality::kSyncedNtp;
     w.committed_utc_ns = now_ns;
-    w.author = author.empty() ? "station_genesis" : author;
+    w.author = eff_author;
+    w.calibration_json = std::move(calib_json);
     specs.push_back(std::move(w));
   }
   v3::PromotionRecord promo{};

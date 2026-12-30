@@ -1386,6 +1386,48 @@ void TestTdQual17MuonctlBreakGlassDaqForwarding() {
   std::cout << "  [PASS] TD-QUAL-17: Top-level `muonctl --break-glass` forwarding into `Muon::DaqHmi`\n";
 }
 
+// ============================================================================
+// 5. TD-QUAL-23: ConditionsBridge::EnsureInitGenesis Nominal Gas & Type Parity
+// ============================================================================
+void TestTdQual23EnsureInitGenesisNominalGasState() {
+  namespace v3 = muon::conditions::v3;
+  v3::RegisterBuiltinConditionTypes();
+
+  ScratchDir dir("td23_genesis");
+  const fs::path shentie_pkg =
+      fs::path(MUON_WORKSPACE_ROOT) / "core/configs/conditions/shentie";
+  EXPECT_TRUE(fs::is_directory(shentie_pkg));
+
+  muon::instrument::ConditionsBridge bridge;
+  const std::string store_dir = (dir.path / "cond_store").string();
+  const std::string station_id = "st-td23-bridge";
+  std::string err;
+  EXPECT_TRUE(bridge.Open(store_dir, station_id, err));
+  EXPECT_TRUE(bridge.EnsureInitGenesis(shentie_pkg.string(), station_id, "td23_test", err));
+  const std::string db_path = v3::ResolveConditionsDbFilePath(store_dir, false);
+  bridge.Close();
+
+  v3::ConditionsBindingConfig bcfg{};
+  bcfg.db_path = db_path;
+  std::unique_ptr<v3::ConditionsProvider> prov;
+  EXPECT_TRUE(v3::ConditionsProvider::Open(bcfg, prov, err));
+  std::shared_ptr<const v3::ConditionsSlice> slice;
+  EXPECT_TRUE(prov->AcquireSlice(0, slice, err));
+  EXPECT_TRUE(slice != nullptr);
+
+  const auto gslot = prov->ResolveSlot(v3::GasOperatingState::kTypeId);
+  const auto gas = slice->Get<v3::GasOperatingState>(gslot);
+  const auto gain = slice->GetDerived<v3::PlanarGasGainTable>();
+  EXPECT_TRUE(gas != nullptr);
+  EXPECT_TRUE(gain != nullptr);
+  EXPECT_TRUE(gas->hv_state == "on");
+  EXPECT_TRUE(gain->relative_gain_per_chamber.size() == 3U);
+  for (double g : gain->relative_gain_per_chamber) {
+    EXPECT_TRUE(std::abs(g - 1.0) < 1e-6);
+  }
+  std::cout << "  [PASS] TD-QUAL-23: ConditionsBridge::EnsureInitGenesis seeds nominal t=0 gas.operating_state\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1413,6 +1455,10 @@ int main(int argc, char** argv) {
   }
   if (wants("TD-QUAL-17")) {
     TestTdQual17MuonctlBreakGlassDaqForwarding();
+    ++ran;
+  }
+  if (wants("TD-QUAL-23")) {
+    TestTdQual23EnsureInitGenesisNominalGasState();
     ++ran;
   }
   EXPECT_TRUE(ran > 0);

@@ -1122,7 +1122,7 @@ if(BUILD_TESTING AND MUON_INSTRUMENT_BUILD_TESTS)
     MUON_CTL_BIN_HINT="$<TARGET_FILE:muonctl>"
   )
   add_dependencies(instrument_wave2_qual_remediations_test muonctl)
-  foreach(_tid TD-QUAL-22 TD-QUAL-21 TD-QUAL-18 TD-QUAL-17)
+  foreach(_tid TD-QUAL-23 TD-QUAL-22 TD-QUAL-21 TD-QUAL-18 TD-QUAL-17)
     add_test(NAME "instrument.${_tid}"
       COMMAND instrument_wave2_qual_remediations_test "[${_tid}]"
     )
